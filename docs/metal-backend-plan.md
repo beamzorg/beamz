@@ -47,7 +47,7 @@ For material gradients starting from zero fields and CPML memory, the fused reve
 
 ### Spectral gradients and optimizer benchmarks
 
-For a decayed pulse and full-run rectangular DFT monitors sampled every step, select `backend="metal", gradient_backend="adjoint"`. Use `jax.value_and_grad` without an outer `jit`. Metal stores electric spectra on the design supports and runs two real quadrature sweeps per complex adjoint source. JAX groups frequencies, projects modes and computes the material pullback. No time history is retained. The plan reports `dft_bytes` for one set of design spectra. The number of stored complex values scales with frequency count and design volume.
+For a decayed pulse and full-run rectangular DFT monitors sampled every step, select `backend="metal", gradient_backend="frequency"`. Use `jax.value_and_grad` without an outer `jit`. Metal stores electric spectra on the design supports and runs two real quadrature sweeps per complex adjoint source. JAX groups frequencies, projects modes and computes the material pullback. No time history is retained. The plan reports `dft_bytes` for one set of design spectra. The number of stored complex values scales with frequency count and design volume.
 
 The spectral method checks the final field norm relative to the peak sampled every 64 steps and at the final step. Sampling can underestimate the peak and reject a borderline result. Inspect `design.gradient_diagnostics` for decay ratios and solve counts. For an unfinished pulse, a resonance that has yet to decay, or a time window, use exact autodiff.
 
@@ -56,7 +56,7 @@ Run the following commands from the repository root. The benchmark reports setup
 ```bash
 python -m tests.performance.benchmark_metal_design --backend jax
 python -m tests.performance.benchmark_metal_design --backend metal
-python -m tests.performance.benchmark_metal_design --gradient adjoint --run-fs 1000
+python -m tests.performance.benchmark_metal_design --gradient frequency --run-fs 1000
 ```
 
 On an Apple M4 with 24 GB, each 40 × 40 × 16 case used CPML, a mode source, modal readout and four Adam updates. The table shows seconds per warm iteration, including the objective, gradient and optimizer update. Exact autodiff used 2,624 timesteps, a 64-step JAX checkpoint interval and automatic Metal planning. The last column uses a longer 5,246-step window to exercise spectral decay checks.

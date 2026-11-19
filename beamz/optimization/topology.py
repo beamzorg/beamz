@@ -99,6 +99,9 @@ class TopologySpec:
         Relative permittivity represented by unit physical density.
     resolution : float
         Design-grid cell size in metres; required explicitly.
+    fixed_structure_mask : array-like, optional
+        Fixed high-permittivity context mask matching ``region_mask``. Supply it
+        when the design raster is not on the simulation's uniform resolution.
     filter_type : str, default="conic"
         Spatial density-filter implementation.
     morphology_operation : str, default="openclose"
@@ -159,7 +162,7 @@ class TopologySpec:
     materials: Any = field(default=None, repr=False)
     fixed_solid: Any = field(default=None, repr=False, compare=False)
     fixed_void: Any = field(default=None, repr=False, compare=False)
-    fixed_structure_mask: np.ndarray = field(init=False, repr=False)
+    fixed_structure_mask: Any = field(default=None, repr=False, compare=False)
     filter_radius_cells: int = field(init=False)
 
     def __post_init__(self):
@@ -209,10 +212,28 @@ class TopologySpec:
             object.__setattr__(self, "material_max", high)
             object.__setattr__(self, "eps_min", float(np.mean(low.epsilon_r[:3])))
             object.__setattr__(self, "eps_max", float(np.mean(high.epsilon_r[:3])))
-        base_grid = self.design.rasterize(resolution)
-        fixed = get_fixed_structure_mask(
-            base_grid, float(self.eps_min), float(self.eps_max), mask
-        )
+        if self.fixed_structure_mask is None:
+            background_eps = np.asarray(self.design.background.permittivity)
+            if not self.design.structures and background_eps.ndim == 0:
+                threshold = float(self.eps_min) + 0.9 * (
+                    float(self.eps_max) - float(self.eps_min)
+                )
+                background_is_solid = float(background_eps) >= threshold
+                fixed = np.full(mask.shape, background_is_solid, dtype=bool) & ~mask
+            else:
+                base_grid = self.design.rasterize(resolution)
+                fixed = get_fixed_structure_mask(
+                    base_grid, float(self.eps_min), float(self.eps_max), mask
+                )
+            if fixed.shape != mask.shape:
+                raise ValueError(
+                    "TopologySpec's design raster does not match region_mask; "
+                    "provide fixed_structure_mask for a nonuniform simulation grid."
+                )
+        else:
+            fixed = np.asarray(self.fixed_structure_mask, dtype=bool)
+            if fixed.shape != mask.shape:
+                raise ValueError("fixed_structure_mask must match region_mask shape.")
         object.__setattr__(self, "region_mask", mask)
         object.__setattr__(self, "optimizer", optimizer)
         object.__setattr__(self, "projection_type", projection_type)

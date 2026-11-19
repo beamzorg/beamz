@@ -16,7 +16,7 @@ from tests.topology_3d_case import make_3d_design, mode_power
 )
 def test_vector_gradients(axis, polarization, direction):
     ad = make_3d_design(axis=axis, polarization=polarization, direction=direction)
-    adj = ad.updated_copy(gradient_backend="adjoint")
+    adj = ad.updated_copy(gradient_backend="frequency")
     params = ad.design_region.initial_parameters + np.random.default_rng(3).uniform(
         -0.1, 0.1, ad.design_region.params_shape
     )
@@ -51,7 +51,7 @@ def test_vector_gradients(axis, polarization, direction):
 
 
 def test_ordinary_modal_analysis_and_resume(tmp_path):
-    design = make_3d_design("adjoint")
+    design = make_3d_design("frequency")
     params = design.design_region.initial_parameters
     data = design.to_simulation_data(params)
     sim = design.to_simulation(params)

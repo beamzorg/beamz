@@ -619,6 +619,32 @@ def _accumulate_dft(
     )
 
 
+def sample_recorder_fields(spec, fields):
+    """Instantaneous signed samples on the recorder's compiled Yee geometry."""
+    values = []
+    for component, sign, shape, flat_idx, weights in zip(
+        spec.canonical_components,
+        spec.component_signs,
+        spec.field_shapes,
+        spec.field_interp_flat_idx,
+        spec.field_interp_weights,
+        strict=True,
+    ):
+        value = (
+            jnp.sum(
+                fields[component][
+                    sampling_coordinates(flat_idx, fields[component].shape)
+                ]
+                * weights,
+                axis=-1,
+            ).reshape(shape)
+            if flat_idx.size
+            else fields[component][tuple(slice(0, size) for size in shape)]
+        )
+        values.append(value * sign)
+    return tuple(values)
+
+
 def _record_fields(program, state, abs_step, t_phys, fields):
     """Update every compiled FieldRecorder and return replacement state members."""
     frames = list(state.recorded_fields)
@@ -643,25 +669,12 @@ def _record_fields(program, state, abs_step, t_phys, fields):
             slot: jax.Array,
             spec: Any = spec,
         ) -> tuple:
-            updated = []
-            for buffer, name, sign, shape, flat, weights in zip(
-                rows,
-                spec.canonical_components,
-                spec.component_signs,
-                spec.field_shapes,
-                spec.field_interp_flat_idx,
-                spec.field_interp_weights,
-                strict=True,
-            ):
-                field = fields[name]
-                if flat.size:
-                    samples = field[sampling_coordinates(flat, field.shape)]
-                    value = jnp.sum(samples * weights, axis=-1).reshape(shape)
-                else:
-                    value = field[tuple(map(slice, shape))]
-                updated.append(buffer.at[slot].set(value * sign))
+            samples = sample_recorder_fields(spec, fields)
             return (
-                tuple(updated),
+                tuple(
+                    buffer.at[slot].set(value)
+                    for buffer, value in zip(rows, samples, strict=True)
+                ),
                 steps.at[slot].set(abs_step + 1),
                 times.at[slot].set(t_phys),
                 slot + 1,

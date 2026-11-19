@@ -38,13 +38,15 @@ class MeshOverride:
 
     ``None`` disables the override along an axis. An enforced override replaces
     material-derived spacing constraints in its region; a normal override can
-    only refine them.
+    only refine them. With ``exact=True``, the override is enforced and must
+    contain an integer number of cells at the requested spacing.
     """
 
     center: tuple[float, ...]
     size: tuple[float, ...]
     dl: float | tuple[float | None, ...]
     enforced: bool = False
+    exact: bool = False
 
     def __post_init__(self) -> None:
         center = _xyz(self.center, "MeshOverride center", fill=0.0)
@@ -65,7 +67,9 @@ class MeshOverride:
         object.__setattr__(self, "center", center)
         object.__setattr__(self, "size", size)
         object.__setattr__(self, "dl", spacing)
-        object.__setattr__(self, "enforced", bool(self.enforced))
+        exact = bool(self.exact)
+        object.__setattr__(self, "enforced", bool(self.enforced) or exact)
+        object.__setattr__(self, "exact", exact)
 
     @property
     def bounds(self) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
@@ -575,7 +579,7 @@ def _geometry_spans(design, spec: GridSpec, extents, offset):
             spacing = step
             if size is not None and 0 < size < np.inf:
                 spacing = _clamp_spacing(min(step, size / spec.min_feature_cells), spec)
-            spans[axis].append((lower[axis], upper[axis], spacing, False))
+            spans[axis].append((lower[axis], upper[axis], spacing, False, False))
         if isinstance(structure, Polygon) and spec.min_feature_cells > 1.0:
             for axis, start, stop, spacing in _polygon_spans(structure, step, spec):
                 local, end = clip((start, stop))
@@ -584,7 +588,7 @@ def _geometry_spans(design, spec: GridSpec, extents, offset):
                 if abs(end[axis] - upper[axis]) < spacing:
                     end[axis] = upper[axis]
                 if np.all(end > local):
-                    spans[axis].append((local[axis], end[axis], spacing, False))
+                    spans[axis].append((local[axis], end[axis], spacing, False, False))
 
     # A gap is local to one axis only when the transverse spans overlap.
     boxes = np.asarray(materials)
@@ -596,7 +600,7 @@ def _geometry_spans(design, spec: GridSpec, extents, offset):
             axis = separated[row].argmax()
             start, stop = starts[row, axis], stops[row, axis]
             gap = (stop - start) / spec.min_feature_cells
-            spans[axis].append((start, stop, _clamp_spacing(gap, spec), False))
+            spans[axis].append((start, stop, _clamp_spacing(gap, spec), False, False))
 
     # Stable ordering keeps the last enforced override in overlapping cells.
     for override in sorted(spec.overrides, key=lambda rule: rule.enforced):
@@ -605,8 +609,18 @@ def _geometry_spans(design, spec: GridSpec, extents, offset):
             for axis, value in enumerate(cast(tuple, override.dl)[:dimensions]):
                 if value is not None:
                     step = _clamp_spacing(value, spec)
+                    if override.exact and step != value:
+                        raise ValueError(
+                            "Exact mesh spacing must lie within dl_min and dl_max."
+                        )
                     spans[axis].append(
-                        (lower[axis], upper[axis], step, override.enforced)
+                        (
+                            lower[axis],
+                            upper[axis],
+                            step,
+                            override.enforced,
+                            override.exact,
+                        )
                     )
     return spans
 
@@ -630,19 +644,21 @@ def _realize_graded_grid(design: Any, spec: GridSpec) -> RectilinearGrid:
             for point in spec.snapping_points
             if (value := point[axis]) is not None
         ]
-        points.extend(edge for start, stop, _, _ in spans for edge in (start, stop))
+        points.extend(edge for start, stop, _, _, _ in spans for edge in (start, stop))
         coords = _unique_coordinates(points, extent)
         midpoints = 0.5 * (coords[:-1] + coords[1:])
         limit = min(background_spacing, extent / spec.min_steps_per_sim_size)
         limits = np.full(midpoints.shape, limit, dtype=np.float64)
-        for lo, hi, spacing, enforced in spans:
+        exact = np.zeros(midpoints.shape, dtype=bool)
+        for lo, hi, spacing, enforced, fixed in spans:
             # Search only the covered interval, including both endpoints.
             start = midpoints.searchsorted(lo)
             stop = midpoints.searchsorted(hi, side="right")
             cells = limits[start:stop]
+            exact[start:stop] = fixed
             cells[:] = spacing if enforced else np.minimum(cells, spacing)
         np.clip(limits, spec.dl_min or 0.0, spec.dl_max or np.inf, out=limits)
-        constraints.append((coords, limits))
+        constraints.append((coords, limits, exact))
         minimum_spacing = min(minimum_spacing, float(np.min(limits)))
         predicted_counts[axis] = sum(
             max(1, math.ceil(float(length) / float(limit) - 1e-12))
@@ -661,10 +677,14 @@ def _realize_graded_grid(design: Any, spec: GridSpec) -> RectilinearGrid:
     check_budget("graded-spacing lower-bound preflight")
     mesher = _GradedMesher(max_scale=spec.max_scale)
     edges = []
-    for axis, (coords, limits) in enumerate(constraints):
+    for axis, (coords, limits, exact) in enumerate(constraints):
         name = _AXES[axis]
         axis_edges = mesher.make_axis_edges(
-            coords, limits, max_cells=spec.max_cells_per_axis, axis_name=name
+            coords,
+            limits,
+            exact_intervals=exact,
+            max_cells=spec.max_cells_per_axis,
+            axis_name=name,
         )
         edges.append(axis_edges)
         predicted_counts[axis] = int(axis_edges.size - 1)

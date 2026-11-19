@@ -127,7 +127,12 @@ def metal_solves(adjoint, impedance):
             np.exp(-0.5 * ((times - 8 * sigma) / sigma) ** 2 - 2j * np.pi * f * times),
             prepend=0j,
         )
-        normalization = np.exp(2j * np.pi * frequencies[:, None] * times) @ pulse
+        # Match the FP32 observation clock and angular frequencies in yee.metal.
+        # An ideal FP64 clock here introduces a phase offset between the measured
+        # response and its normalizing pulse, especially after many cycles.
+        omega = np.float32(2 * np.pi) * frequencies.astype(np.float32)
+        clock = np.arange(1, cfg.num_steps + 1, dtype=np.float32) * np.float32(cfg.dt)
+        normalization = np.exp(1j * (omega[:, None] * clock)) @ pulse
         profile = np.array(compact)
         for key, (_, sl) in adjoint.sites.items():
             if key.startswith("h"):

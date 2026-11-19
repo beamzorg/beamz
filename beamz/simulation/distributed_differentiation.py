@@ -109,6 +109,14 @@ def lossless_coefficients(program, supports):
     return program.coefficients._replace(**updates)
 
 
+def edge_weights(grid, axis, size):
+    """Weights of the left cell center at each shared Yee edge."""
+    widths = np.asarray(grid.cell_widths(axis))
+    if widths.size != size:
+        raise ValueError("Yee interpolation widths do not match cell fields.")
+    return np.r_[1.0, widths[1:] / (widths[:-1] + widths[1:]), 0.0]
+
+
 def sample_material(program, value, component):
     """Interpolate owning cells plus one halo, including the exact transpose."""
     plan = program.sharding
@@ -133,13 +141,25 @@ def sample_material(program, value, component):
             positions = jnp.arange(shape[d] // count if d == axis else shape[d])
             positions = positions + (origin if d == axis else 0)
 
-            def take(shift, positions=positions, d=d, result=result):
+            def take(field, shift, positions=positions, d=d):
                 indices = jnp.clip(positions + shift, 0, logical[d] - 1)
                 if d == axis:
                     indices = indices - origin + 1
-                return jnp.take(result, indices, axis=d, mode="clip")
+                return jnp.take(field, indices, axis=d, mode="clip")
 
-            result = 0.5 * (take(-1) + take(0)) if offsets[name] == 0 else take(0)
+            if offsets[name] != 0:
+                result = take(result, 0)
+            elif program.config.metric_kind == "isotropic_uniform":
+                result = 0.5 * (take(result, -1) + take(result, 0))
+            else:
+                weights = edge_weights(program.grid.geometry, name, logical[d])
+                weight = jnp.take(
+                    jnp.asarray(weights, result.dtype), positions, mode="clip"
+                )
+                dims = [1, 1, 1]
+                dims[d] = weight.size
+                w = weight.reshape(dims)
+                result = w * take(result, -1) + (1 - w) * take(result, 0)
         return result
 
     return sample(value)

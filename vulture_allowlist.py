@@ -244,3 +244,13 @@ tm_xy_curl_h_to_e_2d
 tm_xy_curl_h_to_e_2d_metric
 te_xy_curl_e_to_h_2d
 te_xy_curl_h_to_e_2d
+
+# Standalone validation entry points and diagnostics used by tests and examples.
+checkpointed_reference_gradient
+CheckpointGradientResult.execution_seconds
+run_until_spectra_converge
+SpectralCheck.consecutive_passes
+SpectralStopResult.efficiency
+fit_pencil_tail
+PencilFit.dft_tail
+PencilFit.holdout_error

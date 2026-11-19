@@ -127,7 +127,7 @@ large field-recorder histories still consume their configured storage.
 For exact 3D checkpointed gradients, pass `backend="cuda"` with
 `gradient_backend="autodiff"` to either `TopologyProblem` or `InverseDesign`.
 The same modal objectives and `AdamOptimizer` work with that selection. The
-spectral Maxwell adjoint continues to use the JAX execution backend.
+spectral Maxwell adjoint runs on JAX or supported Metal configurations.
 
 Given an ordinary `simulation` with a fixed mode or Gaussian-beam source and monitors:
 
@@ -146,7 +146,7 @@ design = opt.InverseDesign(
     simulation=simulation,
     design_region=region,
     output_monitor_names=["input", "output"],
-    gradient_backend="adjoint",  # or "autodiff"
+    gradient_backend="frequency",  # or "autodiff"
 )
 
 
@@ -195,8 +195,14 @@ the export to assess thresholding and rasterization effects.
 The design must align to an unsharded uniform grid,
 use scalar lossless materials, and stay outside the absorber and fixed mode
 planes. The spectral adjoint additionally requires decayed fields and full-run
-rectangular DFT monitors and nonperiodic boundaries. Use autodiff for periodic
-boundaries; nonzero Bloch wavevectors do not support mode sources or monitors.
+rectangular DFT monitors. Periodic and Bloch problems use individually
+centered narrow adjoint pulses to suppress nearby grazing orders. The adjoint
+run may extend past the forward window to fit its pulse, and it can retry with
+two narrower pulses while retaining the same decay tolerance. A remaining
+finite decay failure switches that periodic gradient call to the stride-one
+time adjoint. Diagnostics record the pulse attempts, `gradient_backend_used`,
+and `frequency_attempt` when a fallback occurs. Nonzero Bloch wavevectors
+support field monitors.
 
 `FilterProject` and `ErosionDilationPenalty` provide differentiable smoothing,
 projection, and soft geometric penalties. They do not guarantee minimum feature
@@ -257,13 +263,53 @@ num_devices=2, backend="gpu")` to `TopologyProblem` with `gradient_backend="auto
 Density and optimizer moments are partitioned; result snapshots are copied to
 host memory. Its public `value_and_grad` preserves NumPy gradient returns.
 The [distributed support matrix](../simulation/README.md#differentiable-execution)
-lists physics and observation restrictions. `InverseDesign` and spectral-adjoint
-distribution are separate follow-up interfaces.
+lists physics and observation restrictions. For the time and frequency backends,
+see [distributed gradients](#distributed-gradients).
 
 `ModePower` and `SoftMinModePower` combine using arithmetic, for example
 `transmission - 0.2 * reflection`. `autodiff.py`, `projections.py`, and
 `polygonize.py` contain the density transforms, SSP projection, and geometry export
 helpers for custom loops.
+
+The lower-level `TopologyProblem` accepts rectilinear 2D xy and 3D grids. Every
+cell intersecting its boolean topology mask must have `TopologySpec.resolution`;
+other cells may use different widths. For an exactly pitched design region, use
+`MeshOverride(..., enforced=True, exact=True)` in the simulation's `GridSpec`.
+The `exact` option preserves the requested cell width and rejects bounds that do
+not tile an integer number of cells. When fixed structures are present on a
+rectilinear mesh, pass their rasterized context as `TopologySpec.fixed_structure_mask`;
+the uniform design raster cannot provide that mask on an unrelated adaptive mesh.
+With 3D JAX sharding, the time and frequency adjoints use the grid's rectilinear
+derivative metrics and require CPML. Sharded autodiff requires a uniform grid.
+
+```python
+import beamz as bz
+import beamz.optimization as opt
+
+mesh = bz.GridSpec.auto(
+    wavelength=440e-9,
+    dl_min=10e-9,
+    dl_max=20e-9,
+    max_scale=1.3,
+    overrides=(
+        bz.MeshOverride(
+            center=(cx, cy, cz),
+            size=(design_width, design_height, design_depth),
+            dl=10e-9,
+            enforced=True,
+            exact=True,
+        ),
+    ),
+)
+simulation = bz.Simulation(..., resolution=10e-9, grid_spec=mesh)
+problem = opt.TopologyProblem(
+    simulation,
+    topology,
+    objective,
+    gradient_backend="time",
+    sharding={"axis": "x", "num_devices": 3, "backend": "gpu"},
+)
+```
 
 ## Export topology to GDS
 
@@ -326,3 +372,409 @@ The script writes GDS masks, boundary zooms, an interpolation comparison, and
 measured transmission to the ignored `results/gds-export/` directory. Revalidate
 geometry changes and GDS quantization separately from mesh convergence; smoother
 contours alone do not establish better performance.
+
+## Focal field-intensity objectives
+
+For detector routing, `beamz.optimization.objectives.FluxPower` integrates
+signed DFT power through a `FluxMonitor`, including the magnetic half-step
+phase correction. Use `normalize_source=None` and supply positive incident flux
+from a separate reference run in the same frequency order. Assign the monitor
+frequencies to the desired band and combine the detector terms with weights.
+
+`FieldIntensity` binds a single recorded DFT component to a fixed spatial
+weight vector and a positive reference intensity for every monitor frequency:
+
+```python
+from beamz.optimization import FieldIntensity, TopologyProblem
+
+objective = FieldIntensity(
+    "focus",
+    spatial_weights=tuple(focal_window_weights),
+    reference_intensity=tuple(empty_domain_intensity),
+    component="Ez",
+)
+problem = TopologyProblem(
+    simulation,
+    topology,
+    objective,
+    gradient_backend="frequency",
+    material_sampling="nearest",
+)
+value, gradient = problem.value_and_grad(density)
+```
+
+Weights follow flattened monitor point order and are normalized to sum to one.
+References follow the monitor's configured frequency order. The result is a mean
+intensity ratio, not power efficiency. References are fixed calibration values;
+no extra source-spectrum normalization is applied. Use this objective through
+`TopologyProblem`, rather than the modal `simulation_data` callback API. Terms
+can be combined using scalar weights and objective arithmetic.
+
+Two-dimensional fixed `GaussianSource` collections are supported for intensity
+objectives. Their truncated injection supports, including a two-cell material
+sampling margin, must stay outside the design. Modal objectives retain their
+single mode/beam-source requirement. Spectral runs retain the existing pulse
+decay, full-run rectangular DFT, lossless-material and boundary restrictions.
+
+The default `material_sampling="linear"` averages design cell values onto Yee
+supports while preserving fixed raster interfaces. For a homogeneous 2D
+background design without fixed structures, `"nearest"` reproduces the low-level
+cell material sampler. Match the sampling choice when comparing gradients.
+The [2D metalens notebook](../../examples/notebooks/topology_metalens_2d.ipynb)
+compares the two adjoints, checks directional derivatives against centered
+differences and sweeps the sampling interval through an aliasing case.
+
+## Finite-window validation for pulsed detectors
+
+Use `run_until_spectra_converge` with an incident reference and a device
+simulation on the same time grid. Supply the last driven step, a late-block
+length, and a runtime cap. Use raw flux monitors with matching frequencies
+and include the E and H components needed for the detector flux. The runner
+continues both FDTD states, checks complex aperture fields and signed
+incident-normalized flux, and requires consecutive passing blocks. A result
+with `converged=False` reached the cap without accepting a window. Compare
+the accepted spectrum to a longer direct run before using it as a reference.
+
+For gradients, configure the simulation and incident powers for the same
+finite window and keep the density and objective definition fixed. Use
+`FluxPower` with one incident power per monitored frequency. The checkpointed
+reference saves states at segment boundaries and replays each segment during
+differentiation.
+
+```python
+from beamz.optimization.reference_gradient import checkpointed_reference_gradient
+
+reference = checkpointed_reference_gradient(
+    simulation,
+    topology,
+    objective,
+    density,
+    memory_budget_bytes=4 * 1024**3,
+)
+value, gradient = reference.value, reference.gradient
+```
+
+The budget checks the compiled executable estimate before execution. Measure
+peak process or device memory separately. The default segment length is near
+the square root of the step count. Compare exact gradients at different late
+windows to assess duration sensitivity. Compare the sampled time adjoint and
+the exact gradient at a single common window to isolate sampling error.
+
+## Full-sampling time-domain adjoint reference
+
+Use `TopologyProblem(..., gradient_backend="time")` for the explicit
+2D/3D discrete time-domain adjoint. The objective and material sampling are the
+same as for `"autodiff"` and `"frequency"`. At stride one it stores design-region electric-field
+increments at every timestep, synthesizes the monitor cotangent at each forward
+observation time, and accumulates the material derivative during one reverse
+Yee/CPML sweep. JAX transposes individual linear steps and differentiates the
+objective/material map; it does not differentiate either time loop.
+
+This backend differentiates the finite-duration experiment, including
+finite-window endpoint effects, so it does not require fields to decay. It
+supports 2D and 3D rectilinear grids, with lossless scalar materials, a
+source-free design region, and periodic or Bloch boundaries. The topology
+map shares electric material supports across duplicate seam faces.
+With `overlap_form="increment"` the forward pass retains unprojected electric
+increments at seam-touching supports and the reverse pass transposes the seam
+projection before computing the overlap. The field overlap uses projected
+fields and combines the two face sensitivities through the shared material map.
+Spectral objectives use full-run rectangular DFT monitors. The time adjoint
+uses the monitor sampling interval from the forward run. Time-integrated
+objectives use interval-one field recorders. Sharded execution is available for
+3D JAX solves.
+`gradient_diagnostics` reports stride 1, step counts, retained design-history
+values and bytes, and one adjoint solve. It retains no adjoint history. Stride one provides the full-sampling reference for the explicit sampling
+option below. Monitor/objective costs still depend on the frequency count.
+
+### Explicit temporal sampling
+
+```python
+problem = TopologyProblem(
+    simulation,
+    topology,
+    objective,
+    gradient_backend="time",
+    material_sampling="nearest",
+    sampling_stride=4,
+)
+value, approximate_gradient = problem.value_and_grad(density)
+```
+
+Stride one retains the exact finite-horizon reference. For stride k > 1,
+retain fine-step electric increments at indices 0, k, 2k, … and accumulate the
+corresponding adjoint overlap with weight `min(k, T - index)`. This is left
+rectangle quadrature of the discrete sensitivity sum: each sample represents a
+block of fine timesteps. The last partial block has its actual length. No coarse
+finite difference of E is used, no full history is formed before decimation,
+and the forward/adjoint FDTD and monitor observations still run at every step.
+The method follows the sampled-overlap idea in
+[Park et al., section 4](https://arxiv.org/html/2607.08159#S4.SS2), using the
+increment form of this solver's discrete material sensitivity.
+
+The objective value is unchanged by the storage cadence; the gradient is
+approximate for k > 1. Finite windows and weak spectral tails invalidate a
+blanket accuracy guarantee from the source center frequency or bandwidth alone.
+Aliasing error can be nonmonotonic with stride. Automatic calculation from an explicit bandwidth bound is now available (below);
+it does not infer that bound. Validate the chosen stride against stride one for
+the problem and accuracy tolerance of interest. Explicit strides must be positive
+integers no larger than the step count and are only accepted for the time backend.
+
+Diagnostics include `sampled_timesteps`, `last_sample_weight`,
+`sample_interval_seconds`, `gradient_is_approximate`, and retained design-history
+values/bytes. They describe forward design buffers, not peak process/device
+memory. The metalens notebook compares gradient error, retained storage, and
+warmed runtime for the three methods on one objective.
+
+### Broadband metalens check
+
+Run `python -m tests.performance.benchmark_nyquist` from the repository root
+on Linux or macOS. The [benchmark](../../tests/performance/benchmark_nyquist.py)
+uses the notebook's 1.45, 1.55 and 1.65 µm wavelengths, fixed illumination
+reference and starting density. The monitor records every step of the 400 fs
+window for all methods. Each row runs in a fresh process. Peak resident memory
+includes setup and compilation. Runtime is the median of five warm evaluations,
+including the gradient transfer to the host.
+
+One Apple M1 Pro CPU run with JAX 0.10.2 gave the following results. The error
+is the relative L2 distance from the stride-one gradient. The first three rows
+meet a 0.1% target. Timings and peak memory vary with system load.
+
+| Method | Retained design data | Bytes | Peak RSS (MB) | Time (ms) | Gradient error |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Frequency | 1,353 complex values | 10,824 | 703.4 | 753.4 | 0.00083% |
+| Time, stride 1 | 1,786 frames | 3,221,944 | 682.8 | 120.1 | 0% |
+| Time, stride 4 | 447 frames | 806,388 | 678.5 | 133.0 | 0.03582% |
+| Time, stride 5 | 358 frames | 645,832 | 665.8 | 121.8 | 0.72304% |
+| Time, auto (6) | 298 frames | 537,592 | 665.2 | 242.1 | 0.75049% |
+| Time, stride 7 | 256 frames | 461,824 | 677.4 | 179.8 | 0.09254% |
+| Time, stride 8 | 224 frames | 404,096 | 663.9 | 136.5 | 0.19415% |
+| Time, stride 10 | 179 frames | 322,916 | 672.4 | 130.8 | 51.84070% |
+| Time, stride 11 | 163 frames | 294,052 | 660.9 | 128.7 | 162.15053% |
+
+Stride four saves 75% of the time history. The effect on whole-process memory
+was small and the full-rate time run was faster. With just three frequencies
+the spectral baseline retains the least data. Its terminal-to-peak field ratios
+were 8.38e-7 forward and at most 1.66e-5 for the adjoint solves, below the
+1e-4 decay threshold.
+
+For the Gaussian pulse, the carrier plus four spectral standard deviations
+gives a working bound of 320.74 THz. With safety factor 1.1 this selects stride
+six, which misses the target. For the notebook's cosine perturbation, a
+centered difference at step 0.005 gives −0.569093. The spectral, full-rate
+and stride-four slopes are −0.569314, −0.569303 and −0.569026. At stride
+eleven aliasing reverses the sign to +1.061593. Use stride one if a sweep
+on the actual device cannot establish the required accuracy.
+
+## Frequency-free time-integrated objectives
+
+For broadband focusing without a target-frequency list, use an interval-one
+slice or 2D point `FieldRecorder` and `TimeIntegratedIntensity`:
+
+```python
+from beamz import FieldRecorder
+from beamz.optimization import TimeIntegratedIntensity, TopologyProblem
+
+# Replace the DFT monitor with this recorder in both calibration and device runs.
+recorder = FieldRecorder(
+    ("Ez",),
+    interval=1,
+    name="focus_time",
+    center=focal_center,
+    size=focal_size,
+)
+objective = TimeIntegratedIntensity(
+    "focus_time",
+    spatial_weights=tuple(focal_weights),
+    reference_integral=empty_domain_integral,
+    component="Ez",
+)
+problem = TopologyProblem(
+    simulation,
+    topology,
+    objective,
+    gradient_backend="time",
+    overlap_form="field",
+    sampling_stride="auto",
+    sampling_max_frequency=3.6e14,  # supplied bound covering forward AND adjoint
+    sampling_safety_factor=1.25,
+)
+value, gradient = problem.value_and_grad(density)
+```
+
+With a positive reference, the objective is `dt * sum_t sum_p(w_p * |E(t,p)|²) / reference_integral`.
+The default `reference_integral=None` instead returns the raw time integral.
+For the supplementary S2 paper benchmark, use one point (`size=(0, 0, 0)`),
+unit spatial weight, and multiply the raw objective by `0.5`; no empty-domain
+calibration is needed.
+With `reference_integral=None` (the default), the objective is the raw integral
+without division. For the paper S2 objective use
+`0.5 * TimeIntegratedIntensity("focus", (1.0,), reference_integral=None)`
+with a 2D point recorder (`size=(0, 0)`).
+
+Spatial weights are normalized to sum to one; an explicitly supplied positive reference
+integral has units field squared times seconds. Calibrate it with an identical
+source/time/monitor configuration and no lens, using unnormalized real field
+recordings. This is an intensity-integral ratio, not electromagnetic energy or
+focusing efficiency. It weights the emitted pulse spectrum implicitly and is a
+different objective from an average of selected frequency-domain ratios.
+Recorder sample positions can differ from DFT monitor positions; build weights
+on the actual recorder geometry rather than copying a DFT weight vector.
+
+No DFT accumulation or target-frequency list is needed for this path. The
+adjoint forcing is the derivative of the recorded time signal's objective,
+transposed through the same recorder interpolation as ordinary forward runs.
+The scalar objective and material map are differentiated; neither FDTD loop is
+differentiated. Calibration is fixed during design updates. Small monitor time
+traces and their cotangents are retained in addition to sampled design fields;
+`recorded_trace_bytes` reports the forward trace buffer separately. Adding DFT
+monitors or mixed spectral objectives reintroduces their frequency-dependent
+costs. `.spectra()` rejects time-integrated objectives rather than labeling time
+samples as frequencies. Both autodiff and time support this objective;
+the spectral backend rejects it. Objective arithmetic and TopologyProblem's
+optimizer/checkpoint workflow are supported.
+
+### Automatic stride and declared bandwidth
+
+`sampling_stride="auto"` requires `sampling_max_frequency` in Hz. It
+computes `max(1, floor(1/(2*f_max*safety*dt)))`, capped at the finite step count.
+The safety multiplier defaults to 1.1 and must be at least one. The bound is a
+user-supplied assumption covering relevant forward and adjoint responses,
+including spectral tails; this API does not discover or certify it. A source
+center frequency or sampled objective's largest frequency alone is insufficient.
+An explicit integer stride remains an override for validation, including aliasing
+experiments. Diagnostics distinguish the requested and resolved stride and
+report compliance with the supplied, safety-adjusted bound. Compliance is not
+a guarantee of a particular gradient-error tolerance. Stride one always remains
+the reference for finite-window tests.
+
+Spectral monitor decimation also sets the cadence of the
+time-domain adjoint forcing. It can affect sampled-overlap
+accuracy even when the source spectrum fits the declared
+bandwidth. Validate the stride with the actual monitor
+intervals. If reducing the overlap stride or recording the
+DFT every time step changes the gradient substantially,
+use a configuration checked against stride one.
+
+### Field overlap and finite-window boundary terms
+
+`overlap_form="increment"` preserves the earlier baseline. `"field"`
+stores forward `E_(i+1)` and uses the adjacent fine-step dual difference:
+
+```
+-sum_i lambda_i * (E_(i+1) - E_i) / eps
+ = sum_i E_(i+1) * (lambda_(i+1) - lambda_i) / eps
+```
+
+This discrete summation by parts assumes zero initial electric fields and
+extends the post-step dual by `lambda_T=0`. Its final term retains the terminal
+boundary contribution. During the reverse loop, keep the previous iteration's
+electric dual before transposition to obtain `lambda_(i+1)`; the propagated
+`A.T * lambda_(i+1)` is not that quantity. Material-map VJPs return the density
+gradient after overlap accumulation. This field/dual-difference form is the
+solver's discrete adaptation of the paper's field-based overlap, not an identity
+between its physical adjoint field and this solver's dual arrays.
+
+Both forms match finite-horizon autodiff at stride one, including non-decayed
+runs. With stride k, each samples its own overlap with the same k-step rectangle
+weights and shortened tail weight. Discrete summation by parts and downsampling
+do not commute; the two sampled approximations are therefore checked separately.
+The 3D local JAX CPML path exchanges logical periodic faces across shards
+and applies Bloch phases at the two outer joins. The 3D path includes all three
+electric components and point or plane recorders.
+
+### Gradient API names
+
+`gradient_backend` accepts `"autodiff"`, `"frequency"`, or `"time"`.
+For the time backend, `sampling_stride=1` retains every design-field sample;
+`sampling_stride="auto"` calculates a Nyquist stride from
+`sampling_max_frequency` (Hz) and `sampling_safety_factor` (default 1.1).
+`overlap_form="increment"` or `"field"` selects the overlap formulation.
+
+The pre-existing backend name `"adjoint"` remains a deprecated alias for
+`"frequency"`. The branch-only names `"time_adjoint"`, `adjoint_sampling_stride`,
+`adjoint_max_frequency`, `adjoint_sampling_safety`, and `adjoint_overlap_form`
+are removed. Historical saved result files retain their original backend labels;
+the numerical results are unchanged.
+
+### Distributed gradients
+
+For a 3D problem, pass the same sharding configuration used by the simulation:
+
+```python
+problem = TopologyProblem(
+    simulation,
+    topology,
+    objective,
+    gradient_backend="time",
+    sampling_stride="auto",
+    sampling_max_frequency=max_frequency_hz,
+    sharding={"axis": "z", "num_devices": 3, "backend": "gpu"},
+)
+```
+
+The forward and reverse Yee/CPML updates use JAX spatial partitioning. Eligible
+3D CPML time solves reuse the explicit halo stencil and packed CPML storage from
+ordinary stepping. Only compact owned design values are reduce-scattered for
+history/overlap sampling; full spatial fields are not gathered. Sampled
+histories partition over design points, keeping all timesteps of each point on
+one device; padding makes uneven support sizes divisible by the device count.
+Padding contributes no gradient. The design parameters and masks follow the
+spatial partition. `gradient_diagnostics` reports the device count, history
+placements, and history bytes per device. These history figures exclude runtime
+fields, material coefficients, compiler temporaries, and communication buffers.
+
+The frequency backend supports sharding through the 3D local JAX CPML kernel.
+Its design DFTs use the same compact owner-to-shard gather as the time history.
+The [virtual CPU tests](../../tests/validation/invariants/test_time_adjoint_sharding.py)
+compare three-device gradients against a single device with uneven Yee padding,
+a partial final interval, periodic and Bloch seams, and a graded mesh. Run
+[the GPU checks](../../tests/hardware/validate_time_adjoint_gpu.py) on the
+target hardware before estimating scaling or device memory requirements.
+
+### CPU history offloading
+
+Use CPU RAM for the time/Nyquist adjoint's retained design fields:
+
+```python
+problem = TopologyProblem(
+    simulation,
+    topology,
+    objective,
+    gradient_backend="time",
+    sampling_stride="auto",
+    sampling_max_frequency=max_frequency_hz,
+    history_storage="host",
+    history_chunk_size=32,
+    sharding={"axis": "x", "num_devices": 3, "backend": "gpu"},
+)
+```
+
+`history_storage="device"` remains the default. With `"host"`, the forward solve
+streams bounded chunks directly from device shards to CPU arrays. Reverse
+propagation reloads one chunk at a time and carries its dual state, accumulated
+material gradient and adjacent dual values across boundaries. The complete
+history is never built on a GPU first. Storage is lossless FP32 RAM; no disk
+files, compression or extra forward recomputation are used.
+
+`history_chunk_size` counts **sampled frames**, not fine timesteps; its host-mode
+default is 32. It changes storage/transfer scheduling, independently of
+`sampling_stride`, which controls overlap quadrature and its approximation.
+Host storage works with stride one and sampled/automatic strides, and with both
+overlap forms. Smaller chunks use less GPU history memory but require more
+synchronizations and dispatches. CPU RAM must hold the complete retained history,
+and each chunk crosses the CPU/device link in both directions. This initial
+implementation synchronizes transfers rather than prefetching multiple chunks.
+
+Only design-history storage moves to CPU. Physics state, material coefficients,
+monitor traces and runtime temporaries still need compute-device memory. Host
+mode currently requires one process with all shards addressable, an available
+CPU backend, and eager orchestration around compiled chunks. Use the normal
+`problem.value_and_grad(...)`; do not wrap the whole call in `jax.jit`.
+
+Diagnostics report `host_history_bytes`, `host_history_chunks` and
+`history_bytes_per_device`. In host mode the latter describes the **logical GPU
+staging chunk**, with scope `staging_chunk`, not the full GPU peak. In device mode
+it describes the complete retained device history. Fingerprints do not change
+with storage placement or chunk size because these do not change the objective
+or sampling rule.

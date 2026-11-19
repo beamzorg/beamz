@@ -23,7 +23,7 @@ def test_adjoint_full_gradient_and_finite_difference(polarization, reference):
         polarization=polarization, reference=reference, target_mode=0, run_time=320e-15
     )
     adjoint = TopologyProblem(
-        ad.simulation, ad.topology, ad.objective, gradient_backend="adjoint"
+        ad.simulation, ad.topology, ad.objective, gradient_backend="frequency"
     )
     density = perturbed_density(ad)
     value, expected = ad.value_and_grad(density, beta=2)
@@ -55,7 +55,7 @@ def test_adjoint_broadband_weighted_softmin_and_reference_sources(polarization):
     )
     ad = TopologyProblem(base.simulation, base.topology, objective)
     adjoint = TopologyProblem(
-        base.simulation, base.topology, objective, gradient_backend="adjoint"
+        base.simulation, base.topology, objective, gradient_backend="frequency"
     )
     density = perturbed_density(ad)
     value, expected = ad.value_and_grad(density, beta=2)
@@ -79,7 +79,7 @@ def test_adjoint_run_duration_convergence_and_fixed_dft_storage():
     for duration in (320e-15, 480e-15):
         base = make_problem(target_mode=0, run_time=duration)
         adjoint = TopologyProblem(
-            base.simulation, base.topology, base.objective, gradient_backend="adjoint"
+            base.simulation, base.topology, base.objective, gradient_backend="frequency"
         )
         _, gradient = adjoint.value_and_grad(perturbed_density(base))
         gradients.append(gradient)

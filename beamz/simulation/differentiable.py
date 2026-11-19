@@ -11,7 +11,7 @@ import numpy as np
 
 from beamz.const import EPS_0
 from beamz.constitutive import collocate_yee_component
-from beamz.lattice import component_shapes
+from beamz.lattice import component_shapes, sample_voxel_grid_at_component_2d
 from beamz.simulation import distributed_differentiation as placement
 from beamz.simulation.kernels import precompute_e_update_coefficients
 from beamz.simulation.model import CompiledProgram
@@ -22,13 +22,57 @@ from beamz.simulation.model import CompiledProgram
 TOPOLOGY_NUMERICS_VERSION = 6
 
 
-def _cell_centers_to_yee(values, component, polarization):
+def _cell_centers_to_yee(values, component, polarization, *, grid=None):
     """Interpolate cell centers onto Yee supports without a preferred side."""
     values = jnp.asarray(values)
     shape = component_shapes(values.shape, polarization)[component]
     if values.ndim == 2 and shape == (1, 1):
         return values[:1, :1]
-    return collocate_yee_component(values, "Cell", component, shape)
+    axes = "zyx" if values.ndim == 3 else "yx"
+    if grid is None or grid.metric_kind_for(tuple(axes[::-1])) == "isotropic_uniform":
+        return collocate_yee_component(values, "Cell", component, shape)
+    # Interpolate between neighboring centers at the actual shared edge.
+    for axis, key in enumerate(axes):
+        if shape[axis] == values.shape[axis]:
+            continue
+        weight = placement.edge_weights(grid, key, values.shape[axis])
+        dims = [1] * values.ndim
+        dims[axis] = weight.size
+        w = jnp.asarray(weight, dtype=values.dtype).reshape(dims)
+        pad = [(0, 0)] * values.ndim
+        pad[axis] = (1, 1)
+        padded = jnp.pad(values, pad, mode="edge")
+        prefix = (slice(None),) * axis
+        values = (
+            w * padded[(*prefix, slice(None, -1))]
+            + (1 - w) * padded[(*prefix, slice(1, None))]
+        )
+    return values
+
+
+def join_periodic_yee_supports(program, values, component):
+    """Tie both logical faces, even when the last shard has extra padding."""
+    if not program.boundary.periodic_axes:
+        return values
+    cells = program.grid.material_grid.shape
+    shape = component_shapes(cells, program.config.polarization_2d)[component]
+    axes = "zyx" if len(cells) == 3 else "yx"
+    for axis in sorted(program.boundary.periodic_axes):
+        if shape[axis] != cells[axis] + 1:
+            continue
+        low = (*(slice(None),) * axis, 0)
+        high = (*(slice(None),) * axis, cells[axis])
+        widths = program.grid.geometry.cell_widths(axes[axis])
+        first, last = float(widths[0]), float(widths[-1])
+        mean = (first * values[low] + last * values[high]) / (first + last)
+        # Select global faces explicitly so the transpose preserves interior
+        # shard boundaries when the periodic axis is split across devices.
+        coords = jnp.arange(values.shape[axis])
+        boundary = (coords == 0) | (coords == cells[axis])
+        dims = [1] * values.ndim
+        dims[axis] = values.shape[axis]
+        values = jnp.where(boundary.reshape(dims), jnp.expand_dims(mean, axis), values)
+    return values
 
 
 def _fixed_electric(program: CompiledProgram, prefix: str = "eps") -> tuple:
@@ -42,7 +86,7 @@ def _fixed_electric(program: CompiledProgram, prefix: str = "eps") -> tuple:
         return sharding._place_electric(program, fixed, fill=int(prefix == "eps"))
 
 
-def topology_yee_permittivity(program, permittivity, mask):
+def topology_yee_permittivity(program, permittivity, mask, *, sampling="linear"):
     """Paint design cells onto Yee supports, preserving fixed raster interfaces.
 
     Interpolate neighboring design cells at staggered locations. Blend partially
@@ -50,6 +94,21 @@ def topology_yee_permittivity(program, permittivity, mask):
     preserves reflection symmetry and positive material bounds; JAX applies its
     exact transpose when returning gradients to design cells.
     """
+    if sampling == "nearest":
+        if program.config.is_3d:
+            raise ValueError("Nearest topology sampling currently supports 2D only.")
+        return tuple(
+            join_periodic_yee_supports(
+                program,
+                sample_voxel_grid_at_component_2d(
+                    permittivity, c, "xy", program.config.polarization_2d
+                ),
+                c,
+            )
+            for c in ("Ex", "Ey", "Ez")
+        )
+    if sampling != "linear":
+        raise ValueError("Unknown topology material sampling.")
     selected = jnp.asarray(mask, dtype=jnp.asarray(permittivity).dtype)
     weighted = selected * permittivity
 
@@ -57,19 +116,22 @@ def topology_yee_permittivity(program, permittivity, mask):
         sample = partial(placement.sample_material, program)
     else:
         sample = partial(
-            _cell_centers_to_yee, polarization=program.config.polarization_2d
+            _cell_centers_to_yee,
+            polarization=program.config.polarization_2d,
+            grid=program.grid.geometry,
         )
 
     def blend(component, fixed):
         fraction = sample(selected, component)
-        return sample(weighted, component) + (1.0 - fraction) * fixed
+        values = sample(weighted, component) + (1.0 - fraction) * fixed
+        return join_periodic_yee_supports(program, values, component)
 
     return tuple(map(blend, ("Ex", "Ey", "Ez"), _fixed_electric(program)))
 
 
-def topology_coefficients(program, permittivity, mask):
+def topology_coefficients(program, permittivity, mask, *, sampling="linear"):
     """Bind scalar design permittivity to an existing execution plan."""
-    values = topology_yee_permittivity(program, permittivity, mask)
+    values = topology_yee_permittivity(program, permittivity, mask, sampling=sampling)
     if program.sharding.layout.enabled:
         return placement.lossless_coefficients(program, values)
     components = zip(("Ex", "Ey", "Ez"), values, strict=True)
@@ -118,12 +180,12 @@ def _bind_permittivity(program, components, *, lossless: bool = False):
     return program.coefficients._replace(**updates)
 
 
-def topology_material_grid(program, permittivity, mask):
+def topology_material_grid(program, permittivity, mask, *, sampling="linear"):
     """Detach the same material mapping for an independent ordinary simulation."""
     original = program.grid.material_grid
     yee = dict(original.yee_materials)
     shapes = program.sharding.layout.logical_shapes
-    values = topology_yee_permittivity(program, permittivity, mask)
+    values = topology_yee_permittivity(program, permittivity, mask, sampling=sampling)
     for axis, value in zip("xyz", values, strict=True):
         yee["eps_" + axis] = _logical_array(value, shapes["E" + axis])
     # Cell tensors are metadata for the old geometry. This route is scalar only;

@@ -20,7 +20,7 @@ from beamz.optimization import ModePower, TopologyProblem, TopologySpec
 
 @pytest.mark.optimization
 @pytest.mark.parametrize("polarization", ["tm", "te"])
-@pytest.mark.parametrize("gradient_backend", ["autodiff", "adjoint"])
+@pytest.mark.parametrize("gradient_backend", ["autodiff", "frequency"])
 def test_bend_output_direction_and_external_density_gradient(
     polarization, gradient_backend
 ):
@@ -56,7 +56,7 @@ def test_bend_output_direction_and_external_density_gradient(
     simulation = Simulation(
         design=design,
         resolution=dx,
-        run_time=320e-15 if gradient_backend == "adjoint" else 220e-15,
+        run_time=320e-15 if gradient_backend == "frequency" else 220e-15,
         sources=[source],
         monitors=[incoming, outgoing],
         polarization=polarization,

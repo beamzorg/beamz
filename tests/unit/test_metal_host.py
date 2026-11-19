@@ -261,7 +261,7 @@ def test_metal_spectral_dispatch(metal_library):
         return 0
 
     library.bz_run = submit
-    design = make_3d_design(backend="adjoint", run_time=100e-15).updated_copy(
+    design = make_3d_design(backend="frequency", run_time=100e-15).updated_copy(
         backend="metal"
     )
     problem = design._problem

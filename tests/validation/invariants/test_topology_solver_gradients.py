@@ -191,7 +191,7 @@ def test_tensor_media_must_not_overlap_the_design_or_use_spectral_adjoint():
             problem.simulation,
             problem.topology,
             problem.objective,
-            gradient_backend="adjoint",
+            gradient_backend="frequency",
         )
 
 

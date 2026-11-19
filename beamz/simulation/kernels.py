@@ -527,6 +527,7 @@ def apply_post_source_boundaries(
     periodic_phases=(),
     material_shape: tuple[int, ...] = (),
     logical_shapes=None,
+    sharding_plan=None,
 ) -> tuple[jnp.ndarray, ...]:
     # Apply the precomputed boundary policy so kernels never reinterpret configuration
     # objects.
@@ -556,6 +557,17 @@ def apply_post_source_boundaries(
             low = (*leading, slice(1))
             high = (*leading, slice(end - 1, end))
             phase = periodic_phases[axis] if periodic_phases else 1.0
+            if (
+                sharding_plan is not None
+                and sharding_plan.layout.enabled
+                and sharding_plan.layout.axis == axis
+            ):
+                from beamz.simulation.jax_sharding import project_sharded_periodic_axis
+
+                value = project_sharded_periodic_axis(
+                    value, sharding_plan, int(logical_shape[axis]), phase
+                )
+                continue
             seam = 0.5 * (value[low] + value[high] / phase)
             value = value.at[low].set(seam).at[high].set(seam * phase)
         out.append(value)

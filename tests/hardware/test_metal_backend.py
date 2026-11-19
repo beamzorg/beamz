@@ -418,7 +418,7 @@ def test_metal_spectral_adjoint():
 
     from tests.topology_3d_case import make_3d_design, mode_power
 
-    design = make_3d_design(backend="adjoint")
+    design = make_3d_design(backend="frequency")
     params = design.design_region.initial_parameters
     metal = design.updated_copy(backend="metal")
 
@@ -428,7 +428,7 @@ def test_metal_spectral_adjoint():
     compare(gradient(design), gradient(metal), 5e-5)
     assert metal.execution_plan["tape_bytes"] == 0
     assert metal.gradient_diagnostics["adjoint_solves"] == 1
-    short = make_3d_design(backend="adjoint", run_time=40e-15).updated_copy(
+    short = make_3d_design(backend="frequency", run_time=40e-15).updated_copy(
         backend="metal"
     )
     with pytest.raises(ValueError, match="not decayed"):

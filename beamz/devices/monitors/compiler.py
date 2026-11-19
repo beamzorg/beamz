@@ -210,8 +210,40 @@ def _compile_sampling(
 ]:
     """Share placement and weighted gathers between recorders and DFT monitors."""
     resolution = fields.resolution
-    if fields.permittivity.ndim == 3:
+    recorder = isinstance(monitor, FieldRecorder)
+    ndim = fields.permittivity.ndim
+    point = recorder and all(abs(v) < 1e-15 for v in monitor.size[:ndim])
+    if point:
+        # Interpolation clamps staggered supports to their endpoints. Reject
+        # out-of-domain coordinates before that can conceal a misplaced probe.
+        for pos, axis in enumerate("xyz"[:ndim]):
+            bounds = (
+                grid.axis_edges(axis)[[0, -1]]
+                if grid is not None
+                else (0.0, fields.permittivity.shape[-1 - pos] * resolution)
+            )
+            if not bounds[0] <= monitor.center[pos] <= bounds[1]:
+                raise ValueError(
+                    f"A {ndim}D point recorder must lie inside the domain."
+                )
+    if ndim == 3:
         shape = lattice.common_grid_shape_3d(fields)
+        if point:
+            coords = (np.asarray([monitor.center[1]]), np.asarray([monitor.center[0]]))
+            plans = {
+                name: lattice._component_plane_plan_3d(
+                    name,
+                    normal_axis="z",
+                    plane_position=monitor.center[2],
+                    coordinates=coords,
+                    resolution=resolution,
+                    grid_shape=shape,
+                    field_shape=padded_shapes[name],
+                    grid=grid,
+                )
+                for name in components
+            }
+            return plans, (1,), dict(sample_region=None)
         region = _monitor_plane(monitor, grid, resolution, shape)
         plane = lattice.compile_yee_plane_quadrature_3d(
             center=monitor.center,
@@ -235,9 +267,12 @@ def _compile_sampling(
             ),
         )
 
-    recorder = isinstance(monitor, FieldRecorder)
     geometry: dict[str, Any]
-    if (
+    if point:
+        region = None
+        targets = tuple(np.asarray([value]) for value in monitor.center[:2])
+        geometry = {}
+    elif (
         isinstance(monitor, FieldMonitor)
         and all(extent > 0 for extent in monitor.size[:2])
         and monitor.size[2] == 0

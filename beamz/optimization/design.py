@@ -22,7 +22,7 @@ class InverseDesign(Specification):
     simulation: Simulation
     design_region: TopologyDesignRegion
     output_monitor_names: tuple[str, ...] | None = None
-    gradient_backend: str = "adjoint"
+    gradient_backend: str = "frequency"
     adjoint_decay_tolerance: float = 1e-4
     checkpoint_interval: int | None = 32
     adjoint_source_grouping: str = field(
