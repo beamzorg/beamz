@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
-from beamz.simulation._cuda_abi import CUDA_GRAPH_CACHE
+from beamz.simulation._cuda_abi import CUDA_GRAPH_CACHE, NATIVE_SCHEDULE_COMBINED_CPML_CORE
 
 from ._capabilities import _Unsupported
 from ._contracts import (
@@ -47,15 +47,62 @@ def _summarize_diagnostics(diagnostics, domain_measure):
     return float(energy) * domain_measure, float(np.max(diagnostics["max_fields"])), bool(np.all(diagnostics["finite"]))
 
 
+def _magnetic_packet(packet, zero_buffer, scale_log2):
+    magnetic = []
+    for field in packet.arguments[:3]:
+        if isinstance(field, zero_buffer):
+            magnetic.append(zero_buffer(list(field.shape), "float16"))
+        else:
+            scaled = np.empty(field.shape, dtype=np.float16)
+            with np.errstate(over="ignore"):
+                np.multiply(field, 1 << scale_log2, dtype=np.float32, out=scaled)
+            if not np.all(np.isfinite(scaled)):
+                raise _Unsupported("initial magnetic field exceeds the scaled FP16 range")
+            magnetic.append(scaled)
+    return _Packet((*magnetic, *packet.arguments[3:]), packet.attributes)
+
+
+def _choose_field_plan(packet, module, device, *, requested, scale_log2, require_fp16, **options):
+    if not scale_log2:
+        return packet, _choose(packet.arguments, module, device, requested=requested, **options)
+    full_plan = None
+    budget_error = None
+    if requested == "auto":
+        try:
+            full_plan = _choose(packet.arguments, module, device, requested=requested, **options)
+        except MemoryError as error:
+            budget_error = error
+        else:
+            if full_plan.schedule != "ordinary":
+                return packet, full_plan
+    try:
+        mixed_packet = _magnetic_packet(packet, module.ZeroBuffer, scale_log2)
+    except _Unsupported:
+        if require_fp16:
+            raise
+        if budget_error is not None:
+            raise budget_error
+        return packet, full_plan or _choose(packet.arguments, module, device, requested=requested, **options)
+    plan = _choose(mixed_packet.arguments, module, device, requested="ordinary", **options)
+    return mixed_packet, replace(
+        plan, ordinary_general=True, field_precision="magnetic_fp16",
+        magnetic_scale_log2=scale_log2, reason=full_plan.reason if full_plan else plan.reason,
+    )
+
+
 class _Session:
-    def __init__(self, simulation: Any = "", module: Any = "", *, requested: str = "auto", budget: int = 0, memory_policy: str = "auto", diagnostics: bool = False, compact_monitors: bool = False) -> None:
+    def __init__(self, simulation: Any = "", module: Any = "", *, requested: str = "auto", budget: int = 0, memory_policy: str = "auto", diagnostics: bool = False, compact_monitors: bool = False, field_precision: str = "fp32") -> None:
         import jax
 
         from beamz.simulation import execute
         from beamz.simulation.model import SimulationState
 
         self.state_contract = _StateContract(total_steps=simulation.num_steps, steps=simulation.num_steps)
-        self.key = (requested, budget, memory_policy); self.lock = threading.RLock()
+        self.key = (requested, budget, memory_policy, field_precision); self.lock = threading.RLock()
+        require_fp16 = field_precision == "magnetic_fp16"
+        scale_log2 = getattr(module, "compiled_magnetic_fp16_scale_log2", 0)
+        if require_fp16 and not scale_log2:
+            raise _Unsupported("installed CUDA component lacks magnetic FP16 storage; rebuild it")
         self.has_diagnostics = diagnostics
         self._checkpoint_refs = ()
         self._checkpoint_tree = None
@@ -122,6 +169,20 @@ class _Session:
                     temporal_reason = "temporal execution requires a positive interior beyond CPML12"
             groups = tuple(self.packet.arguments[i].shape[0] for i in range(layout.source,layout.monitor,3))
             coincident = int(self.packet.attributes["coincident_source_group_mask"])
+            disjoint = int(self.packet.attributes.get("disjoint_source_group_mask", 0))
+            fp16_reason = ""
+            if tensor or scatters or recorders or diagnostics:
+                fp16_reason = "magnetic FP16 requires diagonal materials, slab sources and DFT monitors without termination diagnostics"
+            elif any(
+                groups[i] > 1 and not ((coincident | disjoint) >> i) & 1
+                for i in range(3, 6)
+            ):
+                fp16_reason = "magnetic FP16 requires coincident or disjoint magnetic slab sources"
+            if require_fp16 and fp16_reason:
+                raise _Unsupported(fp16_reason)
+            allow_fp16 = bool(scale_log2 and not fp16_reason and (
+                require_fp16 or field_precision == "auto" and requested != "temporal"
+            ))
             temporal_sources = getattr(module, "compiled_temporal_sources", False)
             if not temporal_sources and any(count>1 and not (coincident>>i)&1 for i,count in enumerate(groups)):
                 temporal_reason = "noncoincident sources require ordinary execution"
@@ -137,9 +198,10 @@ class _Session:
                 raise _Unsupported("Installed CUDA component lacks native tensor energy diagnostics")
             diagnostic_inputs = _diagnostic_inputs(self.program) if diagnostics else None
             diagnostic_bytes = diagnostic_inputs[3] if diagnostic_inputs is not None else 0
-            self.plan = _choose(
-                self.packet.arguments, module, device, steps=simulation.num_steps,
-                requested=requested, budget=budget, temporal_reason=temporal_reason, memory_policy=memory_policy,
+            self.packet, self.plan = _choose_field_plan(
+                self.packet, module, device, requested=requested,
+                scale_log2=scale_log2 if allow_fp16 else 0, require_fp16=require_fp16,
+                steps=simulation.num_steps, budget=budget, temporal_reason=temporal_reason, memory_policy=memory_policy,
                 extra_payload_bytes=diagnostic_bytes + effects_bytes,
                 recorder_staging_bytes=effects_bytes if recorders and not (tensor or scatters) else 0,
                 scatters=scatters, recorders=recorders, tensor=bool(tensor), attributes=self.packet.attributes,
@@ -157,10 +219,14 @@ class _Session:
             del packet, fields, values
             gc.collect()
             native_attributes = dict(self.packet.attributes)
+            kind = "mstep" if self.plan.schedule == "temporal" else "generated"
+            if self.plan.field_precision == "magnetic_fp16":
+                native_attributes["schedule_flags"] &= ~NATIVE_SCHEDULE_COMBINED_CPML_CORE
+                kind = "magnetic_fp16"
             if self.plan.schedule == "temporal" and getattr(module, "compiled_rolling_tiles", False):
                 native_attributes.update(moving_macros=self.plan.macro_slab_count, rolling_band=self.plan.rolling_band)
             self.native = module.NativeSession(self.packet.arguments, native_attributes, preserve_inputs=False,
-                kind="mstep" if self.plan.schedule=="temporal" else "generated", initialize_scratch=False)
+                kind=kind, initialize_scratch=False)
             try:
                 if tensor or scatters or recorders:
                     tensor_inputs = tuple(
@@ -349,6 +415,8 @@ class _Session:
                 else:
                     value = np.empty(buffer.shape, buffer.dtype)
                 self.native.download_into(layout.outputs[name], value)
+                if value.dtype == np.float16:
+                    value = np.ldexp(value, -self.plan.magnetic_scale_log2, dtype=np.float32)
                 values[name] = value
         if fields:
             values["cpml_psi_h_terms"], values["cpml_psi_e_terms"] = (
@@ -613,7 +681,7 @@ def _clear(simulation: Any = "") -> None:
             _SESSIONS.clear()
 
 
-def _dispatch(simulation: Any = "", *, backend: str = "auto", schedule: str | None = "", progress: bool = False, store_full_materials: bool = False, performance: bool = True, interop_reason: str = "", termination=None, _wall_start=None, segment: _StateContract | None = None, state=None, state_only: bool = False, progress_callback=None) -> tuple[Any, _Plan]:
+def _dispatch(simulation: Any = "", *, backend: str = "auto", schedule: str | None = "", progress: bool = False, store_full_materials: bool = False, performance: bool = True, interop_reason: str = "", termination=None, _wall_start=None, segment: _StateContract | None = None, state=None, state_only: bool = False, progress_callback=None, field_precision: str = "fp32") -> tuple[Any, _Plan]:
     from beamz.simulation import backend as backends
 
     wall_start = time.perf_counter() if _wall_start is None else _wall_start
@@ -621,6 +689,8 @@ def _dispatch(simulation: Any = "", *, backend: str = "auto", schedule: str | No
         from beamz.simulation.model import AutoTermination
         if not isinstance(termination, AutoTermination):
             raise TypeError("termination must be an AutoTermination instance or None.")
+    if field_precision == "auto" and (termination is not None or segment is not None):
+        field_precision = "fp32"
     name = backends.normalize_backend(backend)
     from beamz.simulation.cuda.mstep.schedule import normalize_schedule_request
     normalized, _ = normalize_schedule_request(name, schedule or None, 1)
@@ -677,7 +747,7 @@ def _dispatch(simulation: Any = "", *, backend: str = "auto", schedule: str | No
         with _LOCK:
             session = cast("_Session | None", _SESSIONS.get(simulation))
             if requested == "auto" and segment is not None and segment.steps < 16 and (
-                session is None or session.key != (requested, budget, memory_policy)
+                session is None or session.key != (requested, budget, memory_policy, field_precision)
                 or session.cuda_options != cuda_options
                 or session.device_uuid != str(device["uuid"])
                 or session._compact_monitors
@@ -686,7 +756,7 @@ def _dispatch(simulation: Any = "", *, backend: str = "auto", schedule: str | No
                 # never allocate new temporal workspace for an all-ordinary tail.
                 requested = "ordinary"
             if session is not None and (
-                session.key != (requested, budget, memory_policy)
+                session.key != (requested, budget, memory_policy, field_precision)
                 or session.cuda_options != cuda_options
                 or session.device_uuid != str(device["uuid"])
                 or (termination is not None and not session.has_diagnostics)
@@ -700,7 +770,7 @@ def _dispatch(simulation: Any = "", *, backend: str = "auto", schedule: str | No
                 from beamz.simulation.compile import _PROGRAM_CACHE
                 existing = set(_PROGRAM_CACHE)
                 try: session = _Session(simulation,module,requested=requested,budget=budget,memory_policy=memory_policy,
-                    diagnostics=termination is not None, compact_monitors=segment is None)
+                    diagnostics=termination is not None, compact_monitors=segment is None, field_precision=field_precision)
                 except _Unsupported as error:
                     if requested == "temporal" and segment is None:
                         raise backends.CudaBackendUnavailable(str(error)) from error

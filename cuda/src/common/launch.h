@@ -6,7 +6,10 @@
 enum BeamzElementType : int32_t {
   kBeamzF32 = 0,
   kBeamzS32 = 1,
+  kBeamzScaledF16 = 2,
 };
+
+constexpr int kBeamzMagneticFp16ScaleLog2 = 12;
 
 struct BeamzBuffer {
   void* data;

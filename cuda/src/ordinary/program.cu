@@ -315,6 +315,11 @@ cudaError_t ValidateProgram(const BeamzProgramLaunch& program) {
       error != cudaSuccess) {
     return error;
   }
+  const bool magnetic_fp16 = HasType(program.h_ab.inputs[0], kBeamzScaledF16);
+  if (magnetic_fp16 != HasType(program.e_ab.inputs[3], kBeamzScaledF16) ||
+      (magnetic_fp16 && (program.field_bank_count != 1 ||
+       ScheduleFlagEnabled(program, kNativeScheduleCombinedCpmlCore))))
+    return cudaErrorInvalidValue;
   if (program.field_bank_count >= 2) {
     if (program.h_ba.phase != 0 || program.e_ba.phase != 1 ||
         program.h_ba.nterms != program.h_ab.nterms ||
@@ -358,6 +363,14 @@ cudaError_t ValidateProgram(const BeamzProgramLaunch& program) {
                                                 program.source_group_count);
       error != cudaSuccess) {
     return error;
+  }
+  if (magnetic_fp16 && program.source_groups) {
+    for (int component = 0; component < 3; ++component) {
+      const auto& group = program.source_groups[3 + component];
+      // The overlapping scatter kernel uses FP32 atomic adds.
+      if (group.coefficients.dims[0] > 1 && !group.coincident && !group.disjoint)
+        return cudaErrorInvalidValue;
+    }
   }
   if (cudaError_t error = ValidateMonitors(program.monitors);
       error != cudaSuccess) {
@@ -838,7 +851,8 @@ int BeamzLaunchProgram(void* raw_stream, const BeamzProgramLaunch& program) {
 
 int BeamzLaunchProgramEffects(void* stream, const BeamzProgramLaunch& program,
                               const BeamzNativeStepEffects* effects) {
-  if (program.field_bank_count != 1) return cudaErrorInvalidValue;
+  if (program.field_bank_count != 1 ||
+      HasType(program.h_ab.inputs[0], kBeamzScaledF16)) return cudaErrorInvalidValue;
   if (const auto error = ValidateProgram(program); error != cudaSuccess)
     return error;
   return LaunchInPlaceProgram(stream, program, effects);

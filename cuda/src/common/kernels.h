@@ -5,6 +5,47 @@
 
 #include "launch.h"
 
+#ifdef __CUDACC__
+#include <cuda_fp16.h>
+
+namespace beamz::cuda {
+
+constexpr float kMagneticFieldScale = float(1 << kBeamzMagneticFp16ScaleLog2);
+
+template <bool ScaledFp16>
+__device__ __forceinline__ float ReadYeeField(const BeamzBuffer& field, int offset) {
+  if constexpr (ScaledFp16)
+    return __half2float(static_cast<const __half*>(field.data)[offset]) *
+           (1.0f / kMagneticFieldScale);
+  else
+    return static_cast<const float*>(field.data)[offset];
+}
+
+template <bool ScaledFp16>
+__device__ __forceinline__ void WriteYeeField(const BeamzBuffer& field, int offset,
+                                               float value) {
+  if constexpr (ScaledFp16)
+    static_cast<__half*>(field.data)[offset] = __float2half_rn(value * kMagneticFieldScale);
+  else
+    static_cast<float*>(field.data)[offset] = value;
+}
+
+__device__ __forceinline__ float ReadStoredField(const BeamzBuffer& field, int offset) {
+  return field.element_type == kBeamzScaledF16 ? ReadYeeField<true>(field, offset)
+                                               : ReadYeeField<false>(field, offset);
+}
+
+__device__ __forceinline__ void WriteStoredField(const BeamzBuffer& field, int offset,
+                                                  float value) {
+  if (field.element_type == kBeamzScaledF16)
+    WriteYeeField<true>(field, offset, value);
+  else
+    WriteYeeField<false>(field, offset, value);
+}
+
+}  // namespace beamz::cuda
+#endif
+
 cudaError_t BeamzEnqueueMstepCore(cudaStream_t stream, const BeamzLaunch &h,
                                   const BeamzLaunch &e,
                                   const BeamzBuffer *final_fields,

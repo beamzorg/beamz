@@ -26,6 +26,8 @@ class _Plan:
     state_ownership: str = "private"
     schedule: str = "ordinary"
     ordinary_general: bool = False
+    field_precision: str = "fp32"
+    magnetic_scale_log2: int = 0
     depth: int = 1
     rolling_band: int = 0
     direct_volume_recording: bool = False

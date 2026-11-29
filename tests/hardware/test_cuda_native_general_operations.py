@@ -135,7 +135,7 @@ def test_public_ordinary_sources_and_boundaries_match_complete_program(pec):
         ],
     )
     try:
-        result = simulation.run(backend="cuda", performance=False)
+        result = simulation.run(backend="cuda", field_precision="fp32", performance=False)
         assert (
             result.cuda_plan["binding"] == "native"
             and result.cuda_plan["schedule"] == "ordinary"
@@ -185,6 +185,59 @@ def test_public_ordinary_sources_and_boundaries_match_complete_program(pec):
                         kind=kind,
                         initialize_scratch=False,
                     )
+    finally:
+        simulation.clear_compiled_cache()
+
+
+def test_ordinary_magnetic_fp16_default_and_fp32_override():
+    module = _load_extension()
+    if not getattr(module, "compiled_magnetic_fp16_scale_log2", 0):
+        pytest.skip("installed component predates magnetic FP16")
+    cells = (36, 36, 36)
+    steps = 56
+    simulation = bz.Simulation(
+        domain=(0.72e-6,) * 3,
+        resolution=20e-9,
+        time=np.arange(steps) * 1e-17,
+        boundaries=(bz.PML(formulation="cpml"),),
+        sources=(
+            bz.CustomSource(
+                "Hy", "h", (18, slice(17, 20), 18), np.full(3, 0.002, np.float32),
+                np.sin(np.arange(steps) * 0.15).astype(np.float32),
+                component_shape_3d("Hy", cells),
+            ),
+        ),
+        monitors=(
+            bz.FieldMonitor(
+                center=(0.36e-6,) * 3, size=(0.14e-6, 0.14e-6, 0),
+                freqs=[4e14], fields=("Hy", "Ez"), name="fields",
+            ),
+        ),
+    )
+    states, payloads = [], []
+    try:
+        for options, precision in (({}, "magnetic_fp16"), ({"field_precision": "fp32"}, "fp32")):
+            result = simulation.run(backend="cuda", schedule="streamed", performance=False, **options)
+            assert result.cuda_plan["field_precision"] == precision
+            assert result.cuda_plan["schedule"] == "ordinary"
+            session = _SESSIONS[simulation]
+            payloads.append(result.cuda_plan["payload_bytes"])
+            assert session.native.metadata()["allocated_payload_bytes"] == payloads[-1]
+            magnetic_dtype = np.dtype("float16" if precision == "magnetic_fp16" else "float32")
+            assert all(value.dtype == magnetic_dtype for value in session.packet.arguments[:3])
+            assert all(value.dtype == np.float32 for value in session.packet.arguments[3:6])
+            states.append(session._snapshot(session.native.clocks(), fields=True))
+        mixed, reference = states
+        assert payloads[1] - payloads[0] == 2 * sum(value.size for value in (reference.hx, reference.hy, reference.hz))
+        for actual, expected in (
+            (mixed.hy, reference.hy), (mixed.ez, reference.ez),
+            (mixed.dft_vec_re, reference.dft_vec_re), (mixed.dft_vec_im, reference.dft_vec_im),
+        ):
+            assert actual.dtype == np.float32 and np.isfinite(actual).all()
+            assert np.linalg.norm(expected) > 0
+            assert np.linalg.norm(actual - expected) / np.linalg.norm(expected) < 0.01
+        again = simulation.run(backend="cuda", schedule="streamed", performance=False)
+        assert again.cuda_plan["field_precision"] == "magnetic_fp16"
     finally:
         simulation.clear_compiled_cache()
 

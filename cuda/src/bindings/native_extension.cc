@@ -166,11 +166,12 @@ struct MovingDependencyEvent {
 struct CompiledZeroBuffer {
  const std::vector<int64_t>shape;const std::string dtype;size_t elements=1;
  CompiledZeroBuffer(std::vector<int64_t>dims,std::string type):shape(std::move(dims)),dtype(std::move(type)){
-  if(shape.empty()||shape.size()>4||(dtype!="float32"&&dtype!="int32"))throw std::invalid_argument("zero descriptor requires rank1..4 and FP32 or int32");
+  if(shape.empty()||shape.size()>4||(dtype!="float32"&&dtype!="int32"&&dtype!="float16"))
+    throw std::invalid_argument("zero descriptor requires rank 1..4 and float32, int32 or float16");
   for(int64_t n:shape){if(n<0||n>INT32_MAX||(n&&elements>size_t(INT32_MAX)/n))throw std::invalid_argument("zero descriptor offsets exceed int32");elements*=n;}
   if(shape.size()==3&&shape[1]*shape[2]>INT32_MAX)throw std::invalid_argument("zero descriptor plane stride exceeds int32");
  }
- size_t nbytes()const{return elements*sizeof(float);}
+ size_t nbytes()const{return elements * (dtype=="float16" ? sizeof(uint16_t) : sizeof(float));}
 };
 
 struct HostBuffer {
@@ -261,13 +262,21 @@ BeamzNativeAttributes Attributes(const nb::dict& attributes) {
   return a;
 }
 
-HostBuffer Describe(nb::handle value, const nb::module_& numpy, bool copy) {
+BeamzElementType NativeElementType(const std::string& name, bool magnetic_fp16) {
+  if (name == "float32") return kBeamzF32;
+  if (name == "int32") return kBeamzS32;
+  if (name == "float16" && magnetic_fp16) return kBeamzScaledF16;
+  throw std::invalid_argument("native inputs support float32 and int32, with float16 for scaled magnetic fields");
+}
+
+HostBuffer Describe(nb::handle value, const nb::module_& numpy, bool copy,
+                    bool magnetic_fp16 = false) {
   if(nb::isinstance<CompiledZeroBuffer>(value)){
     const auto&zero=nb::cast<const CompiledZeroBuffer&>(value);HostBuffer result;
     result.array=nb::borrow<nb::object>(value);result.dtype=numpy.attr("dtype")(zero.dtype);
     result.shape=nb::steal<nb::tuple>(PyTuple_New(zero.shape.size()));
     result.descriptor.rank=int(zero.shape.size());
-    result.descriptor.element_type=zero.dtype=="float32"?kBeamzF32:kBeamzS32;
+    result.descriptor.element_type=NativeElementType(zero.dtype, magnetic_fp16);
     for(int a=0;a<4;++a)result.descriptor.dims[a]=a<int(zero.shape.size())?zero.shape[a]:1;
     for(size_t a=0;a<zero.shape.size();++a)PyTuple_SET_ITEM(result.shape.ptr(),a,PyLong_FromLongLong(zero.shape[a]));
     if(zero.shape.size()==3){result.descriptor.row_stride=int(zero.shape[2]);result.descriptor.plane_stride=int(zero.shape[1]*zero.shape[2]);}
@@ -283,9 +292,7 @@ HostBuffer Describe(nb::handle value, const nb::module_& numpy, bool copy) {
     throw std::invalid_argument("native inputs must be C-contiguous");
   result.dtype = result.array.attr("dtype");
   const std::string name = nb::cast<std::string>(result.dtype.attr("name"));
-  if (name == "float32") result.descriptor.element_type = kBeamzF32;
-  else if (name == "int32") result.descriptor.element_type = kBeamzS32;
-  else throw std::invalid_argument("native inputs support float32 and int32");
+  result.descriptor.element_type = NativeElementType(name, magnetic_fp16);
   if (!nb::cast<bool>(result.dtype.attr("isnative")))
     throw std::invalid_argument("native inputs require native byte order");
   result.shape = nb::cast<nb::tuple>(result.array.attr("shape"));
@@ -743,7 +750,7 @@ class NativeSession {
                 std::string kind, bool initialize_scratch)
       : attributes_(Attributes(attributes)), preserve_(preserve_inputs),
         mstep_(kind == "mstep"), generated_(kind == "generated" || kind == "sharded"),
-        shard_layout_(kind == "sharded"),
+        shard_layout_(kind == "sharded"), magnetic_fp16_(kind == "magnetic_fp16"),
         numpy_(nb::module_::import_("numpy")) {
     moving_macros_=AttributeInt(attributes,"moving_macros",kSlabMacros);
     if(moving_macros_<2||moving_macros_>kSlabMacros||moving_macros_%2)
@@ -756,8 +763,10 @@ class NativeSession {
     clamp_source_tails_ = AttributeInt(attributes, "clamp_source_tails", 0) != 0;
     (void)initialize_scratch; // Compatibility argument; unused workspace stays deferred.
     if (shard_layout_ && preserve_) throw std::invalid_argument("sharded layout requires owned fields");
-    if (!mstep_ && !generated_ && kind != "program")
-      throw std::invalid_argument("kind must be mstep, program, generated or sharded");
+    if (!mstep_ && !generated_ && !magnetic_fp16_ && kind != "program")
+      throw std::invalid_argument("kind must be mstep, program, generated, sharded or magnetic_fp16");
+    if (magnetic_fp16_ && (attributes_.schedule_flags & kNativeScheduleCombinedCpmlCore))
+      throw std::invalid_argument("magnetic_fp16 requires ordinary streamed updates");
     if (mstep_ && ((attributes_.metric_kind < 0 || attributes_.metric_kind > 2) ||
         AttributeInt(attributes, "temporal_steps", 2) != 2 ||
         AttributeInt(attributes, "program_layout", 0) != 0))
@@ -799,7 +808,10 @@ class NativeSession {
       const bool defer_scratch=workspace_count_&&
           ((!mstep_&&i>=size_t(graph_count_)&&i<size_t(graph_count_+6))||(i>=size_t(graph_count_+6)&&i<size_t(graph_count_+12))||defer_plan);
       if(defer_scratch)deferred_scratch_.insert(int(i));
-      auto view = Describe(original_input, numpy_, false);
+      const bool half_field = magnetic_fp16_ && i < 3;
+      auto view = Describe(original_input, numpy_, false, half_field);
+      if (half_field && (view.descriptor.element_type != kBeamzScaledF16 || view.descriptor.rank != 3))
+        throw std::invalid_argument("magnetic_fp16 requires three scaled float16 magnetic fields");
       if(view.literal_zero&&!(persistent_.count(i)||(workspace_count_&&i>=size_t(graph_count_)&&i<size_t(graph_count_+12))||defer_plan))throw std::invalid_argument("zero descriptors are admitted only for evolving state and workspace");
 
       const bool zero_initial = (persistent_.count(i) || defer_scratch) && (view.literal_zero||BeamzNativeAllPositiveZero(view.data, view.bytes));
@@ -844,7 +856,7 @@ class NativeSession {
         }
         immutable_inputs.emplace(std::move(key),int(i));
       }
-      host_.push_back(zero_initial?std::move(view):Describe(original_input,numpy_,capture));
+      host_.push_back(zero_initial?std::move(view):Describe(original_input,numpy_,capture,half_field));
       const bool alias_final=mstep_&&i>=size_t(graph_count_)&&i<size_t(graph_count_+6);
       auto descriptor = host_.back().descriptor;
       const size_t guard=RollingGuardBytes(descriptor,i,rolling_band_);
@@ -971,7 +983,7 @@ class NativeSession {
   void ConfigureShard(nb::sequence geometries, std::array<int,2> neighbors) {
     auto guard = Guard();
     RequireOpen();
-    if (mstep_ || preserve_ || shard_ || nb::len(geometries) != 2)
+    if (mstep_ || magnetic_fp16_ || preserve_ || shard_ || nb::len(geometries) != 2)
       throw std::invalid_argument("shards require a fresh private ordinary session");
     DeviceScope device_scope;
     Check(cudaSetDevice(device_), "select shard allocation device");
@@ -1258,6 +1270,8 @@ class NativeSession {
 
   void RestoreState(nb::sequence values, float origin, int step, int elapsed) {
     auto guard = Guard(); RequireOpen();
+    if (magnetic_fp16_)
+      throw std::invalid_argument("native continuation requires FP32 fields");
     if (preserve_ || !std::isfinite(origin) || step < 0 || elapsed < 0 || elapsed > step)
       throw std::invalid_argument("invalid native continuation clocks or ownership");
     // The persistent inputs are ordered as fields, CPML terms, DFT rows, then
@@ -1422,6 +1436,8 @@ class NativeSession {
   nb::dict ConfigureDiagnostics(nb::sequence specifications, nb::sequence axes,
                                 double domain_measure, std::array<int, 3> owned, nb::sequence interpolation) {
     auto guard = Guard(); RequireOpen();
+    if (magnetic_fp16_)
+      throw std::invalid_argument("native field diagnostics require FP32 fields");
     const size_t terms = nb::len(specifications);
     if ((terms != 6 && (terms != 9 || !tensor_enabled_)) || nb::len(axes) != terms ||
         !std::isfinite(domain_measure) || domain_measure <= 0)
@@ -1545,6 +1561,8 @@ class NativeSession {
   size_t ConfigureEffects(nb::sequence tensor, nb::sequence scatters,
                           nb::sequence recorders, int chunk_steps, bool gather_at_boundaries=false) {
     auto guard = Guard(); RequireOpen();
+    if (magnetic_fp16_)
+      throw std::invalid_argument("native step effects require FP32 fields");
     if (runs_ || tensor_enabled_ || !effects_allocations_.empty())
       throw std::invalid_argument("effects are configured once on a supported unused session");
     if (gather_at_boundaries && (!mstep_ || !rolling_band_))
@@ -1882,7 +1900,8 @@ class NativeSession {
     for (size_t i = 0; i < outputs_.size(); ++i) {
       const auto& host = host_[output_aliases_[i]];
       nb::object array = numpy_.attr("empty")(host.shape, "dtype"_a=host.dtype);
-      const auto destination = Describe(array, numpy_, false);
+      const auto destination = Describe(array, numpy_, false,
+          host.descriptor.element_type == kBeamzScaledF16);
       if(deferred_scratch_.count(output_aliases_[i])){if(host.bytes){if(zero_reset_.count(output_aliases_[i]))std::memset(const_cast<void*>(destination.data),0,host.bytes);else std::memcpy(const_cast<void*>(destination.data),host.data,host.bytes);}}
       else if (BeamzSplitRows(outputs_[i]))
         CopyShardField(outputs_[i], const_cast<void*>(destination.data), cudaMemcpyDeviceToHost, stream_.value);
@@ -1968,10 +1987,11 @@ class NativeSession {
       throw std::invalid_argument("native output index is out of range");
     // Describe retains the caller's ndarray (including a NumPy memmap) while
     // the GIL is released. No full-sized host staging array is allocated.
-    const auto destination = Describe(destination_value, numpy_, false);
+    const auto& expected = host_[output_aliases_[output_index]];
+    const auto destination = Describe(destination_value, numpy_, false,
+        expected.descriptor.element_type == kBeamzScaledF16);
     if (!nb::cast<bool>(destination.array.attr("flags").attr("writeable")))
       throw std::invalid_argument("native download destination must be writable");
-    const auto& expected = host_[output_aliases_[output_index]];
     const auto& actual = destination.descriptor;
     if (actual.element_type != expected.descriptor.element_type ||
         actual.rank != expected.descriptor.rank ||
@@ -2575,7 +2595,8 @@ class NativeSession {
   nb::dict Metadata() const {
     auto guard = Guard();
     nb::dict result;
-    result["kind"] = mstep_ ? "mstep" : generated_ ? "generated" : "program";
+    result["kind"] = magnetic_fp16_ ? "magnetic_fp16" :
+                     mstep_ ? "mstep" : generated_ ? "generated" : "program";
     result["input_count"] = host_.size();
     result["output_count"] = output_aliases_.size();
     result["resident_bytes"] = closed_ ? 0 : resident_bytes_ + preserve_bytes_;
@@ -3288,7 +3309,8 @@ class NativeSession {
   BeamzNativeAttributes attributes_;
   mutable std::mutex mutex_;
   float*moving_temporal_dft_phases_=nullptr;
-  bool preserve_ = false, mstep_ = true, generated_ = false, shard_layout_ = false, closed_ = false;
+  bool preserve_ = false, mstep_ = true, generated_ = false, shard_layout_ = false;
+  bool magnetic_fp16_ = false, closed_ = false;
   int graph_count_ = 0, state_count_ = 0, workspace_count_ = 0;
   int source_offset_ = 0, monitor_offset_ = 0;
   int initial_step_ = 0, initial_elapsed_ = 0, step_ = 0, elapsed_ = 0;
@@ -3381,6 +3403,7 @@ void RegisterNativeCuda(nb::module_& module) {
 
  module.attr("compiled_rectilinear")=true;module.attr("compiled_trail_surface_points")=beamz::cuda::moving::kTrailSurfacePoints;
  module.attr("compiled_one_field_bank")=true;
+ module.attr("compiled_magnetic_fp16_scale_log2") = kBeamzMagneticFp16ScaleLog2;
   nb::class_<CompiledZeroBuffer>(module,"ZeroBuffer")
     .def(nb::init<std::vector<int64_t>,std::string>(),"shape"_a,"dtype"_a="float32")
     .def_prop_ro("shape",[](const CompiledZeroBuffer&z){return nb::cast(z.shape);})

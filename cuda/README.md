@@ -26,6 +26,29 @@ Set `BEAMZ_CUDA_MEMORY_BUDGET_BYTES` to constrain the native plan or
 `backend="jax"` for 2D, periodic or Bloch, and dispersive simulations, and for
 full-tensor gradients.
 
+## Magnetic field precision
+
+Eligible single-GPU ordinary runs use scaled FP16 for `Hx`, `Hy`, and
+`Hz` by default. This roughly quarters the storage for the six fields
+combined, with the exact saving depending on their staggered shapes.
+Electric fields, material coefficients, CPML state, Yee arithmetic, and
+DFT accumulation use FP32.
+
+```python
+result = simulation.run(backend="cuda", schedule="streamed")
+reference = simulation.run(backend="cuda", schedule="streamed", field_precision="fp32")
+print(result.cuda_plan["field_precision"])
+```
+
+Magnetic fields are scaled by 4,096 before FP16 storage. The largest finite
+stored magnitude in field units is approximately 15.99. Use FP32 for
+larger amplitudes, weak residual fields, or numerical convergence studies.
+The mode supports ordinary single-device runs with diagonal materials,
+slab sources, and spectral monitors. Temporal blocking, sharding, field
+recorders, continuation, and automatic termination use their existing
+precision. Set `field_precision="magnetic_fp16"` to require the mode and
+get an error for incompatible configurations.
+
 ## Build from source
 
 Build the private component against the supported JAX version in a CUDA

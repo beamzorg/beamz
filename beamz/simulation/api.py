@@ -1839,6 +1839,7 @@ class Simulation:
         termination: AutoTermination | None = None,
         performance: bool = True,
         progress_callback: Callable[[RunProgress], None] | None = None,
+        field_precision: Literal["auto", "fp32", "magnetic_fp16"] = "auto",
     ) -> SimulationResults:
         """Execute the complete simulation and return immutable analysis results.
 
@@ -1870,6 +1871,11 @@ class Simulation:
         expected_runs : int, default=1
             Expected executions reusing an interoperability program. Native CUDA
             plans are independent of this hint and never execute timing trials.
+        field_precision : {"auto", "fp32", "magnetic_fp16"}, default="auto"
+            Eligible ordinary CUDA runs store the three magnetic fields in
+            scaled FP16 by default. Choose ``fp32`` for full-precision storage
+            or ``magnetic_fp16`` to require the reduced-precision path.
+            Electric fields, CPML state, and update arithmetic use FP32.
         progress_callback : callable, optional
             Called on the host with a :class:`RunProgress` after each completed
             chunk, independently of terminal progress output. With automatic
@@ -1918,8 +1924,26 @@ class Simulation:
         state-only single-timestep debugging.
         """
         from beamz.simulation import execute
+        from beamz.simulation import backend as backends
         from beamz.simulation.cuda.engine._runtime import _dispatch
-        from beamz.simulation.cuda.mstep.schedule import normalize_expected_runs
+        from beamz.simulation.cuda.mstep.schedule import (
+            normalize_expected_runs,
+            normalize_schedule_request,
+        )
+
+        if field_precision not in ("auto", "fp32", "magnetic_fp16"):
+            raise ValueError("field_precision must be 'auto', 'fp32' or 'magnetic_fp16'.")
+        if field_precision == "magnetic_fp16":
+            name = backends.normalize_backend(backend)
+            requested_schedule, _ = normalize_schedule_request(name, schedule, expected_runs)
+            if (
+                name == "jax" or requested_schedule == "mstep"
+                or sharding is not None or termination is not None
+            ):
+                raise ValueError(
+                    "magnetic_fp16 requires ordinary single-device CUDA without automatic termination."
+                )
+            backend, schedule = "cuda", "streamed"
 
         expected_runs = normalize_expected_runs(expected_runs)
         wall_start = (
@@ -1958,9 +1982,12 @@ class Simulation:
             interop_reason="sharded execution uses the CUDA interoperability binding"
             if sharding_interop
             else "",
+            field_precision=field_precision,
         )
         if native_result is not None:
             return native_result
+        if field_precision == "magnetic_fp16":
+            raise backends.CudaBackendUnavailable(f"magnetic_fp16 unavailable: {cuda_plan.reason}")
         if termination is not None:
             result = run_until_terminated(
                 self,

@@ -125,7 +125,8 @@ __device__ __forceinline__ void ApplySourceGroupCell(
   if constexpr (Atomic) {
     atomicAdd(static_cast<float*>(target.data) + target_offset, contribution);
   } else {
-    static_cast<float*>(target.data)[target_offset] += contribution;
+    const float value = beamz::cuda::ReadStoredField(target, target_offset);
+    beamz::cuda::WriteStoredField(target, target_offset, value + contribution);
   }
 }
 
@@ -171,9 +172,10 @@ __global__ void ApplySingleSourceGroup(BeamzBuffer target,
           static_cast<int>(group.coefficients.dims[3]) +
       x;
   const int target_offset = BeamzOffset3D<true, true>(target, target_z, target_y, target_x);
-  static_cast<float*>(target.data)[target_offset] +=
+  const float value = beamz::cuda::ReadStoredField(target, target_offset) +
       static_cast<const float*>(group.coefficients.data)[coefficient_offset] *
       static_cast<const float*>(group.waveforms.data)[waveform_index];
+  beamz::cuda::WriteStoredField(target, target_offset, value);
 }
 
 __device__ __forceinline__ void ApplyCoincidentSourceGroupCell(
@@ -209,7 +211,7 @@ __device__ __forceinline__ void ApplyCoincidentSourceGroupCell(
           ? static_cast<int>(group.waveforms.dims[1]) - 1
           : waveform_index;
   const int target_offset = BeamzOffset3D<true, true>(target, target_z, target_y, target_x);
-  float value = static_cast<float*>(target.data)[target_offset];
+  float value = beamz::cuda::ReadStoredField(target, target_offset);
   const int coefficient_stride =
       static_cast<int>(group.coefficients.dims[1] *
                        group.coefficients.dims[2] *
@@ -228,7 +230,7 @@ __device__ __forceinline__ void ApplyCoincidentSourceGroupCell(
         value, coefficients[source * coefficient_stride + coefficient_cell] *
                    waveforms[source * waveform_stride + waveform_index]);
   }
-  static_cast<float*>(target.data)[target_offset] = value;
+  beamz::cuda::WriteStoredField(target, target_offset, value);
 }
 
 template <bool Atomic>
@@ -460,7 +462,14 @@ __global__ void ScatterDftTranspose(
   }
 }
 
-template <bool SingleMonitor, bool CachedPhase>
+template <bool MagneticFp16>
+__device__ __forceinline__ float ReadObservedField(const BeamzBuffer& field, int logical) {
+  const int offset = BeamzPhysicalIndex(field, logical);
+  if constexpr (MagneticFp16) return beamz::cuda::ReadStoredField(field, offset);
+  return beamz::cuda::ReadYeeField<false>(field, offset);
+}
+
+template <bool SingleMonitor, bool CachedPhase, bool MagneticFp16>
 __global__ void AccumulateDftGroups(DftFields fields,
                                     BeamzDftGroupLaunch monitors,
                                     int step_offset) {
@@ -557,8 +566,7 @@ __global__ void AccumulateDftGroups(DftFields fields,
     const int field_offset =
         static_cast<const int32_t*>(monitors.indices.data)[gather_offset];
     if (field_offset >= 0 && field_offset < ElementCount(field)) {
-      sample += static_cast<const float*>(
-                    field.data)[BeamzPhysicalIndex(field, field_offset)] *
+      sample += ReadObservedField<MagneticFp16>(field, field_offset) *
                 static_cast<const float*>(monitors.weights.data)[gather_offset];
     }
   }
@@ -708,6 +716,7 @@ AccumulateDftPair(const __grid_constant__ DftFields first,
 // a small frequency batch; separate batches retain frequency parallelism.
 // Small frequency plans keep the original fused kernel.
 constexpr int kDftFrequencyBatch = 8;
+template <bool MagneticFp16>
 __global__ void AccumulateDftReusedSamples(
     const __grid_constant__ DftFields fields,
     const __grid_constant__ BeamzDftGroupLaunch monitors) {
@@ -746,8 +755,7 @@ __global__ void AccumulateDftReusedSamples(
     const int index =
         static_cast<const int32_t*>(monitors.indices.data)[base + neighbor];
     if (index >= 0 && index < ElementCount(field))
-      sample += static_cast<const float*>(field.data)
-                    [BeamzPhysicalIndex(field, index)] *
+      sample += ReadObservedField<MagneticFp16>(field, index) *
                 static_cast<const float*>(monitors.weights.data)[base + neighbor];
   }
   float scale = window;
@@ -772,6 +780,7 @@ __global__ void AccumulateDftReusedSamples(
 // Severe aperture/frequency mismatch makes a rectangular launch mostly empty.
 // Traverse the exact packed accumulator arena instead, retaining frequency
 // parallelism. Bound monitor count so the small descriptor search stays cheap.
+template <bool MagneticFp16>
 __global__ void AccumulateDftPacked(
     const __grid_constant__ DftFields fields,
     const __grid_constant__ BeamzDftGroupLaunch monitors) {
@@ -817,8 +826,7 @@ __global__ void AccumulateDftPacked(
     const int index =
         static_cast<const int32_t*>(monitors.indices.data)[base + neighbor];
     if (index >= 0 && index < ElementCount(field))
-      sample += static_cast<const float*>(field.data)
-                    [BeamzPhysicalIndex(field, index)] *
+      sample += ReadObservedField<MagneticFp16>(field, index) *
                 static_cast<const float*>(monitors.weights.data)[base + neighbor];
   }
   float scale = window;
@@ -836,6 +844,7 @@ __global__ void AccumulateDftPacked(
       scale * sample * static_cast<const float*>(monitors.phase_sin.data)[po];
 }
 
+template <bool MagneticFp16>
 cudaError_t LaunchDftGroups(cudaStream_t stream, const BeamzLaunch &h_launch,
                             const BeamzLaunch &e_launch,
                             const BeamzDftGroupLaunch &monitors, int32_t step) {
@@ -873,26 +882,26 @@ cudaError_t LaunchDftGroups(cudaStream_t stream, const BeamzLaunch &h_launch,
   if (packed_launch) {
     const int threads = 256;
     const int blocks = (monitors.dft_re.dims[0] + threads - 1) / threads;
-    AccumulateDftPacked<<<blocks, threads, 0, stream>>>(fields, monitors);
+    AccumulateDftPacked<MagneticFp16><<<blocks, threads, 0, stream>>>(fields, monitors);
   } else if (cache_phase && monitors.frequencies.dims[1] >= 16) {
     const dim3 reuse_threads(128);
     const dim3 reuse_blocks(
         (BeamzDftPointCapacity(monitors.indices) + reuse_threads.x - 1) / reuse_threads.x,
         monitors.monitor_count * 6,
         (monitors.frequencies.dims[1] + kDftFrequencyBatch - 1) / kDftFrequencyBatch);
-    AccumulateDftReusedSamples<<<reuse_blocks, reuse_threads, 0, stream>>>(
+    AccumulateDftReusedSamples<MagneticFp16><<<reuse_blocks, reuse_threads, 0, stream>>>(
         fields, monitors);
   } else if (monitors.monitor_count == 1 && cache_phase) {
-    AccumulateDftGroups<true, true>
+    AccumulateDftGroups<true, true, MagneticFp16>
         <<<blocks, threads, 0, stream>>>(fields, monitors, step);
   } else if (monitors.monitor_count == 1) {
-    AccumulateDftGroups<true, false>
+    AccumulateDftGroups<true, false, MagneticFp16>
         <<<blocks, threads, 0, stream>>>(fields, monitors, step);
   } else if (cache_phase) {
-    AccumulateDftGroups<false, true><<<blocks, threads, 0, stream>>>(
+    AccumulateDftGroups<false, true, MagneticFp16><<<blocks, threads, 0, stream>>>(
         fields, monitors, step);
   } else {
-    AccumulateDftGroups<false, false><<<blocks, threads, 0, stream>>>(
+    AccumulateDftGroups<false, false, MagneticFp16><<<blocks, threads, 0, stream>>>(
         fields, monitors, step);
   }
   return cudaPeekAtLastError();
@@ -956,7 +965,9 @@ cudaError_t BeamzEnqueueDftGroups(cudaStream_t stream,
                                   const BeamzLaunch& e_launch,
                                   const BeamzDftGroupLaunch& monitors,
                                   int32_t step) {
-  return LaunchDftGroups(stream, h_launch, e_launch, monitors, step);
+  if (h_launch.outputs[0].element_type == kBeamzScaledF16)
+    return LaunchDftGroups<true>(stream, h_launch, e_launch, monitors, step);
+  return LaunchDftGroups<false>(stream, h_launch, e_launch, monitors, step);
 }
 
 cudaError_t BeamzEnqueueDftTranspose(cudaStream_t stream,

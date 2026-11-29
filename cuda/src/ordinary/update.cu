@@ -175,6 +175,10 @@ bool IsCpmlPsi(const BeamzBuffer& value, const BeamzBuffer& target, int axis) {
   return true;
 }
 
+bool UsesMagneticFp16(const BeamzLaunch& launch) {
+  return launch.inputs[launch.phase == 0 ? 0 : 3].element_type == kBeamzScaledF16;
+}
+
 cudaError_t ValidatePhase(const BeamzLaunch& launch) {
   if (launch.phase < 0 || launch.phase > 1 || launch.metric_kind < 0 ||
       launch.metric_kind > 2 || (launch.nterms != 0 && launch.nterms != 6) ||
@@ -194,14 +198,17 @@ cudaError_t ValidatePhase(const BeamzLaunch& launch) {
   for (int index = 0; index < output_count; ++index) {
     if (!FitsIntOffsets(launch.outputs[index])) return cudaErrorInvalidValue;
   }
+  const bool magnetic_fp16 = UsesMagneticFp16(launch);
+  const auto target_type = magnetic_fp16 && launch.phase == 0 ? kBeamzScaledF16 : kBeamzF32;
+  const auto curl_type = magnetic_fp16 && launch.phase == 1 ? kBeamzScaledF16 : kBeamzF32;
   for (int component = 0; component < 6; ++component) {
-    if (!HasType(launch.inputs[component], kBeamzF32) ||
+    if (!HasType(launch.inputs[component], component < 3 ? target_type : curl_type) ||
         !IsPositive3D(launch.inputs[component])) {
       return cudaErrorInvalidValue;
     }
   }
   for (int component = 0; component < 3; ++component) {
-    if (!HasType(launch.outputs[component], kBeamzF32) ||
+    if (!HasType(launch.outputs[component], target_type) ||
         !IsPositive3D(launch.outputs[component]) ||
         !SameShape(launch.inputs[component], launch.outputs[component])) {
       return cudaErrorInvalidValue;
@@ -209,7 +216,7 @@ cudaError_t ValidatePhase(const BeamzLaunch& launch) {
   }
   if (launch.tensor) {
     const auto& t = *launch.tensor;
-    if (launch.phase != 1 || t.cross.rank != 4 || t.cross.dims[3] != 3 ||
+    if (magnetic_fp16 || launch.phase != 1 || t.cross.rank != 4 || t.cross.dims[3] != 3 ||
         !HasType(t.cross, kBeamzF32) || !t.cross.data || !FitsIntOffsets(t.cross) ||
         t.origin.rank != 1 || t.origin.dims[0] != 3 ||
         !HasType(t.origin, kBeamzS32) || !t.origin.data)
@@ -336,11 +343,11 @@ __device__ __forceinline__ float Read(const BeamzBuffer& value, int z, int y,
   return static_cast<const float*>(value.data)[Offset<Compact>(value, z, y, x)];
 }
 
-template <bool Compact = false>
+template <bool Compact = false, bool ScaledFp16 = false>
 __device__ __forceinline__ float Read3D(const BeamzBuffer& value, int z, int y,
                                         int x) {
   const int offset = BeamzOffset3D<Compact>(value, z, y, x);
-  return static_cast<const float*>(value.data)[offset];
+  return beamz::cuda::ReadYeeField<ScaledFp16>(value, offset);
 }
 
 template <int MetricKind, typename Launch>
@@ -377,7 +384,8 @@ __device__ __forceinline__ float ForwardDifference(const BeamzBuffer& value,
       MetricScale<MetricKind>(launch, axis, coordinate));
 }
 
-template <int MetricKind, bool HasMetallicEdges = true, bool Compact = false>
+template <int MetricKind, bool HasMetallicEdges = true, bool Compact = false,
+          bool ScaledFp16 = false>
 __device__ __forceinline__ float BoundaryDifference(const BeamzBuffer& value,
                                                     int axis, int z, int y,
                                                     int x, int edge_mask,
@@ -389,7 +397,7 @@ __device__ __forceinline__ float BoundaryDifference(const BeamzBuffer& value,
     if constexpr (!HasMetallicEdges) return 0.0f;
     const bool metallic = edge_mask & (1 << (2 * axis));
     return metallic ? beamz::cuda::yee::ScaleYeeDifference(
-                          Read3D<Compact>(value, z, y, x), inv_dx) : 0.0f;
+                          Read3D<Compact, ScaledFp16>(value, z, y, x), inv_dx) : 0.0f;
   }
   if (coordinate == size) {
     if constexpr (!HasMetallicEdges) return 0.0f;
@@ -399,14 +407,14 @@ __device__ __forceinline__ float BoundaryDifference(const BeamzBuffer& value,
     if (axis == 2) last_x = size - 1;
     const bool metallic = edge_mask & (1 << (2 * axis + 1));
     return metallic ? beamz::cuda::yee::ScaleYeeDifference(
-                          -Read3D<Compact>(value, last_z, last_y, last_x), inv_dx) : 0.0f;
+                          -Read3D<Compact, ScaledFp16>(value, last_z, last_y, last_x), inv_dx) : 0.0f;
   }
   int low_z = z, low_y = y, low_x = x;
   if (axis == 0) --low_z;
   if (axis == 1) --low_y;
   if (axis == 2) --low_x;
   return beamz::cuda::yee::ScaleYeeDifference(
-      Read3D<Compact>(value, z, y, x) - Read3D<Compact>(value, low_z, low_y, low_x), inv_dx);
+      Read3D<Compact, ScaledFp16>(value, z, y, x) - Read3D<Compact, ScaledFp16>(value, low_z, low_y, low_x), inv_dx);
 }
 
 template <int Term, bool UniformCpml = false>
@@ -471,16 +479,15 @@ __device__ __forceinline__ float CorrectCpml(float derivative, int z, int y,
 // Only mstep edge kernels opt into compact field addressing.
 template <int Phase, int Component, bool Cpml, int MetricKind,
           bool HasMetallicEdges = true, bool UniformCpml = false, bool PackedLosslessMaterial = false, bool Compact = false,
-          bool Tensor = false, int ActiveAxes = -1, int CoefficientLayout = 0>
+          bool Tensor = false, int ActiveAxes = -1, int CoefficientLayout = 0,
+          bool MagneticFp16 = false>
 __device__ __forceinline__ void UpdateComponent(const BeamzLaunch& launch,
                                                 int z, int y, int x,
                                                 const BeamzTensorLaunch* tensor = nullptr) {
   const BeamzBuffer& input = launch.inputs[Component];
   const BeamzBuffer& output = launch.outputs[Component];
+  constexpr bool half_target = MagneticFp16 && Phase == 0;
   if (z >= output.dims[0] || y >= output.dims[1] || x >= output.dims[2]) return;
-  const int linear = (z * static_cast<int>(output.dims[1]) + y) *
-                         static_cast<int>(output.dims[2]) +
-                     x;
   bool zero_on_wall = false;
   if constexpr (HasMetallicEdges) {
     zero_on_wall = beamz::cuda::yee::PecConstrained(
@@ -488,7 +495,7 @@ __device__ __forceinline__ void UpdateComponent(const BeamzLaunch& launch,
   }
   if constexpr (!Cpml && !Tensor) {
     if (zero_on_wall) {
-      static_cast<float*>(output.data)[BeamzOffset3D<Compact>(output, z, y, x)] = 0.0f;
+      beamz::cuda::WriteYeeField<half_target>(output, BeamzOffset3D<Compact>(output, z, y, x), 0.0f);
       return;
     }
   }
@@ -506,9 +513,9 @@ __device__ __forceinline__ void UpdateComponent(const BeamzLaunch& launch,
         ForwardDifference<MetricKind, Compact>(second, second_term.derivative_axis, z, y, x,
                                       launch);
   } else {
-    derivative0 = BoundaryDifference<MetricKind, HasMetallicEdges, Compact>(
+    derivative0 = BoundaryDifference<MetricKind, HasMetallicEdges, Compact, MagneticFp16>(
         first, first_term.derivative_axis, z, y, x, launch.metallic_edges, launch);
-    derivative1 = BoundaryDifference<MetricKind, HasMetallicEdges, Compact>(
+    derivative1 = BoundaryDifference<MetricKind, HasMetallicEdges, Compact, MagneticFp16>(
         second, second_term.derivative_axis, z, y, x, launch.metallic_edges, launch);
   }
   float curl;
@@ -546,15 +553,16 @@ __device__ __forceinline__ void UpdateComponent(const BeamzLaunch& launch,
   if (zero_on_wall) {
     // CPML memory still evolves where an absorbing face intersects a PEC face;
     // only the constrained field value is masked after the recurrence update.
-    static_cast<float*>(output.data)[BeamzOffset3D<Compact>(output, z, y, x)] = 0.0f;
+    beamz::cuda::WriteYeeField<half_target>(output, BeamzOffset3D<Compact>(output, z, y, x), 0.0f);
     return;
   }
 
-  const float old_field =
-      static_cast<const float*>(input.data)[BeamzOffset3D<Compact>(input, z, y, x)];
+  const float old_field = Read3D<Compact, half_target>(input, z, y, x);
   float decay;
   float source;
   if constexpr (PackedLosslessMaterial) {
+    const int linear = (z * static_cast<int>(output.dims[1]) + y) *
+                       static_cast<int>(output.dims[2]) + x;
     decay = 1.0f;
     if constexpr (CoefficientLayout == 1) {
       const auto& table = launch.inputs[6 + Component];
@@ -578,48 +586,54 @@ __device__ __forceinline__ void UpdateComponent(const BeamzLaunch& launch,
     decay = Read<Compact>(launch.inputs[6 + Component], z, y, x);
     source = Read<Compact>(launch.inputs[9 + Component], z, y, x);
   }
-  static_cast<float*>(output.data)[BeamzOffset3D<Compact>(output, z, y, x)] =
-      beamz::cuda::yee::AdvanceYeeField(Phase, old_field, decay, source, curl);
+  beamz::cuda::WriteYeeField<half_target>(
+      output, BeamzOffset3D<Compact>(output, z, y, x),
+      beamz::cuda::yee::AdvanceYeeField(Phase, old_field, decay, source, curl));
 }
 
 #include "tensor.cuh"
 
 template <int Phase, bool Cpml, int MetricKind, bool HasMetallicEdges = true,
           bool UniformCpml = false,
-          bool PackedLosslessMaterial = false>
+          bool PackedLosslessMaterial = false, bool MagneticFp16 = false>
 __global__ void UpdateFusedComponents(BeamzLaunch launch) {
   const int x = blockIdx.x * blockDim.x + threadIdx.x;
   const int y = blockIdx.y * blockDim.y + threadIdx.y;
   const int z = blockIdx.z * blockDim.z + threadIdx.z;
-  UpdateComponent<Phase, 0, Cpml, MetricKind, HasMetallicEdges, UniformCpml, PackedLosslessMaterial>(launch, z, y, x);
-  UpdateComponent<Phase, 1, Cpml, MetricKind, HasMetallicEdges, UniformCpml, PackedLosslessMaterial>(launch, z, y, x);
-  UpdateComponent<Phase, 2, Cpml, MetricKind, HasMetallicEdges, UniformCpml, PackedLosslessMaterial>(launch, z, y, x);
+  UpdateComponent<Phase, 0, Cpml, MetricKind, HasMetallicEdges, UniformCpml,
+                  PackedLosslessMaterial, false, false, -1, 0, MagneticFp16>(launch, z, y, x);
+  UpdateComponent<Phase, 1, Cpml, MetricKind, HasMetallicEdges, UniformCpml,
+                  PackedLosslessMaterial, false, false, -1, 0, MagneticFp16>(launch, z, y, x);
+  UpdateComponent<Phase, 2, Cpml, MetricKind, HasMetallicEdges, UniformCpml,
+                  PackedLosslessMaterial, false, false, -1, 0, MagneticFp16>(launch, z, y, x);
 }
 
-template <int Phase>
+template <int Phase, bool ScaledFp16 = false>
 __device__ __forceinline__ float UncheckedDifference(
     const BeamzBuffer& value, int axis, int z, int y, int x, float inv_dx) {
   int neighbor_z = z, neighbor_y = y, neighbor_x = x;
   if (axis == 0) neighbor_z += Phase == 0 ? 1 : -1;
   if (axis == 1) neighbor_y += Phase == 0 ? 1 : -1;
   if (axis == 2) neighbor_x += Phase == 0 ? 1 : -1;
-  const float center = Read3D(value, z, y, x);
-  const float neighbor = Read3D(value, neighbor_z, neighbor_y, neighbor_x);
+  const float center = Read3D<false, ScaledFp16>(value, z, y, x);
+  const float neighbor = Read3D<false, ScaledFp16>(value, neighbor_z, neighbor_y, neighbor_x);
   return beamz::cuda::yee::ScaleYeeDifference(
       Phase == 0 ? neighbor - center : center - neighbor, inv_dx);
 }
 
-template <int Phase, int Component>
+template <int Phase, int Component, bool MagneticFp16>
 __device__ __forceinline__ void UpdateFullPecScalarComponent(
     const BeamzLaunch& launch, int z, int y, int x) {
   const BeamzBuffer& input = launch.inputs[Component];
   const BeamzBuffer& output = launch.outputs[Component];
   if (z >= output.dims[0] || y >= output.dims[1] || x >= output.dims[2]) return;
+  constexpr bool half_target = MagneticFp16 && Phase == 0;
+  constexpr bool half_curl = MagneticFp16 && Phase == 1;
   constexpr int normal_axis = 2 - Component;
   if constexpr (Phase == 0) {
     const int coordinate = normal_axis == 0 ? z : (normal_axis == 1 ? y : x);
     if (coordinate == 0 || coordinate == output.dims[normal_axis] - 1) {
-      static_cast<float*>(output.data)[BeamzOffset3D<false>(output, z, y, x)] = 0.0f;
+      beamz::cuda::WriteYeeField<half_target>(output, BeamzOffset3D<false>(output, z, y, x), 0.0f);
       return;
     }
   } else {
@@ -627,7 +641,7 @@ __device__ __forceinline__ void UpdateFullPecScalarComponent(
       if (axis == normal_axis) continue;
       const int coordinate = axis == 0 ? z : (axis == 1 ? y : x);
       if (coordinate == 0 || coordinate == output.dims[axis] - 1) {
-        static_cast<float*>(output.data)[BeamzOffset3D<false>(output, z, y, x)] = 0.0f;
+        beamz::cuda::WriteYeeField<half_target>(output, BeamzOffset3D<false>(output, z, y, x), 0.0f);
         return;
       }
     }
@@ -637,32 +651,31 @@ __device__ __forceinline__ void UpdateFullPecScalarComponent(
   constexpr int second_source[3] = {1, 2, 0};
   constexpr int first_axis[3] = {1, 0, 2};
   constexpr int second_axis[3] = {0, 2, 1};
-  const float derivative0 = UncheckedDifference<Phase>(
+  const float derivative0 = UncheckedDifference<Phase, half_curl>(
       launch.inputs[3 + first_source[Component]], first_axis[Component], z, y,
       x, launch.inv_resolution);
-  const float derivative1 = UncheckedDifference<Phase>(
+  const float derivative1 = UncheckedDifference<Phase, half_curl>(
       launch.inputs[3 + second_source[Component]], second_axis[Component], z,
       y, x, launch.inv_resolution);
-  const float old_field =
-      static_cast<const float*>(input.data)[BeamzOffset3D<false>(input, z, y, x)];
+  const float old_field = Read3D<false, half_target>(input, z, y, x);
   const float decay =
       static_cast<const float*>(launch.inputs[6 + Component].data)[0];
   const float source =
       static_cast<const float*>(launch.inputs[9 + Component].data)[0];
   const float curl = derivative0 - derivative1;
-  static_cast<float*>(output.data)[BeamzOffset3D<false>(output, z, y, x)] =
-      Phase == 0 ? decay * old_field - source * curl
-                 : decay * old_field + source * curl;
+  const float field = Phase == 0 ? decay * old_field - source * curl
+                                 : decay * old_field + source * curl;
+  beamz::cuda::WriteYeeField<half_target>(output, BeamzOffset3D<false>(output, z, y, x), field);
 }
 
-template <int Phase>
+template <int Phase, bool MagneticFp16>
 __global__ void UpdateFusedFullPecScalarComponents(BeamzLaunch launch) {
   const int x = blockIdx.x * blockDim.x + threadIdx.x;
   const int y = blockIdx.y * blockDim.y + threadIdx.y;
   const int z = blockIdx.z * blockDim.z + threadIdx.z;
-  UpdateFullPecScalarComponent<Phase, 0>(launch, z, y, x);
-  UpdateFullPecScalarComponent<Phase, 1>(launch, z, y, x);
-  UpdateFullPecScalarComponent<Phase, 2>(launch, z, y, x);
+  UpdateFullPecScalarComponent<Phase, 0, MagneticFp16>(launch, z, y, x);
+  UpdateFullPecScalarComponent<Phase, 1, MagneticFp16>(launch, z, y, x);
+  UpdateFullPecScalarComponent<Phase, 2, MagneticFp16>(launch, z, y, x);
 }
 
 
@@ -1130,7 +1143,7 @@ __global__ __launch_bounds__(Tile::X* Tile::Y, 6) void FusedCpmlCore(
 #include "mstep.cuh"
 // clang-format on
 
-template <int MetricKind, bool HasMetallicEdges, bool UniformCpml>
+template <int MetricKind, bool HasMetallicEdges, bool UniformCpml, bool MagneticFp16>
 void LaunchFusedUpdate(cudaStream_t stream, const BeamzLaunch& launch,
                        dim3 blocks, dim3 threads) {
   const bool packed_lossless_material =
@@ -1143,51 +1156,42 @@ void LaunchFusedUpdate(cudaStream_t stream, const BeamzLaunch& launch,
       launch.inputs[10].element_type == kBeamzS32 &&
       launch.inputs[11].element_type == kBeamzS32;
   if (launch.phase == 0 && launch.nterms == 0) {
-    UpdateFusedComponents<0, false, MetricKind, HasMetallicEdges, UniformCpml>
+    UpdateFusedComponents<0, false, MetricKind, HasMetallicEdges, UniformCpml, false, MagneticFp16>
         <<<blocks, threads, 0, stream>>>(launch);
   } else if (launch.phase == 0) {
-    UpdateFusedComponents<0, true, MetricKind, HasMetallicEdges, UniformCpml>
+    UpdateFusedComponents<0, true, MetricKind, HasMetallicEdges, UniformCpml, false, MagneticFp16>
         <<<blocks, threads, 0, stream>>>(launch);
   } else if (launch.nterms == 0) {
     if (packed_lossless_material) {
-      UpdateFusedComponents<1, false, MetricKind, HasMetallicEdges, UniformCpml, true><<<blocks, threads, 0, stream>>>(launch);
+      UpdateFusedComponents<1, false, MetricKind, HasMetallicEdges, UniformCpml, true, MagneticFp16><<<blocks, threads, 0, stream>>>(launch);
     } else {
-      UpdateFusedComponents<1, false, MetricKind, HasMetallicEdges, UniformCpml>
+      UpdateFusedComponents<1, false, MetricKind, HasMetallicEdges, UniformCpml, false, MagneticFp16>
           <<<blocks, threads, 0, stream>>>(launch);
     }
   } else if (packed_lossless_material) {
-    UpdateFusedComponents<1, true, MetricKind, HasMetallicEdges, UniformCpml, true><<<blocks, threads, 0, stream>>>(launch);
+    UpdateFusedComponents<1, true, MetricKind, HasMetallicEdges, UniformCpml, true, MagneticFp16><<<blocks, threads, 0, stream>>>(launch);
   } else {
-    UpdateFusedComponents<1, true, MetricKind, HasMetallicEdges, UniformCpml>
+    UpdateFusedComponents<1, true, MetricKind, HasMetallicEdges, UniformCpml, false, MagneticFp16>
         <<<blocks, threads, 0, stream>>>(launch);
   }
 }
 
-template <int MetricKind, bool HasMetallicEdges>
+template <int MetricKind, bool HasMetallicEdges, bool MagneticFp16>
 void LaunchFusedUpdateForBoundary(cudaStream_t stream,
                                   const BeamzLaunch& launch, dim3 blocks,
                                   dim3 threads) {
   if (launch.nterms != 0 && launch.uniform_cpml_thickness > 0) {
-    LaunchFusedUpdate<MetricKind, HasMetallicEdges, true>(stream, launch,
+    LaunchFusedUpdate<MetricKind, HasMetallicEdges, true, MagneticFp16>(stream, launch,
                                                           blocks, threads);
   } else {
-    LaunchFusedUpdate<MetricKind, HasMetallicEdges, false>(stream, launch,
+    LaunchFusedUpdate<MetricKind, HasMetallicEdges, false, MagneticFp16>(stream, launch,
                                                            blocks, threads);
   }
 }
 
 
-}  // namespace
-
-cudaError_t BeamzValidatePhase(const BeamzLaunch& launch) {
-  return ValidatePhase(launch);
-}
-
-int BeamzLaunchStreamed(void* raw_stream, const BeamzLaunch& launch) {
-  if (cudaError_t error = BeamzValidatePhase(launch); error != cudaSuccess) {
-    return static_cast<int>(error);
-  }
-  auto stream = reinterpret_cast<cudaStream_t>(raw_stream);
+template <bool MagneticFp16>
+cudaError_t EnqueueStreamedPhase(cudaStream_t stream, const BeamzLaunch& launch) {
   const PhaseGeometry geometry = MakePhaseGeometry(launch);
   const int y_blocks = (geometry.max_y + kTileY - 1) / kTileY;
   const int tile_z =
@@ -1195,14 +1199,14 @@ int BeamzLaunchStreamed(void* raw_stream, const BeamzLaunch& launch) {
   const dim3 threads(kTileX, kTileY, tile_z);
   const dim3 fused_blocks((geometry.max_x + kTileX - 1) / kTileX, y_blocks,
                           (geometry.max_z + tile_z - 1) / tile_z);
-  if (launch.tensor) {
+  if (!MagneticFp16 && launch.tensor) {
     if (launch.metric_kind == 0)
       EnqueueTensorElectric<0>(stream, launch, fused_blocks, threads);
     else if (launch.metric_kind == 1)
       EnqueueTensorElectric<1>(stream, launch, fused_blocks, threads);
     else
       EnqueueTensorElectric<2>(stream, launch, fused_blocks, threads);
-    return static_cast<int>(cudaPeekAtLastError());
+    return cudaPeekAtLastError();
   }
   const bool scalar_coefficients =
       launch.nterms == 0 && launch.inputs[6].rank == 0 &&
@@ -1212,38 +1216,53 @@ int BeamzLaunchStreamed(void* raw_stream, const BeamzLaunch& launch) {
   if (launch.metric_kind == 0 && scalar_coefficients &&
       launch.metallic_edges == 63) {
     if (launch.phase == 0) {
-      UpdateFusedFullPecScalarComponents<0>
+      UpdateFusedFullPecScalarComponents<0, MagneticFp16>
           <<<fused_blocks, threads, 0, stream>>>(launch);
     } else {
-      UpdateFusedFullPecScalarComponents<1>
+      UpdateFusedFullPecScalarComponents<1, MagneticFp16>
           <<<fused_blocks, threads, 0, stream>>>(launch);
     }
   } else if (launch.metric_kind == 0) {
     if (launch.metallic_edges == 0) {
-      LaunchFusedUpdateForBoundary<0, false>(stream, launch, fused_blocks,
+      LaunchFusedUpdateForBoundary<0, false, MagneticFp16>(stream, launch, fused_blocks,
                                               threads);
     } else {
-      LaunchFusedUpdateForBoundary<0, true>(stream, launch, fused_blocks,
+      LaunchFusedUpdateForBoundary<0, true, MagneticFp16>(stream, launch, fused_blocks,
                                              threads);
     }
   } else if (launch.metric_kind == 1) {
     if (launch.metallic_edges == 0) {
-      LaunchFusedUpdateForBoundary<1, false>(stream, launch, fused_blocks,
+      LaunchFusedUpdateForBoundary<1, false, MagneticFp16>(stream, launch, fused_blocks,
                                               threads);
     } else {
-      LaunchFusedUpdateForBoundary<1, true>(stream, launch, fused_blocks,
+      LaunchFusedUpdateForBoundary<1, true, MagneticFp16>(stream, launch, fused_blocks,
                                              threads);
     }
   } else {
     if (launch.metallic_edges == 0) {
-      LaunchFusedUpdateForBoundary<2, false>(stream, launch, fused_blocks,
+      LaunchFusedUpdateForBoundary<2, false, MagneticFp16>(stream, launch, fused_blocks,
                                               threads);
     } else {
-      LaunchFusedUpdateForBoundary<2, true>(stream, launch, fused_blocks,
+      LaunchFusedUpdateForBoundary<2, true, MagneticFp16>(stream, launch, fused_blocks,
                                              threads);
     }
   }
-  return static_cast<int>(cudaPeekAtLastError());
+  return cudaPeekAtLastError();
+}
+
+}  // namespace
+
+cudaError_t BeamzValidatePhase(const BeamzLaunch& launch) {
+  return ValidatePhase(launch);
+}
+
+int BeamzLaunchStreamed(void* raw_stream, const BeamzLaunch& launch) {
+  if (cudaError_t error = BeamzValidatePhase(launch); error != cudaSuccess)
+    return static_cast<int>(error);
+  auto stream = reinterpret_cast<cudaStream_t>(raw_stream);
+  return static_cast<int>(UsesMagneticFp16(launch)
+      ? EnqueueStreamedPhase<true>(stream, launch)
+      : EnqueueStreamedPhase<false>(stream, launch));
 }
 
 cudaError_t BeamzEnqueuePhase(void* raw_stream, const BeamzLaunch& launch) {
