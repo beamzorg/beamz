@@ -450,10 +450,18 @@ def test_lossless_tilted_drude_slab_is_stable_and_resumable():
     peak_mid = max(float(jnp.abs(getattr(mid, c)).max()) for c in ("ex", "ey"))
     peak_end = max(float(jnp.abs(getattr(full, c)).max()) for c in ("ex", "ey"))
     assert np.isfinite(peak_end) and peak_end < 2.0 * peak_mid
-    for actual, reference in zip(
-        jax.tree.leaves(resumed), jax.tree.leaves(full), strict=True
+    for (path, actual), reference in zip(
+        jax.tree.leaves_with_path(resumed), jax.tree.leaves(full), strict=True
     ):
-        np.testing.assert_allclose(actual, reference, rtol=1e-5, atol=1e-9)
+        atol = 1e-9
+        if path[0].name in ("cpml_psi_h_terms", "cpml_psi_e_terms"):
+            # Float32 rounding across separately compiled scans accumulates in
+            # the CPML memory. Scale its absolute tolerance by each term's peak
+            # so samples near a zero crossing use the same error budget.
+            atol += 1e-3 * float(np.abs(reference).max(initial=0.0))
+        np.testing.assert_allclose(
+            actual, reference, rtol=1e-5, atol=atol, err_msg=jax.tree_util.keystr(path)
+        )
 
 
 def test_lossy_full_tensor_matches_semi_implicit_recurrence():
