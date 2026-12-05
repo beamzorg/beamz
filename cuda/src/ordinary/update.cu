@@ -1,7 +1,6 @@
 #include <cuda_runtime_api.h>
 
 #include "abi_layout.h"
-#include "adjoint_replay.h"
 #include "kernels.h"
 #include "launch.h"
 #include "yee_primitives.cuh"

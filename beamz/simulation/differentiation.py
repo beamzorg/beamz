@@ -105,6 +105,11 @@ def build_differentiable_scan(program: CompiledProgram, *, checkpoint_interval=N
     with out-of-place phase calls as the fallback and native first-order VJPs.
     Material-codebook compression is bypassed for trainable coefficients.
     """
+    run, _plan = _build_differentiable_scan(program, checkpoint_interval)
+    return run
+
+
+def _build_differentiable_scan(program: CompiledProgram, checkpoint_interval):
     cfg = program.config
     if cfg.backend != "jax" and program.coefficients.e_inverse_offdiagonal.size:
         raise ValueError("Full-tensor CUDA autodiff requires backend='jax'.")
@@ -281,7 +286,6 @@ def build_differentiable_scan(program: CompiledProgram, *, checkpoint_interval=N
             )(out)
         return pack_dft(out)
 
-    compiled = jax.jit(run)
     plan = {
         "backend": cfg.backend,
         "metric": cfg.metric_kind,
@@ -323,8 +327,7 @@ def build_differentiable_scan(program: CompiledProgram, *, checkpoint_interval=N
             plan["reverse_reason"] = (
                 "Chunk transpose is unavailable in this CUDA extension or program target."
             )
-    compiled.execution_plan = MappingProxyType(plan)
-    return compiled
+    return jax.jit(run), MappingProxyType(plan)
 
 
 class DifferentiableSimulation:
@@ -343,8 +346,8 @@ class DifferentiableSimulation:
             bool(np.all(np.asarray(getattr(program.grid, f"sig_{axis}")) == 0))
             for axis in "xyz"
         )
-        self.run_coefficients = build_differentiable_scan(
-            program, checkpoint_interval=checkpoint_interval
+        self.run_coefficients, self._execution_plan = _build_differentiable_scan(
+            program, checkpoint_interval
         )
         self.initial_state = initial_program_state(program, t=t0, current_step=0)
         self._run = jax.jit(self._advance)
@@ -352,7 +355,7 @@ class DifferentiableSimulation:
     @property
     def execution_plan(self):
         """Report forward dispatch and the VJP selected for each input class."""
-        return self.run_coefficients.execution_plan
+        return self._execution_plan
 
     def _sample(self, values, components):
         grid = self.program.grid

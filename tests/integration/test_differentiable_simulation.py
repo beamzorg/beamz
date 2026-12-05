@@ -13,7 +13,10 @@ from beamz.simulation import backend
 def test_differentiable_auto_uses_jax_without_cuda(monkeypatch):
     sim, _ = make_simulation()
     monkeypatch.setattr(backend, "_gpu_devices", tuple)
-    assert sim.differentiable().program.config.backend == "jax"
+    solver = sim.differentiable()
+    assert solver.program.config.backend == "jax"
+    assert solver.execution_plan["forward"] == "jax_scan"
+    assert solver.execution_plan["reverse"] == "jax_vjp"
 
 
 def _with_conductivity(sim, sigma):

@@ -8,7 +8,6 @@
 #include <utility>
 
 #include "abi_layout.h"
-#include "adjoint_replay.h"
 #include "graph.h"
 #include "kernels.h"
 #include "launch.h"

@@ -40,6 +40,7 @@ class Context:
     config: object
     source_batches: object = None
     dt_scalar: object = None
+    boundary: object = None
 
 
 def _observe(_program, state, _index, time, _dt, *fields):
@@ -292,6 +293,92 @@ def test_native_step_eligibility(native_model):
         assert build(SimpleNamespace(sources=(), monitors=(monitor,)), ctx) is None
 
 
+@pytest.mark.parametrize(
+    "available,interval,forward",
+    [
+        (False, 1, "cuda_phases"),
+        (True, 0, "native_step_scan"),
+        (True, 1, "native_checkpoint_graph"),
+    ],
+)
+def test_cuda_execution_plan(monkeypatch, available, interval, forward):
+    from beamz.simulation.differentiation import DifferentiableSimulation
+    from tests.unit.test_cuda_runtime_contract import _program_and_state
+
+    program, _, ctx = _program_and_state(cpml=True)
+    config = ctx.config if available else replace(ctx.config, backend="cuda_mstep")
+    monkeypatch.setattr(diff, "_load_extension", SimpleNamespace)
+    solver = DifferentiableSimulation(
+        replace(program, config=config), checkpoint_interval=interval
+    )
+    plan = solver.execution_plan
+    assert plan["forward"] == forward
+    assert plan["checkpoint_interval"] == interval
+    if available and interval:
+        assert plan["material_replay"] == plan["material_reverse"] == "per_step_scan"
+        assert plan["dense_loss_reverse"] == "step_vjp"
+        assert plan["replay_reason"] and plan["reverse_reason"]
+
+
+@pytest.mark.parametrize(
+    "train_decay,nsteps,record_curl",
+    [(False, 2, False), (False, 5, True), (True, 2, True)],
+)
+def test_native_chunk_routes_material_tape(
+    native_model, monkeypatch, train_decay, nsteps, record_curl
+):
+    program, state, ctx, coeffs, _forward = native_model
+    ctx = replace(ctx, boundary=SimpleNamespace(cpml=SimpleNamespace(enabled=True)))
+    monkeypatch.delenv("BEAMZ_CUDA_ADJOINT_CURL_REPLAY", raising=False)
+    monkeypatch.setattr(
+        diff,
+        "_load_extension",
+        lambda: SimpleNamespace(
+            compiled_adjoint_replay=True,
+            compiled_adjoint_general_replay=True,
+            compiled_adjoint_chunk=True,
+            compiled_adjoint_batched_dft=True,
+            compiled_adjoint_curl_replay=True,
+            compiled_adjoint_decay_replay=True,
+        ),
+    )
+    calls = []
+
+    def replay(state, ctx, coeffs, groups, steps, **options):
+        calls.append("replay")
+        assert steps == nsteps
+        assert options == {"record_curl": record_curl, "record_decay": train_decay}
+        fields = tuple(jnp.broadcast_to(v, (steps,)) for v in state[:3])
+        return fields, (runtime._EMPTY,), fields if train_decay else ()
+
+    def reverse(
+        dy, known_h, old_psi, ctx, coeffs, grads, axes, banks, iteration, **options
+    ):
+        calls.append("reverse")
+        assert iteration.shape == (nsteps,)
+        assert len(known_h) == len(axes) == 3 and all(axes)
+        assert len(old_psi) == 1
+        assert options["saved_curl"] == record_curl
+        assert options["batch_dft_phases"]
+        assert len(options["old_e"]) == (3 if train_decay else 0)
+        return dy, tuple(grad + i for i, grad in enumerate(grads, 1)), banks
+
+    monkeypatch.setattr(diff, "replay_source_group_steps", replay)
+    monkeypatch.setattr(diff, "reverse_material_step", reverse)
+    stepper = diff.build_native_step(program, ctx, None, lambda s: s, lambda s: s)
+    run = stepper.for_steps(nsteps)
+    kinds = ("source", "decay") if train_decay else ("source",)
+    names = tuple(f"e_{kind}_{axis}" for kind in kinds for axis in "xyz")
+
+    def loss(values):
+        updated = coeffs._replace(**dict(zip(names, values, strict=True)))
+        return run(state, updated, ctx, state.t, jnp.int32(0)).ex
+
+    gradients = jax.grad(loss)(tuple(getattr(coeffs, name) for name in names))
+    np.testing.assert_array_equal(gradients, np.arange(1, len(names) + 1))
+    assert calls == ["replay", "reverse"]
+
+
 @pytest.mark.parametrize("train_all", [False, True])
 @pytest.mark.parametrize("nterms", [0, 6])
 def test_phase_vjp_masks_and_symbolic_cotangents(monkeypatch, train_all, nterms):
@@ -459,6 +546,90 @@ def test_material_transpose_rejects_mismatched_cpml():
     )
     with pytest.raises(ValueError, match="matching H/E CPML"):
         runtime.reverse_material_step(None, (), (), ctx, None, (), (), (), 0)
+
+
+@pytest.mark.parametrize(
+    "record_curl,record_decay", [(False, False), (True, False), (True, True)]
+)
+def test_replay_tape_and_chunk_transpose_ffi_layout(
+    monkeypatch, record_curl, record_decay
+):
+    from tests.unit.test_cuda_runtime_contract import _program_and_state
+
+    program, state, ctx = _program_and_state(cpml=True, monitor=True)
+    calls = []
+
+    def ffi(target, results, aliases):
+        def call(*inputs, **attrs):
+            calls.append((target, results, aliases, inputs, attrs))
+            return tuple(jnp.zeros(v.shape, v.dtype) for v in results)
+
+        return call
+
+    monkeypatch.setattr(runtime, "_ffi_call", ffi)
+    steps = 3
+    known, psi_e, old_e = runtime.replay_source_group_steps(
+        state,
+        ctx,
+        program.coefficients,
+        (None,) * 9,
+        steps,
+        record_curl=record_curl,
+        record_decay=record_decay,
+    )
+    assert calls[0][0] == runtime.abi.CUDA_PROGRAM_TARGET
+    fields = state[:3] if record_curl else state[3:6]
+    assert [v.shape for v in known] == [(steps, *v.shape) for v in fields]
+    assert [v.shape for v in psi_e] == [
+        runtime._EMPTY.shape if record_curl else (steps, *v.shape)
+        for v in state.cpml_psi_e_terms
+    ]
+    assert tuple(v.shape for v in old_e) == (
+        tuple(v.shape for v in known) if record_decay else ()
+    )
+    packed = runtime.pack_dft_monitors(program.monitors)
+    banks = tuple(
+        jnp.stack((v, v)) for v in (*state.cpml_psi_h_terms, *state.cpml_psi_e_terms)
+    )
+    kinds = ("source", "decay") if record_decay else ("source",)
+    gradients = tuple(
+        getattr(program.coefficients, f"e_{kind}_{axis}")
+        for kind in kinds
+        for axis in "xyz"
+    )
+    _, material, _ = runtime.reverse_material_step(
+        state,
+        known,
+        psi_e,
+        ctx,
+        program.coefficients,
+        gradients,
+        (True,) * 3,
+        banks,
+        jnp.arange(steps, dtype=jnp.int32),
+        packed_monitors=packed,
+        observation_origin=state.t,
+        observation_step_offset=jnp.int32(0),
+        batch_dft_phases=record_curl,
+        saved_curl=record_curl,
+        old_e=old_e,
+    )
+    target, results, aliases, inputs, attrs = calls[1]
+    assert target == runtime.abi.CUDA_MATERIAL_ADJOINT_TARGET
+    assert attrs["e_gradient_mask"] == 7 + 8 * record_curl + 16 * record_decay
+    assert len(material) == len(gradients)
+    if record_decay:
+        for index, gradient in enumerate(gradients[3:]):
+            result_index = len(results) - 6 + index
+            argument_index = next(
+                i for i, out in aliases.items() if out == result_index
+            )
+            assert inputs[argument_index] is gradient
+    count, frequencies = packed[2].shape
+    assert (
+        tuple(v.shape for v in results[-3:])
+        == ((count * (steps if record_curl else 1), frequencies),) * 3
+    )
 
 
 def test_source_only_primal_advances_relative_clock(native_model):

@@ -6,7 +6,6 @@
 #include <initializer_list>
 #include <limits>
 
-#include "adjoint_replay.h"
 #include "kernels.h"
 #include "launch.h"
 #include "yee_primitives.cuh"

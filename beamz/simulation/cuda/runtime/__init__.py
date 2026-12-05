@@ -1101,8 +1101,11 @@ def replay_source_group_steps(
             state_aliases,
         )(*inputs, **_program_attributes(ctx, nsteps, plan))
         start = len(state_results)
-        records = (outputs[start : start + 3], (_EMPTY,) * len(state.cpml_psi_e_terms))
-        return (*records, outputs[start + 3 :]) if record_decay else records
+        return (
+            outputs[start : start + 3],
+            (_EMPTY,) * len(state.cpml_psi_e_terms),
+            outputs[start + 3 :],
+        )
     # In the replay packet, only E fields and magnetic CPML are writable
     # scratch. H fields and electric CPML write directly into their tapes.
     scratch_positions = {
@@ -1131,7 +1134,7 @@ def replay_source_group_steps(
         **_program_attributes(ctx, nsteps, plan),
     )
     first = len(scratch)
-    return outputs[first : first + 3], outputs[first + 3 :]
+    return outputs[first : first + 3], outputs[first + 3 :], ()
 
 
 def _host_monitor_gathers(monitors, max_points, neighbors, *, ragged):

@@ -664,7 +664,10 @@ def test_cuda_source_group_graph_requires_all_phase_component_slots():
         )
 
 
-def test_cuda_program_graph_packs_monitor_batch_and_aliases_accumulators(monkeypatch):
+@pytest.mark.parametrize("batch_dft_phases", [False, True])
+def test_cuda_program_graph_packs_monitor_batch_and_aliases_accumulators(
+    monkeypatch, batch_dft_phases
+):
     program, state, context = _program_and_state(cpml=True, source=True, monitor=True)
     captured = []
 
@@ -691,7 +694,13 @@ def test_cuda_program_graph_packs_monitor_batch_and_aliases_accumulators(monkeyp
     packed = cuda_runtime.pack_dft_monitors(program.monitors)
 
     next_state = cuda_runtime.run_program_steps(
-        state, context, program.coefficients, groups, packed, 3
+        state,
+        context,
+        program.coefficients,
+        groups,
+        packed,
+        3,
+        batch_dft_phases=batch_dft_phases,
     )
 
     target, results, options, arguments, attributes = captured[0]
@@ -706,6 +715,8 @@ def test_cuda_program_graph_packs_monitor_batch_and_aliases_accumulators(monkeyp
     assert options["input_output_aliases"][111] == 21
     assert options["input_output_aliases"][112] == 22
     assert options["input_output_aliases"][113] == 23
+    expected_phase_shape = (3 if batch_dft_phases else 1, packed[2].shape[1])
+    assert tuple(v.shape for v in results[-3:]) == (expected_phase_shape,) * 3
     assert attributes["monitor_count"] == np.int32(1)
     assert attributes["program_layout"] == np.int32(abi.PROGRAM_LAYOUT_MONITOR_IN_PLACE)
     assert attributes["coincident_source_group_mask"] == np.int32(1)

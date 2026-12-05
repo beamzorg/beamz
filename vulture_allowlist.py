@@ -112,6 +112,7 @@ sum_abs_squared
 # CUDA diagnostics are consumed by benchmark scripts; cache fields are serialized.
 tuning_report
 _.cuda_tuning_policy
+_.execution_plan
 
 # Public dispersive-material APIs are used by user code and validation examples.
 _.to_spec

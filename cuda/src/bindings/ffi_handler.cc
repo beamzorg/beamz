@@ -6,7 +6,6 @@
 #include "abi_layout.h"
 #include "launch.h"
 #ifndef BEAMZ_CUDA_CPU_CONTRACT
-#include "adjoint_replay.h"
 #include "kernels.h"
 #endif
 #include "xla/ffi/api/ffi.h"

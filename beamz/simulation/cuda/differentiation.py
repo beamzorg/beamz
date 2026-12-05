@@ -367,7 +367,7 @@ def build_native_step(program, context, update_kernel, split_dft, pack_dft):
 
         indices = jnp.arange(nsteps, dtype=jnp.int32)
         if train_material and native_replay:
-            tape = replay_source_group_steps(
+            known_h, old_psi_e, old_e = replay_source_group_steps(
                 state,
                 ctx,
                 coeffs,
@@ -376,9 +376,7 @@ def build_native_step(program, context, update_kernel, split_dft, pack_dft):
                 record_curl=record_curl,
                 record_decay=record_decay,
             )
-            records = (indices, *tape[:2])
-            if record_decay:
-                old_e = tape[2]
+            records = (indices, known_h, old_psi_e)
         elif train_material:
             _final, tape = jax.lax.scan(replay, state, indices)
             records = (indices, *tape)

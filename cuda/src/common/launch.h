@@ -266,4 +266,12 @@ int BeamzLaunchReplayTape(void* stream, const BeamzProgramLaunch& program,
                          const BeamzBuffer* magnetic_tape,
                          const BeamzBuffer* electric_psi_tape);
 
+// The compact replay packet records corrected electric curls on their Yee
+// supports and optionally saves pre-update electric fields for loss gradients.
+int BeamzLaunchCurlTape(void* stream, const BeamzProgramLaunch& program,
+                       const BeamzBuffer* curls, const BeamzBuffer* old_e);
+int BeamzLaunchAdjointFromCurl(void* stream, const BeamzAdjointLaunch& launch,
+                             const BeamzBuffer* curls, const BeamzBuffer* old_e,
+                             const BeamzBuffer* decay_gradients);
+
 #endif  // BEAMZ_CUDA_LAUNCH_H_
