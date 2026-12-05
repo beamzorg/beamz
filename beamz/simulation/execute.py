@@ -101,8 +101,13 @@ def _axis_integration_weights(edges, offset: float, count: int) -> np.ndarray:
     return out
 
 
-def _component_integration_weights(program: CompiledProgram, component: str):
-    """Return physical integration weights on one native Yee support."""
+def _component_integration_weights(
+    program: CompiledProgram, component: str, target=None
+):
+    """Return physical integration weights on one native Yee support.
+
+    With a ``target`` sharding, each device receives only its own slice.
+    """
     shape = tuple(int(value) for value in getattr(program.grid, component).shape)
     geometry = program.grid.geometry
     if program.config.is_3d:
@@ -112,11 +117,34 @@ def _component_integration_weights(program: CompiledProgram, component: str):
         z = _axis_integration_weights(geometry.z_edges, offsets["z"], shape[0])
         y = _axis_integration_weights(geometry.y_edges, offsets["y"], shape[1])
         x = _axis_integration_weights(geometry.x_edges, offsets["x"], shape[2])
-        return jnp.asarray(z[:, None, None] * y[None, :, None] * x[None, None, :])
-    y_offset, x_offset = _COMPONENT_OFFSETS_2D[component]
-    y = _axis_integration_weights(geometry.y_edges, y_offset, shape[0])
-    x = _axis_integration_weights(geometry.x_edges, x_offset, shape[1])
-    return jnp.asarray(y[:, None] * x[None, :])
+        weights = z[:, None, None] * y[None, :, None] * x[None, None, :]
+    else:
+        y_offset, x_offset = _COMPONENT_OFFSETS_2D[component]
+        y = _axis_integration_weights(geometry.y_edges, y_offset, shape[0])
+        x = _axis_integration_weights(geometry.x_edges, x_offset, shape[1])
+        weights = y[:, None] * x[None, :]
+    if target is None:
+        return jnp.asarray(weights)
+    # Cast on the host exactly as jnp.asarray would, then send each slice.
+    weights = weights.astype(jax.dtypes.canonicalize_dtype(weights.dtype))
+    return sharding_runtime._place_array(weights, target)
+
+
+def _diagnostic_target(state, field_name: str):
+    """Return the sharding of a field split across devices, otherwise None."""
+    if state is None:
+        return None
+    sharding = getattr(getattr(state, field_name), "sharding", None)
+    if sharding is None or len(sharding.device_set) < 2:
+        return None
+    return sharding
+
+
+def _diagnostic_material(material, field_shape, target):
+    """Place a full-grid material like its field; leave broadcast values alone."""
+    if target is None or tuple(getattr(material, "shape", ())) != tuple(field_shape):
+        return material
+    return sharding_runtime._place_array(material, target)
 
 
 def _node_integration_weights(program: CompiledProgram, shape: tuple[int, ...]):
@@ -132,8 +160,13 @@ def _node_integration_weights(program: CompiledProgram, shape: tuple[int, ...]):
     return jnp.asarray(y[:, None] * x[None, :])
 
 
-def _energy_terms(program: CompiledProgram):
-    """Precompute field, material, and measure names for energy diagnostics."""
+def _energy_terms(program: CompiledProgram, state: SimulationState | None = None):
+    """Precompute field, material, and measure names for energy diagnostics.
+
+    With ``state``, each full-grid material and measure takes the sharding of its
+    field. A sharded run then integrates energy where the fields live instead of
+    building whole-grid arrays on the default device.
+    """
     active = (
         {"Ex", "Ey", "Ez", "Hx", "Hy", "Hz"}
         if program.config.is_3d
@@ -147,11 +180,19 @@ def _energy_terms(program: CompiledProgram):
     domain_measure = float(
         extent[0] * extent[1] * (extent[2] if program.config.is_3d else 1.0)
     )
+    targets = {
+        component: _diagnostic_target(state, component.lower()) for component in active
+    }
     terms = tuple(
         (
             component.lower(),
-            getattr(program.grid, material),
-            _component_integration_weights(program, component) / domain_measure,
+            _diagnostic_material(
+                getattr(program.grid, material),
+                getattr(program.grid, component).shape,
+                targets[component],
+            ),
+            _component_integration_weights(program, component, targets[component])
+            / domain_measure,
             constant,
         )
         for component, material, constant in (
@@ -2029,7 +2070,8 @@ def run_until_terminated(
             monitor_session = _native
 
     source_activity = _remaining_source_activity(first_program, simulation.num_steps)
-    terms = None if _native is not None else _energy_terms(first_program)
+    # Built after the first chunk, when the fields carry their run placement.
+    terms = None
     state = (
         _native.initial
         if _native is not None
@@ -2116,6 +2158,8 @@ def run_until_terminated(
                     label="Running simulation",
                 )
 
+            if _native is None and terms is None:
+                terms = _energy_terms(first_program, state)
             energy, max_field, fields_finite = (
                 _native._field_diagnostics()
                 if _native is not None
