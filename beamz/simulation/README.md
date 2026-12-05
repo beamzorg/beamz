@@ -26,7 +26,7 @@ The supported `beamz.simulation` surface is intentionally small:
 - `Simulation`, `SimulationState`, `SimulationRun`, `SimulationResults`, `MonitorResults`
 - `AutoTermination`, `RunTermination`
 - `GridSpec`, `GaussianPulse`, `ModeSpec`
-- `Absorber`, `PML`, `PEC`, `Periodic`, `Bloch`, `Port`
+- `Absorber`, `PML`, `PEC`, `PMC`, `Periodic`, `Bloch`, `Port`
 
 `Periodic` means zero-phase periodicity. `Bloch(axes=("x", "y"),
 wavevector=(kx, ky, 0))` applies `F(r + L_i e_i) = exp(1j * k_i * L_i) F(r)`,
@@ -236,7 +236,7 @@ only packed CPML faces and monitor integrals are reduced at scan boundaries.
 | Materials/boundaries | Lossless scalar dielectric, unit permeability, PEC/CPML |
 | Sources/observations | Fixed source profiles with dynamic amplitudes; planar vector DFT, mode/flux objectives |
 | `cuda_streamed` | Native forward/replay; distributed JAX phase transpose |
-| `TopologyProblem` | `sharding=...`, `gradient_backend="autodiff"`; partitioned density/Adam state |
+| `TopologyProblem` | `backend="jax"`, `sharding=...`, `gradient_backend="autodiff"`; partitioned density/Adam state |
 | Unsupported | Dispersive/tensor/Bloch/rectilinear physics, trainable conductivity, time recorders, spectral adjoint, multi-host, disabled checkpointing |
 
 `examples/optimization/multi_gpu_gradients.py` runs one optimization step.
