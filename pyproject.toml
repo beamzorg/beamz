@@ -91,6 +91,7 @@ test = [ # Adding a 'test' extra that includes pytest and pytest-cov for conveni
     "pytest-randomly>=3.0.0",
     "hypothesis>=6.100.0",
     "diff-cover>=9.0.0",
+    "scikit-rf>=1.6,<2",
 ]
 
 

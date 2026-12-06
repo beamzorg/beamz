@@ -59,6 +59,69 @@ The first release supports axis-aligned optical ports, fundamental TE-like
 mode 1, and local 3D FDTD. Use `setup.simulation_for(...)` plus
 `Simulation.updated_copy(...)` to make non-default numerical choices explicit.
 
+## Export S-parameters to Touchstone
+
+Run every input port to obtain the complete square matrix, then export it without
+rerunning the simulation:
+
+```python
+result = setup.run_sparameters(excitations="all")
+path = result.sparameters.write_touchstone(
+    "straight.s2p",
+    port_order=("o1", "o2"),
+    reference_impedance=50.0,
+)
+```
+
+The exporter writes Touchstone 1.0 with frequencies in Hz and real/imaginary
+pairs (`# Hz S RI R 50`). Use the matching `.sNp` extension for N ports. The
+explicit order determines both matrix axes and the numbered port-name comments;
+when omitted, it uses `sparameters.diagnostics["port_order"]`, as populated by
+`run_sparameters()`. Standalone `SParameterResult` values without that metadata
+require an explicit order. Every port must appear exactly once; exporting a
+subset or an incomplete single-excitation matrix fails with missing-entry and
+source-column details. No GDSFactory dependency is needed to export a detached
+`SParameterResult`.
+
+Frequencies and coefficients are sorted together. Empty, duplicate, nonpositive,
+or nonfinite frequencies, malformed vectors, and nonfinite coefficients are
+rejected before opening the output file. Existing files are overwritten only
+after validation. The original immutable result is unchanged.
+
+Both standalone `valid_mask` and per-source-column masks are checked: unreliable
+incident-normalization ratios may have been stored as zeros and must not be
+exported as real measurements. By default these samples raise an error. To
+discard their frequencies from **every** matrix entry, explicitly request:
+
+```python
+path = result.sparameters.write_touchstone("straight.s2p", invalid="drop")
+```
+
+An empty valid set still fails. This option does not permit nonfinite data.
+
+### Phase and reference resistance
+
+BeamZ uses the `exp(-i*omega*t)` phasor convention. The exporter **conjugates**
+every S value for the RF `exp(+i*omega*t)` convention used by downstream tools.
+A delay `tau` therefore changes from `exp(+i*omega*tau)` in BeamZ to
+`exp(-i*omega*tau)` in the file; scikit-rf's `-d(phase)/d(omega)` reports positive
+`tau`. Magnitudes and powers are unchanged. To compare an imported matrix with
+the original BeamZ matrix, conjugate it back and account for sorted frequencies
+and the selected port order. Reference planes are unchanged; this is not
+de-embedding.
+
+`reference_impedance` must be one finite positive real resistance in ohms. It is
+an **equivalent-network convention** for optical modal amplitudes, not a measured
+50-ohm optical-port impedance. Changing it changes the file's reference metadata;
+it does not renormalize the S-matrix. Per-port resistances and mixed-mode data are
+outside this Touchstone 1.0 exporter.
+
+Tests use scikit-rf (a test-only dependency) to read asymmetric 1-, 2-, 3-, 4-, and
+5-port matrices and a known-delay response. The serializer follows the
+[IBIS Touchstone specification's Version 1.0 rules](https://www.ibis.org/touchstone_ver2.1/touchstone_ver2_1.pdf),
+including the two-port order `S11, S21, S12, S22`, row order for larger matrices,
+and at most four complex pairs per data line.
+
 ## Physical stack import
 
 Use the same preparation API with explicit process geometry and materials:
