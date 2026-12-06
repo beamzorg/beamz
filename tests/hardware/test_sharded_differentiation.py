@@ -58,7 +58,7 @@ def _exercise(axis, cpml, count, backend="jax"):
         )
         actual, derivative = jax.jit(jax.value_and_grad(objective))(parameters)
         np.testing.assert_allclose(actual, expected, rtol=5e-5, atol=2e-7)
-        physical = tuple(slice(0, n) for n in epsilon.shape)
+        physical = tuple(slice(0, n) for n in np.shape(epsilon))
         np.testing.assert_allclose(
             np.asarray(derivative)[physical], gradient, rtol=3e-4, atol=2e-6
         )
