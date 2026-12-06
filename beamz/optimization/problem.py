@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import replace
-from typing import cast
 
 import jax
 import jax.numpy as jnp
@@ -67,8 +65,6 @@ class TopologyProblem:
     backend : {"jax", "cuda"}, default="jax"
         FDTD execution engine. Native CUDA supports first-order autodiff on an
         unsharded 3D grid; the spectral adjoint requires JAX execution.
-    sharding : ShardingConfig or compatible value, optional
-        Device placement for checkpointed 3D autodiff with the JAX backend.
     adjoint_decay_tolerance : float, default=1e-4
         Maximum terminal/peak field norm for the spectral backend. This check is
         necessary, but run-duration convergence must still be verified.
@@ -86,7 +82,6 @@ class TopologyProblem:
         adjoint_source_grouping="frequency",
         output_monitor_names=None,
         backend="jax",
-        sharding=None,
     ):
         if gradient_backend not in ("autodiff", "adjoint"):
             raise ValueError("gradient_backend must be 'autodiff' or 'adjoint'.")
@@ -120,37 +115,13 @@ class TopologyProblem:
             else tuple((name, None) for name in output_monitor_names or ())
         )
         self.checkpoint_interval = checkpoint_interval
-        self.program = simulation.compile(backend=self.backend, sharding=sharding)
-        if self.program.sharding.layout.enabled:
-            if gradient_backend != "autodiff":
-                raise ValueError(
-                    "Sharded topology requires gradient_backend='autodiff'."
-                )
-            if self.backend != "jax":
-                raise ValueError("Sharded topology requires backend='jax'.")
+        self.program = simulation.compile(backend=self.backend)
         self._validate()
-        array = np.asarray if self.program.sharding.layout.enabled else jnp.asarray
-        self._mask = array(topology.region_mask)
-        self._base_eps = array(self.program.grid.material_grid.permittivity)
-        self._distributed_solver = None
-        if self.program.sharding.layout.enabled:
-            from beamz.simulation.differentiation import DifferentiableSimulation
-            from beamz.simulation.distributed_differentiation import place_parameter
-
-            self._distributed_solver = DifferentiableSimulation(
-                self.program,
-                t0=float(simulation.time[0]),
-                checkpoint_interval=checkpoint_interval,
-            )
-            self._mask = place_parameter(self.program, topology.region_mask)
-            self._base_eps = place_parameter(
-                self.program, np.asarray(self.program.grid.permittivity)
-            )
-            self._initial = self._distributed_solver.initial_state
-        else:
-            self._initial = initial_program_state(
-                self.program, t=float(simulation.time[0]), current_step=0
-            )
+        self._mask = jnp.asarray(topology.region_mask)
+        self._base_eps = jnp.asarray(self.program.grid.material_grid.permittivity)
+        self._initial = initial_program_state(
+            self.program, t=float(simulation.time[0]), current_step=0
+        )
         empty_results = SimulationResults.from_run(
             simulation,
             runtime_fields=self.program.grid,
@@ -171,22 +142,17 @@ class TopologyProblem:
             term.bind_spectrum(empty_results, self.program, cache)
             for term in (() if objective is None else objective.terms)
         ]
-        if self._distributed_solver is not None:
-            scan = self._distributed_solver.run_coefficients
-        elif self.backend == "cuda":
-            scan = build_differentiable_scan(
+        scan = (
+            build_differentiable_scan(
                 self.program, checkpoint_interval=checkpoint_interval
             )
-        else:
-            scan = build_scan(self.program, checkpoint_interval=checkpoint_interval)
+            if self.backend == "cuda"
+            else build_scan(self.program, checkpoint_interval=checkpoint_interval)
+        )
 
         def simulate(density, beta):
             eps = self._permittivity(density, beta)
             coefficients = topology_coefficients(self.program, eps, self._mask)
-            if self._distributed_solver is not None:
-                coefficients = self._distributed_solver.coefficients(
-                    tuple(getattr(coefficients, f"e_permittivity_{a}") for a in "xyz")
-                )
             return scan(self._initial, coefficients)
 
         def evaluate(density, beta):
@@ -253,19 +219,11 @@ class TopologyProblem:
                 self._modal_data_bindings[names] = bind_simulation_data(
                     self._binding_results, self.program, names
                 )
-        values = (
-            self._density(density)
-            if self._distributed_solver is not None and not isinstance(density, Tracer)
-            else jnp.asarray(density, dtype=jnp.float32)
-        )
-        if values.shape not in (self.topology.region_mask.shape, self._mask.shape):
+        values = jnp.asarray(density, dtype=jnp.float32)
+        if values.shape != self.topology.region_mask.shape:
             raise ValueError("Density must match the topology mask shape.")
-        if self._distributed_solver is None and not isinstance(values, Tracer):
+        if not isinstance(values, Tracer):
             values = self._density(values)
-        elif self._distributed_solver is not None and isinstance(values, Tracer):
-            from beamz.simulation.distributed_differentiation import place_parameter
-
-            values = place_parameter(self.program, values)
         if self._spectral_adjoint is None:
             state = self._simulate(values, jnp.asarray(beta, dtype=jnp.float32))
         else:
@@ -296,8 +254,9 @@ class TopologyProblem:
                 tuple("xyz" if program.config.is_3d else "xy")
             )
             != "isotropic_uniform"
+            or program.sharding.layout.enabled
         ):
-            raise ValueError("TopologyProblem requires a uniform grid.")
+            raise ValueError("TopologyProblem requires an unsharded uniform grid.")
         if sim.design != spec.design:
             raise ValueError(
                 "TopologySpec.design must match the base simulation design."
@@ -453,17 +412,10 @@ class TopologyProblem:
                 raise ValueError("Reference monitor is not present in the simulation.")
 
     def _physical_density(self, density, beta):
-        options = self.topology._transform_options
-        if self._distributed_solver is not None:
-            from beamz.simulation.distributed_differentiation import place_parameter
-
-            for name in ("mask", "fixed_structure_mask", "fixed_solid", "fixed_void"):
-                if options[name] is not None:
-                    options[name] = place_parameter(self.program, options[name])
         return transform_density(
             jnp.where(self._mask, density, 0.0),
             beta=beta,
-            **options,
+            **self.topology._transform_options,
         )
 
     def _permittivity(self, density, beta):
@@ -477,16 +429,6 @@ class TopologyProblem:
 
     def _density(self, density):
         density = np.asarray(density, dtype=np.float32)
-        if self._distributed_solver is not None:
-            check_density(
-                density,
-                density.shape
-                if density.shape == self._mask.shape
-                else self.topology.region_mask.shape,
-            )
-            return cast(
-                jax.Array, self._distributed_solver.prepare_permittivity(density)
-            )
         check_density(density, self.topology.region_mask.shape)
         return jnp.asarray(density)
 
@@ -513,10 +455,6 @@ class TopologyProblem:
         """Return the scalar objective and the selected backend's density gradient."""
         value, gradient = self._value_and_grad(self._density(density), self._beta(beta))
         value, gradient = float(value), np.asarray(gradient)
-        if self._distributed_solver is not None:
-            gradient = gradient[
-                tuple(slice(0, n) for n in self.topology.region_mask.shape)
-            ]
         if not np.isfinite(value) or not np.isfinite(gradient).all():
             raise FloatingPointError(
                 "Nonfinite objective/gradient; check FDTD stability and source spectrum."
@@ -559,7 +497,7 @@ class TopologyProblem:
             self._physical_density(
                 self._density(result.final_params), self._beta(result.beta)
             )
-        )[tuple(slice(0, n) for n in self.topology.region_mask.shape)]
+        )
 
     def _check_result(self, result):
         if result.fingerprint != self.fingerprint:
@@ -614,14 +552,7 @@ class TopologyProblem:
             beta = self.topology.beta(0, num_steps)
             result = TopologyResult(
                 self,
-                (
-                    _readonly_array(
-                        np.asarray(density)[
-                            tuple(slice(0, n) for n in self.topology.region_mask.shape)
-                        ],
-                        float,
-                    ),
-                ),
+                (_readonly_array(density, float),),
                 self.topology._optimizer().init(density),
                 initial_objective=self.value(density, beta=beta),
                 fingerprint=self.fingerprint,
@@ -634,29 +565,10 @@ class TopologyProblem:
             return (value, (value, 0.0)), gradient
 
         def update(params, state, gradient):
-            if self._distributed_solver is not None:
-                params = self._density(params)
-                gradient = self._distributed_solver.prepare_permittivity(gradient)
-                updated, state, change = distributed_update(params, state, gradient)
-                return (
-                    np.asarray(updated)[
-                        tuple(slice(0, n) for n in self.topology.region_mask.shape)
-                    ],
-                    state,
-                    float(change),
-                )
             state, change = self.topology.apply_parameter_gradient(
                 TopologyState(params, state), gradient
             )
             return state.density, state.optimizer_state, change
-
-        @jax.jit
-        def distributed_update(params, state, gradient):
-            changes, state = self.topology._optimizer().update(
-                -cast(jax.Array, jnp.where(self._mask, gradient, 0)), state, params
-            )
-            updated = jnp.clip(params + cast(jax.Array, changes), 0, 1)
-            return updated, state, jnp.max(jnp.abs(updated - params))
 
         return _optimize(
             result,
@@ -672,23 +584,13 @@ class TopologyProblem:
         )
 
     def load(self, path):
-        result = load_result(
+        return load_result(
             path,
             design=self,
             fingerprint=self.fingerprint,
             optimizer=self.topology._optimizer(),
             shape=self.topology.region_mask.shape,
-            prepare_parameters=self._density
-            if self._distributed_solver is not None
-            else None,
         )
-        if self._distributed_solver is not None:
-            from beamz.simulation.sharding import place_tree
-
-            result = replace(
-                result, optimizer_state=place_tree(self.program, result.optimizer_state)
-            )
-        return result
 
     def material_simulation(self, density, *, beta=1.0):
         """Create an ordinary simulation with the identical density material map."""
