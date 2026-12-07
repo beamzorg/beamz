@@ -16,6 +16,11 @@ from beamz.devices.modes.plane import solve_mode_plane_3d, solve_solver_plane_3d
 from beamz.devices.modes.specs import ModeData
 from beamz.lattice import component_axis_offsets_3d
 
+# Slab cells on each side of the mode plane and its companion. They cover the
+# solver's normal halo plus the slab's own face cells, whose smoothing cannot
+# see beyond the slab, so the solve matches one on the full raster.
+MODE_PLANE_SLAB_PAD_CELLS = 4
+
 
 def solve_tensor_mode_plane(
     *,
@@ -30,13 +35,17 @@ def solve_tensor_mode_plane(
     from .solve import _resolve_solver_direction
     from .specs import plane_axis_and_spans
 
-    if np.any(np.asarray(materials.conductivity) != 0):
-        raise ValueError("3D mode previews require lossless materials")
     axis, center, spans = plane_axis_and_spans(plane)
     offset = getattr(simulation, "coordinate_offset", (0.0, 0.0, 0.0))
     center = tuple(c + o for c, o in zip(center, offset, strict=True))
-    # Match compilation's solver-local frame for imported, translated grids.
-    grid = materials.grid.translated(tuple(-v for v in materials.grid.origin))
+    if materials is None:
+        # Snap on the full grid, then rasterize only a slab around the plane.
+        grid = simulation._window_raster_grid()
+        if grid is None:
+            return None
+    else:
+        # Match compilation's solver-local frame for imported, translated grids.
+        grid = materials.grid.translated(tuple(-v for v in materials.grid.origin))
     signed = _resolve_solver_direction(axis, direction)
     transverse = tuple(a for a in ("z", "y", "x") if a != axis)
     sizes: dict[str, float] = dict(zip(("x", "y", "z"), plane.size, strict=True))
@@ -50,6 +59,22 @@ def solve_tensor_mode_plane(
         is_3d=True,
         grid=grid,
     )
+    material_origin = (0, 0, 0)
+    grid_shape = None if materials is None else materials.shape
+    if materials is None:
+        indices = [snapped.plane_index]
+        if snapped.companion_index is not None:
+            indices.append(snapped.companion_index)
+        pad = MODE_PLANE_SLAB_PAD_CELLS
+        window = simulation._material_window(
+            grid, axis, min(indices) - pad, max(indices) + pad + 1
+        )
+        if window is None:
+            return None
+        materials, material_origin = window
+        grid_shape = grid.shape_zyx
+    if np.any(np.asarray(materials.conductivity) != 0):
+        raise ValueError("3D mode previews require lossless materials")
     solved = []
     for frequency in frequencies:
         # Share the finalized candidate basis, but prepare each mode separately.
@@ -77,7 +102,8 @@ def solve_tensor_mode_plane(
                     dt=simulation.dt,
                     axis=axis,
                     direction=signed,
-                    grid_shape=materials.shape,
+                    grid_shape=grid_shape,
+                    material_origin_zyx=material_origin,
                     center=center,
                     width=width,
                     height=height,
@@ -132,7 +158,7 @@ def solve_tensor_mode_plane(
         )
     profile = np.take(
         np.asarray(materials.permittivity),
-        snapped.plane_index,
+        snapped.plane_index - material_origin[{"z": 0, "y": 1, "x": 2}[axis]],
         axis={"z": 0, "y": 1, "x": 2}[axis],
     )
     edges = tuple(

@@ -1102,6 +1102,66 @@ class Simulation:
             _MATERIAL_GRID_CACHE.move_to_end(token)
         return cached
 
+    def _window_raster_grid(self):
+        """Full design-frame 3D grid for window rasterization, or ``None``.
+
+        ``None`` means the full raster is required: 2D or a supplied material grid.
+        """
+        from beamz.design.raster.integration import _cell_count
+
+        if not self.is_3d or self.material_grid is not None:
+            return None
+        if self._uses_realized_grid:
+            return self.grid
+        spacing = float(self.resolution)
+        nx, ny, nz = (
+            _cell_count(extent, spacing)
+            for extent in (self.design.width, self.design.height, self.design.depth)
+        )
+        return RectilinearGrid.uniform(
+            (0.0, 0.0, 0.0), (nx * spacing, ny * spacing, nz * spacing), (nx, ny, nz)
+        )
+
+    def _material_window(self, grid, axis: str, start: int, stop: int):
+        """Rasterize cells ``[start, stop)`` along ``axis`` with full transverse extent.
+
+        ``grid`` comes from ``_window_raster_grid``. Returns ``(materials,
+        origin_zyx)`` without allocating whole-domain arrays; cells away from
+        the cropped faces equal the full raster's. ``None`` for dispersive designs.
+        """
+        from beamz.design.raster.integration import _rasterize_design_window
+
+        position = {"z": 0, "y": 1, "x": 2}[axis]
+        shape = grid.shape_zyx
+        start_zyx = tuple(
+            max(0, int(start)) if index == position else 0 for index in range(3)
+        )
+        stop_zyx = tuple(
+            min(count, int(stop)) if index == position else count
+            for index, count in enumerate(shape)
+        )
+        options = _resolved_raster_options(
+            self.raster_options,
+            self.sources,
+            boundaries=self.boundaries,
+            is_3d=self.is_3d,
+            plane_2d=self.plane_2d,
+        )
+        with _resolved_setup_device_context(self.setup_device_resolved):
+            materials = _rasterize_design_window(
+                self.design,
+                grid,
+                (start_zyx[0], start_zyx[1], start_zyx[2]),
+                (stop_zyx[0], stop_zyx[1], stop_zyx[2]),
+                quality=options.quality,
+                smoothing=options.smoothing,
+                metal_smoothing=options.metal_smoothing,
+                reference_frequency=options.reference_frequency,
+                periodic_axes=options.periodic_axes,
+                polarization=self.polarization or "tm",
+            )
+        return None if materials is None else (materials, start_zyx)
+
     def _material_grid_token(self):
         """Hash only values that change Design's cell-centered raster."""
         if self.material_grid is not None:
