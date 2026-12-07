@@ -26,6 +26,67 @@ def _cell_count(extent: float, spacing: float) -> int:
     return max(1, math.ceil(ratio - tolerance))
 
 
+def _rasterize_design_window(
+    design: Any,
+    grid: RectilinearGrid,
+    start_zyx: tuple[int, int, int],
+    stop_zyx: tuple[int, int, int],
+    *,
+    quality: str = "balanced",
+    smoothing: str = "farjadpour_diagonal",
+    metal_smoothing: str = "staircase",
+    reference_frequency: float | None = None,
+    periodic_axes: tuple[str, ...] = (),
+    polarization: str = "tm",
+):
+    """Rasterize cells ``[start, stop)`` of a 3D design's full-domain ``grid``.
+
+    The scene keeps the full domain's extent, so window cells equal the same
+    cells of a full raster, except that smoothing in the first and last cells
+    along a cropped axis cannot see the cells beyond them. Returns ``None``
+    for dispersive designs, which need the full raster.
+    """
+    from beamz.design.dispersion import PoleResidue
+
+    from .dispersion import has_tensor_dispersion
+
+    if _grid_kind(design, "auto") != "3d":
+        raise ValueError("Window rasterization requires a 3D design.")
+    # grid.edges is (x, y, z); the window bounds are (z, y, x).
+    x_edges, y_edges, z_edges = (
+        np.asarray(values)[int(start) : int(stop) + 1]
+        for values, start, stop in zip(
+            grid.edges, start_zyx[::-1], stop_zyx[::-1], strict=True
+        )
+    )
+    scene = from_beamz(design, padded_size=grid.extent)
+    if any(isinstance(m, PoleResidue) for m in scene.materials) or (
+        has_tensor_dispersion(scene)
+    ):
+        return None
+    result = rasterize(
+        scene,
+        Grid(x_edges, y_edges, z_edges),
+        options=RasterOptions(
+            quality=quality,
+            smoothing=smoothing,
+            metal_smoothing=metal_smoothing,
+            reference_frequency=reference_frequency,
+            periodic_axes=periodic_axes,
+            components="all",
+        ),
+        cache_directory=None,
+        _for_solver=True,
+    )
+    return MaterialGrid.from_raster_result(
+        result,
+        dimensions=3,
+        polarization=normalize_polarization_2d(polarization),
+        resolution=min(grid.min_spacings),
+        _owned_raster_arrays=True,
+    )
+
+
 def _grid_kind(design: Any, grid_type: str) -> str:
     if not isinstance(grid_type, str):
         raise TypeError("grid_type must be 'auto', '2d', or '3d'.")
