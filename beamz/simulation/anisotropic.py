@@ -1322,7 +1322,7 @@ def validate_mode_ports(material_grid, sources, monitors) -> None:
             in_plane_coupling |= np.asarray(fraction) > 1e-7
     for kind, ports in (("ModeSource", sources), ("ModeMonitor", monitors)):
         for port in ports:
-            cells = port_cells(material_grid, port.center, port.size)
+            cells = port_cells(material_grid, port.center, port.size, port=port)
             if np.any(cells & in_plane_coupling):
                 raise ValueError(
                     f"2D TM {kind} planes cannot yet overlap off-diagonal (xy) "

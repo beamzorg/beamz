@@ -259,41 +259,27 @@ def solve_mode_plane(
 
     fields = getattr(simulation, "fields", None)
     materials = getattr(fields, "material_grid", None)
+    window_grid = (
+        getattr(simulation, "_mode_window_grid", None) if materials is None else None
+    )
     if (
         materials is None
-        and getattr(simulation, "is_3d", False)
-        and hasattr(simulation, "_window_raster_grid")
+        and window_grid is None
+        and hasattr(simulation, "_material_grid")
     ):
-        # Rasterize only a slab around the plane instead of the whole domain.
+        materials = simulation._material_grid()
+    if window_grid is not None or (materials is not None and len(materials.shape) == 3):
         from .tensor_preview import solve_tensor_mode_plane
 
-        solved = solve_tensor_mode_plane(
+        return solve_tensor_mode_plane(
             simulation=simulation,
-            materials=None,
+            materials=materials,
+            grid=window_grid,
             plane=plane,
             spec=spec,
             frequencies=frequencies,
             direction=direction,
             field_representation=field_representation,
-        )
-        if solved is not None:
-            return solved
-    if materials is None and hasattr(simulation, "_material_grid"):
-        materials = simulation._material_grid()
-    if materials is not None and len(materials.shape) == 3:
-        from .tensor_preview import solve_tensor_mode_plane
-
-        return cast(
-            ModeData,
-            solve_tensor_mode_plane(
-                simulation=simulation,
-                materials=materials,
-                plane=plane,
-                spec=spec,
-                frequencies=frequencies,
-                direction=direction,
-                field_representation=field_representation,
-            ),
         )
     if field_representation == "launch":
         raise ValueError("Prepared launch previews require a 3D simulation")
