@@ -26,67 +26,6 @@ def _cell_count(extent: float, spacing: float) -> int:
     return max(1, math.ceil(ratio - tolerance))
 
 
-def _rasterize_design_window(
-    design: Any,
-    grid: RectilinearGrid,
-    start_zyx: tuple[int, int, int],
-    stop_zyx: tuple[int, int, int],
-    *,
-    quality: str = "balanced",
-    smoothing: str = "farjadpour_diagonal",
-    metal_smoothing: str = "staircase",
-    reference_frequency: float | None = None,
-    periodic_axes: tuple[str, ...] = (),
-    polarization: str = "tm",
-):
-    """Rasterize cells ``[start, stop)`` of a 3D design's full-domain ``grid``.
-
-    The scene keeps the full domain's extent, so window cells equal the same
-    cells of a full raster, except that smoothing in the first and last cells
-    along a cropped axis cannot see the cells beyond them. Returns ``None``
-    for dispersive designs, which need the full raster.
-    """
-    from beamz.design.dispersion import PoleResidue
-
-    from .dispersion import has_tensor_dispersion
-
-    if _grid_kind(design, "auto") != "3d":
-        raise ValueError("Window rasterization requires a 3D design.")
-    # grid.edges is (x, y, z); the window bounds are (z, y, x).
-    x_edges, y_edges, z_edges = (
-        np.asarray(values)[int(start) : int(stop) + 1]
-        for values, start, stop in zip(
-            grid.edges, start_zyx[::-1], stop_zyx[::-1], strict=True
-        )
-    )
-    scene = from_beamz(design, padded_size=grid.extent)
-    if any(isinstance(m, PoleResidue) for m in scene.materials) or (
-        has_tensor_dispersion(scene)
-    ):
-        return None
-    result = rasterize(
-        scene,
-        Grid(x_edges, y_edges, z_edges),
-        options=RasterOptions(
-            quality=quality,
-            smoothing=smoothing,
-            metal_smoothing=metal_smoothing,
-            reference_frequency=reference_frequency,
-            periodic_axes=periodic_axes,
-            components="all",
-        ),
-        cache_directory=None,
-        _for_solver=True,
-    )
-    return MaterialGrid.from_raster_result(
-        result,
-        dimensions=3,
-        polarization=normalize_polarization_2d(polarization),
-        resolution=min(grid.min_spacings),
-        _owned_raster_arrays=True,
-    )
-
-
 def _grid_kind(design: Any, grid_type: str) -> str:
     if not isinstance(grid_type, str):
         raise TypeError("grid_type must be 'auto', '2d', or '3d'.")
@@ -115,6 +54,7 @@ def _rasterize_design(
     periodic_axes: tuple[str, ...] = (),
     polarization: str = "tm",
     cache_directory: str | Path | None = None,
+    _mode_window: tuple[str, int, int] | None = None,
 ):
     """Rasterize a BeamZ design into its immutable solver material grid.
 
@@ -122,6 +62,7 @@ def _rasterize_design(
     grid. Mode paths that cannot reproduce those supports reject them explicitly.
     Standalone rasterization also supports nonuniform grids. Spatial coefficient
     arrays enter simulation through ``MaterialGrid`` without geometry resampling.
+    A guarded mode window returns ``None`` when it needs the full domain.
     """
 
     kind = _grid_kind(design, grid_type)
@@ -213,7 +154,43 @@ def _rasterize_design(
     polarization = normalize_polarization_2d(polarization)
     from beamz.design.dispersion import PoleResidue
 
+    from .dispersion import has_tensor_dispersion, rasterize_tensor_dispersion
+
     has_dispersion = any(isinstance(m, PoleResidue) for m in scene.materials)
+    tensor_dispersion = has_tensor_dispersion(scene)
+    if _mode_window is not None:
+        axis, start, stop = _mode_window
+        dim = "xyz".index(axis)
+        count = native_grid.shape[dim]
+        # Wrap only across true domain faces. Preserve whole-grid validation
+        # and tensor metadata when the port cannot determine them locally.
+        if (
+            (axis in periodic_axes and (start == 0 or stop == count))
+            or has_dispersion
+            or tensor_dispersion
+            or (smoothing == "farjadpour_full" and len(scene.materials) > 1)
+            or any(
+                np.any(m.conductivity) or any(m.epsilon_r[3:]) for m in scene.materials
+            )
+        ):
+            return None
+        edges = list(native_grid.edges)
+        edges[dim] = edges[dim][start : stop + 1]
+        slab = Grid(*edges)
+        # With volume smoothing the choice between native Yee coefficients and
+        # cell sampling depends on the full grid metric and painted anisotropy.
+        if smoothing == "volume" and (
+            slab.metric_kind != native_grid.metric_kind
+            or any(
+                np.ndim(m.permittivity) or np.ndim(m.permeability)
+                for m in scene.materials
+            )
+        ):
+            return None
+        native_grid = slab
+        periodic_axes = tuple(a for a in periodic_axes if a != axis)
+        cache_directory = None
+
     result = rasterize(
         scene,
         native_grid,
@@ -259,9 +236,7 @@ def _rasterize_design(
         material_grid = replace(
             material_grid, dispersion=regions, dispersion_interfaces=interfaces
         )
-    from .dispersion import has_tensor_dispersion, rasterize_tensor_dispersion
-
-    if has_tensor_dispersion(scene):
+    if tensor_dispersion:
         material_grid = replace(
             material_grid,
             tensor_dispersion=rasterize_tensor_dispersion(

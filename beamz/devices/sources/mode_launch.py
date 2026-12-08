@@ -5,27 +5,39 @@ from __future__ import annotations
 import logging
 import weakref
 from dataclasses import dataclass, replace
-from typing import Any
+from functools import partial
+from typing import Any, cast
 
 import numpy as np
 
 from beamz._region_array import any_nonzero
 from beamz.const import EPS_0, LIGHT_SPEED, MU_0
+from beamz.design.grid import RectilinearGrid
 from beamz.devices._immutable import readonly_array
 from beamz.devices._placement import (
+    SnappedRegion,
     snap_mode_source_region,
     snap_mode_source_region_grid,
     snap_plane_region,
     snap_plane_region_grid,
 )
-from beamz.devices.modes.discrete import solve_beamz_mode
+from beamz.devices.modes.discrete import (
+    DiscreteMode,
+    _solve_beamz_mode,
+    solve_beamz_mode,
+    solve_solver_mode,
+)
 from beamz.devices.modes.fields import _modal_power, _numeric_wave_number
 from beamz.devices.modes.line import (
     cell_permeability,
     prepare_mode_line,
     solve_mode_line,
 )
-from beamz.devices.modes.plane import solve_mode_plane_3d, solve_modes
+from beamz.devices.modes.plane import (
+    solve_mode_plane_3d,
+    solve_modes,
+    solve_solver_plane_3d,
+)
 from beamz.lattice import (
     common_grid_shape_3d,
     compile_yee_plane_quadrature_3d,
@@ -118,21 +130,18 @@ class Mode3DLaunchPlan:
 ModeLaunchPlan = Mode2DLaunchPlan | Mode3DLaunchPlan
 
 
-def _orient_3d_profiles_for_launch(profiles, axis: str, direction_sign: float):
-    out = dict(profiles)
-    if axis != "y":
-        return out
-    if direction_sign > 0.0:
-        if out.get("Ex") is not None:
-            out["Ex"] = -out["Ex"]
-        if out.get("Hz") is not None:
-            out["Hz"] = -out["Hz"]
-    else:
-        if out.get("Ez") is not None:
-            out["Ez"] = -out["Ez"]
-        if out.get("Hx") is not None:
-            out["Hx"] = -out["Hx"]
-    return out
+def unit_launch_profiles(mode: DiscreteMode) -> dict[str, np.ndarray]:
+    """Orient the unit-power Yee profiles used by source injection."""
+    profiles = {
+        name: np.asarray(value, dtype=np.complex128)
+        for name, value in mode.profiles.items()
+    }
+    if mode.axis == "y" and not mode.diagnostics.get("canonical_axis_rotation", False):
+        flip = ("Ex", "Hz") if mode.direction[0] == "+" else ("Ez", "Hx")
+        for name in flip:
+            if name in profiles:
+                profiles[name] = -profiles[name]
+    return profiles
 
 
 def _modal_power_2d(e_profile, h_profile, signed_flux_sign, dl):
@@ -274,6 +283,28 @@ def _plan_2d_entries(
     )
 
 
+def snap_source_plane(
+    center: tuple[float, ...],
+    spans: tuple[float, ...],
+    direction: str,
+    shape: tuple[int, ...],
+    resolution: float,
+    grid: RectilinearGrid | None,
+) -> SnappedRegion:
+    """Snap the source and companion Yee planes for preview or injection."""
+    options: dict[str, Any] = dict(
+        center=center,
+        width=spans[0],
+        height=spans[1] if len(shape) == 3 else None,
+        axis=direction[1],
+        direction_sign=1.0 if direction[0] == "+" else -1.0,
+        is_3d=len(shape) == 3,
+    )
+    if grid is not None:
+        return snap_mode_source_region_grid(grid=grid, **options)
+    return snap_mode_source_region(grid_shape=shape, resolution=resolution, **options)
+
+
 def _plan_2d_mode_source(
     source: ModeSource,
     fields,
@@ -310,30 +341,14 @@ def _plan_2d_mode_source(
         if grid is not None and grid.metric_kind_for(("x", "y")) != "isotropic_uniform"
         else None
     )
-    source_center = tuple(float(v) for v in source.center)
-    source_width = float(source.transverse_size[0])
-    direction_sign = 1.0 if source.direction == "+" else -1.0
-    if metric_grid is not None:
-        snapped = snap_mode_source_region_grid(
-            center=source_center,
-            width=source_width,
-            height=None,
-            axis=axis,
-            direction_sign=direction_sign,
-            is_3d=False,
-            grid=metric_grid,
-        )
-    else:
-        snapped = snap_mode_source_region(
-            center=source_center,
-            width=source_width,
-            height=None,
-            axis=axis,
-            direction_sign=direction_sign,
-            is_3d=False,
-            grid_shape=(ny, nx),
-            resolution=float(resolution),
-        )
+    snapped = snap_source_plane(
+        source.center,
+        source.transverse_size,
+        source.signed_direction,
+        permittivity.shape,
+        resolution,
+        metric_grid,
+    )
     center_idx = int(snapped.plane_index)
     if snapped.companion_index is None:
         raise ValueError("A mode source launch needs a companion Yee plane.")
@@ -412,6 +427,63 @@ def _plan_2d_mode_source(
     return Mode2DLaunchPlan(entries=entries, normal_spacing=normal_spacing)
 
 
+def source_plane_solver(
+    fields,
+    *,
+    spec,
+    snapped,
+    direction,
+    grid,
+    solver_only=False,
+    basis_cache=None,
+    **geometry,
+):
+    """Bind the material supports and solve policy for one source-plane frequency."""
+    materials = getattr(fields, "material_grid", fields)
+    axis = snapped.normal_axis
+    if solver_only:
+        solve_plane = solve_solver_plane_3d
+        solver = partial(solve_solver_mode, basis_cache=basis_cache)
+        solver_direction = direction
+    else:
+        solver = (
+            solve_beamz_mode
+            if basis_cache is None
+            else partial(_solve_beamz_mode, basis_cache=basis_cache)
+        )
+        solve_plane = solve_mode_plane_3d
+        solver_direction = "+y" if axis == "y" else direction
+        if grid is not None and grid.metric_kind == "isotropic_uniform":
+            grid = None
+    return partial(
+        solve_plane,
+        np.asarray(fields.permittivity),
+        np.asarray(fields.permeability),
+        solver=solver,
+        material_tensors=getattr(materials, "tensors", None),
+        yee_tensors=getattr(materials, "yee_tensors", None),
+        magnetic_tensors=getattr(materials, "magnetic_tensors", None),
+        yee_materials=(
+            getattr(materials, "yee_materials", None)
+            if materials.uses_direct_yee_materials
+            else None
+        ),
+        axis=axis,
+        direction=direction,
+        solver_direction=solver_direction,
+        plane_index=snapped.plane_index,
+        offset_index=snapped.companion_index,
+        snapped_region=snapped,
+        polarization=spec.polarization,
+        target_neff=spec.target_neff,
+        force_symmetry=spec.force_symmetry,
+        min_aperture_fraction=spec.min_aperture_fraction,
+        solver_padding_cells=spec.solver_padding_cells,
+        grid=grid,
+        **geometry,
+    )
+
+
 def _plan_3d_mode_source(
     source: ModeSource,
     fields,
@@ -424,92 +496,39 @@ def _plan_3d_mode_source(
             "ModeSource does not yet support conductive material profiles; the "
             "mode solve would not match lossy FDTD propagation."
         )
-    permittivity = np.asarray(fields.permittivity)
-    nz, ny, nx = permittivity.shape
+    shape = np.shape(fields.permittivity)
     axis = source.axis
     metric_grid = (
         grid if grid is not None and grid.metric_kind != "isotropic_uniform" else None
     )
-    width, height = source.transverse_size
-    source_center = tuple(float(v) for v in source.center)
-    source_width = float(width)
-    source_height = float(height)
-    direction_sign = 1.0 if source.direction == "+" else -1.0
-    if grid is not None:
-        snapped = snap_mode_source_region_grid(
-            center=source_center,
-            width=source_width,
-            height=source_height,
-            axis=axis,
-            direction_sign=direction_sign,
-            is_3d=True,
-            grid=grid,
-        )
-    else:
-        snapped = snap_mode_source_region(
-            center=source_center,
-            width=source_width,
-            height=source_height,
-            axis=axis,
-            direction_sign=direction_sign,
-            is_3d=True,
-            grid_shape=(nz, ny, nx),
-            resolution=float(resolution),
-        )
-    center_idx = int(snapped.plane_index)
+    spans = source.transverse_size
+    snapped = snap_source_plane(
+        source.center, spans, source.signed_direction, shape, resolution, grid
+    )
     if snapped.companion_index is None:
         raise ValueError("A mode source launch needs a companion Yee plane.")
-    offset_idx = int(snapped.companion_index)
     omega = 2.0 * np.pi * source.frequency
-    solver_direction = "+y" if axis == "y" else source.signed_direction
-    discrete_mode = solve_mode_plane_3d(
-        permittivity,
-        np.asarray(fields.permeability),
-        material_tensors=getattr(fields.material_grid, "tensors", None),
-        yee_tensors=getattr(fields.material_grid, "yee_tensors", None),
-        magnetic_tensors=getattr(fields.material_grid, "magnetic_tensors", None),
-        yee_materials=(
-            getattr(fields.material_grid, "yee_materials", None)
-            if fields.material_grid.uses_direct_yee_materials
-            else None
-        ),
+    solve_plane = source_plane_solver(
+        fields,
+        spec=source.mode_spec,
+        snapped=snapped,
+        direction=source.signed_direction,
         frequency=source.frequency,
         resolution=resolution,
         dt=dt,
-        axis=axis,
-        grid_shape=(nz, ny, nx),
+        grid_shape=shape,
         center=source.center,
-        width=width,
-        height=height,
-        plane_index=center_idx,
-        offset_index=offset_idx,
-        direction=source.signed_direction,
-        solver_direction=solver_direction,
-        mode_index=source.mode_spec.mode_index,
-        polarization=source.mode_spec.polarization,
-        target_neff=source.mode_spec.target_neff,
-        force_symmetry=source.mode_spec.force_symmetry,
-        min_aperture_fraction=source.mode_spec.min_aperture_fraction,
-        solver_padding_cells=source.mode_spec.solver_padding_cells,
-        num_modes=max(
-            int(source.mode_spec.num_modes),
-            int(source.mode_spec.mode_index) + 1,
-        ),
-        snapped_region=snapped,
-        solver=solve_beamz_mode,
+        width=spans[0],
+        height=spans[1],
         grid=metric_grid,
+        num_modes=max(source.mode_spec.num_modes, source.mode_spec.mode_index + 1),
     )
-    profiles = {
-        name: np.asarray(value, dtype=np.complex128)
-        for name, value in discrete_mode.profiles.items()
-    }
-    profiles = _scale_profiles_for_power(profiles, source.power)
-    if not discrete_mode.diagnostics.get("canonical_axis_rotation", False):
-        profiles = _orient_3d_profiles_for_launch(
-            profiles,
-            axis,
-            1.0 if source.direction == "+" else -1.0,
-        )
+    discrete_mode = cast(
+        DiscreteMode, solve_plane(mode_index=source.mode_spec.mode_index)
+    )
+    profiles = _scale_profiles_for_power(
+        unit_launch_profiles(discrete_mode), source.power
+    )
     indices = {
         name: index
         for name, index in dict(discrete_mode.component_indices).items()
@@ -848,24 +867,16 @@ def _plan_mode_source_launch(
     dt: float | None,
     grid=None,
 ) -> ModeLaunchPlan:
-    permittivity = np.asarray(fields.permittivity)
-    if permittivity.ndim == 3:
-        return _plan_3d_mode_source(
-            source,
-            fields,
-            float(resolution),
-            dt,
-            grid=grid if grid is not None else getattr(fields, "geometry", None),
-        )
-    if permittivity.ndim == 2:
-        return _plan_2d_mode_source(
-            source,
-            fields,
-            float(resolution),
-            dt,
-            grid=grid if grid is not None else getattr(fields, "geometry", None),
-        )
-    raise ValueError("ModeSource expects a 2D or 3D permittivity grid.")
+    ndim = np.ndim(fields.permittivity)
+    if ndim == 3:
+        plan_source = _plan_3d_mode_source
+    elif ndim == 2:
+        plan_source = _plan_2d_mode_source
+    else:
+        raise ValueError("ModeSource expects a 2D or 3D permittivity grid.")
+    if grid is None:
+        grid = getattr(fields, "geometry", None)
+    return plan_source(source, fields, float(resolution), dt, grid=grid)
 
 
 __all__ = [
