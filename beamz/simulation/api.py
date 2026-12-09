@@ -1073,34 +1073,52 @@ class Simulation:
         token = self._material_grid_token()
         cached = _MATERIAL_GRID_CACHE.get(token)
         if cached is None:
-            options = _resolved_raster_options(
-                self.raster_options,
-                self.sources,
-                boundaries=self.boundaries,
-                is_3d=self.is_3d,
-                plane_2d=self.plane_2d,
+            cached = self._rasterize_materials(
+                self.grid if self._uses_realized_grid else self.resolution,
+                progress=progress,
             )
-            raster_kwargs = {
-                "quality": options.quality,
-                "smoothing": options.smoothing,
-                "metal_smoothing": options.metal_smoothing,
-                "reference_frequency": options.reference_frequency,
-                "periodic_axes": options.periodic_axes,
-            }
-            with _resolved_setup_device_context(self.setup_device_resolved):
-                cached = build_material_grid(
-                    self.design,
-                    self.grid if self._uses_realized_grid else self.resolution,
-                    progress=progress,
-                    polarization=self.polarization,
-                    **raster_kwargs,
-                )
             _MATERIAL_GRID_CACHE[token] = cached
             if len(_MATERIAL_GRID_CACHE) > _MAX_MATERIAL_GRIDS:
                 _MATERIAL_GRID_CACHE.popitem(last=False)
         else:
             _MATERIAL_GRID_CACHE.move_to_end(token)
         return cached
+
+    @property
+    def _mode_window_grid(self):
+        """Design grid whose native rasterizer supports a guarded mode slab."""
+        if (
+            self.is_3d
+            and self.material_grid is None
+            and type(self.design).rasterize is Design.rasterize
+        ):
+            return self.grid
+        return None
+
+    def _rasterize_materials(self, grid, **kwargs):
+        options = _resolved_raster_options(
+            self.raster_options,
+            self.sources,
+            boundaries=self.boundaries,
+            is_3d=self.is_3d,
+            plane_2d=self.plane_2d,
+        )
+        with _resolved_setup_device_context(self.setup_device_resolved):
+            return build_material_grid(
+                self.design,
+                grid,
+                quality=options.quality,
+                smoothing=options.smoothing,
+                metal_smoothing=options.metal_smoothing,
+                reference_frequency=options.reference_frequency,
+                periodic_axes=options.periodic_axes,
+                polarization=self.polarization,
+                **kwargs,
+            )
+
+    def _material_window(self, axis: str, start: int, stop: int):
+        """Rasterize a guarded 3D mode slab, or request the full material grid."""
+        return self._rasterize_materials(self.grid, _mode_window=(axis, start, stop))
 
     def _material_grid_token(self):
         """Hash only values that change Design's cell-centered raster."""

@@ -96,7 +96,7 @@ class DispersionFolding:
     base_mu_yee_materials: Mapping = field(default_factory=dict)  # {"mu_hx": ...}
 
     @classmethod
-    def from_material_grid(cls, material_grid) -> DispersionFolding:
+    def from_material_grid(cls, material_grid, *, media=None) -> DispersionFolding:
         polarization = material_grid.polarization
         if len(material_grid.shape) == 3:
             components = ("Ex", "Ey", "Ez")
@@ -113,7 +113,9 @@ class DispersionFolding:
                 dtype=np.float64,
             )
 
-        media = tuple((m, f) for m, f in material_grid.tensor_dispersion if foldable(m))
+        if media is None:
+            media = material_grid.tensor_dispersion
+        media = tuple((m, f) for m, f in media if foldable(m))
         poles = tuple(_pole_arrays(m) for m, _ in media)
         coupled_capable = len(components) > 1 and (
             bool(material_grid.yee_tensors)
@@ -127,7 +129,11 @@ class DispersionFolding:
             node_fraction.append(
                 at(fraction, "Node", node_shape) if coupled_capable else None
             )
-        base_cell = expand_packed(material_grid.tensors["epsilon"])
+        base_cell = expand_packed(
+            material_grid.tensors.get(
+                "epsilon", np.asarray(material_grid.permittivity)[None]
+            )
+        )
         names = {c: "eps_" + c[-1].lower() for c in components}
         base_yee_materials = {
             name: np.asarray(material_grid.yee_materials[name], dtype=np.float64)
@@ -346,7 +352,22 @@ def _magnetic_folding(material_grid, media, shapes) -> dict:
     }
 
 
-def static_material_grid(material_grid, frequency: float):
+def mode_port_folding(material_grid, port=None) -> DispersionFolding | None:
+    """Prepare just the tensor poles sampled by this source or monitor."""
+    if material_grid is None or not material_grid.tensor_dispersion:
+        return None
+    media = material_grid.tensor_dispersion
+    if port is not None:
+        cells = port_cells(material_grid, port.center, port.size, port=port)
+        media = [(m, f) for m, f in media if np.any(np.asarray(f)[cells] > 1e-7)]
+    return (
+        DispersionFolding.from_material_grid(material_grid, media=media)
+        if media
+        else None
+    )
+
+
+def static_material_grid(material_grid, frequency: float, *, folding=None):
     """Fold tensor poles into static coefficients at one frequency.
 
     The returned grid carries ``eps_inf + Re chi(frequency)`` on every
@@ -357,37 +378,32 @@ def static_material_grid(material_grid, frequency: float):
 
     if not material_grid.tensor_dispersion:
         return material_grid
-    folded = DispersionFolding.from_material_grid(material_grid).fold(frequency)
-    tensors = dict(material_grid.tensors)
-    tensors["epsilon"] = folded["epsilon"]
-    yee_materials = dict(material_grid.yee_materials)
-    yee_materials.update(folded["yee_materials"])
-    yee_tensors = dict(material_grid.yee_tensors)
-    yee_tensors.update(folded["yee_tensors"])
-    magnetic = {}
-    if "magnetic_tensors" in folded:
+    if folding is None:
+        folding = DispersionFolding.from_material_grid(material_grid)
+    folded = folding.fold(frequency)
+    tensors = {**material_grid.tensors, "epsilon": folded["epsilon"]}
+    if "mu" in folded:
         tensors["mu"] = folded["mu"]
-        magnetic = dict(
-            permeability=folded["permeability"],
-            magnetic_tensors=folded["magnetic_tensors"],
-        )
     return replace(
         material_grid,
         permittivity=folded["permittivity"],
+        permeability=folded.get("permeability", material_grid.permeability),
         tensors=tensors,
-        yee_materials=yee_materials,
-        yee_tensors=yee_tensors,
+        yee_materials={**material_grid.yee_materials, **folded["yee_materials"]},
+        yee_tensors={**material_grid.yee_tensors, **folded["yee_tensors"]},
+        magnetic_tensors=folded.get("magnetic_tensors", material_grid.magnetic_tensors),
         tensor_dispersion=(),
-        **magnetic,
     )
 
 
 class FrequencyFields:
     """Compiled-lattice view whose materials are frozen at one frequency."""
 
-    def __init__(self, fields, frequency: float):
+    def __init__(self, fields, frequency: float, *, folding=None):
         self._fields = fields
-        self.material_grid = static_material_grid(fields.material_grid, frequency)
+        self.material_grid = static_material_grid(
+            fields.material_grid, frequency, folding=folding
+        )
         self.permittivity = jnp.asarray(self.material_grid.permittivity)
         self.permeability = jnp.asarray(self.material_grid.permeability)
 
@@ -399,38 +415,53 @@ def fields_at_frequency(fields, frequency: float, port=None):
     """Return ``fields`` with tensor poles frozen at ``frequency`` for mode solves.
 
     With ``port`` (any object with ``center`` and ``size``), the view is only
-    built when the port plane reaches tensor-pole media; elsewhere the static
-    coefficients already describe the port and are returned unchanged.
+    built when the padded modal aperture reaches tensor-pole media.
     """
-    material_grid = getattr(fields, "material_grid", None)
-    if material_grid is None or not material_grid.tensor_dispersion:
-        return fields
-    if port is not None:
-        cells = port_cells(material_grid, port.center, port.size)
-        if not any(
-            np.any(cells & (np.asarray(fraction) > 1e-7))
-            for _medium, fraction in material_grid.tensor_dispersion
-        ):
-            return fields
-    return FrequencyFields(fields, frequency)
+    folding = mode_port_folding(getattr(fields, "material_grid", None), port)
+    if folding is not None:
+        return FrequencyFields(fields, frequency, folding=folding)
+    return fields
 
 
-def port_cells(material_grid, center, size) -> np.ndarray:
-    """Cells within one cell of a port plane's footprint (storage order)."""
-    axes = ("z", "y", "x")[-len(material_grid.shape) :]
-    public = {"x": 0, "y": 1, "z": 2}
-    masks = []
-    for axis in axes:
-        edges = np.asarray(material_grid.grid.axis_edges(axis), dtype=float)
-        mid = 0.5 * (edges[:-1] + edges[1:])
-        c, s = float(center[public[axis]]), float(size[public[axis]])
-        if s > 0.0:
-            mask = (edges[1:] > c - 0.5 * s) & (edges[:-1] < c + 0.5 * s)
+def port_cells(material_grid, center, size, *, port=None) -> np.ndarray:
+    """Cells supporting the padded modal aperture, in material storage order."""
+    from beamz.devices._placement import (
+        snap_rectilinear_cell_center,
+        snap_rectilinear_edge_interval,
+    )
+    from beamz.devices.modes.plane import (
+        TENSOR_MODE_NORMAL_HALO,
+        mode_plane_normal_bounds,
+    )
+    from beamz.devices.modes.policy import solve_interval
+
+    spec = getattr(port, "mode_spec", None)
+    direction = getattr(port, "direction", None)
+    region = []
+    pads = iter(getattr(spec, "solver_padding_cells", (0, 0)))
+    for i, axis in enumerate("xyz"[: len(material_grid.shape)]):
+        edges = material_grid.grid.axis_edges(axis)
+        edges = edges - edges[0]  # Port coordinates are solver-local.
+        count = len(edges) - 1
+        c, extent = center[i], size[i]
+        if extent > 1e-15:
+            bounds = snap_rectilinear_edge_interval(
+                c - extent / 2, c + extent / 2, edges
+            )
+            lo, hi = solve_interval(bounds.start, bounds.stop, count, next(pads))
+            # The boundary Yee sites also sample the adjacent material cells.
+            lo, hi = max(0, lo - 1), min(count, hi + 1)
         else:
-            index = int(np.clip(np.searchsorted(edges, c) - 1, 0, mid.size - 1))
-            mask = np.abs(np.arange(mid.size) - index) <= 1
-        masks.append(mask)
-    out = masks[0]
-    for mask in masks[1:]:
-        out = out[..., None] & mask
-    return out
+            index, _ = snap_rectilinear_cell_center(c, edges)
+            if len(material_grid.shape) == 3:
+                left = index if direction == "-" else max(0, index - 1)
+                right = index if direction == "+" else min(count - 1, index + 1)
+                lo, hi = mode_plane_normal_bounds(
+                    left, right, count, TENSOR_MODE_NORMAL_HALO + 1
+                )
+            else:
+                lo, hi = max(0, index - 1), min(count, index + 2)
+        region.append(slice(lo, hi))
+    cells = np.zeros(material_grid.shape, dtype=bool)
+    cells[tuple(reversed(region))] = True
+    return cells

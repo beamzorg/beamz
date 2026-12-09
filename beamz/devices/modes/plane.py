@@ -369,6 +369,13 @@ def _ensure_min_interval(start, stop, limit, min_cells=2):
     return solve_interval(start, stop, limit, min_cells=min_cells)
 
 
+def mode_plane_normal_bounds(plane_index, offset_index, count, halo):
+    """Cell interval containing both Yee planes and their normal solver halo."""
+    return solve_interval(
+        min(plane_index, offset_index), max(plane_index, offset_index) + 2, count, halo
+    )
+
+
 def _local_mode_plane_spec(
     eps_profile,
     *,
@@ -447,12 +454,8 @@ def _local_mode_plane_spec(
             )
         )
 
-    normal_origin = min(int(plane_index), int(offset_index)) - normal_halo_cells
-    normal_stop = max(int(plane_index), int(offset_index)) + 2 + normal_halo_cells
-    normal_origin, normal_stop = _ensure_min_interval(
-        normal_origin,
-        normal_stop,
-        counts[axis],
+    normal_origin, normal_stop = mode_plane_normal_bounds(
+        plane_index, offset_index, counts[axis], normal_halo_cells
     )
     origin[axis] = int(normal_origin)
     local_counts[axis] = int(normal_stop) - int(normal_origin)
@@ -492,6 +495,7 @@ def _local_mode_plane_spec(
     }
     return {
         "scalar_permittivity": eps_local,
+        "crop_slices": tuple(crop_slices),
         "grid_shape": local_grid_shape,
         "component_shapes": component_shapes,
         "center": local_center,
@@ -665,11 +669,7 @@ def _solve_mode_plane_3d(
         local_magnetic = {}
 
     diagonal_permittivity, diagonal_permeability = _local_diagonal_materials(
-        material_tensors,
-        local_plane,
-        axis=axis,
-        plane_index=plane_index,
-        material_origin_zyx=material_origin_zyx,
+        material_tensors, axis_index, profile_index, local_plane["crop_slices"]
     )
     target = target_neff
     if target is None:
@@ -809,32 +809,10 @@ def _diagonal_electric_support(component_permittivity, grid_shape):
     return supports
 
 
-def _local_diagonal_materials(
-    tensors,
-    local_plane,
-    *,
-    axis,
-    plane_index,
-    material_origin_zyx,
-):
-    if not tensors:
-        return {}, {}
-    axis_position = {"z": 0, "y": 1, "x": 2}
-    normal_axis = axis_position[str(axis)]
-    profile_index = int(plane_index) - int(material_origin_zyx[normal_axis])
-    transverse_axes = _TRANSVERSE_AXES_3D[str(axis)]
-    origin = dict(zip(("z", "y", "x"), local_plane["origin_zyx"], strict=True))
-    material_origin = dict(zip(("z", "y", "x"), material_origin_zyx, strict=True))
-    counts = _axis_counts_from_grid_shape(local_plane["grid_shape"])
-    crop = tuple(
-        slice(
-            int(origin[name]) - int(material_origin[name]),
-            int(origin[name]) - int(material_origin[name]) + int(counts[name]),
-        )
-        for name in transverse_axes
-    )
-
+def _local_diagonal_materials(tensors, normal_axis, profile_index, crop):
     def profiles(property_name):
+        if not tensors or property_name not in tensors:
+            return {}
         tensor = np.asarray(tensors[property_name])
         if tensor.ndim != 4 or tensor.shape[0] not in (1, 3, 6):
             raise ValueError(
@@ -903,11 +881,7 @@ def _local_component_materials(
     )
 
     eps_grid = np.asarray(permittivity)
-    mu_grid = np.asarray(permeability)
-    if mu_grid.ndim == 0:
-        mu_grid = np.broadcast_to(mu_grid, eps_grid.shape)
-    else:
-        mu_grid = np.broadcast_to(mu_grid, eps_grid.shape)
+    mu_grid = np.broadcast_to(permeability, eps_grid.shape)
     eps_local = eps_grid[region]
     mu_local = mu_grid[region]
     component_permittivity = {

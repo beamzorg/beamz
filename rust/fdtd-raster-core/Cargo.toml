@@ -19,5 +19,5 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-approx = "0.5"
+approx = "0.7"
 proptest = "1.8"
