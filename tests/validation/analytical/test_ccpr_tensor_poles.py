@@ -837,8 +837,8 @@ def test_tilted_ccpr_block_stays_bounded_and_resumable():
         peaks.append(max(float(jnp.abs(getattr(state, c)).max()) for c in ("ex", "ey")))
     # The pulse has passed after 1000 steps; what remains must not grow.
     assert np.isfinite(peaks).all() and max(peaks[1:]) < peaks[0], peaks
-    # Continuation carries the CCPR pole state exactly (source-free, so only
-    # rounding of the separately compiled scans differs).
+    # Seed both field components so the pole and previous-field-change
+    # histories are active at the checkpoint.
     simulation = simulation.updated_copy(sources=[])
     start = simulation.initial_state()
     rng = np.random.default_rng(2)
@@ -852,13 +852,24 @@ def test_tilted_ccpr_block_stays_bounded_and_resumable():
             state=state, num_steps=steps, backend="jax", performance=False
         ).state
 
-    full = advance(start, 600)
-    resumed = advance(advance(start, 300), 300)
-    for actual, reference in zip(
-        jax.tree.leaves(resumed), jax.tree.leaves(full), strict=True
+    # Compare while those histories still affect the next steps appreciably.
+    # Over hundreds of steps, float32 roundoff in separately compiled pole
+    # recurrences can exceed the checkpoint error we want to detect.
+    full = advance(start, 16)
+    mid = advance(start, 8)
+    assert mid.polarization and all(np.any(p) for p in mid.polarization)
+    resumed = advance(mid, 8)
+    for (path, actual), reference in zip(
+        jax.tree.leaves_with_path(resumed), jax.tree.leaves(full), strict=True
     ):
         scale = float(np.abs(np.asarray(reference)).max(initial=0.0))
-        np.testing.assert_allclose(actual, reference, rtol=0, atol=1e-4 * scale)
+        np.testing.assert_allclose(
+            actual,
+            reference,
+            rtol=0,
+            atol=1e-5 * scale,
+            err_msg=jax.tree_util.keystr(path),
+        )
 
 
 # ---------------------------------------------------------------------------
