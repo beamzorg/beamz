@@ -2,8 +2,8 @@ name: Release
 
 on:
   push:
-    tags:
-      - 'v*'
+    branches:
+      - 'release/v0.7.0-recovery'
 
 permissions:
   contents: read
@@ -14,6 +14,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/v0.7.0
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
@@ -22,7 +24,7 @@ jobs:
           python -m pip install cffconvert==2.0.0
           cffconvert --validate
       - name: Require the tag, Python package, Rust workspace, and citation to agree
-        run: python release_version.py --verify "${GITHUB_REF_NAME#v}"
+        run: python release_version.py --verify 0.7.0
 
   validation:
     needs: version
@@ -33,6 +35,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/v0.7.0
       - uses: dtolnay/rust-toolchain@stable
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -65,7 +69,7 @@ jobs:
           - os: macos-15-intel
             target: x86_64-apple-darwin
             manylinux: "off"
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             manylinux: "off"
           - os: windows-latest
@@ -74,6 +78,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/v0.7.0
       - if: matrix.target == 'aarch64-unknown-linux-gnu'
         uses: docker/setup-qemu-action@v4
       - uses: actions/setup-python@v7
@@ -100,6 +106,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/v0.7.0
       - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
@@ -122,6 +130,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/v0.7.0
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-python@v7
         with:
@@ -170,6 +180,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           files: dist/*
+          tag_name: v0.7.0
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
