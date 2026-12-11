@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.7.0 - 2026-12-11
 
 - Added `progress_callback` to `Simulation.run` and `Simulation.advance`. It
   receives a `RunProgress` after each completed chunk with the completed and
@@ -77,7 +77,7 @@
   `polarization`.
 - Tensor permeability and tensor-pole media run on single-device
   `backend="cuda_streamed"`. New native kernels apply their corrections; the
-  CUDA component is now version 0.31.0 / ABI 31, so rebuild it after updating.
+  CUDA component is now version 0.32.0 / ABI 32, so rebuild it after updating.
   Tensor-media executables compile without XLA command buffers, which crashed
   on replay for some of these programs.
 - `AnisotropicMedium` accepts full 3x3 tensors, given as nine row-major values
@@ -102,6 +102,8 @@
   calcite, permittivity and permeability iso-frequency contours, and a one-way
   surface magnetoplasmon. Added the "Anisotropic, Hyperbolic, and Gyrotropic
   Media" guide.
+
+**Full Changelog**: https://github.com/beamzorg/beamz/compare/v0.6.2...v0.7.0
 
 ## v0.6.2 - 2026-11-04
 
