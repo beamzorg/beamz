@@ -80,16 +80,8 @@ def cuda_workspace_estimate(
         # dependency arrays. Retained caller state is accounted for below.
         workspace = state + fields
         if mstep_plan is not None:
-            from .cuda.runtime.capabilities import mstep_allocation_contract
-
-            summary = mstep_plan.summary()
-            _, placeholder_cells = mstep_allocation_contract(0)
-            scratch_bytes = (
-                6 * placeholder_cells * 4
-                if placeholder_cells
-                else summary["scratch_bytes"]
-            )
-            workspace += scratch_bytes + summary["plan_bytes"]
+            _, scratch_cells = mstep_plan.allocation
+            workspace += 6 * scratch_cells * 4 + mstep_plan.nbytes
         workspace += sum(
             int(m.freq_count) * int(m.dft_point_count) * 6 * 2 * 4
             for m in program.monitors

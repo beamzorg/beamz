@@ -180,6 +180,29 @@ def test_schedule_and_reuse_are_execution_cache_inputs():
     ) != _preparation_key(cuda_keys[0])
 
 
+def test_mstep_binds_allocation_once_without_poisoning_shared_geometry(monkeypatch):
+    from beamz.simulation.cuda.runtime import capabilities
+
+    program = _program(shape=(37, 65, 97))
+    program.config.cuda_schedule = "mstep"
+    program.boundary.cpml.h_terms = program.boundary.cpml.e_terms = ()
+    choices = iter((("compact", 512), ("full", 128)))
+    monkeypatch.setattr(
+        capabilities, "mstep_allocation_contract", lambda _: next(choices)
+    )
+    plans = []
+    for target, cells in (("compact", 512), ("full", 128)):
+        plan, report = schedule.choose_execution_schedule(
+            program, (None,) * 9, None, native_supported=True, donate_state=False
+        )
+        assert plan.allocation == (target, cells)
+        assert report["mstep_ffi_target"] == target
+        assert report["allocated_scratch_bytes"] == cells * 24
+        plans.append(plan)
+    assert plans[0].slots is plans[1].slots
+    assert plans[0].allocation == ("compact", 512)
+
+
 def test_auto_backend_cannot_silently_accept_mstep_on_2d():
     import beamz as bz
     from beamz.simulation.backend import CudaBackendUnavailable

@@ -497,13 +497,13 @@ def test_public_compiled_cache_clear_clears_all_derived_state():
 
     assert compile_module._PROGRAM_CACHE
     assert simulation_core._MATERIAL_GRID_CACHE
-    assert execute_module._EXECUTION_CACHES
+    assert execute_module.execution_cache.cache_info().currsize
 
     sim.clear_compiled_cache()
 
     assert not compile_module._PROGRAM_CACHE
     assert not simulation_core._MATERIAL_GRID_CACHE
-    assert not execute_module._EXECUTION_CACHES
+    assert not execute_module.execution_cache.cache_info().currsize
     assert cache_token(sim) == token
 
 

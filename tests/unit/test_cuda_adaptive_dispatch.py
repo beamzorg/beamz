@@ -23,7 +23,8 @@ def test_public_termination_policy_reaches_native_dispatch(monkeypatch):
     monkeypatch.setattr(_runtime, "_dispatch", dispatch)
     assert simulation.run(backend="cuda", termination=policy) is marker
     assert observed["termination"] is policy
-    assert observed["interop_reason"] == ""
+    assert observed["schedule"] == "auto"
+    assert observed["sharding"] is None
 
 
 def test_explicit_jax_termination_does_not_load_cuda(monkeypatch):

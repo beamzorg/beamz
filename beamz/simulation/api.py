@@ -1299,9 +1299,9 @@ class Simulation:
         compiler development, and reproducibility tooling.
         """
         # 1. Resolve Design's material raster; numerical boundary lowering belongs to compile.py.
-        from beamz.simulation.cuda.mstep.schedule import normalize_schedule_request
+        from beamz.simulation.backend import normalize_execution_request
 
-        cuda_schedule, expected_runs = normalize_schedule_request(
+        backend, cuda_schedule, expected_runs = normalize_execution_request(
             backend, schedule, expected_runs
         )
         material_grid = self._material_grid(progress=progress)

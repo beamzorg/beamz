@@ -196,7 +196,6 @@ def driver(monkeypatch):
     driver.NativeSession = Session
     _runtime._clear()
     monkeypatch.setattr(backend, "_load_extension", lambda: driver)
-    monkeypatch.setattr(backend, "_has_cuda_legacy_options", lambda **_: False)
     yield driver
     _runtime._clear()
 
@@ -685,3 +684,52 @@ def test_temporal_shards_restore_fp32_cpml_and_observations(driver, monkeypatch)
     np.testing.assert_array_equal(
         callback_result["dft"].dft_fields["Ez"], fixed["dft"].dft_fields["Ez"]
     )
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_resident_key_and_packets_share_one_policy_snapshot(driver, monkeypatch, count):
+    sim = scene()
+    options = dict(sharding={"num_devices": count}, performance=False)
+    capacities = iter((7, 7, 11))
+    monkeypatch.setattr(
+        backend, "cuda_graph_cache_capacity_from_env", lambda: next(capacities)
+    )
+    sim.run(backend="cuda_streamed", **options)
+    sim.run(backend="cuda", schedule="streamed", **options)
+    assert len(driver.sessions) == count
+    assert all(
+        owner.attributes["graph_cache_capacity"] == 7 for owner in driver.sessions
+    )
+    sim.run(backend="streamed", **options)
+    assert len(driver.sessions) == 2 * count
+    assert all(owner.closed for owner in driver.sessions[:count])
+    assert all(
+        owner.attributes["graph_cache_capacity"] == 11
+        for owner in driver.sessions[count:]
+    )
+
+
+@pytest.mark.parametrize("sharding", [None, {"num_devices": 2}])
+@pytest.mark.parametrize("reject", [False, True])
+def test_native_preparation_leaves_program_lru_untouched(
+    driver, monkeypatch, sharding, reject
+):
+    from collections import OrderedDict
+
+    from beamz.simulation import compile as compiler
+
+    sim = scene()
+    cache = OrderedDict()
+    monkeypatch.setattr(compiler, "_PROGRAM_CACHE", cache)
+    for steps in range(1, compiler._MAX_COMPILED_PROGRAMS + 1):
+        sim.compile(num_steps=steps, backend="jax")
+    before = tuple(cache.items())
+    if reject:
+        monkeypatch.setenv("BEAMZ_CUDA_MEMORY_BUDGET_BYTES", "1024")
+        with pytest.raises(MemoryError):
+            sim.run(backend="cuda", sharding=sharding)
+    else:
+        assert (
+            sim.run(backend="cuda", sharding=sharding).cuda_plan["binding"] == "native"
+        )
+    assert tuple(cache.items()) == before

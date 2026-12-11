@@ -737,7 +737,11 @@ def test_capacity_temporal_conflict_rejects_before_native_preparation(monkeypatc
         lambda *a, **k: pytest.fail("conflicting native session prepared"),
     )
     with pytest.raises(CudaBackendUnavailable, match="capacity"):
-        runtime._dispatch(backend="cuda", schedule="mstep")
+        from beamz.simulation.execute import execute_simulation
+
+        execute_simulation(
+            SimpleNamespace(num_steps=32), "run", backend="cuda", schedule="mstep"
+        )
 
 
 def test_alias_budget_requires_explicit_module_capability_and_preserves_mutable_storage():
@@ -805,8 +809,9 @@ def test_unsupported_scene_declines_before_native_reserve_guard(
             "free_memory_bytes": free,
         },
     )
+    monkeypatch.setenv("BEAMZ_CUDA_MEMORY_BUDGET_BYTES", str(budget))
     with pytest.raises(_Unsupported, match="capability before native reserve"):
-        runtime._Session(SimpleNamespace(num_steps=33), native, budget=budget)
+        runtime._Session(SimpleNamespace(num_steps=33), native)
 
 
 @pytest.mark.parametrize("failure", ["capability", "runtime", "physics"])

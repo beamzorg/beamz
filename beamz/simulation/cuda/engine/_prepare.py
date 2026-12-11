@@ -137,10 +137,12 @@ def _coefficient_table(simulation, module):
     return module.electric_coefficient_table
 
 
-def _compile(simulation: Any = "", module: Any = "", *, steps: int = 0, memory_budget: int = -1) -> Any:
-    import jax
-
-    from beamz.simulation.backend import CudaBackendUnavailable, _require_cuda_abi
+def _compile(simulation: Any = "", module: Any = "", *, steps: int = 0, memory_budget: int = -1, cuda=None) -> Any:
+    from beamz.simulation.backend import (
+        CudaBackendUnavailable,
+        _CudaOptions,
+        _require_cuda_abi,
+    )
     from beamz.simulation.compile import compile_program
 
     _require_cuda_abi(module)
@@ -162,12 +164,8 @@ def _compile(simulation: Any = "", module: Any = "", *, steps: int = 0, memory_b
             simulation,
             num_steps=steps,
             backend="cuda_streamed",
-            progress=False,
-            backend_resolver=lambda requested: "cuda_streamed",
+            native_options=cuda or _CudaOptions.from_env(),
             native_preparation=exact_coefficients,
-            setup_context_factory=lambda resolved: jax.default_device(
-                jax.devices("cpu")[0]
-            ),
         )
     except CudaBackendUnavailable as error:
         # Capability rejection occurs before native allocation or launch. Let the
