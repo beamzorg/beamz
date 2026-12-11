@@ -224,6 +224,25 @@ def test_supported_module_exports_are_frozen():
         assert all(hasattr(module, name) for name in expected)
 
 
+def test_sparameter_touchstone_method_contract():
+    """Issue #315 adds a result method without adding module-level exports."""
+    import inspect
+
+    assert beamz.SParameterResult is analysis.SParameterResult
+    parameters = inspect.signature(beamz.SParameterResult.write_touchstone).parameters
+    assert tuple(parameters) == (
+        "self",
+        "path",
+        "port_order",
+        "reference_impedance",
+        "invalid",
+    )
+    assert parameters["port_order"].kind == inspect.Parameter.KEYWORD_ONLY
+    assert parameters["port_order"].default is None
+    assert parameters["reference_impedance"].default == 50.0
+    assert parameters["invalid"].default == "raise"
+
+
 def test_mode_symmetry_is_explicit_public_opt_in():
     default = beamz.ModeSpec()
     requested = modes.ModeSpec(force_symmetry=True)

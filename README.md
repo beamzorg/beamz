@@ -59,6 +59,8 @@ Try out notebooks from our growing **[example library](https://beamz.tech/simula
 
 ## Integration 
 
+[Export S-parameters to Touchstone](docs/gdsfactory.md#export-s-parameters-to-touchstone).
+
 BeamZ is used by several other OSS packages as an FDTD engine and integrates with workflows across the open-source photonics ecosystem:
 + [SiEPIC's GDS FDTD](https://github.com/SiEPIC/gds_fdtd), an EDA- and solver-agnostic 3D FDTD compact modeling framework using BeamZ as the default engine.
 + [Lumix](https://github.com/amiskandarmuda/lumix), a research codebase for optical neural networks and matrix inverse design, using BeamZ as the main solver.

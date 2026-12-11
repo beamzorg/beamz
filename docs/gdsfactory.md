@@ -80,6 +80,36 @@ The first release supports axis-aligned optical ports, fundamental TE-like
 mode 1, and local 3D FDTD. Use `setup.simulation_for(...)` plus
 `Simulation.updated_copy(...)` to make non-default numerical choices explicit.
 
+## Export S-parameters to Touchstone
+
+Run all input ports once, then export the complete S-matrix in Touchstone 1.0
+format (Hz, real/imaginary pairs). Match the file extension to the port count.
+
+```python
+result = setup.run_sparameters(excitations="all")
+path = result.sparameters.write_touchstone("straight.s2p")
+```
+
+The exporter sorts frequencies and uses the stored port order for both axes.
+Pass `port_order=("o2", "o1")` to change it or supply a missing order on a
+standalone `SParameterResult`. Include every port exactly once and use printable
+ASCII names without surrounding whitespace.
+
+Invalid incident normalization can leave zeros in the matrix. Export raises by
+default. To discard affected frequencies across **all** entries, use
+`invalid="drop"`. Nonfinite values and an empty valid set still raise.
+
+### Phase and reference resistance
+
+The exporter conjugates BeamZ's `exp(-i*omega*t)` phasors for the RF
+`exp(+i*omega*t)` convention. A positive delay then has a negative phase slope.
+Magnitudes and reference planes stay unchanged. Conjugate imported values back
+before comparing them with BeamZ results.
+
+`reference_impedance` sets one positive, finite reference resistance in ohms
+(default 50) for the equivalent network. It does not measure optical port
+impedance or renormalize the S-matrix.
+
 ## Physical stack import
 
 Use the same preparation API with explicit process geometry and materials:
