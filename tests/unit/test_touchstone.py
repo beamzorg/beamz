@@ -119,6 +119,8 @@ def test_combines_standalone_and_column_masks_before_sorting(tmp_path, invalid):
         ({"port_order": ("o1", "o1")}, "duplicate"),
         ({"port_order": ("o1", "o2\n# bad")}, "ASCII"),
         ({"port_order": ("o1", "端口")}, "ASCII"),
+        ({"port_order": ("o1", " o1")}, "whitespace"),
+        ({"port_order": ("o1 ", "o2")}, "whitespace"),
         ({"port_order": ("o1", "o2"), "valid_mask": [True]}, "valid_mask"),
         ({"port_order": ("o1", "o2"), "valid_mask": [1, 0, 1]}, "boolean"),
         ({"port_order": ("o1", "o2"), "source_columns": []}, "mapping"),
@@ -162,7 +164,28 @@ def test_rejects_bad_reference_resistance(tmp_path, value):
         _result().write_touchstone(tmp_path / "bad.s2p", reference_impedance=value)
 
 
-@pytest.mark.parametrize("value", [[1, 2], [1, np.nan, 3], [1, 2, np.inf], [[1, 2, 3]]])
+def test_reference_resistance_must_remain_finite_when_serialized(tmp_path):
+    value = np.finfo(np.longdouble).max
+    path = tmp_path / "extended.s2p"
+    if np.isfinite(float(value)):
+        _result().write_touchstone(path, reference_impedance=value)
+        assert f"R {float(value):.17g}" in path.read_text()
+    else:
+        with pytest.raises(ValueError, match="reference_impedance"):
+            _result().write_touchstone(path, reference_impedance=value)
+        assert not path.exists()
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        [1, 2],
+        [1, np.nan, 3],
+        [1, 2, np.inf],
+        [[1, 2, 3]],
+        np.arange(3).astype("datetime64[D]"),
+    ],
+)
 def test_rejects_bad_matrix_entries_even_when_dropping(tmp_path, value):
     original = _result()
     matrix = dict(original.s_matrix)

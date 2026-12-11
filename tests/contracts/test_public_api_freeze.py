@@ -224,11 +224,9 @@ def test_supported_module_exports_are_frozen():
         assert all(hasattr(module, name) for name in expected)
 
 
-def test_sparameter_touchstone_method_contract(tmp_path):
+def test_sparameter_touchstone_method_contract():
     """Issue #315 adds a result method without adding module-level exports."""
     import inspect
-
-    import numpy as np
 
     assert beamz.SParameterResult is analysis.SParameterResult
     parameters = inspect.signature(beamz.SParameterResult.write_touchstone).parameters
@@ -243,14 +241,6 @@ def test_sparameter_touchstone_method_contract(tmp_path):
     assert parameters["port_order"].default is None
     assert parameters["reference_impedance"].default == 50.0
     assert parameters["invalid"].default == "raise"
-    result = beamz.SParameterResult(
-        {("p", "p"): np.array([0.25 + 0.5j])},
-        np.array([1e9]),
-        {"port_order": ("p",)},
-    )
-    path = result.write_touchstone(tmp_path / "public.s1p")
-    assert "# Hz S RI R 50" in path.read_text()
-    assert "0.25 -0.5" in path.read_text()
 
 
 def test_mode_symmetry_is_explicit_public_opt_in():
