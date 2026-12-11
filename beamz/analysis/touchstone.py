@@ -19,11 +19,15 @@ def _port_order(result: SParameterResult, requested: Sequence[str] | None):
     ports = tuple(stored)
     if not ports or any(
         not isinstance(name, str)
-        or not name.strip()
-        or any(ord(char) < 32 or ord(char) > 126 for char in name)
+        or not name
+        or name != name.strip()
+        or not name.isascii()
+        or not name.isprintable()
         for name in ports
     ):
-        raise ValueError("port_order must contain nonempty printable ASCII names.")
+        raise ValueError(
+            "port_order requires nonempty printable ASCII names without surrounding whitespace."
+        )
     if len(set(ports)) != len(ports):
         raise ValueError("port_order must not contain duplicate names.")
     keys = set(result.s_matrix)
@@ -75,8 +79,7 @@ def _write_touchstone(
     if (
         resistance.ndim != 0
         or resistance.dtype.kind not in "iuf"
-        or not np.isfinite(resistance)
-        or resistance <= 0
+        or not 0 < float(resistance) < np.inf
     ):
         raise ValueError(
             "reference_impedance must be one finite positive real resistance."
@@ -85,7 +88,7 @@ def _write_touchstone(
     destination = Path(path)
     if destination.suffix.lower() != f".s{len(ports)}p":
         raise ValueError(f"Expected a .s{len(ports)}p filename for {len(ports)} ports.")
-    frequencies = np.asarray(result.frequencies)
+    frequencies = result.frequencies
     if (
         frequencies.ndim != 1
         or not frequencies.size
@@ -99,14 +102,15 @@ def _write_touchstone(
     order = np.argsort(frequencies, kind="stable")
     if np.any(np.diff(frequencies[order]) == 0):
         raise ValueError("Duplicate frequencies cannot be exported.")
-    values = {}
     for key, vector in result.s_matrix.items():
-        vector = np.asarray(vector)
-        if vector.shape != frequencies.shape or not np.all(np.isfinite(vector)):
+        if (
+            vector.shape != frequencies.shape
+            or vector.dtype.kind not in "iufc"
+            or not np.all(np.isfinite(vector))
+        ):
             raise ValueError(
                 f"S-matrix entry {key} must be finite and match frequencies."
             )
-        values[key] = vector
 
     valid = _valid_samples(result.diagnostics, frequencies)
     columns = result.diagnostics.get("source_columns", {})
@@ -125,7 +129,7 @@ def _write_touchstone(
     if not order.size:
         raise ValueError("No valid frequencies remain for Touchstone export.")
 
-    lines = [
+    header = [
         "! BeamZ Touchstone 1.0; S[output, input]",
         "! Conjugated from BeamZ exp(-i*omega*t) to RF exp(+i*omega*t).",
         "! R is an equivalent-network reference; no impedance renormalization applied.",
@@ -134,27 +138,20 @@ def _write_touchstone(
     ]
     # Two ports use column order; larger networks start each matrix row on a
     # new line and continue rows after at most four complex pairs (IBIS 1.0).
-    rows = (
-        [
-            [
-                (ports[0], ports[0]),
-                (ports[1], ports[0]),
-                (ports[0], ports[1]),
-                (ports[1], ports[1]),
-            ]
-        ]
-        if len(ports) == 2
-        else [[(out, source) for source in ports] for out in ports]
-    )
-    for sample in order:
-        first = True
-        for row in rows:
-            for start in range(0, len(row), 4):
-                tokens = [f"{frequencies[sample]:.17g}"] if first else []
-                first = False
-                for key in row[start : start + 4]:
-                    value = np.conjugate(values[key][sample])
-                    tokens.extend((f"{value.real:.17g}", f"{value.imag:.17g}"))
-                lines.append(" ".join(tokens))
-    destination.write_text("\n".join(lines) + "\n", encoding="ascii")
+    if len(ports) == 2:
+        rows = [[(out, source) for source in ports for out in ports]]
+    else:
+        rows = [[(out, source) for source in ports] for out in ports]
+
+    with destination.open("w", encoding="ascii") as stream:
+        stream.write("\n".join(header) + "\n")
+        for sample in order:
+            tokens = [f"{frequencies[sample]:.17g}"]
+            for row in rows:
+                for start in range(0, len(row), 4):
+                    for key in row[start : start + 4]:
+                        value = result.s_matrix[key].item(sample).conjugate()
+                        tokens.extend((f"{value.real:.17g}", f"{value.imag:.17g}"))
+                    stream.write(" ".join(tokens) + "\n")
+                    tokens = []
     return destination
