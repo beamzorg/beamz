@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "beamz"
-version = "0.6.2"
+version = "0.7.0"
 dynamic = []
 authors = [
     { name = "Quentin Wach", email = "quentin.wach+beamz@gmail.com" },
@@ -94,6 +94,15 @@ test = [ # Adding a 'test' extra that includes pytest and pytest-cov for conveni
     "scikit-rf>=1.6,<2",
 ]
 
+
+[dependency-groups]
+# GDSFactory and SAX still import orjson. Install the patched compatibility
+# module alongside their locked environments until upstream migrates.
+gds-json = ["meteorjson[orjson]>=3.13,<4"]
+
+[tool.uv]
+default-groups = ["gds-json"]
+exclude-dependencies = ["orjson"]
 
 [tool.coverage.run]
 # CPU sharding contracts initialize JAX devices in fresh Python processes.

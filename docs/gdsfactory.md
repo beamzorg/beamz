@@ -2,11 +2,32 @@
 
 BeamZ can prepare a GDSFactory component directly for local CPU or GPU FDTD.
 The workflow lives in `beamz.design.gdsfactory`; BeamZ does not import or depend
-on `gds_fdtd`. Install the released package with its optional layout dependency:
+on `gds_fdtd`. From a BeamZ checkout, install the layout extra with:
 
 ```bash
-pip install "beamz[gdsfactory]"
+uv sync --locked --extra gdsfactory
 ```
+
+GDSFactory currently requires `orjson`. The BeamZ checkout uses the patched
+`meteorjson` compatibility module through the default `gds-json` dependency
+group. If you disable default groups, include `--group gds-json` when syncing
+layout extras.
+
+When installing BeamZ in another uv project, put the following setting in
+**that project's** `pyproject.toml`, then install both dependencies:
+
+```toml
+[tool.uv]
+exclude-dependencies = ["orjson"]
+```
+
+```bash
+uv add "beamz[gdsfactory]" "meteorjson[orjson]>=3.13,<4"
+```
+
+A plain `pip install "beamz[gdsfactory]"` still resolves upstream `orjson`.
+Trail of Bits maintains the temporary replacement through May 31, 2027.
+See the [meteorjson migration instructions](https://pypi.org/project/meteorjson/).
 
 `prepare()` turns the PDK component geometry into ordinary BeamZ `Design` and
 `Port` values. It does not run or compile a simulation, so the domain, PML,
