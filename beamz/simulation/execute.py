@@ -7,9 +7,10 @@ import os
 import pathlib
 import platform
 import sys
-from collections import Counter, OrderedDict
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from functools import lru_cache, partial
 from time import perf_counter
 from types import MappingProxyType
 from typing import Any, Literal, cast, overload
@@ -893,40 +894,35 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
     local_dft = distributed_monitors.supported(program)
     if local_jax_cpml:
         update_kernel = jax_sharding.select_kernel()
-    graph_source_groups = tuple(
-        source_batches[(timing, component)][0]
-        for timing, components in SOURCE_PHASE_COMPONENTS.items()
-        for component in components
-    )
-    source_groups_supported = bool(program.sources) and all(
-        not rest for _group, rest in source_batches.values()
-    )
-    graph_monitors_supported = bool(program.monitors) and all(
-        monitor.recorder_index < 0
-        and not monitor.accumulate_power
-        and not monitor.accumulate_frequency
-        and monitor.dft_enabled
-        and monitor.freq_count > 0
-        and monitor.dft_point_count > 0
-        for monitor in program.monitors
+    cuda_multi_step = (
+        cfg.backend != "jax"
+        and not cfg.sharding.enabled
+        and (program.dispersion is None or program.dispersion.anisotropic is None)
+        and all(not rest for _group, rest in source_batches.values())
     )
     packed_graph_monitors = None
-    if (
-        cfg.backend in {"cuda_streamed", "cuda_mstep"}
-        and not cfg.sharding.enabled
-        and graph_monitors_supported
-        and not bool(jax.config.read("jax_enable_x64"))
-    ):
+    if cuda_multi_step and program.monitors:
         from beamz.simulation.cuda import pack_dft_monitors
 
-        packed_graph_monitors = pack_dft_monitors(program.monitors)
-    cuda_multi_step = (
-        cfg.backend in {"cuda_streamed", "cuda_mstep"}
-        and not cfg.sharding.enabled
-        # Tensor-media corrections run in JAX between per-step CUDA phases.
-        and (program.dispersion is None or program.dispersion.anisotropic is None)
-        and (not program.monitors or packed_graph_monitors is not None)
-        and (not program.sources or source_groups_supported)
+        cuda_multi_step = not jax.config.read("jax_enable_x64") and all(
+            monitor.recorder_index < 0
+            and not monitor.accumulate_power
+            and not monitor.accumulate_frequency
+            and monitor.dft_enabled
+            and monitor.freq_count > 0
+            and monitor.dft_point_count > 0
+            for monitor in program.monitors
+        )
+        if cuda_multi_step:
+            packed_graph_monitors = pack_dft_monitors(program.monitors)
+    graph_source_groups = (
+        tuple(
+            source_batches[(timing, component)][0]
+            for timing, components in SOURCE_PHASE_COMPONENTS.items()
+            for component in components
+        )
+        if cuda_multi_step
+        else ()
     )
     from beamz.simulation.cuda.mstep.schedule import choose_execution_schedule
 
@@ -936,38 +932,10 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
         packed_graph_monitors,
         native_supported=cuda_multi_step,
         donate_state=donate_state,
+        low_memory=step_context.low_memory,
     )
-    if mstep_plan is not None:
-        from beamz.simulation.cuda.mstep.mstep_config import (
-            ALLOWED_FLAGS,
-            variant_summary,
-        )
-        from beamz.simulation.cuda.runtime.capabilities import mstep_allocation_contract
-
-        target, scratch_cells = mstep_allocation_contract(mstep_plan.scratch_cells)
-        schedule_decision["mstep_ffi_target"] = target
-        schedule_decision["allocated_scratch_bytes"] = 6 * scratch_cells * 4
-
-        step_context = replace(
-            step_context,
-            config=replace(
-                cfg,
-                cuda_flags=schedule_decision.get("mstep_cuda_flags", cfg.cuda_flags)
-                & ALLOWED_FLAGS,
-            ),
-        )
-        schedule_decision.update(variant_summary(step_context.config.cuda_flags))
-    elif cfg.backend == "cuda_mstep" or cfg.cuda_schedule == "mstep":
+    if schedule_decision.get("capacity_schedule") and not step_context.low_memory:
         step_context = replace(step_context, low_memory=True)
-    if cfg.backend in {"cuda_streamed", "cuda_mstep"} and mstep_plan is None:
-        from beamz.simulation.memory import cuda_workspace_estimate
-
-        schedule_decision["workspace_bytes"] = cuda_workspace_estimate(
-            program,
-            donate_state=donate_state,
-            low_memory=step_context.low_memory,
-        )
-        schedule_decision["capacity_schedule"] = step_context.low_memory
     native_graph_calls = None
     if (
         cfg.cuda_storage_axes != (0, 1, 2)
@@ -1096,11 +1064,17 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
                     **clock,
                 )
 
-            mstep_call: Callable = invoke_mstep
-            if mstep_plan is not None and cfg.cuda_storage_axes != (0, 1, 2):
-                from beamz.simulation.cuda.storage import wrap_program_call
+            advance_cuda: Callable = partial(
+                run_native_steps, native_calls=native_graph_calls
+            )
+            if mstep_plan is not None:
+                advance_cuda = invoke_mstep
+                if cfg.cuda_storage_axes != (0, 1, 2):
+                    from beamz.simulation.cuda.storage import wrap_program_call
 
-                mstep_call = wrap_program_call(mstep_call, cfg.cuda_storage_axes)
+                    advance_cuda = wrap_program_call(
+                        advance_cuda, cfg.cuda_storage_axes
+                    )
 
             def advance_native_chunk(chunk_state, chunk_steps: int, elapsed_steps):
                 elapsed_steps = jnp.asarray(elapsed_steps, dtype=jnp.int32)
@@ -1112,29 +1086,15 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
                     * (observation_offset + elapsed_steps).astype(jnp.float32),
                     current_step=state.current_step + elapsed_steps,
                 )
-                chunk_out = (
-                    mstep_call(
-                        chunk_state,
-                        step_context,
-                        coeffs,
-                        graph_source_groups,
-                        packed_graph_monitors,
-                        chunk_steps,
-                        observation_origin=observation_origin,
-                        observation_step_offset=observation_offset + elapsed_steps,
-                    )
-                    if mstep_plan is not None
-                    else run_native_steps(
-                        chunk_state,
-                        step_context,
-                        coeffs,
-                        graph_source_groups,
-                        packed_graph_monitors,
-                        chunk_steps,
-                        observation_origin=observation_origin,
-                        observation_step_offset=observation_offset + elapsed_steps,
-                        native_calls=native_graph_calls,
-                    )
+                chunk_out = advance_cuda(
+                    chunk_state,
+                    step_context,
+                    coeffs,
+                    graph_source_groups,
+                    packed_graph_monitors,
+                    chunk_steps,
+                    observation_origin=observation_origin,
+                    observation_step_offset=observation_offset + elapsed_steps,
                 )
                 completed_steps = elapsed_steps + jnp.asarray(
                     chunk_steps, dtype=jnp.int32
@@ -1341,33 +1301,17 @@ class _ExecutionCache:
         return self.compiled_scan_donating if donate_state else self.compiled_scan
 
 
-_MAX_EXECUTION_CACHES = 8
-_EXECUTION_CACHES: OrderedDict[int, tuple[object, _ExecutionCache]] = OrderedDict()
-
-
-def execution_cache(program) -> _ExecutionCache:
-    """Return bounded private executable state for an immutable plan."""
-    # Key cached work by semantic execution inputs so equivalent states reuse
-    # compilation safely.
-    key = id(program)
-    entry = _EXECUTION_CACHES.get(key)
-    if entry is not None and entry[0] is program:
-        _EXECUTION_CACHES.move_to_end(key)
-        return entry[1]
-    cache = _ExecutionCache()
-    _EXECUTION_CACHES[key] = (program, cache)
-    if len(_EXECUTION_CACHES) > _MAX_EXECUTION_CACHES:
-        _EXECUTION_CACHES.popitem(last=False)
-    return cache
+@lru_cache(maxsize=8)
+def execution_cache(program: CompiledProgram) -> _ExecutionCache:
+    """CompiledProgram has identity equality; both ownership variants share its LRU entry."""
+    return _ExecutionCache()
 
 
 def clear_execution_cache() -> None:
-    # Key cached work by semantic execution inputs so equivalent states reuse
-    # compilation safely.
     from beamz.simulation.cuda.engine._runtime import _clear
 
     _clear()
-    _EXECUTION_CACHES.clear()
+    execution_cache.cache_clear()
 
 
 @trace_preparation("initial_state")
@@ -1891,9 +1835,8 @@ def execute_simulation(
     **options: Any,
 ):
     """Dispatch once, keeping full runs distinct from checkpoint-producing segments."""
-    from beamz.simulation.backend import normalize_backend
-    from beamz.simulation.cuda.engine._runtime import _dispatch
-    from beamz.simulation.cuda.mstep.schedule import normalize_schedule_request
+    from beamz.simulation.backend import normalize_execution_request
+    from beamz.simulation.cuda.engine._runtime import _clear, _dispatch
 
     wall_start = (
         perf_counter()
@@ -1909,35 +1852,27 @@ def execute_simulation(
         simulation.num_steps - initial if num_steps is None else int(num_steps),
         "private" if state is None else "donated" if donate_state else "preserved",
     )
-    _, expected_runs = normalize_schedule_request(
-        normalize_backend(options["backend"]), options["schedule"], expected_runs
+    options["backend"], options["schedule"], expected_runs = (
+        normalize_execution_request(
+            options["backend"], options["schedule"], expected_runs
+        )
     )
-    native: dict[str, Any] = dict(
+    result, plan = _dispatch(
+        simulation,
         **options,
+        sharding=sharding,
         segment=None if mode == "run" else contract,
         state=state,
         termination=termination,
-    )
-    interop = False
-    if sharding is not None:
-        from beamz.simulation.cuda.runtime.native_sharding import _try_sharded_run
-
-        result, interop = _try_sharded_run(
-            simulation, sharding, wall_start=wall_start, **native
-        )
-        if result is not None:
-            return result
-    result, plan = _dispatch(
-        simulation,
-        **native,
         state_only=mode == "step",
-        _wall_start=wall_start,
-        interop_reason="sharded execution uses the CUDA interoperability binding"
-        if interop
-        else "",
+        wall_start=wall_start,
     )
     if result is not None:
         return result
+    assert plan is not None
+    _clear(simulation)
+    if plan.binding == "jax" and options["schedule"] == "auto":
+        options["backend"] = "jax"
     if termination is not None:
         return run_until_terminated(
             simulation,
@@ -1981,9 +1916,6 @@ def _advance_interop(
     mode="advance",
 ):
     """Run a fixed JAX or CUDA FFI segment, with one scan per distinct length."""
-    from beamz.simulation.cuda.engine._runtime import _clear
-
-    _clear(simulation)
     lengths = _chunk_lengths(contract.steps, progress, progress_callback)
     if progress:
         _print_inline_status("Compiling simulation...")

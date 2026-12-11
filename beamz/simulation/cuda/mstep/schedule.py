@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import operator
+from dataclasses import replace
 
 
 def normalize_schedule_request(backend, schedule, expected_runs):
@@ -36,73 +37,82 @@ def normalize_expected_runs(expected_runs):
 
 
 def choose_execution_schedule(
-    program, groups, packed_monitors, *, native_supported, donate_state
+    program,
+    groups,
+    packed_monitors,
+    *,
+    native_supported,
+    donate_state,
+    low_memory=False,
 ):
-    """Freeze capability, cost and memory choices before allocating workspaces."""
-    from beamz.simulation.backend import CudaBackendUnavailable
-    from beamz.simulation.cuda.mstep import build_mstep_geometry, build_mstep_plan
-    from beamz.simulation.memory import (
-        check_mstep_workspace,
-    )
+    """Select the binding's schedule and account for exactly its workspace."""
+    from beamz.simulation.memory import cuda_workspace_estimate
 
     cfg = program.config
     requested = "mstep" if cfg.backend == "cuda_mstep" else cfg.cuda_schedule
-    decision = {
-        "requested": requested,
-        "selected": "streamed",
-        "expected_runs": cfg.cuda_expected_runs,
-        "reason": "explicit streamed schedule",
-    }
+    decision = dict(
+        requested=requested, selected="streamed", expected_runs=cfg.cuda_expected_runs
+    )
     if cfg.backend == "jax":
-        return None, {**decision, "selected": "jax", "reason": "JAX execution"}
+        return None, dict(decision, selected="jax", reason="JAX execution")
     if requested == "streamed":
-        return None, decision
-    supported = (
+        reason = "explicit streamed schedule"
+    elif not (
         native_supported
         and cfg.is_3d
         and not cfg.sharding.enabled
         and cfg.metric_kind == "isotropic_uniform"
         and not program.coefficients.e_inverse_offdiagonal.size
-    )
-    if not supported:
+    ):
         if requested == "mstep":
+            from beamz.simulation.backend import CudaBackendUnavailable
+
             raise CudaBackendUnavailable(
                 "cuda_mstep requires unsharded isotropic float32 3D fields, "
                 "batched slab sources and vector DFT monitors; recorders, flux/power "
                 "monitors and other configurations require schedule='streamed' or jax"
             )
-        return None, {**decision, "reason": "features require streamed execution"}
-    if cfg.num_steps < 2:
-        return None, {**decision, "reason": "single step"}
-    if requested == "auto":
-        return None, {
-            **decision,
-            "reason": "ordinary CUDA interoperability; native planning owns temporal selection",
-        }
-    from beamz.simulation.cuda.storage import mstep_plan_inputs
+        reason = "features require streamed execution"
+    elif cfg.num_steps < 2:
+        reason = "single step"
+    elif requested == "auto":
+        reason = (
+            "ordinary CUDA interoperability; native planning owns temporal selection"
+        )
+    else:
+        from beamz.simulation.cuda.mstep import build_mstep_geometry, build_mstep_plan
+        from beamz.simulation.cuda.mstep.mstep_config import variant_summary
+        from beamz.simulation.cuda.storage import mstep_plan_inputs
+        from beamz.simulation.memory import check_mstep_workspace
 
-    shapes, cpml, planning_groups, monitor_indices = mstep_plan_inputs(
-        program, groups, packed_monitors
+        inputs = mstep_plan_inputs(program, groups, packed_monitors)
+        geometry = build_mstep_geometry(*inputs[:3])
+        if geometry.core_cells:
+            plan = build_mstep_plan(*inputs, _geometry=geometry)
+            plan = replace(plan, _allocation=plan.allocation)
+            required, available = check_mstep_workspace(
+                program, plan, donate_state=donate_state
+            )
+            target, scratch = plan.allocation
+            return plan, {
+                **decision,
+                **plan.summary(),
+                **variant_summary(cfg.cuda_flags),
+                "selected": "mstep",
+                "reason": "explicit mstep schedule",
+                "workspace_bytes": required,
+                "available_bytes": available,
+                "mstep_ffi_target": target,
+                "allocated_scratch_bytes": 6 * scratch * 4,
+            }
+        decision.update(geometry.summary())
+        reason = "no eligible columns"
+    capacity = low_memory or requested == "mstep"
+    return None, dict(
+        decision,
+        reason=reason,
+        capacity_schedule=capacity,
+        workspace_bytes=cuda_workspace_estimate(
+            program, donate_state=donate_state, low_memory=capacity
+        ),
     )
-    geometry = build_mstep_geometry(shapes, cpml, planning_groups)
-    decision = {**decision, **geometry.summary()}
-    if not geometry.core_cells:
-        return None, {**decision, "reason": "no eligible columns"}
-    reason = "explicit mstep schedule"
-    plan = build_mstep_plan(
-        shapes,
-        cpml,
-        planning_groups,
-        monitor_indices,
-    )
-    required, available = check_mstep_workspace(
-        program, plan, donate_state=donate_state
-    )
-    return plan, {
-        **decision,
-        **plan.summary(),
-        "selected": "mstep",
-        "reason": reason,
-        "workspace_bytes": required,
-        "available_bytes": available,
-    }

@@ -2,7 +2,6 @@
 
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -10,16 +9,9 @@ import numpy as np
 import pytest
 
 from beamz.simulation import backend
-from beamz.simulation import compile as compiler
 from beamz.simulation.cuda.engine import _runtime as runtime
 from beamz.simulation.cuda.engine._contracts import _CPML
 from beamz.simulation.cuda.engine._plan import _choose
-
-
-@dataclass(frozen=True)
-class CacheKey:
-    token: str = ""
-    native_preparation: bool = True
 
 
 class Scene:
@@ -32,7 +24,7 @@ class Scene:
 @pytest.fixture
 def ownership(monkeypatch):
     runtime._clear()
-    cache, created = {}, []
+    created = []
     local = threading.local()
     gates = {}
     module = SimpleNamespace(
@@ -48,17 +40,13 @@ def ownership(monkeypatch):
             module,
             *,
             requested,
-            budget,
-            memory_policy,
+            cuda,
             diagnostics=False,
             compact_monitors=False,
         ):
-            self.key = (requested, budget, memory_policy)
-            self.cuda_options = (
-                backend.cuda_flags_from_env() & backend.CUDA_GRAPH_CACHE,
-                backend.cuda_graph_cache_capacity_from_env(),
-            )
+            self.cuda = cuda
             self.device_uuid = module.device_info()["uuid"]
+            self.key = (requested, cuda, self.device_uuid)
             self.device_uuids = (self.device_uuid,)
             self.has_diagnostics = diagnostics
             self._compact_monitors = compact_monitors
@@ -67,10 +55,6 @@ def ownership(monkeypatch):
             self.active = self.closed = False
             self.calls = 0
             created.append(self)
-            cache[CacheKey(simulation.name)] = object()
-            cache[CacheKey(simulation.name, False)] = object()
-            if simulation.name == "unsupported":
-                raise runtime._Unsupported("deliberate native capability rejection")
 
         def _run(self, simulation, **kwargs):
             assert not self.closed
@@ -91,13 +75,12 @@ def ownership(monkeypatch):
                 self.closed = True
 
     monkeypatch.setattr(runtime, "_DEVICE_LOCKS", {})
-    monkeypatch.setattr(compiler, "_PROGRAM_CACHE", cache)
     monkeypatch.setattr(runtime, "_Session", Session)
     monkeypatch.setattr(backend, "_load_extension", lambda: module)
     monkeypatch.setattr(
         backend, "cuda_flags_from_env", lambda: backend.CUDA_DEFAULT_FLAGS
     )
-    monkeypatch.setattr(backend, "cuda_storage_axes_from_env", lambda: (0, 1, 2))
+    monkeypatch.setattr(backend, "cuda_storage_axes_from_env", lambda **_: (0, 1, 2))
     monkeypatch.setattr(backend, "_cuda_legacy_schedule_options", tuple)
     monkeypatch.delenv("BEAMZ_CUDA_MEMORY_POLICY", raising=False)
     monkeypatch.delenv("BEAMZ_CUDA_MEMORY_BUDGET_BYTES", raising=False)
@@ -105,9 +88,9 @@ def ownership(monkeypatch):
 
     def run(simulation):
         local.uuid = simulation.device
-        return runtime._dispatch(simulation, backend="cuda_streamed")[0]
+        return runtime._dispatch(simulation, backend="cuda", schedule="streamed")[0]
 
-    yield SimpleNamespace(run=run, cache=cache, created=created, gates=gates)
+    yield SimpleNamespace(run=run, created=created, gates=gates)
     for _, release in gates.values():
         release.set()
     runtime._clear()
@@ -140,25 +123,11 @@ def test_graph_cache_options_remain_native_and_replace_the_resident_owner(
     assert ownership.run(scene) == "a"
     second = ownership.created[-1]
     assert first.closed
-    assert not second.cuda_options[0] & backend.CUDA_GRAPH_CACHE
+    assert not second.cuda.flags & backend.CUDA_GRAPH_CACHE
     monkeypatch.setenv("BEAMZ_CUDA_GRAPH_CACHE_CAPACITY", "0")
     assert ownership.run(scene) == "a"
     assert second.closed
-    assert ownership.created[-1].cuda_options[1] == 0
-
-
-@pytest.mark.parametrize("name", ["a", "unsupported"])
-def test_only_new_native_preparation_cache_entries_are_pruned(ownership, name):
-    existing = CacheKey("preexisting")
-    original = object()
-    ownership.cache[existing] = original
-    simulation = Scene(name)
-    result = ownership.run(simulation)
-    assert result == (None if name == "unsupported" else name)
-    assert ownership.cache[existing] is original
-    assert CacheKey(name) not in ownership.cache
-    assert CacheKey(name, False) in ownership.cache
-    assert (simulation in runtime._SESSIONS) == (name != "unsupported")
+    assert ownership.created[-1].cuda.graph_capacity == 0
 
 
 @pytest.mark.parametrize("action", ["cross_scene", "clear"])
@@ -322,6 +291,7 @@ def test_sharded_capacity_policy_uses_ordinary_and_rejects_forced_workspace(
         is_3d=True, num_steps=512, grid=SimpleNamespace(shape_zyx=(4096, 256, 512))
     )
     module = SimpleNamespace(
+        coherent_backend_version=1,
         __abi_version__=backend.CUDA_ABI_VERSION,
         _device_count=lambda: 2,
         NativeSession=SimpleNamespace(_run_temporal_partitions=True),
@@ -329,28 +299,26 @@ def test_sharded_capacity_policy_uses_ordinary_and_rejects_forced_workspace(
         device_info=lambda _: {"name": "NVIDIA H100 80GB HBM3"},
     )
     monkeypatch.setattr(backend, "_load_extension", lambda: module)
-    monkeypatch.setattr(backend, "_has_cuda_legacy_options", lambda **_: False)
     monkeypatch.setattr(
         sharding, "_run_shards", lambda *a, **kw: kw.get("temporal", ())
     )
-    args = (simulation, {"axis": "auto", "num_devices": 2})
-    options = dict(
-        backend="cuda",
-        termination=None,
-        wall_start=None,
-        progress=False,
-        store_full_materials=False,
-        performance=True,
-    )
+    from beamz.simulation.execute import execute_simulation
+
+    def run(schedule=None):
+        return execute_simulation(
+            simulation,
+            "run",
+            backend="cuda",
+            schedule=schedule,
+            sharding={"num_devices": 2},
+        )
+
     monkeypatch.setenv("BEAMZ_CUDA_MEMORY_POLICY", "auto")
-    assert sharding._try_sharded_run(*args, schedule=None, **options) == (
-        (128, 16, 8),
-        False,
-    )
+    assert run() == (128, 16, 8)
     monkeypatch.setenv("BEAMZ_CUDA_MEMORY_POLICY", "capacity")
-    assert sharding._try_sharded_run(*args, schedule=None, **options) == ((), False)
+    assert run() == ()
     with pytest.raises(backend.CudaBackendUnavailable, match="capacity"):
-        sharding._try_sharded_run(*args, schedule="mstep", **options)
+        run("mstep")
 
 
 @pytest.mark.parametrize(
@@ -371,6 +339,7 @@ def test_temporal_sharding_sizes_frontier_per_physical_device(
         is_3d=True, num_steps=512, grid=SimpleNamespace(shape_zyx=shape)
     )
     module = SimpleNamespace(
+        coherent_backend_version=1,
         __abi_version__=backend.CUDA_ABI_VERSION,
         _device_count=lambda: 2,
         NativeSession=SimpleNamespace(_run_temporal_partitions=True),
@@ -382,27 +351,28 @@ def test_temporal_sharding_sizes_frontier_per_physical_device(
         },
     )
     monkeypatch.setattr(backend, "_load_extension", lambda: module)
-    monkeypatch.setattr(backend, "_has_cuda_legacy_options", lambda **_: False)
     monkeypatch.setenv("BEAMZ_CUDA_MEMORY_POLICY", "auto")
 
     def dispatch(sim, mod, devices, axis, **options):
         return devices, options["temporal"]
 
     monkeypatch.setattr(sharding, "_run_shards", dispatch)
-    options = dict(
-        backend="cuda",
-        schedule=None,
-        termination=None,
-        wall_start=None,
-        progress=False,
-        store_full_materials=False,
-        performance=False,
-    )
-    config = {"axis": "auto", "num_devices": count}
-    assert sharding._try_sharded_run(simulation, config, **options) == (
-        (expected, (window, 32, 4)),
-        False,
-    )
+    from beamz.simulation.sharding import normalize_sharding_config
+
+    def place():
+        return sharding._try_sharded_run(
+            simulation,
+            normalize_sharding_config({"num_devices": count}),
+            module,
+            backend._CudaOptions.from_env(),
+            requested="auto",
+            automatic=False,
+            termination=None,
+            segment=None,
+            state=None,
+        )
+
+    assert place() == ((expected, (window, 32, 4)), False)
 
     def limited_memory(sim, mod, devices, axis, **options):
         if len(devices) > count:
@@ -413,9 +383,9 @@ def test_temporal_sharding_sizes_frontier_per_physical_device(
         monkeypatch.setattr(sharding, "_run_shards", limited_memory)
         if np.prod(shape) // count >= 2**31:
             with pytest.raises(MemoryError, match="device budget"):
-                sharding._try_sharded_run(simulation, config, **options)
+                place()
             return
-        result, interop = sharding._try_sharded_run(simulation, config, **options)
+        result, interop = place()
         assert not interop
         if count == 1:
             assert result is None
@@ -476,6 +446,7 @@ def test_small_a100_exchange_band_falls_back_on_auto_and_remains_forceable(monke
 
     board = {"name": "NVIDIA A100-SXM4-80GB", "multiprocessors": 108}
     module = SimpleNamespace(
+        coherent_backend_version=1,
         __abi_version__=backend.CUDA_ABI_VERSION,
         _device_count=lambda: 2,
         device_info=lambda _: board,
@@ -493,25 +464,11 @@ def test_small_a100_exchange_band_falls_back_on_auto_and_remains_forceable(monke
         return "temporal" if temporal else "ordinary"
 
     monkeypatch.setattr(backend, "_load_extension", lambda: module)
-    monkeypatch.setattr(backend, "_has_cuda_legacy_options", lambda **_: False)
     monkeypatch.setattr(sharding, "_run_shards", dispatch)
     monkeypatch.setenv("BEAMZ_CUDA_MEMORY_POLICY", "auto")
-    config = {"num_devices": 2, "axis": "auto"}
-    options = dict(
-        backend="cuda",
-        termination=None,
-        wall_start=None,
-        progress=False,
-        store_full_materials=False,
-        performance=False,
-    )
-    assert sharding._try_sharded_run(simulation, config, schedule=None, **options) == (
-        "ordinary",
-        False,
-    )
-    assert sharding._try_sharded_run(
-        simulation, config, schedule="mstep", **options
-    ) == ("temporal", False)
+    options = dict(backend="cuda", sharding={"num_devices": 2})
+    assert runtime._dispatch(simulation, **options)[0] == "ordinary"
+    assert runtime._dispatch(simulation, schedule="mstep", **options)[0] == "temporal"
 
 
 def test_rolling_admits_compact_apertures_inside_the_wavefront_memory_budget():

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import importlib
 import os
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from types import ModuleType
 from typing import Literal
 
@@ -115,12 +115,43 @@ def _cuda_legacy_schedule_options() -> tuple[tuple[str, str], ...]:
     )
 
 
-def _has_cuda_legacy_options(*, native_flags: int = 0) -> bool:
-    changed_flags = (cuda_flags_from_env() ^ CUDA_DEFAULT_FLAGS) & ~native_flags
-    axes = cuda_storage_axes_from_env()
-    return (
-        changed_flags != 0 or axes != (0, 1, 2) or bool(_cuda_legacy_schedule_options())
-    )
+_FIELD_PADDING = CUDA_FIELD_PAD32 | CUDA_FIELD_PAD64 | CUDA_FIELD_PAD_Y8
+
+
+@dataclass(frozen=True, slots=True)
+class _CudaOptions:
+    """One snapshot for admission, resident ownership and program lowering."""
+
+    flags: int
+    graph_capacity: int
+    axes: tuple[int, int, int]
+    memory_policy: str
+    budget: int
+    overrides: tuple[tuple[str, str], ...]
+
+    @classmethod
+    def from_env(cls, *, sharded=False):
+        from .memory import cuda_memory_policy_from_env
+
+        budget = int(os.getenv("BEAMZ_CUDA_MEMORY_BUDGET_BYTES", "0"))
+        if budget < 0:
+            raise ValueError("CUDA memory budget must be nonnegative")
+        return cls(
+            cuda_flags_from_env(),
+            cuda_graph_cache_capacity_from_env(),
+            cuda_storage_axes_from_env(sharded=sharded),
+            cuda_memory_policy_from_env(),
+            budget,
+            _cuda_legacy_schedule_options(),
+        )
+
+    @property
+    def requires_ffi(self):
+        return bool(
+            (self.flags ^ CUDA_DEFAULT_FLAGS) & ~CUDA_GRAPH_CACHE
+            or self.axes != (0, 1, 2)
+            or self.overrides
+        )
 
 
 def cuda_graph_cache_capacity_from_env() -> int:
@@ -162,15 +193,7 @@ class CudaBackendStatus:
 
     def as_dict(self) -> dict[str, object]:
         """Return stable diagnostics suitable for logs and bug reports."""
-        return {
-            "available": self.available,
-            "extension_version": self.extension_version,
-            "abi_version": self.abi_version,
-            "targets": self.targets,
-            "gpu_devices": self.gpu_devices,
-            "compute_capabilities": self.compute_capabilities,
-            "reason": self.reason,
-        }
+        return asdict(self)
 
 
 def normalize_backend(backend: str | None) -> ExecutionBackend:
@@ -197,6 +220,21 @@ def normalize_backend(backend: str | None) -> ExecutionBackend:
         raise ValueError(
             f"Unknown execution backend {value!r}; use one of: {choices}."
         ) from exc
+
+
+def normalize_execution_request(backend, schedule, expected_runs):
+    from .cuda.mstep.schedule import normalize_schedule_request
+
+    name = normalize_backend(backend)
+    schedule, runs = normalize_schedule_request(name, schedule, expected_runs)
+    if (
+        schedule == "mstep"
+        and os.getenv("BEAMZ_CUDA_MEMORY_POLICY", "auto").strip().lower() == "capacity"
+    ):
+        raise CudaBackendUnavailable(
+            "Temporal CUDA requires extra workspace; memory policy 'capacity' requires ordinary execution"
+        )
+    return name, schedule, runs
 
 
 def _load_extension() -> ModuleType:
@@ -261,16 +299,32 @@ def register_cuda_ffi_targets(module: ModuleType | None = None) -> tuple[str, ..
     """Register extension-provided typed FFI handlers exactly once."""
     global _REGISTERED_MODULE
     extension = _load_extension() if module is None else module
-    if _REGISTERED_MODULE is extension:
-        return tuple(sorted(_validated_registrations(extension)))
     registrations = _validated_registrations(extension)
+    if _REGISTERED_MODULE is extension:
+        return tuple(registrations)
     # Capture-compatible handlers declare the trait in their native FFI metadata.
     # A PJRT plugin can initialize later and reject Python-side traits after
     # registration has already returned, leaving all subsequent targets unbound.
     for name, capsule in registrations.items():
         jax.ffi.register_ffi_target(name, capsule, platform="CUDA", api_version=1)
     _REGISTERED_MODULE = extension
-    return tuple(sorted(str(name) for name in registrations))
+    return tuple(registrations)
+
+
+def _available_status(extension, devices, capabilities, register):
+    targets = (
+        register_cuda_ffi_targets(extension)
+        if register
+        else tuple(_validated_registrations(extension))
+    )
+    return CudaBackendStatus(
+        True,
+        str(getattr(extension, "__version__", "unknown")),
+        CUDA_ABI_VERSION,
+        targets,
+        devices,
+        capabilities,
+    )
 
 
 def _ffi_status(*, register: bool = True) -> CudaBackendStatus:
@@ -280,42 +334,15 @@ def _ffi_status(*, register: bool = True) -> CudaBackendStatus:
     )
     capabilities = tuple(_compute_capability(device) for device in devices)
     if not devices:
-        return CudaBackendStatus(
-            False,
-            None,
-            None,
-            (),
-            device_names,
-            capabilities,
-            "JAX has no visible CUDA devices",
-        )
-    try:
-        extension = _load_extension()
-        registrations = _validated_registrations(extension)
-        targets = (
-            register_cuda_ffi_targets(extension)
-            if register
-            else tuple(sorted(registrations))
-        )
-    except (ImportError, OSError, AttributeError, CudaBackendUnavailable) as exc:
-        return CudaBackendStatus(
-            False,
-            None,
-            None,
-            (),
-            device_names,
-            capabilities,
-            f"optional beamz._cuda extension is unavailable: {exc}",
-        )
-    version = str(getattr(extension, "__version__", "unknown"))
-    return CudaBackendStatus(
-        True,
-        version,
-        CUDA_ABI_VERSION,
-        targets,
-        device_names,
-        capabilities,
-    )
+        reason = "JAX has no visible CUDA devices"
+    else:
+        try:
+            return _available_status(
+                _load_extension(), device_names, capabilities, register
+            )
+        except (ImportError, OSError, AttributeError, CudaBackendUnavailable) as exc:
+            reason = f"optional beamz._cuda extension is unavailable: {exc}"
+    return CudaBackendStatus(False, None, None, (), device_names, capabilities, reason)
 
 
 def cuda_backend_status(*, register: bool = True) -> CudaBackendStatus:
@@ -324,18 +351,11 @@ def cuda_backend_status(*, register: bool = True) -> CudaBackendStatus:
         extension = _load_extension()
         if getattr(extension, "coherent_backend_version", 0):
             device = extension.device_info()
-            targets = (
-                register_cuda_ffi_targets(extension)
-                if register
-                else tuple(sorted(_validated_registrations(extension)))
-            )
-            return CudaBackendStatus(
-                True,
-                str(extension.__version__),
-                CUDA_ABI_VERSION,
-                targets,
+            return _available_status(
+                extension,
                 (str(device["name"]),),
                 (10 * int(device["major"]) + int(device["minor"]),),
+                register,
             )
     except (ImportError, OSError, RuntimeError, AttributeError):
         pass
@@ -355,23 +375,102 @@ def resolve_backend(backend: str | None) -> ResolvedBackend:
             f"CUDA execution backend was requested but is unavailable: {status.reason}. "
             "Build BeamZ's optional CUDA component, or use backend='jax'."
         )
-    has_streamed = CUDA_STREAMED_TARGETS.issubset(status.targets)
     if requested == "cuda_mstep":
         from ._cuda_abi import CUDA_MSTEP_TARGET
 
-        if not has_streamed or CUDA_MSTEP_TARGET not in status.targets:
+        if CUDA_MSTEP_TARGET not in status.targets:
             raise CudaBackendUnavailable(
                 "cuda_mstep target is missing from the CUDA component"
             )
         return "cuda_mstep"
-    if requested == "cuda_streamed":
-        if not has_streamed:
-            raise CudaBackendUnavailable(
-                "cuda_streamed target is missing from the beamz._cuda extension"
+    return "cuda_streamed"
+
+
+def _resolve_run(request, resolver, native):
+    """Admit physics before probing hardware or reading CUDA-only options."""
+    from beamz.devices.boundaries import Periodic
+
+    run, materials = request.run, request.materials
+    name = run.backend
+    automatic = name == "auto"
+    mstep = run.cuda_schedule == "mstep"
+    sharded = run.sharding[0]
+    multi = sharded and run.sharding[2] != 1
+    full = materials.uses_full_permittivity
+    tensor = materials.tensor_dispersion or materials.requires_magnetic_tensor_update
+    periodic = any(isinstance(boundary, Periodic) for boundary in request.boundaries)
+    if full and materials.metric_kind != "isotropic_uniform":
+        if sharded or name == "cuda_mstep":
+            raise ValueError(
+                "Rectilinear full-tensor updates require single-device JAX or streamed CUDA."
             )
-        return "cuda_streamed"
-    if has_streamed:
-        return "cuda_streamed"
-    if requested == "auto":
-        return "jax"
-    raise CudaBackendUnavailable("beamz._cuda has no compatible execution target")
+        if periodic and name not in {"auto", "jax"}:
+            raise ValueError(
+                "Rectilinear full-tensor updates with periodic/Bloch seams require backend='jax'."
+            )
+    if sharded and (materials.dispersion or tensor):
+        raise ValueError(
+            "Dispersive media currently support single-device execution only."
+        )
+
+    rejection = None
+    if materials.dispersion:
+        rejection = "Dispersive media require backend='jax' (including JAX GPU)."
+    elif tensor and (automatic or mstep):
+        rejection = "Tensor permeability and tensor-pole media require backend='jax' or backend='cuda_streamed'."
+    elif not request.domain.is_3d:
+        rejection = (
+            "CUDA execution currently requires a 3D simulation. Use backend='jax'."
+        )
+    elif full and (automatic or mstep):
+        rejection = "Full-tensor permittivity requires backend='jax' or backend='cuda_streamed'; the CUDA mstep schedule is not supported."
+    elif multi and (automatic or mstep):
+        rejection = "CUDA multi-device sharding requires backend='cuda_streamed'; use backend='jax' for other sharded configurations."
+    elif periodic:
+        rejection = "CUDA execution does not yet support periodic boundaries; use backend='jax'."
+    elif mstep and materials.metric_kind != "isotropic_uniform":
+        rejection = "cuda_mstep requires an unsharded isotropic uniform 3D grid"
+
+    if rejection and name != "jax" and (not automatic or mstep):
+        raise CudaBackendUnavailable(rejection)
+    if rejection or name == "jax":
+        resolved = "jax"
+    elif native is not None:
+        resolved = "cuda_streamed"
+    else:
+        resolved = (resolver or resolve_backend)("cuda_mstep" if mstep else name)
+    if resolved == "jax":
+        return replace(run, backend="jax", cuda_graph_cache_capacity=0), ()
+
+    from .sharding import _jax_devices_for_config, normalize_sharding_config
+
+    cuda = native or _CudaOptions.from_env(
+        sharded=sharded
+        and bool(
+            _jax_devices_for_config(
+                normalize_sharding_config(request.compiler_sharding)
+            )
+        )
+    )
+    flags = cuda.flags
+    if mstep:
+        from .cuda.mstep.mstep_config import ALLOWED_FLAGS
+
+        flags &= ALLOWED_FLAGS
+    if (
+        (full or tensor)
+        and not multi
+        and (cuda.axes != (0, 1, 2) or flags & _FIELD_PADDING)
+    ):
+        raise ValueError(
+            "Full-tensor streamed CUDA requires canonical, unpadded field storage."
+        )
+    return replace(
+        run,
+        backend=resolved,
+        cuda_flags=flags,
+        cuda_storage_axes=cuda.axes,
+        cuda_graph_cache_capacity=cuda.graph_capacity,
+        cuda_memory_policy=cuda.memory_policy,
+        _cuda_memory_budget_bytes=cuda.budget,
+    ), cuda.overrides
