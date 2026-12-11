@@ -2,11 +2,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any, Literal, Mapping, Protocol
+from typing import Any, Mapping, Protocol
 
 import numpy as np
 
 from beamz.simulation import _cuda_abi as abi
+from beamz.simulation.model import _StateContract as _StateContract
 
 _FIELDS = ("hx", "hy", "hz", "ex", "ey", "ez")
 _DFT = ("dft_vec_re", "dft_vec_im", "dft_weight_sum")
@@ -97,21 +98,3 @@ class _Packet:
         return {**{n:self._buffer(n) for n in (*_FIELDS,*_DFT)},
             "cpml_psi_h_terms":tuple(self._buffer(f"h_psi_{i}") for i in range(abi.CPML_TERM_COUNT) if self._layout is _CPML),
             "cpml_psi_e_terms":tuple(self._buffer(f"e_psi_{i}") for i in range(abi.CPML_TERM_COUNT) if self._layout is _CPML)}
-
-
-@dataclass(frozen=True, slots=True)
-class _StateContract:
-    total_steps: int = 0
-    initial_step: int = 0
-    steps: int = 0
-    ownership: Literal["private", "preserved", "donated"] = "private"
-
-    def __post_init__(self) -> None:
-        if not 0 <= self.initial_step <= self.total_steps: raise ValueError("state.current_step is outside the simulation time grid.")
-        if not 0 < self.steps <= self.total_steps-self.initial_step:
-            raise ValueError(f"num_steps must be in [1, {self.total_steps-self.initial_step}], got {self.steps}.")
-        if self.ownership not in ("private", "preserved", "donated"): raise ValueError("Unknown CUDA state ownership")
-
-    @property
-    def _stop(self) -> int:
-        return self.initial_step + self.steps

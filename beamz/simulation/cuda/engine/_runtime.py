@@ -71,7 +71,7 @@ class _Session:
             self.device_uuid = str(device["uuid"])
             self.device_uuids = (self.device_uuid,)
             effective_budget = min(budget or int(device["total_memory_bytes"]*.9), int(device["free_memory_bytes"]))
-            prepared_steps = min(execute._progress_chunk_lengths(simulation.num_steps)[0], 256)
+            prepared_steps = min(execute._chunk_lengths(simulation.num_steps)[0], 256)
             if budget and not getattr(module,"compiled_coefficient_staging_bytes",0):
                 raise _Unsupported("Installed component lacks bounded native coefficient preparation")
             self.program = _compile(simulation, module, steps=prepared_steps, memory_budget=effective_budget)
@@ -401,42 +401,14 @@ class _Session:
     def _execute(
         self, total, *, progress, snapshot=True, progress_callback=None, wall_start=None
     ):
-        from beamz._helpers import _finish_inline_progress, _print_inline_progress
         from beamz.simulation import execute
-        from beamz.simulation.results import RunProgress
 
-        completed = 0
-        elapsed = 0.0
-        state = None
-        chunked = progress or progress_callback is not None
-        alignment = (
-            self.plan.depth * self.plan.macro_slab_count
-            if chunked and self.plan.schedule == "temporal" else 1
+        alignment = self.plan.depth * self.plan.macro_slab_count if self.plan.schedule == "temporal" else 1
+        return execute._run_chunks(
+            self, execute._chunk_lengths(total, progress, progress_callback, alignment=alignment),
+            initial_step=self._completed, progress=progress, snapshot=snapshot,
+            progress_callback=progress_callback, wall_start=wall_start,
         )
-        outer = execute._progress_chunk_lengths(total, alignment=alignment) if chunked else (total,)
-        final_step = self._completed + total
-        callback_start = time.perf_counter() if wall_start is None else wall_start
-        try:
-            for length in outer:
-                state, duration = self._advance(length, snapshot=snapshot and completed + length == total)
-                elapsed += duration
-                completed += length
-                if progress:
-                    _print_inline_progress(completed, total, label="Running simulation")
-                if progress_callback is not None:
-                    clock = self._clock_state() if state is None else state
-                    progress_callback(
-                        RunProgress(
-                            step=int(clock.current_step),
-                            total_steps=final_step,
-                            time=float(clock.t),
-                            elapsed=time.perf_counter() - callback_start,
-                        )
-                    )
-        finally:
-            if progress:
-                _finish_inline_progress()
-        return state, elapsed
 
     def _field_diagnostics(self):
         return _summarize_diagnostics(self.native.field_diagnostics(), self._domain_measure)
@@ -496,7 +468,6 @@ class _Session:
 
     def _run(self, simulation: Any = "", *, progress: bool = False, store_full_materials: bool = False, performance: bool = True, termination=None, wall_start=None, progress_callback=None) -> Any:
         from beamz.simulation import execute
-        from beamz.simulation.results import SimulationResults
 
         with self.lock:
             self._reset_recording_destination()
@@ -522,19 +493,19 @@ class _Session:
             total = self.state_contract.steps
             state, elapsed = self._execute(total, progress=progress,
                 progress_callback=progress_callback, wall_start=wall_start)
-            stats = execute._performance_for(self.program,runtime_s=elapsed,steps=total) if performance else None
-            result = SimulationResults.from_run(simulation,runtime_fields=self.program.grid,
-                monitor_results=execute._decode_monitor_results(simulation,self.program,state,**self._recording_result_options()),completed_steps=total,
-                store_full_materials=store_full_materials,source_launch_powers=execute._compiled_source_launch_powers(self.program,len(simulation.sources)),performance=stats)
+            result = execute._run_results(
+                simulation, self.program, state, steps=total, completed_steps=total,
+                runtime_s=elapsed if performance else None,
+                store_full_materials=store_full_materials, **self._recording_result_options(),
+            )
             object.__setattr__(result,"_cuda_plan",MappingProxyType({**self.plan._report(), **self._observation_report(), "initial_step":self.state_contract.initial_step, "final_step":self.state_contract._stop}))
-            if stats is not None: execute._print_performance(stats)
             return result
 
     def _run_segment(self, simulation, contract, state, *, state_only, progress, store_full_materials, performance, progress_callback=None, wall_start=None):
         import jax
 
         from beamz.simulation import execute
-        from beamz.simulation.results import SimulationResults, SimulationRun
+        from beamz.simulation.results import SimulationRun
 
         self._reset_recording_destination()
         self._temporal_blocks = self._ordinary_tail_steps = 0
@@ -579,17 +550,13 @@ class _Session:
         self._checkpoint_refs = tuple(weakref.ref(value) for value in leaves)
         if state_only:
             return snapshot
-        stats = execute._performance_for(self.program, runtime_s=elapsed, steps=contract.steps) if performance else None
-        result = SimulationResults.from_run(simulation, runtime_fields=self.program.grid,
-            monitor_results=execute._decode_monitor_results(simulation, self.program, snapshot),
-            completed_steps=contract._stop, store_full_materials=store_full_materials,
-            source_launch_powers=execute._compiled_source_launch_powers(self.program, len(simulation.sources)),
-            performance=stats)
+        result = execute._run_results(
+            simulation, self.program, snapshot, steps=contract.steps, completed_steps=contract._stop,
+            runtime_s=elapsed if performance else None, store_full_materials=store_full_materials,
+        )
         object.__setattr__(result, "_cuda_plan", MappingProxyType({**self.plan._report(), **self._observation_report(),
             "state_ownership": contract.ownership, "initial_step": contract.initial_step,
             "final_step": contract._stop, "reused_resident_checkpoint": resident}))
-        if stats is not None:
-            execute._print_performance(stats)
         return SimulationRun(results=result, state=snapshot)
 
     def _close(self) -> None:

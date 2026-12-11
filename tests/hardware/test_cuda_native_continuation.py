@@ -8,6 +8,7 @@ import beamz as bz
 from beamz.simulation.backend import _load_extension, cuda_backend_status
 from beamz.simulation.cuda.engine._contracts import _StateContract
 from beamz.simulation.cuda.engine._runtime import _SESSIONS
+from beamz.simulation.execute import _advance_interop
 
 STATUS = cuda_backend_status()
 pytestmark = [
@@ -106,13 +107,15 @@ def test_native_segments_preserve_branchable_state_and_dft_horizon(simulation, b
 
 def test_native_step_imports_legacy_checkpoint_with_off_grid_time(simulation):
     # Receive a standalone legacy CUDA checkpoint by using the compatibility owner.
-    legacy = simulation._advance_interop(
+    legacy = _advance_interop(
+        simulation,
         contract=_StateContract(simulation.num_steps, 0, 39),
         backend="cuda_streamed",
         performance=False,
     )
     state = legacy.state._replace(t=legacy.state.t + np.float32(8e-16))
-    expected = simulation._advance_interop(
+    expected = _advance_interop(
+        simulation,
         contract=_StateContract(simulation.num_steps, 39, 1, "preserved"),
         state=state,
         backend="cuda_streamed",

@@ -141,12 +141,42 @@ def test_advance_callback_counts_from_continuation_state():
     first = simulation.advance(num_steps=80, performance=False)
     events: list[RunProgress] = []
 
-    simulation.advance(
+    segment = simulation.advance(
         state=first.state,
-        num_steps=60,
-        performance=False,
+        num_steps=63,
+        performance=True,
         progress_callback=events.append,
     )
 
-    assert events[-1].step == 140
-    assert all(e.total_steps == 140 for e in events)
+    assert [event.step for event in events] == [*range(84, 143, 4), 143]
+    assert all(event.total_steps == 143 for event in events)
+    assert segment.results.performance.steps == 63
+    assert segment.results.cuda_plan["state_ownership"] == "preserved"
+    reference = simulation.advance(state=first.state, num_steps=63, performance=False)
+    np.testing.assert_array_equal(segment.state.ez, reference.state.ez)
+    np.testing.assert_array_equal(segment.state.dft_vec_re, reference.state.dft_vec_re)
+    np.testing.assert_array_equal(
+        segment.state.dft_weight_sum, reference.state.dft_weight_sum
+    )
+
+
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_repeated_chunks_place_state_only_once(monkeypatch, adaptive):
+    simulation = _pulse_simulation(num_steps=100)
+    placements = []
+    events = []
+    prepare = execute.sharding_runtime.prepare_state
+
+    def track_placement(program, state, **kwargs):
+        placements.append(program.config.num_steps)
+        return prepare(program, state, **kwargs)
+
+    monkeypatch.setattr(execute.sharding_runtime, "prepare_state", track_placement)
+    simulation.run(
+        backend="jax",
+        performance=False,
+        progress_callback=events.append,
+        termination=AutoTermination(chunk_steps=5, min_steps=200) if adaptive else None,
+    )
+    assert len(events) == 20
+    assert placements == [5]
