@@ -8,8 +8,6 @@ from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from importlib import import_module
-from time import perf_counter
-from types import MappingProxyType
 from typing import Any, Literal
 
 import numpy as np
@@ -55,14 +53,7 @@ from beamz.simulation.compile import (
 from beamz.simulation.compile import clear_program_cache, compile_program
 from beamz.simulation.compile import compile_simulation as compile_simulation
 from beamz.simulation.compile import simulation_memory_estimate as memory_estimate
-from beamz.simulation.execute import (
-    clear_execution_cache,
-    execute_step,
-    initial_program_state,
-    run_simulation_program,
-    run_simulation_with_progress,
-    run_until_terminated,
-)
+from beamz.simulation.execute import clear_execution_cache, execute_simulation
 from beamz.simulation.execute import (
     compiled_xla_memory_analysis as analyze_compiled_xla_memory,
 )
@@ -1242,44 +1233,16 @@ class Simulation:
         Compatible native CUDA runs return detached CUDA field buffers when the
         budget allows, and use CPU snapshots when CUDA checkpoint storage is unavailable.
         """
-        # Advance explicit state without mutating the immutable Simulation specification.
-        current_step = 0 if state is None else int(state.current_step)
-        if current_step >= self.num_steps:
-            assert state is not None
-            return state
-        from beamz.simulation.cuda.engine._contracts import _StateContract
-        from beamz.simulation.cuda.engine._runtime import _clear, _dispatch
-        from beamz.simulation.cuda.mstep.schedule import normalize_expected_runs
-
-        expected_runs = normalize_expected_runs(expected_runs)
-        contract = _StateContract(
-            self.num_steps,
-            current_step,
-            1,
-            "private" if state is None else "donated" if donate_state else "preserved",
-        )
-        native_state, _ = _dispatch(
+        return execute_simulation(
             self,
+            "step",
+            state=state,
+            num_steps=1,
+            donate_state=donate_state,
             backend=backend,
             schedule=schedule,
+            expected_runs=expected_runs,
             performance=False,
-            segment=contract,
-            state=state,
-            state_only=True,
-        )
-        if native_state is not None:
-            return native_state
-        _clear(self)
-        program = self.compile(
-            num_steps=1, backend=backend, schedule=schedule, expected_runs=expected_runs
-        )
-        if state is None:
-            state = SimulationState.initial(program.grid, t=float(self.time[0]))
-        return execute_step(
-            program,
-            state,
-            monitor_steps=max(1, self.num_steps - current_step),
-            donate_state=bool(donate_state),
         )
 
     def to_request(
@@ -1685,165 +1648,21 @@ class Simulation:
         Native CUDA returns detached checkpoints and can reuse its resident buffers
         when continuing immediately from the latest checkpoint.
         """
-        from beamz.simulation.cuda.engine._contracts import _StateContract
-
-        wall_start = perf_counter() if progress_callback is not None else None
-        current_step = 0 if state is None else int(state.current_step)
-        if not 0 <= current_step <= self.num_steps:
-            raise ValueError("state.current_step is outside the simulation time grid.")
-        remaining = self.num_steps - current_step
-        steps = remaining if num_steps is None else int(num_steps)
-        contract = _StateContract(
-            self.num_steps,
-            current_step,
-            steps,
-            "private" if state is None else "donated" if donate_state else "preserved",
-        )
-        from beamz.simulation.backend import normalize_backend
-        from beamz.simulation.cuda.engine._runtime import _dispatch
-        from beamz.simulation.cuda.mstep.schedule import normalize_schedule_request
-
-        _, expected_runs = normalize_schedule_request(
-            normalize_backend(backend), schedule, expected_runs
-        )
-        sharding_interop = False
-        if sharding is not None:
-            from beamz.simulation.cuda.runtime.native_sharding import _try_sharded_run
-
-            native_run, sharding_interop = _try_sharded_run(
-                self,
-                sharding,
-                backend=backend,
-                schedule=schedule,
-                termination=None,
-                wall_start=wall_start,
-                progress_callback=progress_callback,
-                progress=bool(progress),
-                store_full_materials=bool(store_full_materials),
-                performance=bool(performance),
-                segment=contract,
-                state=state,
-            )
-            if native_run is not None:
-                return native_run
-        native_run, plan = _dispatch(
+        return execute_simulation(
             self,
-            backend=backend,
-            schedule=schedule,
+            "advance",
+            state=state,
+            num_steps=num_steps,
+            donate_state=donate_state,
             progress=bool(progress),
             store_full_materials=bool(store_full_materials),
-            performance=bool(performance),
-            interop_reason="sharded execution uses the CUDA interoperability binding"
-            if sharding_interop
-            else "",
-            segment=contract,
-            state=state,
-            _wall_start=wall_start,
-            progress_callback=progress_callback,
-        )
-        if native_run is not None:
-            return native_run
-        return self._advance_interop(
-            contract=contract,
-            state=state,
-            progress=progress,
-            store_full_materials=store_full_materials,
             sharding=sharding,
-            donate_state=donate_state,
             backend=backend,
             schedule=schedule,
             expected_runs=expected_runs,
-            performance=performance,
-            dispatch_reason=plan.reason,
+            performance=bool(performance),
             progress_callback=progress_callback,
-            wall_start=wall_start,
         )
-
-    def _advance_interop(
-        self,
-        *,
-        contract=None,
-        state=None,
-        progress=False,
-        store_full_materials=False,
-        sharding=None,
-        donate_state=False,
-        backend="auto",
-        schedule=None,
-        expected_runs=1,
-        performance=True,
-        dispatch_reason="",
-        progress_callback=None,
-        wall_start=None,
-    ) -> SimulationRun:
-        from beamz.simulation.cuda.engine._contracts import _StateContract
-        from beamz.simulation.cuda.engine._runtime import _clear
-
-        if contract is None:
-            contract = _StateContract(self.num_steps, steps=self.num_steps)
-        steps = contract.steps
-        remaining = contract.total_steps - contract.initial_step
-        _clear(self)
-        if progress or progress_callback is not None:
-            run = run_simulation_with_progress(
-                self,
-                state,
-                num_steps=steps,
-                sharding=sharding,
-                backend=backend,
-                schedule=schedule,
-                expected_runs=expected_runs,
-                store_full_materials=bool(store_full_materials),
-                monitor_steps=remaining,
-                donate_state=bool(donate_state),
-                performance=bool(performance),
-                report_performance=bool(performance),
-                show_progress=bool(progress),
-                _wall_start=wall_start,
-                progress_callback=progress_callback,
-            )
-
-        else:
-            program = self.compile(
-                num_steps=steps,
-                sharding=sharding,
-                backend=backend,
-                schedule=schedule,
-                expected_runs=expected_runs,
-                progress=False,
-            )
-            if state is None:
-                state = initial_program_state(
-                    program,
-                    t=float(self.time[0]),
-                    current_step=0,
-                    monitor_steps=remaining,
-                )
-            run = run_simulation_program(
-                self,
-                program,
-                state,
-                progress=False,
-                store_full_materials=bool(store_full_materials),
-                monitor_steps=remaining,
-                donate_state=bool(donate_state),
-                performance=bool(performance),
-                report_performance=bool(performance),
-            )
-        object.__setattr__(
-            run.results,
-            "_cuda_plan",
-            MappingProxyType(
-                {
-                    **dict(run.results.cuda_plan),
-                    **({"reason": dispatch_reason} if dispatch_reason else {}),
-                    "state_ownership": contract.ownership,
-                    "initial_step": contract.initial_step,
-                    "final_step": contract._stop,
-                }
-            ),
-        )
-        return run
 
     def run(
         self,
@@ -1935,83 +1754,19 @@ class Simulation:
         final :class:`SimulationState` is required. Use :meth:`step` only for
         state-only single-timestep debugging.
         """
-        from beamz.simulation import execute
-        from beamz.simulation.cuda.engine._runtime import _dispatch
-        from beamz.simulation.cuda.mstep.schedule import normalize_expected_runs
-
-        expected_runs = normalize_expected_runs(expected_runs)
-        wall_start = (
-            execute.perf_counter()
-            if termination is not None or progress_callback is not None
-            else None
-        )
-        sharding_interop = False
-        if sharding is not None:
-            from beamz.simulation.cuda.runtime.native_sharding import _try_sharded_run
-
-            sharded_result, sharding_interop = _try_sharded_run(
-                self,
-                sharding,
-                backend=backend,
-                schedule=schedule,
-                termination=termination,
-                wall_start=wall_start,
-                progress_callback=progress_callback,
-                progress=bool(progress),
-                store_full_materials=bool(store_full_materials),
-                performance=bool(performance),
-            )
-            if sharded_result is not None:
-                return sharded_result
-        native_result, cuda_plan = _dispatch(
+        return execute_simulation(
             self,
-            backend=backend,
-            schedule=schedule,
+            "run",
             progress=bool(progress),
             store_full_materials=bool(store_full_materials),
-            performance=bool(performance),
+            sharding=sharding,
+            backend=backend,
+            schedule=schedule,
+            expected_runs=expected_runs,
             termination=termination,
-            _wall_start=wall_start,
+            performance=bool(performance),
             progress_callback=progress_callback,
-            interop_reason="sharded execution uses the CUDA interoperability binding"
-            if sharding_interop
-            else "",
         )
-        if native_result is not None:
-            return native_result
-        if termination is not None:
-            result = run_until_terminated(
-                self,
-                termination,
-                progress=bool(progress),
-                store_full_materials=bool(store_full_materials),
-                sharding=sharding,
-                backend=backend,
-                schedule=schedule,
-                expected_runs=expected_runs,
-                performance=bool(performance),
-                _wall_start=wall_start,
-                progress_callback=progress_callback,
-            )
-        else:
-            result = self._advance_interop(
-                progress=bool(progress),
-                store_full_materials=bool(store_full_materials),
-                sharding=sharding,
-                backend=backend,
-                schedule=schedule,
-                expected_runs=expected_runs,
-                donate_state=True,
-                performance=bool(performance),
-                progress_callback=progress_callback,
-                wall_start=wall_start,
-            ).results
-        object.__setattr__(
-            result,
-            "_cuda_plan",
-            MappingProxyType({**dict(result.cuda_plan), "reason": cuda_plan.reason}),
-        )
-        return result
 
     def plot(self, **kwargs):
         """Create a Matplotlib view of the simulation layout.

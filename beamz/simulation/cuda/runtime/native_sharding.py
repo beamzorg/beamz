@@ -877,6 +877,14 @@ class _ShardStepper:
         self.completed += steps
         return self._snapshot(include_recorders=False) if snapshot else None, elapsed
 
+    def _clock_state(self):
+        ordinal, owner, _, _ = self.shards[0]
+        with _on_device(self.module, ordinal):
+            clock = owner.clocks()
+        return self.initial._replace(
+            current_step=clock["current_step"], t=np.float32(clock["time"])
+        )
+
     def _recording_result_options(self):
         return {"owned_recordings": True}
 
@@ -1423,7 +1431,6 @@ def _run_shards(
     """Execute spatial partitions on their assigned CUDA devices."""
     import jax
 
-    from beamz._helpers import _finish_inline_progress, _print_inline_progress
     from beamz.simulation import backend as backends
     from beamz.simulation import execute
     from beamz.simulation.cuda.engine._runtime import (
@@ -1433,7 +1440,7 @@ def _run_shards(
         _clear,
         _retire_overlapping,
     )
-    from beamz.simulation.results import RunProgress, SimulationResults, SimulationRun
+    from beamz.simulation.results import SimulationRun
 
     callback_start = perf_counter() if wall_start is None else wall_start
     checkpoint = segment is not None
@@ -1565,67 +1572,30 @@ def _run_shards(
                 if progress_callback is not None and stepper.temporal
                 else 1
             )
-            batches = (
-                execute._progress_chunk_lengths(steps_requested, alignment=alignment)
-                if progress or progress_callback is not None
-                else (steps_requested,)
-            )
-            elapsed = 0.0
-            initial_step = stepper.completed
-            final_step = initial_step + steps_requested
-            try:
-                for steps in batches:
-                    _, duration = stepper._advance(steps, snapshot=False)
-                    elapsed += duration
-                    if progress:
-                        _print_inline_progress(
-                            stepper.completed - initial_step,
-                            steps_requested,
-                            label="Running simulation",
-                        )
-                    if progress_callback is not None:
-                        ordinal, owner, _, _ = stepper.shards[0]
-                        with _on_device(module, ordinal):
-                            clock = owner.clocks()
-                        progress_callback(
-                            RunProgress(
-                                step=int(clock["current_step"]),
-                                total_steps=final_step,
-                                time=float(np.float32(clock["time"])),
-                                elapsed=perf_counter() - callback_start,
-                            )
-                        )
-            finally:
-                if progress:
-                    _finish_inline_progress()
-            stats = (
-                execute._performance_for(
-                    program, runtime_s=elapsed, steps=steps_requested
-                )
-                if performance
-                else None
+            _, elapsed = execute._run_chunks(
+                stepper,
+                execute._chunk_lengths(
+                    steps_requested, progress, progress_callback, alignment=alignment
+                ),
+                initial_step=stepper.completed,
+                progress=progress,
+                snapshot=False,
+                progress_callback=progress_callback,
+                wall_start=callback_start,
             )
             snapshot = stepper._snapshot()
             if checkpoint:
                 snapshot = stepper.checkpoint(snapshot)
-            result = SimulationResults.from_run(
+            result = execute._run_results(
                 simulation,
-                runtime_fields=program.grid,
-                monitor_results=execute._decode_monitor_results(
-                    simulation,
-                    program,
-                    snapshot,
-                    owned_recordings=True,
-                ),
+                program,
+                snapshot,
+                steps=steps_requested,
                 completed_steps=stepper.completed,
+                runtime_s=elapsed if performance else None,
                 store_full_materials=store_full_materials,
-                source_launch_powers=execute._compiled_source_launch_powers(
-                    program, len(simulation.sources)
-                ),
-                performance=stats,
+                owned_recordings=True,
             )
-            if stats is not None:
-                execute._print_performance(stats)
         object.__setattr__(
             result,
             "_cuda_plan",

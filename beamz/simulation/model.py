@@ -27,6 +27,31 @@ ShardingToken: TypeAlias = tuple[bool, str, int | None, str | None]
 
 
 @dataclass(frozen=True, slots=True)
+class _StateContract:
+    """The absolute timestep range and input ownership of a single segment."""
+
+    total_steps: int
+    initial_step: int = 0
+    steps: int = 0
+    ownership: Literal["private", "preserved", "donated"] = "private"
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.initial_step <= self.total_steps:
+            raise ValueError("state.current_step is outside the simulation time grid.")
+        remaining = self.total_steps - self.initial_step
+        if not 0 < self.steps <= remaining:
+            raise ValueError(
+                f"num_steps must be in [1, {remaining}], got {self.steps}."
+            )
+        if self.ownership not in ("private", "preserved", "donated"):
+            raise ValueError("Unknown state ownership")
+
+    @property
+    def _stop(self) -> int:
+        return self.initial_step + self.steps
+
+
+@dataclass(frozen=True, slots=True)
 class RunSpec:
     # This record is an immutable ownership boundary between flexible public input and
     # deterministic compilation.
