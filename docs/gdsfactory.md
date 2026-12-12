@@ -85,9 +85,9 @@ mode 1, and local 3D FDTD. Use `setup.simulation_for(...)` plus
 Run all input ports once, then export the complete S-matrix in Touchstone 1.0
 format (Hz, real/imaginary pairs). Match the file extension to the port count.
 
-```python
-result = setup.run_sparameters(excitations="all")
-path = result.sparameters.write_touchstone("straight.s2p")
+```pycon
+>>> result = setup.run_sparameters(excitations="all")
+>>> path = result.sparameters.write_touchstone("straight.s2p")
 ```
 
 The exporter sorts frequencies and uses the stored port order for both axes.
