@@ -148,3 +148,39 @@ def test_bloch_rejects_cuda_and_sharding_explicitly():
         compile_simulation(
             replace(request, run=replace(request.run, sharding=(True, "auto", 2, None)))
         )
+
+
+def test_diffraction_uses_archived_periods_and_rejects_incomplete_planes(tmp_path):
+    from dataclasses import replace
+
+    from beamz.analysis import diffraction_orders
+    from beamz.simulation.results import SimulationResults
+
+    step = 40e-9
+    vector = (1e6, 0.0, 0.0)
+    run = bz.Simulation(
+        size=(8 * step,) * 3,
+        resolution=step,
+        time=np.arange(3) * 1e-17,
+        boundaries=[bz.Bloch(axes=("x", "y"), wavevector=vector)],
+        monitors=[
+            bz.FluxMonitor(
+                name=name, center=(0, 0, 0), size=(width, 8 * step, 0), freqs=[5e14]
+            )
+            for name, width in [("full", 8 * step), ("partial", 4 * step)]
+        ],
+    ).run(backend="jax", performance=False)
+    path = tmp_path / "orders.npz"
+    run.save(path)
+    loaded = SimulationResults.load(path)
+    (order,) = diffraction_orders(loaded, "full")
+    np.testing.assert_allclose(order.transverse_wavevector, vector)
+    with pytest.raises(ValueError, match="full periodic cell"):
+        diffraction_orders(loaded, "partial")
+    with pytest.raises(ValueError, match="too coarse"):
+        diffraction_orders(loaded, "full", orders=[(5, 0)])
+    with pytest.raises(ValueError, match="integer"):
+        diffraction_orders(loaded, "full", orders=[(0.5, 0)])
+    unwrapped = replace(loaded.metadata, periodic_wavevector=(1e6, None, None))
+    with pytest.raises(ValueError, match="periodic or Bloch"):
+        diffraction_orders(replace(loaded, metadata=unwrapped), "full")

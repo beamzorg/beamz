@@ -376,6 +376,12 @@ Boundary = PEC | PML | Absorber | Periodic | Bloch
 
 def bloch_wavevector(boundaries, *, is_3d: bool, plane_2d: str = "xy"):
     """Resolve ownership and return the physical wavevector without aliasing."""
+    components = periodic_wavevector(boundaries, is_3d=is_3d, plane_2d=plane_2d)
+    return tuple(0.0 if k is None else k for k in components)
+
+
+def periodic_wavevector(boundaries, *, is_3d: bool, plane_2d: str = "xy"):
+    """Return physical XYZ Bloch components, with None on unwrapped axes."""
     active = active_physical_axes(is_3d, plane_2d)
     owners = {}
     for boundary in normalize_boundaries(boundaries):
@@ -391,7 +397,7 @@ def bloch_wavevector(boundaries, *, is_3d: bool, plane_2d: str = "xy"):
             owners[axis] = k
         if any(vector[_AXES.index(axis)] != 0 for axis in _AXES if axis not in active):
             raise ValueError("Bloch wavevector must be zero on inactive physical axes.")
-    return tuple(owners.get(axis, 0.0) for axis in _AXES)
+    return tuple(owners.get(axis) for axis in _AXES)
 
 
 def bloch_storage_phases(boundaries, geometry, *, is_3d, plane_2d="xy"):

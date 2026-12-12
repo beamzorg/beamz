@@ -14,6 +14,7 @@ from beamz._cache_tokens import cache_token
 from beamz.design.grid import RectilinearGrid
 from beamz.devices._immutable import immutable_snapshot, readonly_array
 from beamz.devices._placement import SnappedRegion
+from beamz.devices.boundaries import periodic_wavevector
 from beamz.devices.monitors.compiler import CompiledMonitorSpec
 from beamz.devices.monitors.monitors import _Monitor
 from beamz.lattice import canonical_component_2d
@@ -530,6 +531,9 @@ class SimulationMetadata:
         Exact physical grid used by the simulation. Older manually constructed
         metadata may omit it and fall back to ``resolution``.
 
+    periodic_wavevector : tuple
+        XYZ Bloch components in rad/m. None denotes a nonperiodic axis.
+
     Notes
     -----
     Metadata intentionally contains values needed for interpretation rather than a
@@ -549,12 +553,23 @@ class SimulationMetadata:
     fields: FieldMetadata
     polarization_2d: str = "tm"
     grid: RectilinearGrid | None = None
+    periodic_wavevector: tuple[float | None, ...] = (None, None, None)
 
     def __post_init__(self):
         if not isinstance(self.fields, FieldMetadata):
             raise TypeError("SimulationMetadata.fields must be FieldMetadata.")
         if self.grid is not None and not isinstance(self.grid, RectilinearGrid):
             raise TypeError("SimulationMetadata.grid must be RectilinearGrid or None.")
+        vector = tuple(
+            None if k is None else float(k) for k in self.periodic_wavevector
+        )
+        if len(vector) != 3 or any(
+            k is not None and not np.isfinite(k) for k in vector
+        ):
+            raise ValueError(
+                "Expected three finite periodic wavevector components or None."
+            )
+        object.__setattr__(self, "periodic_wavevector", vector)
         offset = tuple(float(value) for value in self.coordinate_offset)
         if len(offset) != 3:
             raise ValueError(
@@ -601,6 +616,7 @@ class SimulationMetadata:
             self.depth,
             self.fields,
             self.grid,
+            self.periodic_wavevector,
         )
 
     def __eq__(self, other):
@@ -695,6 +711,11 @@ class SimulationMetadata:
             # Field arrays are indexed on the compiler's normalized geometry. Imported
             # material grids may retain a nonzero public origin on ``simulation.grid``.
             grid=runtime_fields.geometry,
+            periodic_wavevector=periodic_wavevector(
+                simulation.boundaries,
+                is_3d=simulation.is_3d,
+                plane_2d=simulation.plane_2d,
+            ),
         )
 
 
