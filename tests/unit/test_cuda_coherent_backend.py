@@ -423,23 +423,63 @@ def test_horizon_amortizes_temporal_work_on_a_rectangular_grid(steps, expected):
         assert plan.estimated_first_solve_s < plan.estimated_ordinary_s
 
 
-@pytest.mark.parametrize("steps, schedule", [(64, "ordinary"), (512, "temporal")])
-def test_mid_sized_device_workload_amortizes_measured_startup(steps, schedule):
-    shape = (108, 344, 867)
+@pytest.mark.parametrize(
+    "shape, tiles, ranks, keys, short, long",
+    [
+        (
+            (108, 344, 867),
+            [4608, 8023, 0, 27, 45, 347],
+            70,
+            205806,
+            (64, 124, 725),
+            (512, 340, 725),
+        ),
+        (
+            (128, 256, 256),
+            [652, 2279, 336, 20, 0, 304],
+            47,
+            340144,
+            (192, 179, 303),
+            (512, 227, 303),
+        ),
+        (
+            (96, 385, 344),
+            [1220, 3554, 352, 12, 0, 370],
+            54,
+            366919,
+            (128, 152, 395),
+            (256, 264, 395),
+        ),
+        (
+            (192, 384, 384),
+            [4134, 4922, 924, 24, 0, 526],
+            68,
+            850416,
+            (64, 149, 390),
+            (192, 266, 599),
+        ),
+    ],
+)
+def test_rtx3090_measured_startup_crossover(shape, tiles, ranks, keys, short, long):
     inputs = list(packet())
     for field in range(6):
         inputs[field] = SimpleNamespace(shape=shape, nbytes=4 * np.prod(shape))
     native = module()
-    native.moving_resource_plan = lambda *args, **kwargs: dict(
-        extra_gpu_bytes=600 << 20,
-        policy_tile_counts=[4608, 8023, 0, 27, 45, 347],
-        tile_count=13050,
-        rank_count=70,
-        macro_levels=340 if steps >= 256 else 124,
-        max_frontier=725,
-        observation_keys=205806,
-    )
-    assert _choose(tuple(inputs), native, device(), steps=steps).schedule == schedule
+
+    def schedule(steps, levels, frontier):
+        native.moving_resource_plan = lambda *args, **kwargs: dict(
+            extra_gpu_bytes=600 << 20,
+            policy_tile_counts=tiles,
+            tile_count=sum(tiles),
+            rank_count=ranks,
+            macro_levels=levels,
+            max_frontier=frontier,
+            observation_keys=keys,
+        )
+        return _choose(tuple(inputs), native, device(), steps=steps).schedule
+
+    assert schedule(*short) == "ordinary"
+    assert schedule(*long) == "temporal"
 
 
 @pytest.mark.parametrize("slots", [3, 2])
