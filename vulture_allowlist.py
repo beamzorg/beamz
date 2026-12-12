@@ -135,6 +135,7 @@ _lower_plane_wave_source
 MaterialVariant.license
 MaterialVariant.nk_data
 MaterialVariant.fit
+MaterialVariant.references
 MaterialVariant.conditions
 
 # Public modal diagnostics/reference API, exercised by notebooks and tests.
@@ -150,6 +151,10 @@ rasterize_regions
 
 # Public diagnostics and CUDA plan fields exported through dataclasses.asdict.
 cuda_backend_status
+CudaBackendStatus.extension_version
+CudaBackendStatus.gpu_devices
+CudaBackendStatus.compute_capabilities
+SimulationResults.cuda_plan
 _.binding
 _.state_ownership
 _.physics_sha256
@@ -160,3 +165,11 @@ _.estimated_first_solve_s
 _.minimum_overlap
 _.macro_level_stride
 _.observation_slots
+
+fused_update_h_lossy_3d_material_metric
+tm_xy_curl_e_to_h_2d
+tm_xy_curl_e_to_h_2d_metric
+tm_xy_curl_h_to_e_2d
+tm_xy_curl_h_to_e_2d_metric
+te_xy_curl_e_to_h_2d
+te_xy_curl_h_to_e_2d
