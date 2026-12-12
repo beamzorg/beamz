@@ -558,6 +558,52 @@ def yee_flux(
     return 0.5 * jnp.real(total) if phasor else total
 
 
+CURL_TERMS = (((2, 1), (1, 0)), ((0, 0), (2, 2)), ((1, 2), (0, 1)))
+
+
+@dataclass(frozen=True, slots=True)
+class YeeDerivative:
+    """One signed curl contribution, in the order used by packed CPML memory."""
+
+    target: str
+    source: str
+    direction: str
+    axis: int
+    sign: float
+    profile: str
+
+
+def yee_curl_terms(
+    phase: Literal["H", "E"], is_3d: bool, polarization_2d: str = "tm"
+) -> tuple[YeeDerivative, ...]:
+    """Project the positive/negative (source xyz, axis zyx) pairs onto active supports."""
+    source = "E" if phase == "H" else "H"
+    targets = (
+        "xyz"
+        if is_3d
+        else ("xy" if (phase == "H") == (polarization_2d == "tm") else "z")
+    )
+    terms = []
+    for component in targets:
+        target = phase + component
+        pair = CURL_TERMS["xyz".index(component)]
+        for sign, (index, axis) in zip((1.0, -1.0), pair, strict=True):
+            if not is_3d and axis == 0:
+                continue
+            direction = "zyx"[axis]
+            terms.append(
+                YeeDerivative(
+                    target,
+                    source + "xyz"[index],
+                    direction,
+                    axis if is_3d else axis - 1,
+                    sign,
+                    f"cpml3d_{target}{direction}" if is_3d else f"{target}_{direction}",
+                )
+            )
+    return tuple(terms)
+
+
 def curl_e_to_h_3d(ex, ey, ez, resolution):
     """Differentiate the complete electric Yee supports onto H sites."""
     return (
@@ -628,33 +674,61 @@ def _pad_with_boundary_ghosts(
         raise ValueError(
             f"Logical boundary size {logical_size} is invalid for shape {array.shape}."
         )
-    physical_region = [slice(None)] * array.ndim
-    physical_region[axis] = slice(0, logical_size)
-    physical = array[tuple(physical_region)]
-    storage_region = [slice(None)] * array.ndim
-    storage_region[axis] = slice(logical_size, None)
-    storage_padding = array[tuple(storage_region)]
-    shape = list(physical.shape)
-    shape[axis] = 1
-    zero = jnp.zeros(tuple(shape), dtype=array.dtype)
-    low_edge, high_edge = (("front", "back"), ("bottom", "top"), ("left", "right"))[
-        axis
-    ]
+
+    def region(start, stop):
+        indices = [slice(None)] * array.ndim
+        indices[axis] = slice(start, stop)
+        return array[tuple(indices)]
+
+    physical = region(0, logical_size)
+    padding = region(logical_size, None)
+
+    def face(index):
+        if array.ndim == 2:
+            return region(index, index + 1)
+        return jnp.take(physical, jnp.array([index]), axis)
+
+    edges = (("front", "back"), ("bottom", "top"), ("left", "right"))
+    low_edge, high_edge = edges[axis - array.ndim]
     if periodic:
-        low = jnp.take(physical, jnp.array([logical_size - 1]), axis) / periodic_phase
-        high = jnp.take(physical, jnp.array([0]), axis) * periodic_phase
+        low = face(logical_size - 1) / periodic_phase
+        high = face(0) * periodic_phase
     else:
-        low = (
-            zero
-            if low_edge in metallic_edges
-            else jnp.take(physical, jnp.array([0]), axis)
+        zero = jnp.zeros_like(region(0, 1))
+        low = zero if low_edge in metallic_edges else face(0)
+        high = zero if high_edge in metallic_edges else face(logical_size - 1)
+    if array.ndim == 2:
+        if periodic and low_edge in metallic_edges:
+            low = jnp.zeros_like(low)
+        if periodic and high_edge in metallic_edges:
+            high = jnp.zeros_like(high)
+        return jnp.concatenate((low, physical, high), axis=axis)
+    return jnp.concatenate((low, physical, high, padding), axis=axis)
+
+
+def h_boundary_views(
+    terms,
+    fields,
+    metallic_edges,
+    *,
+    logical_shapes=None,
+    periodic_axes=frozenset(),
+    periodic_phases=(),
+):
+    """Ghost-pad each H source along its derivative axis, in curl order."""
+    return tuple(
+        _pad_with_boundary_ghosts(
+            fields[term.source],
+            term.axis,
+            metallic_edges,
+            logical_size=None
+            if logical_shapes is None
+            else logical_shapes[term.source][term.axis],
+            periodic=term.axis in periodic_axes,
+            periodic_phase=periodic_phases[term.axis] if periodic_phases else 1.0,
         )
-        high = (
-            zero
-            if high_edge in metallic_edges
-            else jnp.take(physical, jnp.array([logical_size - 1]), axis)
-        )
-    return jnp.concatenate((low, physical, high, storage_padding), axis=axis)
+        for term in terms
+    )
 
 
 def build_h_boundary_views_for_e_3d(
@@ -668,25 +742,18 @@ def build_h_boundary_views_for_e_3d(
     periodic_phases=(),
 ):
     """Create the six ghost-padded H views consumed by the 3D E curl."""
+    terms = yee_curl_terms("E", True)
+    views = h_boundary_views(
+        terms,
+        {"Hx": hx, "Hy": hy, "Hz": hz},
+        metallic_edges,
+        logical_shapes=logical_shapes,
+        periodic_axes=periodic_axes,
+        periodic_phases=periodic_phases,
+    )
     return {
-        name: _pad_with_boundary_ghosts(
-            field,
-            axis,
-            metallic_edges,
-            logical_size=(
-                None if logical_shapes is None else logical_shapes[component][axis]
-            ),
-            periodic=axis in periodic_axes,
-            periodic_phase=periodic_phases[axis] if periodic_phases else 1.0,
-        )
-        for name, component, field, axis in (
-            ("hz_y", "Hz", hz, 1),
-            ("hy_z", "Hy", hy, 0),
-            ("hx_z", "Hx", hx, 0),
-            ("hz_x", "Hz", hz, 2),
-            ("hy_x", "Hy", hy, 2),
-            ("hx_y", "Hx", hx, 1),
-        )
+        f"{term.source.lower()}_{term.direction}": view
+        for term, view in zip(terms, views, strict=True)
     }
 
 

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import operator
 from dataclasses import dataclass
-from typing import Any, Callable, cast
+from typing import Any, Callable, Literal
 
 import jax.numpy as jnp
 import numpy as np
@@ -16,7 +17,10 @@ from beamz.constitutive import fit_array_to_shape as fit_array_to_shape
 from beamz.lattice import (
     adjacent_difference as _adjacent_difference,
 )
-from beamz.lattice import build_h_boundary_views_for_e_3d, component_axis_offsets_3d
+from beamz.lattice import (
+    build_h_boundary_views_for_e_3d as build_h_boundary_views_for_e_3d,
+)
+from beamz.lattice import component_axis_offsets_3d, h_boundary_views, yee_curl_terms
 from beamz.simulation.boundary_masks import AxisMask, compact_mask
 from beamz.simulation.material_blocks import material_values, reciprocal_material
 from beamz.simulation.model import (
@@ -204,10 +208,6 @@ def apply_zero_mask(field, mask):
     return field if mask is None else jnp.where(mask, 0.0, field)
 
 
-def _scalar_like(value, dtype):
-    return jnp.asarray(value, dtype=dtype)
-
-
 def _scale_by_axis_metric(values, inverse_distance, axis):
     """Multiply one derivative by a scalar or separable 1-D inverse distance."""
     metric = jnp.asarray(inverse_distance, dtype=values.dtype)
@@ -319,493 +319,6 @@ def correct_cpml_term(derivative, psi, term):
     )
 
 
-def fused_update_h_lossy_3d_material(
-    ex, ey, ez, hx, hy, hz, sigma_x, sigma_y, sigma_z, dt, resolution
-):
-    """Advance all magnetic components directly from collocated loss grids."""
-    one = jnp.asarray(1.0, dtype=hx.dtype)
-    dt_over_mu = jnp.asarray(dt, dtype=hx.dtype) / jnp.asarray(MU_0, dtype=hx.dtype)
-    inv_res = one / jnp.asarray(resolution, dtype=hx.dtype)
-    out = []
-    differences = (
-        (ez[:, 1:, :] - ez[:, :-1, :], ey[1:, :, :] - ey[:-1, :, :]),
-        (ex[1:, :, :] - ex[:-1, :, :], ez[:, :, 1:] - ez[:, :, :-1]),
-        (ey[:, :, 1:] - ey[:, :, :-1], ex[:, 1:, :] - ex[:, :-1, :]),
-    )
-    for field, sigma, terms in zip(
-        (hx, hy, hz), (sigma_x, sigma_y, sigma_z), differences, strict=True
-    ):
-        alpha = sigma * (0.5 * dt_over_mu)
-        denom = one + alpha
-        curl = (
-            fit_array_to_shape(terms[0], field.shape)
-            - fit_array_to_shape(terms[1], field.shape)
-        ) * inv_res
-        out.append((one - alpha) / denom * field - (dt_over_mu / denom) * curl)
-    return tuple(out)
-
-
-def fused_update_h_lossy_3d_material_metric(
-    ex, ey, ez, hx, hy, hz, sigma_x, sigma_y, sigma_z, dt, metrics
-):
-    """Advance 3D H fields using statically planned separable grid metrics."""
-    one = jnp.asarray(1.0, dtype=hx.dtype)
-    dt_over_mu = jnp.asarray(dt, dtype=hx.dtype) / jnp.asarray(MU_0, dtype=hx.dtype)
-    differences = (
-        (
-            _metric_difference(ez, 1, metrics.e_to_h_y),
-            _metric_difference(ey, 0, metrics.e_to_h_z),
-        ),
-        (
-            _metric_difference(ex, 0, metrics.e_to_h_z),
-            _metric_difference(ez, 2, metrics.e_to_h_x),
-        ),
-        (
-            _metric_difference(ey, 2, metrics.e_to_h_x),
-            _metric_difference(ex, 1, metrics.e_to_h_y),
-        ),
-    )
-    out = []
-    for field, sigma, terms in zip(
-        (hx, hy, hz), (sigma_x, sigma_y, sigma_z), differences, strict=True
-    ):
-        alpha = sigma * (0.5 * dt_over_mu)
-        denom = one + alpha
-        curl = fit_array_to_shape(terms[0], field.shape) - fit_array_to_shape(
-            terms[1], field.shape
-        )
-        out.append((one - alpha) / denom * field - (dt_over_mu / denom) * curl)
-    return tuple(out)
-
-
-def fused_update_e_lossy_3d_material(
-    hx,
-    hy,
-    hz,
-    ex,
-    ey,
-    ez,
-    conductivity_x,
-    inv_permittivity_x,
-    conductivity_y,
-    inv_permittivity_y,
-    conductivity_z,
-    inv_permittivity_z,
-    dt,
-    resolution,
-    *,
-    boundary_views,
-    inverse_diagonals=None,
-    inverse_offdiagonal=None,
-    seams=(),
-):
-    """Advance all electric components directly from collocated material grids."""
-    del hx, hy, hz
-    one = jnp.asarray(1.0, dtype=ex.dtype)
-    dt_over_eps = jnp.asarray(dt, dtype=ex.dtype) / jnp.asarray(EPS_0, dtype=ex.dtype)
-    derivative_pairs = (
-        (("hz_y", 1), ("hy_z", 0)),
-        (("hx_z", 0), ("hz_x", 2)),
-        (("hy_x", 2), ("hx_y", 1)),
-    )
-    curls = []
-    for field, pair in zip((ex, ey, ez), derivative_pairs, strict=True):
-        curl = fit_array_to_shape(
-            _adjacent_difference(boundary_views[pair[0][0]], pair[0][1], resolution),
-            field.shape,
-        ) - fit_array_to_shape(
-            _adjacent_difference(boundary_views[pair[1][0]], pair[1][1], resolution),
-            field.shape,
-        )
-        curls.append(curl)
-    if inverse_offdiagonal is not None:
-        return advance_e_centered_tensor(
-            (ex, ey, ez),
-            curls,
-            inverse_diagonals,
-            inverse_offdiagonal,
-            ("Ex", "Ey", "Ez"),
-            dt,
-            conductivities=(conductivity_x, conductivity_y, conductivity_z),
-            seams=seams,
-        )
-    out = []
-    for field, conductivity, inv_permittivity, curl in zip(
-        (ex, ey, ez),
-        (conductivity_x, conductivity_y, conductivity_z),
-        (inv_permittivity_x, inv_permittivity_y, inv_permittivity_z),
-        curls,
-        strict=True,
-    ):
-        inv_permittivity = material_values(inv_permittivity)
-        beta = conductivity * (0.5 * dt_over_eps) * inv_permittivity
-        denom = one + beta
-        out.append(
-            (one - beta) / denom * field
-            + (dt_over_eps * inv_permittivity / denom) * curl
-        )
-    return tuple(out)
-
-
-def fused_update_e_lossy_3d_material_metric(
-    hx,
-    hy,
-    hz,
-    ex,
-    ey,
-    ez,
-    conductivity_x,
-    inv_permittivity_x,
-    conductivity_y,
-    inv_permittivity_y,
-    conductivity_z,
-    inv_permittivity_z,
-    dt,
-    metrics,
-    *,
-    boundary_views,
-    inverse_diagonals=None,
-    inverse_offdiagonal=None,
-    seams=(),
-):
-    """Advance 3D E fields using staggered center-to-edge distances."""
-    del hx, hy, hz
-    one = jnp.asarray(1.0, dtype=ex.dtype)
-    dt_over_eps = jnp.asarray(dt, dtype=ex.dtype) / jnp.asarray(EPS_0, dtype=ex.dtype)
-    derivative_pairs = (
-        (("hz_y", 1, metrics.h_to_e_y), ("hy_z", 0, metrics.h_to_e_z)),
-        (("hx_z", 0, metrics.h_to_e_z), ("hz_x", 2, metrics.h_to_e_x)),
-        (("hy_x", 2, metrics.h_to_e_x), ("hx_y", 1, metrics.h_to_e_y)),
-    )
-    curls = []
-    for field, pair in zip((ex, ey, ez), derivative_pairs, strict=True):
-        curls.append(
-            fit_array_to_shape(
-                _metric_difference(boundary_views[pair[0][0]], pair[0][1], pair[0][2]),
-                field.shape,
-            )
-            - fit_array_to_shape(
-                _metric_difference(boundary_views[pair[1][0]], pair[1][1], pair[1][2]),
-                field.shape,
-            )
-        )
-    if inverse_offdiagonal is not None:
-        return advance_e_centered_tensor(
-            (ex, ey, ez),
-            curls,
-            inverse_diagonals,
-            inverse_offdiagonal,
-            ("Ex", "Ey", "Ez"),
-            dt,
-            cell_widths=constitutive_cell_widths(metrics),
-            conductivities=(conductivity_x, conductivity_y, conductivity_z),
-            seams=seams,
-        )
-    out = []
-    for field, conductivity, inv_permittivity, curl in zip(
-        (ex, ey, ez),
-        (conductivity_x, conductivity_y, conductivity_z),
-        (inv_permittivity_x, inv_permittivity_y, inv_permittivity_z),
-        curls,
-        strict=True,
-    ):
-        inv_permittivity = material_values(inv_permittivity)
-        beta = conductivity * (0.5 * dt_over_eps) * inv_permittivity
-        denom = one + beta
-        out.append(
-            (one - beta) / denom * field
-            + (dt_over_eps * inv_permittivity / denom) * curl
-        )
-    return tuple(out)
-
-
-def cpml_update_h_from_e_3d(
-    ex,
-    ey,
-    ez,
-    hx,
-    hy,
-    hz,
-    resolution,
-    *,
-    terms,
-    psi_terms,
-    dt,
-    magnetic_conductivities,
-    source_scales=None,
-):
-    """Advance 3D H fields and their six packed CPML memories."""
-    derivatives = (
-        (ez, 1, hx.shape),
-        (ey, 0, hx.shape),
-        (ex, 0, hy.shape),
-        (ez, 2, hy.shape),
-        (ey, 2, hz.shape),
-        (ex, 1, hz.shape),
-    )
-    corrected, next_psi = zip(
-        *(
-            correct_cpml_term(
-                fit_array_to_shape(jnp.diff(field, axis=axis) / resolution, shape),
-                psi,
-                term,
-            )
-            for (field, axis, shape), psi, term in zip(
-                derivatives, psi_terms, terms, strict=True
-            )
-        ),
-        strict=True,
-    )
-    curls = tuple(corrected[index] + corrected[index + 1] for index in (0, 2, 4))
-    if source_scales is not None:
-        updated = tuple(
-            field - scale * (curl + sigma * field)
-            for field, curl, sigma, scale in zip(
-                (hx, hy, hz), curls, magnetic_conductivities, source_scales, strict=True
-            )
-        )
-        return *updated, tuple(next_psi)
-    one = jnp.asarray(1.0, dtype=hx.dtype)
-    dt_over_mu = jnp.asarray(dt, dtype=hx.dtype) / jnp.asarray(MU_0, dtype=hx.dtype)
-    updated = []
-    for field, curl, sigma in zip(
-        (hx, hy, hz), curls, magnetic_conductivities, strict=True
-    ):
-        alpha = sigma * (0.5 * dt_over_mu)
-        updated.append(((one - alpha) * field - dt_over_mu * curl) / (one + alpha))
-    return *updated, tuple(next_psi)
-
-
-def cpml_update_h_from_e_3d_metric(
-    ex,
-    ey,
-    ez,
-    hx,
-    hy,
-    hz,
-    metrics,
-    *,
-    terms,
-    psi_terms,
-    dt,
-    magnetic_conductivities,
-):
-    """Advance 3D H/CPML using physical cell widths for every derivative."""
-    derivatives = (
-        (ez, 1, metrics.e_to_h_y, hx.shape),
-        (ey, 0, metrics.e_to_h_z, hx.shape),
-        (ex, 0, metrics.e_to_h_z, hy.shape),
-        (ez, 2, metrics.e_to_h_x, hy.shape),
-        (ey, 2, metrics.e_to_h_x, hz.shape),
-        (ex, 1, metrics.e_to_h_y, hz.shape),
-    )
-    corrected, next_psi = zip(
-        *(
-            correct_cpml_term(
-                fit_array_to_shape(_metric_difference(field, axis, metric), shape),
-                psi,
-                term,
-            )
-            for (field, axis, metric, shape), psi, term in zip(
-                derivatives, psi_terms, terms, strict=True
-            )
-        ),
-        strict=True,
-    )
-    curls = tuple(corrected[index] + corrected[index + 1] for index in (0, 2, 4))
-    one = jnp.asarray(1.0, dtype=hx.dtype)
-    dt_over_mu = jnp.asarray(dt, dtype=hx.dtype) / jnp.asarray(MU_0, dtype=hx.dtype)
-    updated = []
-    for field, curl, sigma in zip(
-        (hx, hy, hz), curls, magnetic_conductivities, strict=True
-    ):
-        alpha = sigma * (0.5 * dt_over_mu)
-        updated.append(((one - alpha) * field - dt_over_mu * curl) / (one + alpha))
-    return *updated, tuple(next_psi)
-
-
-def cpml_update_e_from_h_3d(
-    hx,
-    hy,
-    hz,
-    ex,
-    ey,
-    ez,
-    resolution,
-    *,
-    terms,
-    psi_terms,
-    metallic_edges,
-    dt,
-    conductivities,
-    inverse_permittivities,
-    inverse_diagonals=None,
-    inverse_offdiagonal=None,
-    logical_shapes=None,
-    periodic_axes=frozenset(),
-    periodic_phases=(),
-    source_scales=None,
-):
-    """Advance 3D E fields and their six packed CPML memories."""
-    views = build_h_boundary_views_for_e_3d(
-        hx,
-        hy,
-        hz,
-        metallic_edges,
-        logical_shapes=logical_shapes,
-        periodic_axes=periodic_axes,
-        periodic_phases=periodic_phases,
-    )
-    derivatives = (
-        ("hz_y", 1, ex.shape),
-        ("hy_z", 0, ex.shape),
-        ("hx_z", 0, ey.shape),
-        ("hz_x", 2, ey.shape),
-        ("hy_x", 2, ez.shape),
-        ("hx_y", 1, ez.shape),
-    )
-    corrected, next_psi = zip(
-        *(
-            correct_cpml_term(
-                fit_array_to_shape(
-                    _adjacent_difference(views[name], axis, resolution), shape
-                ),
-                psi,
-                term,
-            )
-            for (name, axis, shape), psi, term in zip(
-                derivatives, psi_terms, terms, strict=True
-            )
-        ),
-        strict=True,
-    )
-    curls = tuple(corrected[index] + corrected[index + 1] for index in (0, 2, 4))
-    if inverse_offdiagonal is not None:
-        updated = advance_e_centered_tensor(
-            (ex, ey, ez),
-            curls,
-            inverse_diagonals,
-            inverse_offdiagonal,
-            ("Ex", "Ey", "Ez"),
-            dt,
-            conductivities=conductivities,
-            seams=periodic_seams(periodic_axes, periodic_phases, 3),
-        )
-        return *updated, tuple(next_psi)
-    if source_scales is not None:
-        updated = tuple(
-            field + material_values(scale) * (curl - sigma * field)
-            for field, curl, sigma, scale in zip(
-                (ex, ey, ez), curls, conductivities, source_scales, strict=True
-            )
-        )
-        return *updated, tuple(next_psi)
-    one = jnp.asarray(1.0, dtype=ex.dtype)
-    dt_over_eps = jnp.asarray(dt, dtype=ex.dtype) / jnp.asarray(EPS_0, dtype=ex.dtype)
-    updated = []
-    for field, curl, conductivity, inv_permittivity in zip(
-        (ex, ey, ez),
-        curls,
-        conductivities,
-        inverse_permittivities,
-        strict=True,
-    ):
-        inv_permittivity = material_values(inv_permittivity)
-        beta = conductivity * (0.5 * dt_over_eps) * inv_permittivity
-        updated.append(
-            ((one - beta) * field + dt_over_eps * inv_permittivity * curl)
-            / (one + beta)
-        )
-    return *updated, tuple(next_psi)
-
-
-def cpml_update_e_from_h_3d_metric(
-    hx,
-    hy,
-    hz,
-    ex,
-    ey,
-    ez,
-    metrics,
-    *,
-    terms,
-    psi_terms,
-    metallic_edges,
-    dt,
-    conductivities,
-    inverse_permittivities,
-    inverse_diagonals=None,
-    inverse_offdiagonal=None,
-    logical_shapes=None,
-    periodic_axes=frozenset(),
-    periodic_phases=(),
-):
-    """Advance 3D E/CPML using physical center-to-center distances."""
-    views = build_h_boundary_views_for_e_3d(
-        hx,
-        hy,
-        hz,
-        metallic_edges,
-        logical_shapes=logical_shapes,
-        periodic_axes=periodic_axes,
-        periodic_phases=periodic_phases,
-    )
-    derivatives = (
-        ("hz_y", 1, metrics.h_to_e_y, ex.shape),
-        ("hy_z", 0, metrics.h_to_e_z, ex.shape),
-        ("hx_z", 0, metrics.h_to_e_z, ey.shape),
-        ("hz_x", 2, metrics.h_to_e_x, ey.shape),
-        ("hy_x", 2, metrics.h_to_e_x, ez.shape),
-        ("hx_y", 1, metrics.h_to_e_y, ez.shape),
-    )
-    corrected, next_psi = zip(
-        *(
-            correct_cpml_term(
-                fit_array_to_shape(
-                    _metric_difference(views[name], axis, metric), shape
-                ),
-                psi,
-                term,
-            )
-            for (name, axis, metric, shape), psi, term in zip(
-                derivatives, psi_terms, terms, strict=True
-            )
-        ),
-        strict=True,
-    )
-    curls = tuple(corrected[index] + corrected[index + 1] for index in (0, 2, 4))
-    if inverse_offdiagonal is not None:
-        updated = advance_e_centered_tensor(
-            (ex, ey, ez),
-            curls,
-            inverse_diagonals,
-            inverse_offdiagonal,
-            ("Ex", "Ey", "Ez"),
-            dt,
-            cell_widths=constitutive_cell_widths(metrics),
-            conductivities=conductivities,
-            seams=periodic_seams(periodic_axes, periodic_phases, 3),
-        )
-        return *updated, tuple(next_psi)
-    one = jnp.asarray(1.0, dtype=ex.dtype)
-    dt_over_eps = jnp.asarray(dt, dtype=ex.dtype) / jnp.asarray(EPS_0, dtype=ex.dtype)
-    updated = []
-    for field, curl, conductivity, inv_permittivity in zip(
-        (ex, ey, ez),
-        curls,
-        conductivities,
-        inverse_permittivities,
-        strict=True,
-    ):
-        inv_permittivity = material_values(inv_permittivity)
-        beta = conductivity * (0.5 * dt_over_eps) * inv_permittivity
-        updated.append(
-            ((one - beta) * field + dt_over_eps * inv_permittivity * curl)
-            / (one + beta)
-        )
-    return *updated, tuple(next_psi)
-
-
 def precompute_h_update_coefficients(sigma_m, dt):
     denom = 1.0 + sigma_m * dt / (2.0 * MU_0)
     decay = (1.0 - sigma_m * dt / (2.0 * MU_0)) / denom
@@ -833,50 +346,155 @@ def precompute_e_update_coefficients(shape, conductivity, permittivity, dt, regi
     return decay, source
 
 
-def tm_xy_curl_e_to_h_2d(ez, resolution, hx_shape, hy_shape, metallic_edges):
-    """Differentiate Ez onto the native Hx and Hy supports."""
-    del hx_shape, hy_shape, metallic_edges
-    resolution = _scalar_like(resolution, ez.dtype)
-    return (
-        (ez[1:, :] - ez[:-1, :]) / resolution,
-        -(ez[:, 1:] - ez[:, :-1]) / resolution,
+def _derivative(term, field, resolution, metrics, permeable):
+    axis = term.axis
+    magnetic = term.target[0] == "H"
+    if metrics is not None:
+        prefix = "e_to_h_" if magnetic else "h_to_e_"
+        return _metric_difference(
+            field, axis, getattr(metrics, prefix + term.direction)
+        )
+    if field.ndim == 3 and resolution is not None:
+        if not magnetic:
+            return _adjacent_difference(field, axis, resolution)
+        if permeable:
+            return _metric_difference(field, axis, 1 / resolution)
+        return jnp.diff(field, axis=axis) / resolution
+    difference = (
+        field[_axis_region(field.ndim, axis, 1, None)]
+        - field[_axis_region(field.ndim, axis, None, -1)]
     )
+    if resolution is None:
+        return difference
+    return difference / jnp.asarray(resolution, dtype=field.dtype)
 
 
-def _tm_xy_h_derivatives(
-    hx, hy, resolution, metallic_edges, periodic_axes=frozenset(), periodic_phases=()
+def _yee_curls(
+    terms,
+    fields,
+    *,
+    resolution=None,
+    metrics=None,
+    target_shapes=None,
+    metallic_edges=frozenset(),
+    logical_shapes=None,
+    periodic_axes=frozenset(),
+    periodic_phases=(),
+    cpml_terms=None,
+    psi=(),
+    permeable=False,
 ):
-    """Return padded H derivatives on the complete Ez node lattice."""
-    resolution = _scalar_like(resolution, hy.dtype)
-    left, right = (
-        (
-            hy[:, -1:] / (periodic_phases[1] if periodic_phases else 1.0),
-            hy[:, :1] * (periodic_phases[1] if periodic_phases else 1.0),
+    """Unroll the static stencil and advance each packed memory exactly once."""
+    magnetic = terms[0].target[0] == "H"
+    cpml = cpml_terms is not None
+    if cpml and not len(terms) == len(cpml_terms) == len(psi):
+        raise ValueError("CPML coefficients and memory must match the curl stencil.")
+    sources = (
+        tuple(fields[term.source] for term in terms)
+        if magnetic
+        else h_boundary_views(
+            terms,
+            fields,
+            metallic_edges,
+            logical_shapes=logical_shapes,
+            periodic_axes=periodic_axes,
+            periodic_phases=periodic_phases,
         )
-        if 1 in periodic_axes
-        else (hy[:, :1], hy[:, -1:])
     )
-    bottom, top = (
-        (
-            hx[-1:, :] / (periodic_phases[0] if periodic_phases else 1.0),
-            hx[:1, :] * (periodic_phases[0] if periodic_phases else 1.0),
+    is_3d = sources[0].ndim == 3
+    scale_after_curl = (
+        magnetic
+        and (is_3d or terms[0].source == "Ez")
+        and metrics is None
+        and not cpml
+        and not permeable
+    )
+    contributions = []
+    next_psi = []
+    for index, (term, field) in enumerate(zip(terms, sources, strict=True)):
+        target = term.target
+        value = _derivative(
+            term, field, None if scale_after_curl else resolution, metrics, permeable
         )
-        if 0 in periodic_axes
-        else (hx[:1, :], hx[-1:, :])
+        if target_shapes is not None and is_3d:
+            value = fit_array_to_shape(value, target_shapes[target])
+        if cpml_terms is not None:
+            value, memory = correct_cpml_term(value, psi[index], cpml_terms[index])
+            next_psi.append(memory)
+        contributions.append(value)
+
+    curls = {}
+    for term, value in zip(terms, contributions, strict=True):
+        target = term.target
+        if not cpml and term.sign < 0:
+            curls[target] = curls[target] - value if target in curls else -value
+        else:
+            curls[target] = curls[target] + value if target in curls else value
+    if scale_after_curl:
+        spacing = jnp.asarray(resolution, dtype=sources[0].dtype)
+        if is_3d:
+            inverse = jnp.asarray(1.0, dtype=spacing.dtype) / spacing
+            curls = {target: curl * inverse for target, curl in curls.items()}
+        else:
+            curls = {target: curl / spacing for target, curl in curls.items()}
+    if target_shapes is not None and not is_3d:
+        for target, shape in target_shapes.items():
+            if curls[target].shape != shape:
+                raise ValueError(
+                    f"curl({terms[0].source[0]}) shape {curls[target].shape} does not match {target} {shape}"
+                )
+        if cpml and "Ez" in curls:
+            curls["Ez"] = curls["Ez"].astype(fields["Hx"].dtype)
+    return curls, tuple(next_psi)
+
+
+def _lossy_update(field, curl, sigma, dt, *, cpml, inverse_permittivity=None):
+    """Preserve the distinct rounding order of the direct and CPML updates."""
+    magnetic = inverse_permittivity is None
+    combine = operator.sub if magnetic else operator.add
+    one = jnp.asarray(1.0, dtype=field.dtype)
+    scale = jnp.asarray(dt, dtype=field.dtype) / jnp.asarray(
+        MU_0 if magnetic else EPS_0, dtype=field.dtype
     )
-    if "left" in metallic_edges:
-        left = jnp.zeros_like(left)
-    if "right" in metallic_edges:
-        right = jnp.zeros_like(right)
-    if "bottom" in metallic_edges:
-        bottom = jnp.zeros_like(bottom)
-    if "top" in metallic_edges:
-        top = jnp.zeros_like(top)
-    padded_hy = jnp.concatenate((left, hy, right), axis=1)
-    padded_hx = jnp.concatenate((bottom, hx, top), axis=0)
-    d_hy_dx = (padded_hy[:, 1:] - padded_hy[:, :-1]) / resolution
-    d_hx_dy = (padded_hx[1:, :] - padded_hx[:-1, :]) / resolution
-    return d_hy_dx, d_hx_dy
+    loss = sigma * (0.5 * scale)
+    if not magnetic:
+        inverse = material_values(inverse_permittivity)
+        loss = loss * inverse
+        scale = scale * inverse
+    denominator = one + loss
+    if cpml:
+        return combine((one - loss) * field, scale * curl) / denominator
+    return combine((one - loss) / denominator * field, (scale / denominator) * curl)
+
+
+def fused_update_h_lossy_3d_material_metric(
+    ex, ey, ez, hx, hy, hz, sigma_x, sigma_y, sigma_z, dt, metrics
+):
+    """Advance 3D H fields using statically planned separable grid metrics."""
+    curls, _ = _yee_curls(
+        yee_curl_terms("H", True),
+        {"Ex": ex, "Ey": ey, "Ez": ez},
+        metrics=metrics,
+        target_shapes={"Hx": hx.shape, "Hy": hy.shape, "Hz": hz.shape},
+    )
+    return tuple(
+        _lossy_update(field, curl, sigma, dt, cpml=False)
+        for field, curl, sigma in zip(
+            (hx, hy, hz), curls.values(), (sigma_x, sigma_y, sigma_z), strict=True
+        )
+    )
+
+
+def tm_xy_curl_e_to_h_2d(ez, resolution, hx_shape, hy_shape, metallic_edges):
+    curls, _ = _yee_curls(
+        yee_curl_terms("H", False, "tm"), {"Ez": ez}, resolution=resolution
+    )
+    return curls["Hx"], curls["Hy"]
+
+
+def tm_xy_curl_e_to_h_2d_metric(ez, metrics):
+    curls, _ = _yee_curls(yee_curl_terms("H", False, "tm"), {"Ez": ez}, metrics=metrics)
+    return curls["Hx"], curls["Hy"]
 
 
 def tm_xy_curl_h_to_e_2d(
@@ -888,208 +506,16 @@ def tm_xy_curl_h_to_e_2d(
     periodic_axes=frozenset(),
     periodic_phases=(),
 ):
-    """Differentiate Hx and Hy onto the native Ez support."""
-    d_hy_dx, d_hx_dy = _tm_xy_h_derivatives(
-        hx, hy, resolution, metallic_edges, periodic_axes, periodic_phases
+    curls, _ = _yee_curls(
+        yee_curl_terms("E", False, "tm"),
+        {"Hx": hx, "Hy": hy},
+        resolution=resolution,
+        target_shapes={"Ez": ez_shape},
+        metallic_edges=metallic_edges,
+        periodic_axes=periodic_axes,
+        periodic_phases=periodic_phases,
     )
-    curl = d_hy_dx - d_hx_dy
-    if curl.shape != ez_shape:
-        raise ValueError(f"curl(H) shape {curl.shape} does not match Ez {ez_shape}")
-    return curl
-
-
-def tm_xy_cpml_curl_e_to_h_2d(
-    ez,
-    resolution,
-    *,
-    terms,
-    psi_h_terms,
-):
-    """Correct the two Ez derivatives with canonical 2D CPML memory."""
-    resolution = _scalar_like(resolution, ez.dtype)
-    derivatives = (
-        (ez[1:] - ez[:-1]) / resolution,
-        (ez[:, 1:] - ez[:, :-1]) / resolution,
-    )
-    corrected = tuple(
-        correct_cpml_term(derivative, psi, term)
-        for derivative, psi, term in zip(derivatives, psi_h_terms, terms, strict=True)
-    )
-    return corrected[0][0], corrected[1][0], tuple(item[1] for item in corrected)
-
-
-def tm_xy_cpml_curl_h_to_e_2d(
-    hx,
-    hy,
-    resolution,
-    ez_shape,
-    metallic_edges,
-    periodic_axes=frozenset(),
-    periodic_phases=(),
-    *,
-    terms,
-    psi_e_terms,
-):
-    """Correct the two H derivatives with canonical 2D CPML memory."""
-    derivatives = _tm_xy_h_derivatives(
-        hx, hy, resolution, metallic_edges, periodic_axes, periodic_phases
-    )
-    corrected = tuple(
-        correct_cpml_term(derivative, psi, term)
-        for derivative, psi, term in zip(derivatives, psi_e_terms, terms, strict=True)
-    )
-    curl = corrected[0][0] + corrected[1][0]
-    if curl.shape != ez_shape:
-        raise ValueError(
-            f"CPML curl(H) shape {curl.shape} does not match Ez {ez_shape}"
-        )
-    return curl.astype(hx.dtype), tuple(item[1] for item in corrected)
-
-
-def te_xy_curl_e_to_h_2d(ex, ey, resolution, hz_shape):
-    """Differentiate in-plane E onto the canonical Hz support."""
-    resolution = _scalar_like(resolution, ex.dtype)
-    curl = (ey[:, 1:] - ey[:, :-1]) / resolution - (ex[1:, :] - ex[:-1, :]) / resolution
-    if curl.shape != hz_shape:
-        raise ValueError(f"curl(E) shape {curl.shape} does not match Hz {hz_shape}")
-    return curl
-
-
-def _te_xy_h_derivatives(
-    hz, resolution, metallic_edges, periodic_axes=frozenset(), periodic_phases=()
-):
-    """Return padded Hz derivatives on the complete Ex and Ey supports."""
-    resolution = _scalar_like(resolution, hz.dtype)
-    bottom, top = (
-        (
-            hz[-1:, :] / (periodic_phases[0] if periodic_phases else 1.0),
-            hz[:1, :] * (periodic_phases[0] if periodic_phases else 1.0),
-        )
-        if 0 in periodic_axes
-        else (hz[:1, :], hz[-1:, :])
-    )
-    left, right = (
-        (
-            hz[:, -1:] / (periodic_phases[1] if periodic_phases else 1.0),
-            hz[:, :1] * (periodic_phases[1] if periodic_phases else 1.0),
-        )
-        if 1 in periodic_axes
-        else (hz[:, :1], hz[:, -1:])
-    )
-    if "bottom" in metallic_edges:
-        bottom = jnp.zeros_like(bottom)
-    if "top" in metallic_edges:
-        top = jnp.zeros_like(top)
-    if "left" in metallic_edges:
-        left = jnp.zeros_like(left)
-    if "right" in metallic_edges:
-        right = jnp.zeros_like(right)
-    padded_y = jnp.concatenate((bottom, hz, top), axis=0)
-    padded_x = jnp.concatenate((left, hz, right), axis=1)
-    return (
-        (padded_y[1:, :] - padded_y[:-1, :]) / resolution,
-        (padded_x[:, 1:] - padded_x[:, :-1]) / resolution,
-    )
-
-
-def te_xy_curl_h_to_e_2d(
-    hz,
-    resolution,
-    ex_shape,
-    ey_shape,
-    metallic_edges,
-    periodic_axes=frozenset(),
-    periodic_phases=(),
-):
-    """Differentiate Hz onto the canonical Ex and Ey supports."""
-    d_hz_dy, d_hz_dx = _te_xy_h_derivatives(
-        hz, resolution, metallic_edges, periodic_axes, periodic_phases
-    )
-    curls = d_hz_dy, -d_hz_dx
-    if curls[0].shape != ex_shape or curls[1].shape != ey_shape:
-        raise ValueError(
-            f"curl(H) shapes {(curls[0].shape, curls[1].shape)} do not match "
-            f"Ex/Ey {(ex_shape, ey_shape)}"
-        )
-    return curls
-
-
-def te_xy_cpml_curl_e_to_h_2d(ex, ey, resolution, *, terms, psi_h_terms):
-    """Correct the two in-plane E derivatives used by the Hz update."""
-    resolution = _scalar_like(resolution, ex.dtype)
-    derivatives = (
-        (ey[:, 1:] - ey[:, :-1]) / resolution,
-        (ex[1:, :] - ex[:-1, :]) / resolution,
-    )
-    corrected = tuple(
-        correct_cpml_term(derivative, psi, term)
-        for derivative, psi, term in zip(derivatives, psi_h_terms, terms, strict=True)
-    )
-    return corrected[0][0] + corrected[1][0], tuple(item[1] for item in corrected)
-
-
-def te_xy_cpml_curl_h_to_e_2d(
-    hz,
-    resolution,
-    metallic_edges,
-    periodic_axes=frozenset(),
-    periodic_phases=(),
-    *,
-    terms,
-    psi_e_terms,
-):
-    """Correct the Hz derivatives used by the Ex and Ey updates."""
-    derivatives = _te_xy_h_derivatives(
-        hz, resolution, metallic_edges, periodic_axes, periodic_phases
-    )
-    corrected = tuple(
-        correct_cpml_term(derivative, psi, term)
-        for derivative, psi, term in zip(derivatives, psi_e_terms, terms, strict=True)
-    )
-    return (corrected[0][0], corrected[1][0]), tuple(item[1] for item in corrected)
-
-
-def tm_xy_curl_e_to_h_2d_metric(ez, metrics):
-    """Differentiate Ez onto H using physical x/y cell widths."""
-    return (
-        _metric_difference(ez, 0, metrics.e_to_h_y),
-        -_metric_difference(ez, 1, metrics.e_to_h_x),
-    )
-
-
-def _tm_xy_h_derivatives_metric(
-    hx, hy, metrics, metallic_edges, periodic_axes=frozenset(), periodic_phases=()
-):
-    left, right = (
-        (
-            hy[:, -1:] / (periodic_phases[1] if periodic_phases else 1.0),
-            hy[:, :1] * (periodic_phases[1] if periodic_phases else 1.0),
-        )
-        if 1 in periodic_axes
-        else (hy[:, :1], hy[:, -1:])
-    )
-    bottom, top = (
-        (
-            hx[-1:, :] / (periodic_phases[0] if periodic_phases else 1.0),
-            hx[:1, :] * (periodic_phases[0] if periodic_phases else 1.0),
-        )
-        if 0 in periodic_axes
-        else (hx[:1, :], hx[-1:, :])
-    )
-    if "left" in metallic_edges:
-        left = jnp.zeros_like(left)
-    if "right" in metallic_edges:
-        right = jnp.zeros_like(right)
-    if "bottom" in metallic_edges:
-        bottom = jnp.zeros_like(bottom)
-    if "top" in metallic_edges:
-        top = jnp.zeros_like(top)
-    padded_hy = jnp.concatenate((left, hy, right), axis=1)
-    padded_hx = jnp.concatenate((bottom, hx, top), axis=0)
-    return (
-        _metric_difference(padded_hy, 1, metrics.h_to_e_x),
-        _metric_difference(padded_hx, 0, metrics.h_to_e_y),
-    )
+    return curls["Ez"]
 
 
 def tm_xy_curl_h_to_e_2d_metric(
@@ -1101,162 +527,47 @@ def tm_xy_curl_h_to_e_2d_metric(
     periodic_axes=frozenset(),
     periodic_phases=(),
 ):
-    """Differentiate H onto Ez using physical center-to-center distances."""
-    d_hy_dx, d_hx_dy = _tm_xy_h_derivatives_metric(
-        hx, hy, metrics, metallic_edges, periodic_axes, periodic_phases
+    curls, _ = _yee_curls(
+        yee_curl_terms("E", False, "tm"),
+        {"Hx": hx, "Hy": hy},
+        metrics=metrics,
+        target_shapes={"Ez": ez_shape},
+        metallic_edges=metallic_edges,
+        periodic_axes=periodic_axes,
+        periodic_phases=periodic_phases,
     )
-    curl = d_hy_dx - d_hx_dy
-    if curl.shape != ez_shape:
-        raise ValueError(f"curl(H) shape {curl.shape} does not match Ez {ez_shape}")
-    return curl
+    return curls["Ez"]
 
 
-def tm_xy_cpml_curl_e_to_h_2d_metric(ez, metrics, *, terms, psi_h_terms):
-    derivatives = (
-        _metric_difference(ez, 0, metrics.e_to_h_y),
-        _metric_difference(ez, 1, metrics.e_to_h_x),
+def te_xy_curl_e_to_h_2d(ex, ey, resolution, hz_shape):
+    curls, _ = _yee_curls(
+        yee_curl_terms("H", False, "te"),
+        {"Ex": ex, "Ey": ey},
+        resolution=resolution,
+        target_shapes={"Hz": hz_shape},
     )
-    corrected = tuple(
-        correct_cpml_term(derivative, psi, term)
-        for derivative, psi, term in zip(derivatives, psi_h_terms, terms, strict=True)
-    )
-    return corrected[0][0], corrected[1][0], tuple(item[1] for item in corrected)
+    return curls["Hz"]
 
 
-def tm_xy_cpml_curl_h_to_e_2d_metric(
-    hx,
-    hy,
-    metrics,
-    ez_shape,
-    metallic_edges,
-    periodic_axes=frozenset(),
-    periodic_phases=(),
-    *,
-    terms,
-    psi_e_terms,
-):
-    derivatives = _tm_xy_h_derivatives_metric(
-        hx, hy, metrics, metallic_edges, periodic_axes, periodic_phases
-    )
-    corrected = tuple(
-        correct_cpml_term(derivative, psi, term)
-        for derivative, psi, term in zip(derivatives, psi_e_terms, terms, strict=True)
-    )
-    curl = corrected[0][0] + corrected[1][0]
-    if curl.shape != ez_shape:
-        raise ValueError(
-            f"CPML curl(H) shape {curl.shape} does not match Ez {ez_shape}"
-        )
-    return curl.astype(hx.dtype), tuple(item[1] for item in corrected)
-
-
-def te_xy_curl_e_to_h_2d_metric(ex, ey, metrics, hz_shape):
-    curl = _metric_difference(ey, 1, metrics.e_to_h_x) - _metric_difference(
-        ex, 0, metrics.e_to_h_y
-    )
-    if curl.shape != hz_shape:
-        raise ValueError(f"curl(E) shape {curl.shape} does not match Hz {hz_shape}")
-    return curl
-
-
-def _te_xy_h_derivatives_metric(
-    hz, metrics, metallic_edges, periodic_axes=frozenset(), periodic_phases=()
-):
-    bottom, top = (
-        (
-            hz[-1:, :] / (periodic_phases[0] if periodic_phases else 1.0),
-            hz[:1, :] * (periodic_phases[0] if periodic_phases else 1.0),
-        )
-        if 0 in periodic_axes
-        else (hz[:1, :], hz[-1:, :])
-    )
-    left, right = (
-        (
-            hz[:, -1:] / (periodic_phases[1] if periodic_phases else 1.0),
-            hz[:, :1] * (periodic_phases[1] if periodic_phases else 1.0),
-        )
-        if 1 in periodic_axes
-        else (hz[:, :1], hz[:, -1:])
-    )
-    if "bottom" in metallic_edges:
-        bottom = jnp.zeros_like(bottom)
-    if "top" in metallic_edges:
-        top = jnp.zeros_like(top)
-    if "left" in metallic_edges:
-        left = jnp.zeros_like(left)
-    if "right" in metallic_edges:
-        right = jnp.zeros_like(right)
-    padded_y = jnp.concatenate((bottom, hz, top), axis=0)
-    padded_x = jnp.concatenate((left, hz, right), axis=1)
-    return (
-        _metric_difference(padded_y, 0, metrics.h_to_e_y),
-        _metric_difference(padded_x, 1, metrics.h_to_e_x),
-    )
-
-
-def te_xy_curl_h_to_e_2d_metric(
+def te_xy_curl_h_to_e_2d(
     hz,
-    metrics,
+    resolution,
     ex_shape,
     ey_shape,
     metallic_edges,
     periodic_axes=frozenset(),
     periodic_phases=(),
 ):
-    d_hz_dy, d_hz_dx = _te_xy_h_derivatives_metric(
-        hz, metrics, metallic_edges, periodic_axes, periodic_phases
+    curls, _ = _yee_curls(
+        yee_curl_terms("E", False, "te"),
+        {"Hz": hz},
+        resolution=resolution,
+        target_shapes={"Ex": ex_shape, "Ey": ey_shape},
+        metallic_edges=metallic_edges,
+        periodic_axes=periodic_axes,
+        periodic_phases=periodic_phases,
     )
-    curls = d_hz_dy, -d_hz_dx
-    if curls[0].shape != ex_shape or curls[1].shape != ey_shape:
-        raise ValueError(
-            f"curl(H) shapes {(curls[0].shape, curls[1].shape)} do not match "
-            f"Ex/Ey {(ex_shape, ey_shape)}"
-        )
-    return curls
-
-
-def te_xy_cpml_curl_e_to_h_2d_metric(ex, ey, metrics, *, terms, psi_h_terms):
-    derivatives = (
-        _metric_difference(ey, 1, metrics.e_to_h_x),
-        _metric_difference(ex, 0, metrics.e_to_h_y),
-    )
-    corrected = tuple(
-        correct_cpml_term(derivative, psi, term)
-        for derivative, psi, term in zip(derivatives, psi_h_terms, terms, strict=True)
-    )
-    return corrected[0][0] + corrected[1][0], tuple(item[1] for item in corrected)
-
-
-def te_xy_cpml_curl_h_to_e_2d_metric(
-    hz,
-    metrics,
-    metallic_edges,
-    periodic_axes=frozenset(),
-    periodic_phases=(),
-    *,
-    terms,
-    psi_e_terms,
-):
-    derivatives = _te_xy_h_derivatives_metric(
-        hz, metrics, metallic_edges, periodic_axes, periodic_phases
-    )
-    corrected = tuple(
-        correct_cpml_term(derivative, psi, term)
-        for derivative, psi, term in zip(derivatives, psi_e_terms, terms, strict=True)
-    )
-    return (corrected[0][0], corrected[1][0]), tuple(item[1] for item in corrected)
-
-
-def as_array(value) -> jnp.ndarray:
-    # Make dtype conversion explicit to prevent promotion from changing JAX
-    # signatures.
-    return cast(jnp.ndarray, value)
-
-
-def astype_like(value, ref: jnp.ndarray) -> jnp.ndarray:
-    # Make dtype conversion explicit to prevent promotion from changing JAX
-    # signatures.
-    return as_array(value).astype(ref.dtype)
+    return curls["Ex"], curls["Ey"]
 
 
 def apply_post_source_boundaries(
@@ -1309,626 +620,6 @@ def apply_post_source_boundaries(
     return tuple(out)
 
 
-# Each function is one static combination of dimension and boundary physics. Some
-# repetition is deliberate: branch-free graphs are smaller and update order stays visible.
-
-
-def _astype_terms(values, references):
-    return tuple(
-        value.astype(reference.dtype)
-        for value, reference in zip(values, references, strict=True)
-    )
-
-
-def _replace_h(eng, hx, hy, hz, *, cpml_h=None):
-    # Place the complete pytree consistently so one state never spans incompatible
-    # shardings.
-    updates: dict[str, Any] = {
-        "hx": astype_like(hx, eng.hx),
-        "hy": astype_like(hy, eng.hy),
-        "hz": astype_like(hz, eng.hz),
-    }
-    if cpml_h is not None:
-        updates["cpml_psi_h_terms"] = _astype_terms(cpml_h, eng.cpml_psi_h_terms)
-    return eng._replace(**updates)
-
-
-def _replace_e(eng, ex, ey, ez, *, cpml_e=None):
-    # Place the complete pytree consistently so one state never spans incompatible
-    # shardings.
-    updates: dict[str, Any] = {
-        "ex": astype_like(ex, eng.ex),
-        "ey": astype_like(ey, eng.ey),
-        "ez": astype_like(ez, eng.ez),
-    }
-    if cpml_e is not None:
-        updates["cpml_psi_e_terms"] = _astype_terms(cpml_e, eng.cpml_psi_e_terms)
-    return eng._replace(**updates)
-
-
-def _permeable_h_update(
-    eng: Any = "", ctx: Any = "", coeffs: Any = "", *, cpml: bool = False
-) -> Any:
-    derivatives = tuple(
-        fit_array_to_shape(
-            _metric_difference(
-                getattr(eng, field),
-                axis,
-                (
-                    1 / ctx.resolution
-                    if ctx.config.metric_kind == "isotropic_uniform"
-                    else getattr(ctx.metrics, "e_to_h_" + name)
-                ),
-            ),
-            getattr(eng, target).shape,
-        )
-        for field, axis, name, target in (
-            ("ez", 1, "y", "hx"),
-            ("ey", 0, "z", "hx"),
-            ("ex", 0, "z", "hy"),
-            ("ez", 2, "x", "hy"),
-            ("ey", 2, "x", "hz"),
-            ("ex", 1, "y", "hz"),
-        )
-    )
-    psi = eng.cpml_psi_h_terms
-    if cpml:
-        corrected, psi = zip(
-            *(
-                correct_cpml_term(d, p, t)
-                for d, p, t in zip(
-                    derivatives, psi, ctx.boundary.cpml.h_terms, strict=True
-                )
-            ),
-            strict=True,
-        )
-        curls = tuple(corrected[i] + corrected[i + 1] for i in (0, 2, 4))
-    else:
-        curls = tuple(derivatives[i] - derivatives[i + 1] for i in (0, 2, 4))
-    values = tuple(
-        advance_h_from_coefficients(
-            getattr(eng, "h" + axis),
-            curl,
-            getattr(coeffs, "h_decay_" + axis),
-            getattr(coeffs, "h_source_" + axis),
-        )
-        for axis, curl in zip("xyz", curls, strict=True)
-    )
-    return _replace_h(eng, *values, cpml_h=psi if cpml else None)
-
-
-def update_h_3d_cpml(eng, ctx, coeffs):
-    # 1. Advance H and its packed-slab CPML memories together using the coefficients and
-    # slab geometry fixed during planning.
-    cpml = ctx.boundary.cpml
-    hx, hy, hz, psi_h = cpml_update_h_from_e_3d(
-        eng.ex,
-        eng.ey,
-        eng.ez,
-        eng.hx,
-        eng.hy,
-        eng.hz,
-        ctx.resolution,
-        terms=cpml.h_terms,
-        psi_terms=eng.cpml_psi_h_terms,
-        dt=ctx.dt_scalar,
-        source_scales=(
-            (coeffs.h_source_x, coeffs.h_source_y, coeffs.h_source_z)
-            if coeffs.h_source_x.size
-            else None
-        ),
-        magnetic_conductivities=(
-            coeffs.h_sigma_m_x,
-            coeffs.h_sigma_m_y,
-            coeffs.h_sigma_m_z,
-        ),
-    )
-    # 2. Replace only H and its 3D memory, preserving all other fields and auxiliary state
-    # in the immutable engine carry.
-    return _replace_h(
-        eng,
-        hx,
-        hy,
-        hz,
-        cpml_h=psi_h,
-    )
-
-
-def update_e_3d_cpml(eng, ctx, coeffs):
-    # 1. Derive inverse permittivity at execution time so the compiled plan stores only
-    # the authoritative material grids.
-    cpml = ctx.boundary.cpml
-    inv_x = reciprocal_material(coeffs.e_permittivity_x)
-    inv_y = reciprocal_material(coeffs.e_permittivity_y)
-    inv_z = reciprocal_material(coeffs.e_permittivity_z)
-    inverse_diagonals = (
-        (
-            coeffs.e_inverse_diagonal_x,
-            coeffs.e_inverse_diagonal_y,
-            coeffs.e_inverse_diagonal_z,
-        )
-        if coeffs.e_inverse_offdiagonal.size
-        else None
-    )
-    # 2. Advance E while updating psi only inside the packed boundary slabs selected by
-    # the planner.
-    ex, ey, ez, psi_e = cpml_update_e_from_h_3d(
-        eng.hx,
-        eng.hy,
-        eng.hz,
-        eng.ex,
-        eng.ey,
-        eng.ez,
-        ctx.resolution,
-        terms=cpml.e_terms,
-        psi_terms=eng.cpml_psi_e_terms,
-        metallic_edges=cpml.metallic_edges,
-        dt=ctx.dt_scalar,
-        source_scales=(
-            (coeffs.e_source_x, coeffs.e_source_y, coeffs.e_source_z)
-            if coeffs.e_source_x.size
-            else None
-        ),
-        conductivities=(
-            coeffs.e_conductivity_x,
-            coeffs.e_conductivity_y,
-            coeffs.e_conductivity_z,
-        ),
-        inverse_permittivities=(inv_x, inv_y, inv_z),
-        inverse_diagonals=inverse_diagonals,
-        inverse_offdiagonal=(
-            coeffs.e_inverse_offdiagonal if coeffs.e_inverse_offdiagonal.size else None
-        ),
-        logical_shapes=ctx.boundary.logical_component_shapes,
-        periodic_axes=ctx.boundary.periodic_axes,
-        periodic_phases=ctx.boundary.periodic_phases,
-    )
-    # 3. Replace E and packed 3D memory atomically, leaving unrelated carry fields intact.
-    return _replace_e(
-        eng,
-        ex,
-        ey,
-        ez,
-        cpml_e=psi_e,
-    )
-
-
-def update_h_3d_yee(eng, ctx, coeffs):
-    if coeffs.h_source_x.size:
-        return _permeable_h_update(eng, ctx, coeffs, cpml=False)
-    # Return a new SimulationState so the timestep remains a pure JAX transformation.
-    hx, hy, hz = fused_update_h_lossy_3d_material(
-        eng.ex,
-        eng.ey,
-        eng.ez,
-        eng.hx,
-        eng.hy,
-        eng.hz,
-        coeffs.h_sigma_m_x,
-        coeffs.h_sigma_m_y,
-        coeffs.h_sigma_m_z,
-        ctx.dt_scalar,
-        ctx.resolution,
-    )
-    return _replace_h(eng, hx, hy, hz)
-
-
-def update_e_3d_yee(eng, ctx, coeffs):
-    # Return a new SimulationState so the timestep remains a pure JAX transformation.
-    boundary_views = build_h_boundary_views_for_e_3d(
-        eng.hx,
-        eng.hy,
-        eng.hz,
-        ctx.boundary.cpml.metallic_edges,
-        logical_shapes=ctx.boundary.logical_component_shapes,
-        periodic_axes=ctx.boundary.periodic_axes,
-        periodic_phases=ctx.boundary.periodic_phases,
-    )
-    ex, ey, ez = fused_update_e_lossy_3d_material(
-        eng.hx,
-        eng.hy,
-        eng.hz,
-        eng.ex,
-        eng.ey,
-        eng.ez,
-        coeffs.e_conductivity_x,
-        reciprocal_material(coeffs.e_permittivity_x),
-        coeffs.e_conductivity_y,
-        reciprocal_material(coeffs.e_permittivity_y),
-        coeffs.e_conductivity_z,
-        reciprocal_material(coeffs.e_permittivity_z),
-        ctx.dt_scalar,
-        ctx.resolution,
-        boundary_views=boundary_views,
-        inverse_diagonals=(
-            (
-                coeffs.e_inverse_diagonal_x,
-                coeffs.e_inverse_diagonal_y,
-                coeffs.e_inverse_diagonal_z,
-            )
-            if coeffs.e_inverse_offdiagonal.size
-            else None
-        ),
-        inverse_offdiagonal=(
-            coeffs.e_inverse_offdiagonal if coeffs.e_inverse_offdiagonal.size else None
-        ),
-        seams=periodic_seams(
-            ctx.boundary.periodic_axes, ctx.boundary.periodic_phases, 3
-        ),
-    )
-    return _replace_e(eng, ex, ey, ez)
-
-
-def _update_h_tm_from_curls(eng, ctx, coeffs, curl_tm_hx, curl_tm_hy, psi_h=None):
-    # Return a new SimulationState so the timestep remains a pure JAX transformation.
-    hx = advance_h_from_coefficients(
-        eng.hx, curl_tm_hx, coeffs.h_decay_x, coeffs.h_source_x
-    )
-    hy = advance_h_from_coefficients(
-        eng.hy, curl_tm_hy, coeffs.h_decay_y, coeffs.h_source_y
-    )
-    return _replace_h(eng, hx, hy, eng.hz, cpml_h=psi_h)
-
-
-def update_h_2d_tm_xy(eng, ctx, coeffs):
-    # Return a new SimulationState so the timestep remains a pure JAX transformation.
-    curl_hx, curl_hy = tm_xy_curl_e_to_h_2d(
-        eng.ez,
-        ctx.resolution,
-        eng.hx.shape,
-        eng.hy.shape,
-        ctx.boundary.metallic_edges_2d,
-    )
-    return _update_h_tm_from_curls(eng, ctx, coeffs, curl_hx, curl_hy)
-
-
-def update_h_2d_tm_xy_cpml(eng, ctx, coeffs):
-    # Return a new SimulationState so the timestep remains a pure JAX transformation.
-    cpml = ctx.boundary.cpml
-    curl_hx, curl_hy, psi_h = tm_xy_cpml_curl_e_to_h_2d(
-        eng.ez,
-        ctx.resolution,
-        terms=cpml.h_terms,
-        psi_h_terms=eng.cpml_psi_h_terms,
-    )
-    return _update_h_tm_from_curls(eng, ctx, coeffs, curl_hx, curl_hy, psi_h=psi_h)
-
-
-def _update_e_tm_from_curl(eng, ctx, coeffs, curl_tm_ez, psi_e=None):
-    # Return a new SimulationState so the timestep remains a pure JAX transformation.
-    ez = advance_e_from_coefficients(
-        eng.ez, curl_tm_ez, coeffs.e_decay_z, coeffs.e_source_z
-    )
-    return _replace_e(
-        eng,
-        eng.ex,
-        eng.ey,
-        ez,
-        cpml_e=psi_e,
-    )
-
-
-def update_e_2d_tm_xy(eng, ctx, coeffs):
-    # Return a new SimulationState so the timestep remains a pure JAX transformation.
-    curl_ez = tm_xy_curl_h_to_e_2d(
-        eng.hx,
-        eng.hy,
-        ctx.resolution,
-        eng.ez.shape,
-        ctx.boundary.metallic_edges_2d,
-        ctx.boundary.periodic_axes,
-        ctx.boundary.periodic_phases,
-    )
-    return _update_e_tm_from_curl(eng, ctx, coeffs, curl_ez)
-
-
-def update_e_2d_tm_xy_cpml(eng, ctx, coeffs):
-    # Return a new SimulationState so the timestep remains a pure JAX transformation.
-    cpml = ctx.boundary.cpml
-    curl_ez, psi_e = tm_xy_cpml_curl_h_to_e_2d(
-        eng.hx,
-        eng.hy,
-        ctx.resolution,
-        eng.ez.shape,
-        ctx.boundary.metallic_edges_2d,
-        ctx.boundary.periodic_axes,
-        ctx.boundary.periodic_phases,
-        terms=cpml.e_terms,
-        psi_e_terms=eng.cpml_psi_e_terms,
-    )
-    return _update_e_tm_from_curl(eng, ctx, coeffs, curl_ez, psi_e=psi_e)
-
-
-def _update_h_te_from_curl(eng, coeffs, curl_hz, psi_h=None):
-    hz = advance_h_from_coefficients(
-        eng.hz, curl_hz, coeffs.h_decay_z, coeffs.h_source_z
-    )
-    return _replace_h(eng, eng.hx, eng.hy, hz, cpml_h=psi_h)
-
-
-def update_h_2d_te_xy(eng, ctx, coeffs):
-    curl_hz = te_xy_curl_e_to_h_2d(eng.ex, eng.ey, ctx.resolution, eng.hz.shape)
-    return _update_h_te_from_curl(eng, coeffs, curl_hz)
-
-
-def update_h_2d_te_xy_cpml(eng, ctx, coeffs):
-    curl_hz, psi_h = te_xy_cpml_curl_e_to_h_2d(
-        eng.ex,
-        eng.ey,
-        ctx.resolution,
-        terms=ctx.boundary.cpml.h_terms,
-        psi_h_terms=eng.cpml_psi_h_terms,
-    )
-    return _update_h_te_from_curl(eng, coeffs, curl_hz, psi_h=psi_h)
-
-
-def _update_e_te_from_curls(eng, ctx, coeffs, curls, psi_e=None):
-    if coeffs.e_inverse_offdiagonal.size:
-        ex, ey = advance_e_centered_tensor(
-            (eng.ex, eng.ey),
-            curls,
-            (coeffs.e_inverse_diagonal_x, coeffs.e_inverse_diagonal_y),
-            coeffs.e_inverse_offdiagonal,
-            ("Ex", "Ey"),
-            ctx.dt_scalar,
-            cell_widths=constitutive_cell_widths(ctx.metrics),
-            conductivities=(coeffs.e_conductivity_x, coeffs.e_conductivity_y),
-            seams=periodic_seams(
-                ctx.boundary.periodic_axes, ctx.boundary.periodic_phases, 2
-            ),
-        )
-    else:
-        ex = advance_e_from_coefficients(
-            eng.ex, curls[0], coeffs.e_decay_x, coeffs.e_source_x
-        )
-        ey = advance_e_from_coefficients(
-            eng.ey, curls[1], coeffs.e_decay_y, coeffs.e_source_y
-        )
-    return _replace_e(eng, ex, ey, eng.ez, cpml_e=psi_e)
-
-
-def update_e_2d_te_xy(eng, ctx, coeffs):
-    curls = te_xy_curl_h_to_e_2d(
-        eng.hz,
-        ctx.resolution,
-        eng.ex.shape,
-        eng.ey.shape,
-        ctx.boundary.metallic_edges_2d,
-        ctx.boundary.periodic_axes,
-        ctx.boundary.periodic_phases,
-    )
-    return _update_e_te_from_curls(eng, ctx, coeffs, curls)
-
-
-def update_e_2d_te_xy_cpml(eng, ctx, coeffs):
-    curls, psi_e = te_xy_cpml_curl_h_to_e_2d(
-        eng.hz,
-        ctx.resolution,
-        ctx.boundary.metallic_edges_2d,
-        ctx.boundary.periodic_axes,
-        ctx.boundary.periodic_phases,
-        terms=ctx.boundary.cpml.e_terms,
-        psi_e_terms=eng.cpml_psi_e_terms,
-    )
-    return _update_e_te_from_curls(eng, ctx, coeffs, curls, psi_e=psi_e)
-
-
-def update_h_3d_cpml_metric(eng, ctx, coeffs):
-    if coeffs.h_source_x.size:
-        return _permeable_h_update(eng, ctx, coeffs, cpml=True)
-    cpml = ctx.boundary.cpml
-    hx, hy, hz, psi_h = cpml_update_h_from_e_3d_metric(
-        eng.ex,
-        eng.ey,
-        eng.ez,
-        eng.hx,
-        eng.hy,
-        eng.hz,
-        ctx.metrics,
-        terms=cpml.h_terms,
-        psi_terms=eng.cpml_psi_h_terms,
-        dt=ctx.dt_scalar,
-        magnetic_conductivities=(
-            coeffs.h_sigma_m_x,
-            coeffs.h_sigma_m_y,
-            coeffs.h_sigma_m_z,
-        ),
-    )
-    return _replace_h(eng, hx, hy, hz, cpml_h=psi_h)
-
-
-def update_e_3d_cpml_metric(eng, ctx, coeffs):
-    cpml = ctx.boundary.cpml
-    ex, ey, ez, psi_e = cpml_update_e_from_h_3d_metric(
-        eng.hx,
-        eng.hy,
-        eng.hz,
-        eng.ex,
-        eng.ey,
-        eng.ez,
-        ctx.metrics,
-        terms=cpml.e_terms,
-        psi_terms=eng.cpml_psi_e_terms,
-        metallic_edges=cpml.metallic_edges,
-        dt=ctx.dt_scalar,
-        conductivities=(
-            coeffs.e_conductivity_x,
-            coeffs.e_conductivity_y,
-            coeffs.e_conductivity_z,
-        ),
-        inverse_permittivities=(
-            reciprocal_material(coeffs.e_permittivity_x),
-            reciprocal_material(coeffs.e_permittivity_y),
-            reciprocal_material(coeffs.e_permittivity_z),
-        ),
-        inverse_diagonals=(
-            (
-                coeffs.e_inverse_diagonal_x,
-                coeffs.e_inverse_diagonal_y,
-                coeffs.e_inverse_diagonal_z,
-            )
-            if coeffs.e_inverse_offdiagonal.size
-            else None
-        ),
-        inverse_offdiagonal=(
-            coeffs.e_inverse_offdiagonal if coeffs.e_inverse_offdiagonal.size else None
-        ),
-        logical_shapes=ctx.boundary.logical_component_shapes,
-        periodic_axes=ctx.boundary.periodic_axes,
-        periodic_phases=ctx.boundary.periodic_phases,
-    )
-    return _replace_e(eng, ex, ey, ez, cpml_e=psi_e)
-
-
-def update_h_3d_yee_metric(eng, ctx, coeffs):
-    if coeffs.h_source_x.size:
-        return _permeable_h_update(eng, ctx, coeffs, cpml=False)
-    hx, hy, hz = fused_update_h_lossy_3d_material_metric(
-        eng.ex,
-        eng.ey,
-        eng.ez,
-        eng.hx,
-        eng.hy,
-        eng.hz,
-        coeffs.h_sigma_m_x,
-        coeffs.h_sigma_m_y,
-        coeffs.h_sigma_m_z,
-        ctx.dt_scalar,
-        ctx.metrics,
-    )
-    return _replace_h(eng, hx, hy, hz)
-
-
-def update_e_3d_yee_metric(eng, ctx, coeffs):
-    boundary_views = build_h_boundary_views_for_e_3d(
-        eng.hx,
-        eng.hy,
-        eng.hz,
-        ctx.boundary.cpml.metallic_edges,
-        logical_shapes=ctx.boundary.logical_component_shapes,
-        periodic_axes=ctx.boundary.periodic_axes,
-        periodic_phases=ctx.boundary.periodic_phases,
-    )
-    ex, ey, ez = fused_update_e_lossy_3d_material_metric(
-        eng.hx,
-        eng.hy,
-        eng.hz,
-        eng.ex,
-        eng.ey,
-        eng.ez,
-        coeffs.e_conductivity_x,
-        reciprocal_material(coeffs.e_permittivity_x),
-        coeffs.e_conductivity_y,
-        reciprocal_material(coeffs.e_permittivity_y),
-        coeffs.e_conductivity_z,
-        reciprocal_material(coeffs.e_permittivity_z),
-        ctx.dt_scalar,
-        ctx.metrics,
-        boundary_views=boundary_views,
-        inverse_diagonals=(
-            (
-                coeffs.e_inverse_diagonal_x,
-                coeffs.e_inverse_diagonal_y,
-                coeffs.e_inverse_diagonal_z,
-            )
-            if coeffs.e_inverse_offdiagonal.size
-            else None
-        ),
-        inverse_offdiagonal=(
-            coeffs.e_inverse_offdiagonal if coeffs.e_inverse_offdiagonal.size else None
-        ),
-        seams=periodic_seams(
-            ctx.boundary.periodic_axes, ctx.boundary.periodic_phases, 3
-        ),
-    )
-    return _replace_e(eng, ex, ey, ez)
-
-
-def update_h_2d_tm_xy_metric(eng, ctx, coeffs):
-    curls = tm_xy_curl_e_to_h_2d_metric(eng.ez, ctx.metrics)
-    return _update_h_tm_from_curls(eng, ctx, coeffs, *curls)
-
-
-def update_e_2d_tm_xy_metric(eng, ctx, coeffs):
-    curl = tm_xy_curl_h_to_e_2d_metric(
-        eng.hx,
-        eng.hy,
-        ctx.metrics,
-        eng.ez.shape,
-        ctx.boundary.metallic_edges_2d,
-        ctx.boundary.periodic_axes,
-        ctx.boundary.periodic_phases,
-    )
-    return _update_e_tm_from_curl(eng, ctx, coeffs, curl)
-
-
-def update_h_2d_tm_xy_cpml_metric(eng, ctx, coeffs):
-    curl_hx, curl_hy, psi_h = tm_xy_cpml_curl_e_to_h_2d_metric(
-        eng.ez,
-        ctx.metrics,
-        terms=ctx.boundary.cpml.h_terms,
-        psi_h_terms=eng.cpml_psi_h_terms,
-    )
-    return _update_h_tm_from_curls(eng, ctx, coeffs, curl_hx, curl_hy, psi_h=psi_h)
-
-
-def update_e_2d_tm_xy_cpml_metric(eng, ctx, coeffs):
-    curl, psi_e = tm_xy_cpml_curl_h_to_e_2d_metric(
-        eng.hx,
-        eng.hy,
-        ctx.metrics,
-        eng.ez.shape,
-        ctx.boundary.metallic_edges_2d,
-        ctx.boundary.periodic_axes,
-        ctx.boundary.periodic_phases,
-        terms=ctx.boundary.cpml.e_terms,
-        psi_e_terms=eng.cpml_psi_e_terms,
-    )
-    return _update_e_tm_from_curl(eng, ctx, coeffs, curl, psi_e=psi_e)
-
-
-def update_h_2d_te_xy_metric(eng, ctx, coeffs):
-    curl = te_xy_curl_e_to_h_2d_metric(eng.ex, eng.ey, ctx.metrics, eng.hz.shape)
-    return _update_h_te_from_curl(eng, coeffs, curl)
-
-
-def update_e_2d_te_xy_metric(eng, ctx, coeffs):
-    curls = te_xy_curl_h_to_e_2d_metric(
-        eng.hz,
-        ctx.metrics,
-        eng.ex.shape,
-        eng.ey.shape,
-        ctx.boundary.metallic_edges_2d,
-        ctx.boundary.periodic_axes,
-        ctx.boundary.periodic_phases,
-    )
-    return _update_e_te_from_curls(eng, ctx, coeffs, curls)
-
-
-def update_h_2d_te_xy_cpml_metric(eng, ctx, coeffs):
-    curl, psi_h = te_xy_cpml_curl_e_to_h_2d_metric(
-        eng.ex,
-        eng.ey,
-        ctx.metrics,
-        terms=ctx.boundary.cpml.h_terms,
-        psi_h_terms=eng.cpml_psi_h_terms,
-    )
-    return _update_h_te_from_curl(eng, coeffs, curl, psi_h=psi_h)
-
-
-def update_e_2d_te_xy_cpml_metric(eng, ctx, coeffs):
-    curls, psi_e = te_xy_cpml_curl_h_to_e_2d_metric(
-        eng.hz,
-        ctx.metrics,
-        ctx.boundary.metallic_edges_2d,
-        ctx.boundary.periodic_axes,
-        ctx.boundary.periodic_phases,
-        terms=ctx.boundary.cpml.e_terms,
-        psi_e_terms=eng.cpml_psi_e_terms,
-    )
-    return _update_e_te_from_curls(eng, ctx, coeffs, curls, psi_e=psi_e)
-
-
 @dataclass(frozen=True)
 class CompiledStepContext:
     """Static data captured by the compiled step builder."""
@@ -1965,6 +656,114 @@ class StepUpdateKernel:
     ]
 
 
+def _advance_component(component, field, curl, ctx, coeffs, *, permeable, uniform_cpml):
+    phase, axis = component
+    magnetic = phase == "H"
+    prefix = phase.lower()
+    source = getattr(coeffs, f"{prefix}_source_{axis}")
+    if not ctx.is_3d or permeable:
+        advance = (
+            advance_h_from_coefficients if magnetic else advance_e_from_coefficients
+        )
+        return advance(field, curl, getattr(coeffs, f"{prefix}_decay_{axis}"), source)
+
+    sigma = getattr(coeffs, ("h_sigma_m_" if magnetic else "e_conductivity_") + axis)
+    if uniform_cpml and source.size:
+        if magnetic:
+            return field - source * (curl + sigma * field)
+        return field + material_values(source) * (curl - sigma * field)
+    return _lossy_update(
+        field,
+        curl,
+        sigma,
+        ctx.dt_scalar,
+        cpml=ctx.boundary.cpml.enabled,
+        inverse_permittivity=None
+        if magnetic
+        else reciprocal_material(getattr(coeffs, "e_permittivity_" + axis)),
+    )
+
+
+def _phase_update(ctx: CompiledStepContext, phase: Literal["H", "E"]):
+    """Specialize a phase before tracing; only array operations enter the scan."""
+    magnetic = phase == "H"
+    is_3d = ctx.is_3d
+    metric = ctx.config.metric_kind != "isotropic_uniform"
+    cpml = ctx.boundary.cpml.enabled
+    uniform_cpml = is_3d and cpml and not metric
+    terms = yee_curl_terms(phase, is_3d, ctx.config.polarization_2d)
+    targets = tuple(dict.fromkeys(term.target for term in terms))
+    sources = tuple(dict.fromkeys(term.source for term in terms))
+    memory = f"cpml_psi_{phase.lower()}_terms"
+
+    def update(state, context, coeffs):
+        boundary = context.boundary
+        fields = {name: getattr(state, name.lower()) for name in targets}
+        permeable = (
+            is_3d and magnetic and not uniform_cpml and bool(coeffs.h_source_x.size)
+        )
+        curls, next_psi = _yee_curls(
+            terms,
+            {name: getattr(state, name.lower()) for name in sources},
+            resolution=context.resolution,
+            metrics=context.metrics if metric else None,
+            target_shapes={name: field.shape for name, field in fields.items()},
+            metallic_edges=boundary.cpml.metallic_edges
+            if is_3d
+            else boundary.metallic_edges_2d,
+            logical_shapes=boundary.logical_component_shapes if is_3d else None,
+            periodic_axes=boundary.periodic_axes,
+            periodic_phases=boundary.periodic_phases,
+            cpml_terms=(boundary.cpml.h_terms if magnetic else boundary.cpml.e_terms)
+            if cpml
+            else None,
+            psi=getattr(state, memory) if cpml else (),
+            permeable=permeable,
+        )
+        if not magnetic and len(targets) > 1 and coeffs.e_inverse_offdiagonal.size:
+            values = advance_e_centered_tensor(
+                tuple(fields.values()),
+                tuple(curls.values()),
+                tuple(
+                    getattr(coeffs, "e_inverse_diagonal_" + name[1]) for name in targets
+                ),
+                coeffs.e_inverse_offdiagonal,
+                targets,
+                context.dt_scalar,
+                cell_widths=constitutive_cell_widths(context.metrics)
+                if metric or not is_3d
+                else None,
+                conductivities=tuple(
+                    getattr(coeffs, "e_conductivity_" + name[1]) for name in targets
+                ),
+                seams=periodic_seams(
+                    boundary.periodic_axes, boundary.periodic_phases, 3 if is_3d else 2
+                ),
+            )
+        else:
+            values = tuple(
+                _advance_component(
+                    name,
+                    field,
+                    curls[name],
+                    context,
+                    coeffs,
+                    permeable=permeable,
+                    uniform_cpml=uniform_cpml,
+                )
+                for name, field in fields.items()
+            )
+        updates = {
+            name.lower(): value.astype(fields[name].dtype)
+            for name, value in zip(targets, values, strict=True)
+        }
+        if cpml:
+            updates[memory] = next_psi
+        return state._replace(**updates)
+
+    return update
+
+
 def select_update_kernel(ctx: CompiledStepContext) -> StepUpdateKernel:
     """Select the static update-kernel variant before JAX tracing."""
 
@@ -1981,85 +780,12 @@ def select_update_kernel(ctx: CompiledStepContext) -> StepUpdateKernel:
 
         return StepUpdateKernel(ctx.config.backend, update_h, update_e)
 
-    # 1. Describe variants in priority order: stateful boundaries must precede generic
-    # dimensional kernels or their auxiliary state would be ignored.
-    boundary = ctx.boundary
-    metric = ctx.config.metric_kind != "isotropic_uniform"
-    variants = (
-        (
-            ctx.is_3d and metric and boundary.cpml.enabled,
-            f"{ctx.config.metric_kind}_cpml_3d",
-            update_h_3d_cpml_metric,
-            update_e_3d_cpml_metric,
-        ),  # fmt: skip
-        (
-            ctx.is_3d and metric,
-            f"{ctx.config.metric_kind}_yee_3d",
-            update_h_3d_yee_metric,
-            update_e_3d_yee_metric,
-        ),  # fmt: skip
-        (
-            ctx.is_3d and boundary.cpml.enabled,
-            "cpml_3d",
-            update_h_3d_cpml,
-            update_e_3d_cpml,
-        ),  # fmt: skip
-        (ctx.is_3d, "yee_3d", update_h_3d_yee, update_e_3d_yee),
-        (
-            (not ctx.is_3d)
-            and metric
-            and ctx.config.polarization_2d == "tm"
-            and boundary.cpml.enabled,
-            f"{ctx.config.metric_kind}_physical_tm_xy_cpml",
-            update_h_2d_tm_xy_cpml_metric,
-            update_e_2d_tm_xy_cpml_metric,
-        ),  # fmt: skip
-        (
-            (not ctx.is_3d) and metric and ctx.config.polarization_2d == "tm",
-            f"{ctx.config.metric_kind}_physical_tm_xy",
-            update_h_2d_tm_xy_metric,
-            update_e_2d_tm_xy_metric,
-        ),  # fmt: skip
-        (
-            (not ctx.is_3d)
-            and ctx.config.polarization_2d == "tm"
-            and boundary.cpml.enabled,
-            "physical_tm_xy_cpml",
-            update_h_2d_tm_xy_cpml,
-            update_e_2d_tm_xy_cpml,
-        ),  # fmt: skip
-        (
-            (not ctx.is_3d) and ctx.config.polarization_2d == "tm",
-            "physical_tm_xy",
-            update_h_2d_tm_xy,
-            update_e_2d_tm_xy,
-        ),  # fmt: skip
-        (
-            (not ctx.is_3d) and metric and boundary.cpml.enabled,
-            f"{ctx.config.metric_kind}_physical_te_xy_cpml",
-            update_h_2d_te_xy_cpml_metric,
-            update_e_2d_te_xy_cpml_metric,
-        ),  # fmt: skip
-        (
-            (not ctx.is_3d) and metric,
-            f"{ctx.config.metric_kind}_physical_te_xy",
-            update_h_2d_te_xy_metric,
-            update_e_2d_te_xy_metric,
-        ),  # fmt: skip
-        (
-            (not ctx.is_3d) and boundary.cpml.enabled,
-            "physical_te_xy_cpml",
-            update_h_2d_te_xy_cpml,
-            update_e_2d_te_xy_cpml,
-        ),  # fmt: skip
-        (
-            not ctx.is_3d,
-            "physical_te_xy",
-            update_h_2d_te_xy,
-            update_e_2d_te_xy,
-        ),  # fmt: skip
-    )
-
-    # 2. Every supported runtime is canonical 3D, TMxy, or TExy.
-    _, kind, update_h, update_e = next(variant for variant in variants if variant[0])
-    return StepUpdateKernel(kind, update_h, update_e)
+    if ctx.is_3d:
+        kind = "cpml_3d" if ctx.boundary.cpml.enabled else "yee_3d"
+    else:
+        kind = f"physical_{ctx.config.polarization_2d}_xy"
+        if ctx.boundary.cpml.enabled:
+            kind += "_cpml"
+    if ctx.config.metric_kind != "isotropic_uniform":
+        kind = f"{ctx.config.metric_kind}_{kind}"
+    return StepUpdateKernel(kind, _phase_update(ctx, "H"), _phase_update(ctx, "E"))

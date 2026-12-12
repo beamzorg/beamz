@@ -8,6 +8,7 @@ from types import MethodType, SimpleNamespace
 import numpy as np
 import pytest
 
+from beamz.lattice import CURL_TERMS
 from beamz.simulation.cuda.engine._contracts import _CPML, _YEE
 from beamz.simulation.cuda.engine._plan import _choose
 
@@ -285,6 +286,7 @@ def test_temporal_planner_accounts_for_recorders_and_scatter_in_a_yee_packet():
 
 
 def test_maintained_physics_cannot_drift_between_build_and_source_mirror():
+    assert _physics["_CURL"] == CURL_TERMS
     assert Path("cuda/src/physics/cell.cuh").read_text() == _cell()
     assert Path("cuda/src/physics/curl_terms.inc").read_text() == _terms()
 

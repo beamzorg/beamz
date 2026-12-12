@@ -31,6 +31,7 @@ from beamz.devices.boundaries import (
     normalize_boundaries,
     periodic_storage_axes,
 )
+from beamz.lattice import yee_curl_terms
 
 _COMPONENTS = ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
 
@@ -41,34 +42,6 @@ def _rectilinear_geometry(fields):
         return None
     axes = ("x", "y", "z") if fields.permittivity.ndim == 3 else ("x", "y")
     return geometry if geometry.metric_kind_for(axes) != "isotropic_uniform" else None
-
-
-@dataclass(frozen=True, slots=True)
-class CpmlDerivativeSpec:
-    """One derivative profile that Devices lowers onto a Yee component support."""
-
-    name: str
-    target_component: str
-    derivative_axis: str
-
-
-CPML_3D_H_DERIVATIVES = (
-    CpmlDerivativeSpec("Hxy", "Hx", "y"),
-    CpmlDerivativeSpec("Hxz", "Hx", "z"),
-    CpmlDerivativeSpec("Hyz", "Hy", "z"),
-    CpmlDerivativeSpec("Hyx", "Hy", "x"),
-    CpmlDerivativeSpec("Hzx", "Hz", "x"),
-    CpmlDerivativeSpec("Hzy", "Hz", "y"),
-)
-
-CPML_3D_E_DERIVATIVES = (
-    CpmlDerivativeSpec("Exy", "Ex", "y"),
-    CpmlDerivativeSpec("Exz", "Ex", "z"),
-    CpmlDerivativeSpec("Eyz", "Ey", "z"),
-    CpmlDerivativeSpec("Eyx", "Ey", "x"),
-    CpmlDerivativeSpec("Ezx", "Ez", "x"),
-    CpmlDerivativeSpec("Ezy", "Ez", "y"),
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -723,35 +696,9 @@ class _AbsorberCompiler:
             for family, value in zip(families, values, strict=True):
                 out[f"{family}_{axis}"] = expand(axis, value)
 
-        if is_3d:
-            supports = tuple(
-                (
-                    f"cpml3d_{spec.name}",
-                    spec.derivative_axis,
-                    getattr(fields, spec.target_component).shape[
-                        axis_index[spec.derivative_axis]
-                    ],
-                    spec.target_component[0],
-                )
-                for spec in (*CPML_3D_H_DERIVATIVES, *CPML_3D_E_DERIVATIVES)
-            )
-            staggered = out
-        else:
-            polarization = fields.polarization_2d
-            components = (
-                ("Ez", "Ez", "Hx", "Hy")
-                if polarization == "tm"
-                else ("Hz", "Hz", "Ex", "Ey")
-            )
-            supports = tuple(
-                (
-                    f"{component}_{axis}",
-                    axis,
-                    getattr(fields, component).shape[axis_index[axis]],
-                    component[0],
-                )
-                for component, axis in zip(components, "xyyx", strict=True)
-            )
+        polarization = "tm" if is_3d else fields.polarization_2d
+        staggered = out
+        if not is_3d:
             out.update(
                 sigma_z=np.zeros((1, 1)),
                 kappa_z=np.ones((1, 1)),
@@ -760,7 +707,13 @@ class _AbsorberCompiler:
             out["mask"] = (out["sigma_x"] > 0) | (out["sigma_y"] > 0)
             staggered = {}
             out[f"{polarization}_xy_cpml"] = staggered
-        for name, axis, samples, kind in supports:
+        for term in (
+            *yee_curl_terms("H", is_3d, polarization),
+            *yee_curl_terms("E", is_3d, polarization),
+        ):
+            axis = term.direction
+            samples = getattr(fields, term.target).shape[term.axis]
+            kind = term.target[0]
             cells, length, low, high = axes[axis]
             values = self._compute_fdtdx_staggered_profile_1d(
                 samples,
@@ -781,7 +734,7 @@ class _AbsorberCompiler:
                 ),
             )
             for family, value in zip(families, values, strict=True):
-                staggered[f"{name}_{family}"] = expand(axis, value)
+                staggered[f"{term.profile}_{family}"] = expand(axis, value)
         return out
 
 
