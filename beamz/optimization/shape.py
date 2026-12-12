@@ -6,6 +6,7 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.core import Tracer
 from shapely import MultiPoint, Polygon, STRtree
 
 from .region import TopologyDesignRegion
@@ -134,7 +135,7 @@ class PolygonDesignRegion(TopologyDesignRegion):
         values = jnp.asarray(params, dtype=jnp.result_type(self.vertices, jnp.float32))
         if values.shape != self.params_shape:
             raise ValueError("Expected one normalized xy pair per vertex.")
-        if not isinstance(values, jax.core.Tracer):
+        if not isinstance(values, Tracer):
             self.check_params(values)
         return jnp.asarray(self.vertices) + (2 * values - 1) * self.max_displacement
 

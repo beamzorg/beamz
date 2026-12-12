@@ -80,8 +80,9 @@ Select a window after the source and injection transients have ended.
 from beamz.analysis import fit_resonances
 
 probe = results["fields"]
-fit = fit_resonances(probe.field_times, probe.fields["Ez"][:, iy, ix],
-                     start_time=drive_end, num_modes=1)
+fit = fit_resonances(
+    probe.field_times, probe.fields["Ez"][:, iy, ix], start_time=drive_end, num_modes=1
+)
 mode = fit.modes[0]
 ```
 
