@@ -504,7 +504,7 @@ def _polygon_opposing_features(structure: Polygon) -> list[_OpposingFeature]:
         [(float(x), float(y)) for x, y, _z in path] for path in structure.interiors
     ]
     geometry = orient(ShapelyPolygon(shell, holes=holes), sign=1.0)
-    if geometry.is_empty or not geometry.is_valid:
+    if geometry is None or geometry.is_empty or not geometry.is_valid:
         return []
     if not geometry.interiors and geometry.equals(geometry.convex_hull):
         coordinates = np.asarray(geometry.exterior.coords[:-1], dtype=np.float64)

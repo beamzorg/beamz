@@ -17,57 +17,14 @@ from pathlib import Path
 import numpy as np
 
 import beamz as bz
-from beamz.analysis import monitor_dft_component
+from beamz.analysis import diffraction_orders
 
 
-def diffraction_powers(monitor, grid, wavevector, frequency):
-    """Resolve propagating orders of a full-cell z-plane in vacuum.
-
-    The Fourier coefficients of colocated E/H give the signed normal power
-    of each order. Evanescent orders carry no far-field transmitted power.
-    Monitors must be in homogeneous vacuum, sufficiently far from the device.
-    """
-    x, y = np.asarray(grid.centers("x")), np.asarray(grid.centers("y"))
-    xx, yy = np.meshgrid(x, y, indexing="xy")
-    period_x = np.ptp(grid.axis_edges("x"))
-    period_y = np.ptp(grid.axis_edges("y"))
-    weights = np.asarray(monitor.integration_weights)
-    if not weights.size:
-        weights = np.full(xx.size, period_x * period_y / xx.size)
-    area = weights.sum()
-    k0 = 2 * np.pi * frequency / bz.LIGHT_SPEED
-    gx, gy = 2 * np.pi / period_x, 2 * np.pi / period_y
-    mx = int(np.ceil((k0 + abs(wavevector[0])) / gx))
-    my = int(np.ceil((k0 + abs(wavevector[1])) / gy))
-    if 2 * mx + 1 > x.size or 2 * my + 1 > y.size:
-        raise ValueError(
-            "Mesh is too coarse to resolve all propagating diffraction orders."
-        )
-    fields = {c: monitor_dft_component(monitor, c)[0] for c in ("Ex", "Ey", "Hx", "Hy")}
-    if any(value.size != xx.size for value in fields.values()):
-        raise ValueError(
-            "Diffraction analysis requires a monitor spanning the full cell."
-        )
-    orders = []
-    for m in range(-mx, mx + 1):
-        for n in range(-my, my + 1):
-            kx, ky = wavevector[0] + m * gx, wavevector[1] + n * gy
-            if kx * kx + ky * ky >= k0 * k0 * (1 - 1e-12):
-                continue
-            basis = np.exp(-1j * (kx * xx + ky * yy)).reshape(-1)
-            coefficients = {
-                c: np.sum(weights * value * basis) / area for c, value in fields.items()
-            }
-            power = (
-                0.5
-                * area
-                * np.real(
-                    coefficients["Ex"] * np.conj(coefficients["Hy"])
-                    - coefficients["Ey"] * np.conj(coefficients["Hx"])
-                )
-            )
-            orders.append({"m": m, "n": n, "power_w": float(power)})
-    return orders
+def _powers(results, monitor):
+    return [
+        {"m": order.m, "n": order.n, "power_w": order.net_power}
+        for order in diffraction_orders(results, monitor)
+    ]
 
 
 def simulate_cell(frequency, angle, spacing, *, device, period=320e-9):
@@ -107,14 +64,12 @@ def simulate_cell(frequency, angle, spacing, *, device, period=320e-9):
         ],
     )
     result = simulation.run(backend="jax", progress=False).renormalize(None)
-    return result, simulation.compile(backend="jax").grid.geometry, vector
+    return result
 
 
 def characterize(frequency, angle, spacing, *, period=320e-9):
-    reference, grid, vector = simulate_cell(
-        frequency, angle, spacing, device=False, period=period
-    )
-    device, _, _ = simulate_cell(frequency, angle, spacing, device=True, period=period)
+    reference = simulate_cell(frequency, angle, spacing, device=False, period=period)
+    device = simulate_cell(frequency, angle, spacing, device=True, period=period)
     incident_power = float(reference["input"].flux[0])
     # Subtract complex incident E/H before computing reflected power.
     reflected = replace(
@@ -132,8 +87,8 @@ def characterize(frequency, angle, spacing, *, period=320e-9):
     amplitude = np.vdot(incident, transmitted) / np.vdot(incident, incident)
     T = float(device["output"].flux[0] / reference["output"].flux[0])
     R = float(-reflected.flux[0] / incident_power)
-    transmitted_orders = diffraction_powers(device["output"], grid, vector, frequency)
-    reflected_orders = diffraction_powers(reflected, grid, vector, frequency)
+    transmitted_orders = _powers(device, "output")
+    reflected_orders = _powers(replace(device, monitors={"input": reflected}), "input")
     for order in transmitted_orders:
         order["efficiency"] = order["power_w"] / incident_power
     for order in reflected_orders:

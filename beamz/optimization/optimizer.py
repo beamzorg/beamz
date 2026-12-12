@@ -198,6 +198,12 @@ class AdamOptimizer(Specification):
                 self.schedule,
                 region.penalty_input,
                 self.design.adjoint_source_grouping,
+                *(
+                    (self.design.etch_robustness,)
+                    if self.design.etch_robustness is not None
+                    else ()
+                ),
+                *(("subpixel",) if self.design.material_mapping == "subpixel" else ()),
             ),
             self.design.simulation,
             legacy_defaults=legacy_defaults,

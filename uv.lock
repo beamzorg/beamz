@@ -156,6 +156,10 @@ gdsfactory = [
     { name = "gdsfactory", version = "8.18.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14'" },
     { name = "gdsfactory", version = "9.45.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14'" },
 ]
+layout = [
+    { name = "klayout", version = "0.30.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.14'" },
+    { name = "klayout", version = "0.30.9", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.14'" },
+]
 lint = [
     { name = "pyright" },
     { name = "ruff" },
@@ -199,6 +203,7 @@ requires-dist = [
     { name = "hypothesis", marker = "extra == 'test'", specifier = ">=6.100.0" },
     { name = "ipykernel", marker = "extra == 'dev'", specifier = ">=6.29.0" },
     { name = "jax", specifier = ">=0.4.0" },
+    { name = "klayout", marker = "extra == 'layout'", specifier = ">=0.30.6" },
     { name = "matplotlib", specifier = ">=3.8.0" },
     { name = "maturin", marker = "extra == 'dev'", specifier = ">=1.9,<2" },
     { name = "meshio", marker = "extra == 'dev'", specifier = ">=5.3" },
@@ -232,7 +237,7 @@ requires-dist = [
     { name = "vulture", marker = "extra == 'lint'", specifier = ">=2.14" },
     { name = "xarray", specifier = ">=2024.0.0" },
 ]
-provides-extras = ["mma", "gds", "gdsfactory", "mesh", "dev", "lint", "ubc", "test"]
+provides-extras = ["mma", "layout", "gds", "gdsfactory", "mesh", "dev", "lint", "ubc", "test"]
 
 [package.metadata.requires-dev]
 gds-json = [{ name = "meteorjson", extras = ["orjson"], specifier = ">=3.13,<4" }]

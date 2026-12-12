@@ -83,6 +83,31 @@ co-polarized zeroth-order transmission amplitude. Its argument is the device's
 phase shift relative to empty-cell propagation. Total transmission may contain
 cross polarization and additional diffraction orders.
 
+## Diffraction orders
+
+`beamz.analysis.diffraction_orders(results, "output")` returns one record per
+frequency and propagating order. Use a full-cell 3D flux monitor or field
+monitor with all four tangential components. Both transverse axes must be
+periodic or Bloch. The observation plane must lie in a homogeneous, lossless,
+nonmagnetic medium. Set `refractive_index` to its real index (default 1).
+Results retain the boundary wavevector, so the analysis needs no live solver.
+
+- The integers `m, n` follow the transverse axes in XYZ order. Each transverse
+  wavevector component is the Bloch component plus 2π times the order divided
+  by the period. The phase reference is the monitor centre.
+- `plus` and `minus` contain complex electric (s, p) amplitudes for the positive
+  and negative monitor axis. The s direction is the positive normal crossed
+  with the transverse unit direction. At normal incidence use the first
+  transverse axis in place of that direction. The p direction is s crossed
+  with the propagation direction.
+- `angle_rad` is the angle from the corresponding travel-side normal.
+  `net_power` equals `power_plus - power_minus` and retains the monitor's source
+  normalization. Divide by incident reference power to obtain efficiency.
+- Request specific orders with `orders=[(0, 0), (1, 0)]`. Evanescent orders
+  have imaginary positive `k_normal`, no real angle and zero far-field power.
+  At grazing incidence the two directions coincide, so amplitudes are
+  undefined. Refine the mesh if an order exceeds the sampling limit.
+
 The runnable `examples/meta_atom_bloch.py` demonstrates a dielectric pillar at
 normal and oblique incidence, saves complex amplitude and power, and compares
 successive meshes. Its Fourier analysis reports each propagating diffraction

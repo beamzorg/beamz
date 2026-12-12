@@ -1,16 +1,16 @@
 """Complex acquisition and diffraction power against explicit Fourier sums."""
 
-from types import SimpleNamespace
+from dataclasses import replace
 
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
 import beamz as bz
+from beamz.analysis import diffraction_orders
 from beamz.simulation.execute import initial_program_state
 from beamz.simulation.observe import update_monitors
 from beamz.simulation.results import MonitorResults
-from examples.meta_atom_bloch import diffraction_powers
 
 
 @pytest.mark.parametrize(
@@ -159,21 +159,93 @@ def test_diffraction_orders_separate_two_known_plane_waves():
         "Ex": np.zeros((1, x.size)),
         "Hy": np.zeros((1, x.size)),
     }
-    monitor = SimpleNamespace(
+    run = bz.Simulation(
+        size=(1.2e-6, 1.2e-6, 0.4e-6),
+        resolution=50e-9,
+        time=np.arange(3) * 1e-17,
+        boundaries=[bz.Bloch(axes=("x", "y"), wavevector=(kx, 0, 0))],
+        monitors=[
+            bz.FluxMonitor(
+                name="out",
+                center=(0, 0, 0),
+                size=(1.2e-6, 1.2e-6, 0),
+                freqs=[frequency],
+            )
+        ],
+    ).run(backend="jax", performance=False)
+    monitor = replace(
+        run["out"],
         dft_fields=fields,
-        dft_frequencies=np.array([frequency]),
         dft_weight_sum=np.ones(1),
+        dft_base_dt=0.0,
         dft_amplitude_scale=1.0,
-        integration_weights=np.full(x.size, 50e-9**2),
     )
-    orders = diffraction_powers(monitor, grid, (kx, 0, 0), frequency)
+    data = replace(run, monitors={"out": monitor})
+    orders = diffraction_orders(data, "out")
     for order in orders:
+        key = order.m, order.n
         np.testing.assert_allclose(
-            order["power_w"],
-            expected.get((order["m"], order["n"]), 0),
-            atol=1e-27,
-            rtol=1e-12,
+            order.net_power, expected.get(key, 0), atol=1e-27, rtol=1e-12
         )
+        phase = np.exp(1j * order.transverse_wavevector[0] * 0.6e-6)
+        np.testing.assert_allclose(
+            order.plus, [amplitudes.get(key, 0) * phase, 0], atol=1e-12
+        )
+        np.testing.assert_allclose(order.minus, [0, 0], atol=1e-12)
     np.testing.assert_allclose(
-        sum(o["power_w"] for o in orders), sum(expected.values()), rtol=1e-12
+        sum(o.net_power for o in orders), sum(expected.values()), rtol=1e-12
+    )
+
+
+def test_periodic_counterpropagating_p_waves_and_cutoff():
+    period = 1.2e-6
+    index = 1.5
+    frequencies = bz.LIGHT_SPEED / (index * period) * np.array([0.8, 1.0, 1.25])
+    run = bz.Simulation(
+        size=(period, period, 0.4e-6),
+        resolution=50e-9,
+        time=np.arange(3) * 1e-17,
+        boundaries=[bz.Periodic(axes=("x", "y"))],
+        monitors=[
+            bz.FluxMonitor(
+                center=(0, 0, 0),
+                size=(period, period, 0),
+                freqs=frequencies,
+                name="out",
+            )
+        ],
+    ).run(backend="jax", performance=False)
+    y = run.metadata.grid.centers("y") - period / 2
+    phase = np.repeat(np.exp(2j * np.pi * y / period), len(y))
+    cosine = np.array([0.75j, 0, 0.6])[:, None]
+    plus, minus = 1 + 0.2j, -0.3 + 0.4j
+    impedance = np.sqrt(bz.MU_0 / bz.EPS_0) / index
+    # k_parallel along y, s = -x. Tangential p switches sign with propagation.
+    fields = {
+        "Ey": cosine * (plus - minus) * phase,
+        "Hx": np.broadcast_to(-(plus + minus) * phase / impedance, (3, phase.size)),
+        "Hy": np.zeros((3, phase.size)),
+        "Ex": np.zeros((3, phase.size)),
+    }
+    monitor = replace(
+        run["out"],
+        dft_fields=fields,
+        dft_weight_sum=np.ones(3),
+        dft_base_dt=0.0,
+        dft_amplitude_scale=1.0,
+    )
+    data = replace(run, monitors={"out": monitor})
+    near, grazing, far = diffraction_orders(
+        data, "out", orders=[(0, 1)], refractive_index=index
+    )
+    assert near.kind == "evanescent" and near.angle_rad is None
+    assert near.k_normal.imag > 0 and near.power_plus == near.power_minus == 0
+    assert grazing.kind == "grazing" and grazing.plus is grazing.minus is None
+    assert far.kind == "propagating"
+    for order in [near, far]:
+        np.testing.assert_allclose(order.plus, [0, plus], atol=1e-12)
+        np.testing.assert_allclose(order.minus, [0, minus], atol=1e-12)
+    np.testing.assert_allclose(far.net_power, monitor.flux[2], rtol=1e-12)
+    np.testing.assert_allclose(
+        far.power_plus, period**2 * 0.6 * abs(plus) ** 2 / (2 * impedance), rtol=1e-12
     )

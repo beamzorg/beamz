@@ -7,7 +7,6 @@ import jax.numpy as jnp
 import numpy as np
 from jax.core import Tracer
 
-from beamz.const import LIGHT_SPEED
 from beamz.design.materials import Material
 from beamz.devices.monitors import FieldMonitor, ModeMonitor
 from beamz.devices.sources import GaussianBeamSource, ModeSource
@@ -15,6 +14,8 @@ from beamz.simulation.differentiable import (
     TOPOLOGY_NUMERICS_VERSION,
     topology_coefficients,
     topology_material_grid,
+    yee_topology_coefficients,
+    yee_topology_material_grid,
 )
 from beamz.simulation.differentiation import (
     _checkpoint_interval,
@@ -78,6 +79,7 @@ class TopologyProblem:
         adjoint_decay_tolerance=1e-4,
         adjoint_source_grouping="frequency",
         output_monitor_names=None,
+        _planar=None,
     ):
         if gradient_backend not in ("autodiff", "adjoint"):
             raise ValueError("gradient_backend must be 'autodiff' or 'adjoint'.")
@@ -116,6 +118,7 @@ class TopologyProblem:
             if objective is not None
             else tuple((name, None) for name in output_monitor_names or ())
         )
+        self._planar = _planar
         self._design = None
         compile_simulation = simulation
         if topology.materials is not None:
@@ -167,6 +170,11 @@ class TopologyProblem:
         scan = build(self.program, checkpoint_interval=self.checkpoint_interval)
 
         def simulate(density, beta):
+            if self._planar is not None:
+                supports = self._planar.supports(self.program, density)
+                return scan(
+                    self._initial, yee_topology_coefficients(self.program, supports)
+                )
             if self._design is not None:
                 rho = self._physical_density(density, beta)
                 supports = self._design.supports(rho)
@@ -240,10 +248,15 @@ class TopologyProblem:
                     self._binding_results, self.program, names
                 )
         values = jnp.asarray(density, dtype=jnp.float32)
-        if values.shape != self.topology.density_shape:
+        shape = (
+            self._planar.shape
+            if self._planar is not None
+            else self.topology.density_shape
+        )
+        if values.shape != shape:
             raise ValueError("Density must match the topology density shape.")
         if not isinstance(values, Tracer):
-            values = self._density(values)
+            check_density(values, shape)
         if self._spectral_adjoint is None:
             state = self._simulate(values, jnp.asarray(beta, dtype=jnp.float32))
         else:
@@ -269,19 +282,15 @@ class TopologyProblem:
         grid = program.grid
         if not program.config.is_3d and sim.plane_2d != "xy":
             raise ValueError("TopologyProblem supports 2D xy or 3D simulations.")
-        if (
-            grid.geometry.metric_kind_for(
-                tuple("xyz" if program.config.is_3d else "xy")
-            )
-            != "isotropic_uniform"
-            or program.sharding.layout.enabled
-        ):
+        axes = tuple("xyz" if program.config.is_3d else "xy")
+        uniform = grid.geometry.metric_kind_for(axes) == "isotropic_uniform"
+        if program.sharding.layout.enabled or (not uniform and self._planar is None):
             raise ValueError("TopologyProblem requires an unsharded uniform grid.")
         if sim.design != spec.design:
             raise ValueError(
                 "TopologySpec.design must match the base simulation design."
             )
-        if sim.material_grid is not None:
+        if sim.material_grid is not None and self._planar is None:
             raise ValueError(
                 "TopologyProblem currently requires design-rasterized materials."
             )
@@ -375,15 +384,15 @@ class TopologyProblem:
             float(np.min(grid.permittivity)),
             getattr(self._design, "min_permittivity", np.inf),
         )
-        cfl = (
-            sim.resolution
-            * np.sqrt(min_eps / (3 if program.config.is_3d else 2))
-            / LIGHT_SPEED
-        )
+        cfl = grid.geometry.cfl_time_step(active_axes=axes) * np.sqrt(min_eps)
         if program.config.dt > cfl * (1 + 1e-6):
             raise ValueError(
                 "Simulation timestep violates the CFL bound for the topology material range."
             )
+        self._validate_clearance()
+
+    def _validate_clearance(self):
+        sim, spec, grid = self.simulation, self.topology, self.program.grid
         # A fixed source or modal basis is valid only if its entire transverse
         # material slice is outside the design, with a two-cell sampling margin.
         coordinates = np.nonzero(spec.region_mask)[::-1]
@@ -405,7 +414,13 @@ class TopologyProblem:
                 raise ValueError(
                     "Optimization mode planes must be normal to an active grid axis."
                 )
-            position = float(device.center[axis]) / sim.resolution
+            if self._planar is None:
+                position = float(device.center[axis]) / sim.resolution
+            else:
+                edges = grid.geometry.axis_edges("xyz"[axis])
+                position = float(
+                    np.interp(device.center[axis], edges, np.arange(len(edges)))
+                )
             if grid.pml_data is not None:
                 sigma = grid.pml_data.get(f"sigma_{'xyz'[axis]}")
                 if sigma is not None:
@@ -626,6 +641,15 @@ class TopologyProblem:
 
     def material_simulation(self, density, *, beta=1.0):
         """Create an ordinary simulation with the identical density material map."""
+        if self._planar is not None:
+            check_density(density, self._planar.shape)
+            rho = jnp.asarray(density, dtype=jnp.float32)
+            eps = self._planar.cell.paint(self._base_eps, self._planar.contrast * rho)
+            supports = self._planar.supports(self.program, rho)
+            materials = yee_topology_material_grid(self.program, eps, supports)
+            return self.simulation.updated_copy(
+                material_grid=materials, grid_spec=None, time=self.simulation.time
+            )
         if self._design is not None:
             rho = self._physical_density(self._density(density), self._beta(beta))
             materials = self._design.material_grid_at(np.asarray(rho))

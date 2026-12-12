@@ -160,3 +160,16 @@ _.estimated_first_solve_s
 _.minimum_overlap
 _.macro_level_stride
 _.observation_slots
+
+# Public observable fields and layout diagnostics consumed by users and tests.
+_.k_normal
+_.net_power
+_.purcell_factor
+_.far_field
+_.frequency_std
+_.decay_rate_std
+_.complex_frequency
+_.q_factor
+_.phase_rad
+_.relative_error
+_.z_range

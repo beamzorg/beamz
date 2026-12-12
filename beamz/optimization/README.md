@@ -160,12 +160,57 @@ finite z thickness. Set `parameterization="volumetric"` for independent `(z, y, 
 voxels. `FilterProject` and `ErosionDilationPenalty` work in both dimensions;
 the volumetric conic filter uses a spherical kernel and FFT convolution.
 
-The density grid's `pixel_size` can differ from the FDTD `resolution`. Transform
-and project on the density grid, then linearly sample physical density at FDTD
-cell centers. The derivative includes the exact interpolation transpose.
-Region bounds must align to the FDTD grid and sizes must be integer multiples
-of `pixel_size`. Fixed-density masks constrain the density grid; interpolation
-can blend their interfaces on a different FDTD grid.
+With the default `material_mapping="cell"`, bounds align to the uniform FDTD
+grid. The density pixel size may differ from the simulation resolution.
+The map interpolates transformed density at FDTD cell centers, including
+interfaces of fixed pixels. The gradient uses the interpolation transpose.
+
+For a planar region on a fixed 3D grid, choose `material_mapping="subpixel"`
+and `gradient_backend="autodiff"` in `InverseDesign`. This supports unsharded
+JAX and native CUDA with lossless, scalar, nonmagnetic dielectrics. The seed
+simulation fixes the uniform or automatically graded grid, the time samples
+and the port modes. Changing the mapping or grid invalidates an optimizer
+checkpoint.
+
+Each transformed pixel represents a constant permittivity extruded through
+the exact layer thickness. The map weights it by physical overlap with each
+cell and each Ex, Ey and Ez control volume. Affected supports use arithmetic
+volume averaging, including the fixed geometry outside the editable part of
+a partially covered support. Untouched supports retain their compiled values.
+The sparse overlap tables are built once. JAX differentiates the same map
+used by `to_simulation`. Use `export_design(..., mode="pixel_exact")` and
+volume smoothing for an independent binary layout check.
+
+For an explicit rectilinear `MaterialGrid`, supply direct electric Yee arrays
+and a low-index fill throughout all affected supports. Geometry export requires
+the original `Design`. Volumetric parameters and the spectral adjoint remain
+available with the default cell mapping.
+
+### Polygon shape optimization
+
+Use `PolygonDesignRegion` instead of `TopologyDesignRegion` to move vertices
+of one simple polygon. Supply `vertices` as ordered xy pairs in metres
+relative to the region center. Omit the closing duplicate. Either winding
+works, including concave shapes. Set `max_displacement` in metres as a
+scalar, an xy pair or one xy pair per vertex. A zero pins that coordinate.
+The region rejects motion bounds that could collapse edges, allow crossings
+or move vertices outside the region.
+
+Adam updates an array of shape `(vertex_count, 2)`. A parameter of 0.5
+corresponds to the supplied vertex. Values 0 and 1 reach the negative and
+positive displacement limits. Use `region.vertices_at(result.final_params)`
+to inspect the optimized control polygon.
+
+The solver samples signed distance at pixel centers. A cubic transition
+of full width `smoothing` (default twice `pixel_size`) converts that distance
+to density. Very narrow transitions can leave no pixels with useful gradients.
+At equal distances the derivative follows one nearest edge. Masks use
+`region.density_shape` and penalties act on physical density. The usual
+filters, etch cases and material mappings apply. Export thresholds the
+processed density, so the final contour can differ from the control polygon.
+Check the exported layout and repeat the solve at finer resolution.
+
+### Source and monitor placement
 
 A simulation may use one fixed `ModeSource` or 3D `GaussianBeamSource`. Its
 source spectrum normalizes the modal amplitudes; `ModePower` divides by incident
@@ -182,16 +227,78 @@ polygon layer per z voxel. It supports `contour` or `pixel_exact` footprints,
 including fixed density masks. Large volumes can create many polygons; re-simulate
 the export to assess thresholding and rasterization effects.
 
-The design must align to an unsharded uniform grid,
-use scalar lossless materials, and stay outside the absorber and fixed mode
-planes. The spectral adjoint additionally requires decayed fields and full-run
+Both mappings require an unsharded grid and scalar lossless materials.
+Keep the region outside the absorber and fixed mode planes. The spectral adjoint additionally requires decayed fields and full-run
 rectangular DFT monitors and nonperiodic boundaries. Use autodiff for periodic
 boundaries; nonzero Bloch wavevectors do not support mode sources or monitors.
 
-`FilterProject` and `ErosionDilationPenalty` provide differentiable smoothing,
-projection, and soft geometric penalties. They do not guarantee minimum feature
-sizes, connectivity, or a binary final design. Verify the exported geometry with
-an independent simulation and resolution checks.
+`FilterProject` and `ErosionDilationPenalty` provide smoothing, projection
+and soft geometric penalties. For separate width and gap limits, set
+`penalties=(MinimumFeaturePenalty(min_width=200e-9, min_spacing=150e-9),)`
+on the region. A zero limit disables that rule. Limits round up to design
+pixels. Each solid pixel must fit inside an all-solid axis-aligned square
+of the required width. Each void pixel must likewise fit inside an all-void
+square of the required spacing. Squares stay inside the region and each
+z layer is checked independently.
+
+During optimization the penalty measures the mean squared density change
+needed to open each phase with its square. For a binary design it equals
+the weighted fraction of violating pixels. To locate failures, pass the
+physical density to `rule.violations(density, region.pixel_size)` and inspect
+the boolean `width` and `spacing` masks. The default threshold is 0.5.
+
+`result.export_design(mode="pixel_exact", check_features=True)` rejects
+violations of any configured minimum feature rule after thresholding,
+including fixed pixels. This grid check does not certify diagonal distances,
+connectivity, contour geometry or joins to external structures.
+
+### Layout checks
+
+Install the optional `beamz[layout]` extra to use KLayout.
+`result.export_design(check_features="layout")` checks the final high-index
+material against every configured `MinimumFeaturePenalty` and rejects
+violations. Both contour and pixel-exact export support this option. Each
+distinct xy cross-section is checked inside the design domain, including
+fixed geometry, holes and joins. Later structures overwrite earlier ones.
+
+For diagnostics, export without the guard and call
+`rule.layout_violations(exported, material, grid_size=1e-9)` with the BeamZ
+material to check. Each result identifies the rule, two offending edge
+segments (`first` and `second`) and their `z_range`, all in metres.
+Multiple edge pairs can describe one defect.
+
+The Euclidean checks snap xy vertices to the nearest database unit and
+round rule limits up to whole units. Set `layout_grid_size` on export to
+match the fabrication grid (default 1 nm). Snapping only affects the check.
+Use a finer grid if a polygon collapses. The checker supports vertical
+polygon extrusions and boxes. Connectivity, vertical clearance and other
+process rules still require separate verification.
+
+### Etch robustness
+
+Set `etch_robustness=EtchRobustness(over_etch=20e-9, under_etch=30e-9)` on
+`InverseDesign` to evaluate the nominal design, a 20 nm loss of solid per
+edge and a 30 nm gain per edge. Both magnitudes are in metres. Zero omits
+that case. Each case adds a field solve using the same grid and port modes.
+
+The optimizer maximizes the lowest score or minimizes the highest score.
+A positive `temperature` in objective units replaces the worst score with
+a smooth approximation using the log of the mean exponential. Equal scores
+retain their value. The region penalty is applied once to the nominal design.
+Changing the etch settings requires a new optimizer checkpoint.
+
+Use `design.etch_scores(result.final_params, objective, beta=result.beta)`
+to inspect individual scores before penalties. Pass the same objective
+settings through `post_process_kwargs` if using scheduled weights.
+`design.to_simulation` accepts a signed `etch_bias` in metres for verification.
+Positive values grow the solid. Ordinary simulation and export default to
+the nominal design.
+
+This model applies square erosion or dilation to the transformed density
+in each xy layer, interpolating between adjacent pixel radii along each
+axis. Fixed pixels stay pinned. Only pixels inside the region contribute.
+It approximates lateral bias and leaves layer thickness, external structures
+and sidewall angles unchanged.
 
 Use `OptimizationSchedule` with `LinearSchedule` or `StepSchedule` for projection,
 penalty, and objective-weight continuation. A schedule has its own fixed horizon;

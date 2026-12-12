@@ -355,3 +355,55 @@ def test_target_steps_checkpoint_interval_and_snapshot_policy(design, tmp_path):
             optimizer.run(transmission, steps=value)
     with pytest.raises(ValueError, match="checkpoint_every"):
         optimizer.run(transmission, steps=1, checkpoint_every=0)
+
+
+@pytest.mark.parametrize("backend", ["autodiff", "adjoint"])
+def test_etch_objective_matches_separate_solves_and_directional_derivative(
+    design, backend
+):
+    rule = bi.EtchRobustness(over_etch=40e-9, under_etch=70e-9, temperature=0.03)
+    robust = design.updated_copy(gradient_backend=backend, etch_robustness=rule)
+    params = design.design_region.initial_parameters
+    scores = robust.etch_scores(params, transmission)
+    assert tuple(scores) == ("nominal", "over_etch", "under_etch")
+    np.testing.assert_allclose(
+        scores["nominal"], design.make_objective_fn(transmission)(params), rtol=2e-5
+    )
+    assert np.ptp(list(scores.values())) > 1e-6
+    fn = robust.make_objective_fn(transmission)
+    value, grad = jax.value_and_grad(fn)(params)
+    expected = -0.03 * np.log(
+        np.mean(np.exp(-np.array(list(scores.values()), dtype=float) / 0.03))
+    )
+    np.testing.assert_allclose(value, expected, rtol=2e-5)
+    # A common shift avoids crossing nearly tied neighbor extrema.
+    h = 0.0005
+    fd = (fn(params + h) - fn(params - h)) / (2 * h)
+    np.testing.assert_allclose(grad.sum(), fd, rtol=0.01, atol=0.0001)
+
+
+def test_etch_checkpoint_and_worst_case(design, tmp_path):
+    rule = bi.EtchRobustness(0, 80e-9)
+    robust = design.updated_copy(etch_robustness=rule)
+    params = design.design_region.initial_parameters
+    scores = robust.etch_scores(params, transmission)
+    assert set(scores) == {"nominal", "under_etch"}
+    np.testing.assert_allclose(
+        robust.make_objective_fn(transmission)(params), min(scores.values())
+    )
+    np.testing.assert_allclose(
+        robust.make_objective_fn(transmission, maximize=False)(params),
+        -max(scores.values()),
+    )
+    path = tmp_path / "etch.npz"
+    opt = bi.AdamOptimizer(design=robust, learning_rate=0.01)
+    result = opt.run(transmission, steps=1, checkpoint=path)
+    np.testing.assert_allclose(result.history[0].post_process_val, min(scores.values()))
+    np.testing.assert_array_equal(
+        opt.load_result(path, transmission).final_params, result.final_params
+    )
+    changed = robust.updated_copy(etch_robustness=rule.updated_copy(under_etch=70e-9))
+    with pytest.raises(ValueError, match="different|incompatible|match"):
+        bi.AdamOptimizer(design=changed, learning_rate=0.01).load_result(
+            path, transmission
+        )

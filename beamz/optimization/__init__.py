@@ -14,13 +14,16 @@ from .projections import smoothed_heaviside, subpixel_smoothed_projection
 from .region import (
     CustomInitializationSpec,
     ErosionDilationPenalty,
+    EtchRobustness,
     FilterProject,
+    MinimumFeaturePenalty,
     RandomInitializationSpec,
     TopologyDesignRegion,
     UniformInitializationSpec,
 )
 from .result import InverseDesignResult, OptimizationStep, TopologyResult
 from .schedules import LinearSchedule, OptimizationSchedule, StepSchedule
+from .shape import PolygonDesignRegion
 from .topology import TopologySpec, TopologyState
 
 __all__ = [
@@ -30,10 +33,13 @@ __all__ = [
     "AdamOptimizer",
     "CustomInitializationSpec",
     "ErosionDilationPenalty",
+    "EtchRobustness",
     "FilterProject",
+    "MinimumFeaturePenalty",
     "InverseDesign",
     "InverseDesignResult",
     "OptimizationStep",
+    "PolygonDesignRegion",
     "RandomInitializationSpec",
     "TopologyDesignRegion",
     "UniformInitializationSpec",

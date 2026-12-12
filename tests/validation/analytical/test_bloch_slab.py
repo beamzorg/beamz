@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 import beamz as bz
+from beamz.analysis import diffraction_orders
 from tests.validation.analytical.bloch_slab_reference import (
     calibrated_transmission,
     oblique_slab_amplitudes,
@@ -72,6 +73,13 @@ def test_empty_oblique_cell_directionality_and_phase(sign, graded):
 @pytest.mark.parametrize("sign", [-1, 1])
 def test_oblique_injection_supports_every_signed_normal(axis, sign):
     reference = run_oblique_slab(None, 40e-9, axis=axis, sign=sign)
+    (order,) = diffraction_orders(reference, "output")
+    np.testing.assert_allclose(order.net_power, reference["output"].flux[0], rtol=0.003)
+    np.testing.assert_allclose(order.angle_rad, np.deg2rad(25), atol=1e-6)
+    forward, backward = (
+        (order.plus, order.minus) if sign > 0 else (order.minus, order.plus)
+    )
+    assert abs(forward[0]) > 100 * max(abs(forward[1]), abs(backward[0]))
     assert sign * reference["input"].flux[0] > 0
     assert np.max(abs(reference["back"].flux / reference["input"].flux)) < 2e-4
     np.testing.assert_allclose(
