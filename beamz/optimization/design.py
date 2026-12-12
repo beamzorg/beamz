@@ -29,6 +29,7 @@ class InverseDesign(Specification):
     backend: str = field(
         default="jax", metadata={"beamz_checkpoint_legacy_default": True}
     )
+    material_mapping: str = field(default="cell", metadata={"beamz_cache": False})
     _problem: TopologyProblem = field(init=False, repr=False, compare=False)
     _slices: tuple = field(init=False, repr=False, compare=False)
 
@@ -42,23 +43,38 @@ class InverseDesign(Specification):
         sizes = np.asarray(region.size[:ndim])
         if ndim == 3 and (not np.isfinite(sizes[2]) or sizes[2] <= 0):
             raise ValueError("A 3D design region requires finite positive thickness.")
-        low = (center[:ndim] - sizes / 2) / sim.resolution
-        counts = sizes / sim.resolution
-        if not (
-            np.allclose(low, np.round(low), rtol=0, atol=1e-6)
-            and np.allclose(counts, np.round(counts), rtol=0, atol=1e-6)
-        ):
-            raise ValueError("Design-region bounds must align to the simulation grid.")
-        starts, counts = (
-            np.round(low).astype(int)[::-1],
-            np.round(counts).astype(int)[::-1],
-        )
-        if np.any(starts < 0) or np.any(starts + counts > shape):
-            raise ValueError("The design region must lie inside the simulation.")
-        slices = tuple(
-            slice(start, start + count)
-            for start, count in zip(starts, counts, strict=True)
-        )
+        planar = None
+        if self.material_mapping == "subpixel":
+            from ._planar import PlanarBinding
+
+            if self.gradient_backend != "autodiff":
+                raise ValueError(
+                    "Subpixel mapping requires gradient_backend='autodiff'."
+                )
+            planar = PlanarBinding(sim, region)
+            slices = planar.cell.slices
+        elif self.material_mapping == "cell":
+            low = (center[:ndim] - sizes / 2) / sim.resolution
+            counts = sizes / sim.resolution
+            if not (
+                np.allclose(low, np.round(low), rtol=0, atol=1e-6)
+                and np.allclose(counts, np.round(counts), rtol=0, atol=1e-6)
+            ):
+                raise ValueError(
+                    "Design-region bounds must align to the simulation grid."
+                )
+            starts, counts = (
+                np.round(low).astype(int)[::-1],
+                np.round(counts).astype(int)[::-1],
+            )
+            if np.any(starts < 0) or np.any(starts + counts > shape):
+                raise ValueError("The design region must lie inside the simulation.")
+            slices = tuple(
+                slice(start, start + count)
+                for start, count in zip(starts, counts, strict=True)
+            )
+        else:
+            raise ValueError("material_mapping must be 'cell' or 'subpixel'.")
         mask = np.zeros(shape, dtype=bool)
         mask[slices] = True
         names = self.output_monitor_names
@@ -84,11 +100,13 @@ class InverseDesign(Specification):
             eps_min=region.eps_bounds[0],
             eps_max=region.eps_bounds[1],
             projection_type="identity",
+            _base_grid=sim._material_grid() if planar is not None else None,
         )
         # Request monitor data directly; the user objective supplies its VJP.
         problem = TopologyProblem(
             sim,
             topology,
+            _planar=planar,
             output_monitor_names=names,
             backend=self.backend,
             gradient_backend=self.gradient_backend,
@@ -104,6 +122,8 @@ class InverseDesign(Specification):
         if not isinstance(params, Tracer):
             self.design_region.check_params(np.asarray(params))
         physical = self.design_region.material_density(params, beta=beta)
+        if self.material_mapping == "subpixel":
+            return physical
         target_shape = tuple(s.stop - s.start for s in self._slices)
         if self.design_region.parameterization == "planar":
             target_shape = target_shape[-2:]
@@ -149,10 +169,15 @@ class InverseDesign(Specification):
         low = center - np.asarray(region.size) / 2
         # Use the already-validated integer grid placement. Center-size arithmetic
         # can leave a one-ulp seam against guides on the same cell edge.
-        low[:2] = [
-            self._slices[-1].start * self.simulation.resolution,
-            self._slices[-2].start * self.simulation.resolution,
-        ]
+        if self.simulation.material_grid is not None:
+            raise ValueError(
+                "Geometry export requires a Design, not a pre-rasterized grid."
+            )
+        if self.material_mapping == "cell":
+            low[:2] = [
+                self._slices[-1].start * self.simulation.resolution,
+                self._slices[-2].start * self.simulation.resolution,
+            ]
         is_3d = self._problem.program.config.is_3d
         z, depth = (float(low[2]), region.size[2]) if is_3d else (0.0, 0.0)
         design = self.simulation.design

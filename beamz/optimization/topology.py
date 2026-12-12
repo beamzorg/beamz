@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import InitVar, dataclass, field, replace
 from typing import Any
 
 import numpy as np
@@ -166,8 +166,9 @@ class TopologySpec:
     fixed_void: Any = field(default=None, repr=False, compare=False)
     fixed_structure_mask: np.ndarray = field(init=False, repr=False)
     filter_radius_cells: int = field(init=False)
+    _base_grid: InitVar[Any] = None
 
-    def __post_init__(self):
+    def __post_init__(self, _base_grid):
         if self.resolution is None:
             raise ValueError("TopologySpec requires explicit `resolution` (meters).")
         resolution = float(self.resolution)
@@ -214,7 +215,9 @@ class TopologySpec:
             object.__setattr__(self, "material_max", high)
             object.__setattr__(self, "eps_min", float(np.mean(low.epsilon_r[:3])))
             object.__setattr__(self, "eps_max", float(np.mean(high.epsilon_r[:3])))
-        base_grid = self.design.rasterize(resolution)
+        base_grid = (
+            self.design.rasterize(resolution) if _base_grid is None else _base_grid
+        )
         fixed = get_fixed_structure_mask(
             base_grid, float(self.eps_min), float(self.eps_max), mask
         )

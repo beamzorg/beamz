@@ -63,11 +63,18 @@ def topology_yee_permittivity(program, permittivity, mask):
 
 def topology_coefficients(program, permittivity, mask):
     """Bind scalar design permittivity to an existing execution plan."""
+    return yee_topology_coefficients(
+        program, topology_yee_permittivity(program, permittivity, mask)
+    )
+
+
+def yee_topology_coefficients(program, supports):
+    """Bind already sampled electric permittivities to the fixed scan."""
     updates = {}
     for axis, component, eps in zip(
         "xyz",
         ("Ex", "Ey", "Ez"),
-        topology_yee_permittivity(program, permittivity, mask),
+        supports,
         strict=True,
     ):
         if program.config.is_3d:
@@ -90,6 +97,13 @@ def topology_coefficients(program, permittivity, mask):
 
 def topology_material_grid(program, permittivity, mask):
     """Detach the same material mapping for an independent ordinary simulation."""
+    return yee_topology_material_grid(
+        program, permittivity, topology_yee_permittivity(program, permittivity, mask)
+    )
+
+
+def yee_topology_material_grid(program, permittivity, supports):
+    """Retain direct Yee arrays for an ordinary verification run."""
     from dataclasses import replace
 
     original = program.grid.material_grid
@@ -99,7 +113,7 @@ def topology_material_grid(program, permittivity, mask):
             f"eps_{axis}": np.asarray(value)
             for axis, value in zip(
                 "xyz",
-                topology_yee_permittivity(program, permittivity, mask),
+                supports,
                 strict=True,
             )
         }

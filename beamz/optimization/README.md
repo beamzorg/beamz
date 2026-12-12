@@ -160,12 +160,31 @@ finite z thickness. Set `parameterization="volumetric"` for independent `(z, y, 
 voxels. `FilterProject` and `ErosionDilationPenalty` work in both dimensions;
 the volumetric conic filter uses a spherical kernel and FFT convolution.
 
-The density grid's `pixel_size` can differ from the FDTD `resolution`. Transform
-and project on the density grid, then linearly sample physical density at FDTD
-cell centers. The derivative includes the exact interpolation transpose.
-Region bounds must align to the FDTD grid and sizes must be integer multiples
-of `pixel_size`. Fixed-density masks constrain the density grid; interpolation
-can blend their interfaces on a different FDTD grid.
+With the default `material_mapping="cell"`, bounds align to the uniform FDTD
+grid. The density pixel size may differ from the simulation resolution.
+The map interpolates transformed density at FDTD cell centers, including
+interfaces of fixed pixels. The gradient uses the interpolation transpose.
+
+For a planar region on a fixed 3D grid, choose `material_mapping="subpixel"`
+and `gradient_backend="autodiff"` in `InverseDesign`. This supports unsharded
+JAX and native CUDA with lossless, scalar, nonmagnetic dielectrics. The seed
+simulation fixes the uniform or automatically graded grid, the time samples
+and the port modes. Changing the mapping or grid invalidates an optimizer
+checkpoint.
+
+Each transformed pixel represents a constant permittivity extruded through
+the exact layer thickness. The map weights it by physical overlap with each
+cell and each Ex, Ey and Ez control volume. Affected supports use arithmetic
+volume averaging, including the fixed geometry outside the editable part of
+a partially covered support. Untouched supports retain their compiled values.
+The sparse overlap tables are built once. JAX differentiates the same map
+used by `to_simulation`. Use `export_design(..., mode="pixel_exact")` and
+volume smoothing for an independent binary layout check.
+
+For an explicit rectilinear `MaterialGrid`, supply direct electric Yee arrays
+and a low-index fill throughout all affected supports. Geometry export requires
+the original `Design`. Volumetric parameters and the spectral adjoint remain
+available with the default cell mapping.
 
 A simulation may use one fixed `ModeSource` or 3D `GaussianBeamSource`. Its
 source spectrum normalizes the modal amplitudes; `ModePower` divides by incident
@@ -182,9 +201,8 @@ polygon layer per z voxel. It supports `contour` or `pixel_exact` footprints,
 including fixed density masks. Large volumes can create many polygons; re-simulate
 the export to assess thresholding and rasterization effects.
 
-The design must align to an unsharded uniform grid,
-use scalar lossless materials, and stay outside the absorber and fixed mode
-planes. The spectral adjoint additionally requires decayed fields and full-run
+Both mappings require an unsharded grid and scalar lossless materials.
+Keep the region outside the absorber and fixed mode planes. The spectral adjoint additionally requires decayed fields and full-run
 rectangular DFT monitors and nonperiodic boundaries. Use autodiff for periodic
 boundaries; nonzero Bloch wavevectors do not support mode sources or monitors.
 

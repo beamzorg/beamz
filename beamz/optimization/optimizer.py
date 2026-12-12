@@ -198,6 +198,7 @@ class AdamOptimizer(Specification):
                 self.schedule,
                 region.penalty_input,
                 self.design.adjoint_source_grouping,
+                *(("subpixel",) if self.design.material_mapping == "subpixel" else ()),
             ),
             self.design.simulation,
             legacy_defaults=legacy_defaults,

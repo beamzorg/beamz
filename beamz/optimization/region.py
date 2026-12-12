@@ -171,9 +171,9 @@ class TopologyDesignRegion(Specification):
 
     All lengths are metres. ``parameterization="planar"`` (default) uses (y, x)
     parameters extruded through z. ``"volumetric"`` uses independent (z, y, x)
-    voxels. Bounds must align to the simulation grid. The density grid may have
-    a different pixel_size; physical density is linearly sampled at FDTD cell
-    centers, and gradients use the exact transpose of that interpolation.
+    voxels. The default cell mapping requires grid-aligned bounds and linearly
+    samples density at FDTD cell centers. With subpixel mapping, planar pixels
+    are piecewise constant and integrated over each electric support in 3D.
     Optional boolean ``fixed_solid`` / ``fixed_void`` masks have ``params_shape`` and pin physical
     density to 1 / 0 before and after every transform, with zero parameter
     gradients at those cells. Export preserves their exact cell footprints.
