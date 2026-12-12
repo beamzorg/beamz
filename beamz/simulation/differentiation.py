@@ -168,18 +168,13 @@ def _build_differentiable_scan(program: CompiledProgram, checkpoint_interval):
     def split_dft(state):
         if not any(mon.dft_enabled for mon in program.monitors):
             return state
-        values, weights = [], []
-        for mon in program.monitors:
-            count = 6 * mon.freq_count * mon.dft_point_count if mon.dft_enabled else 0
-            values.append(slice(mon.dft_value_offset, mon.dft_value_offset + count))
-            weight_count = mon.freq_count if mon.dft_enabled else 0
-            weights.append(
-                slice(mon.dft_weight_offset, mon.dft_weight_offset + weight_count)
-            )
+        values = tuple(mon.dft_value_slice for mon in program.monitors)
         return state._replace(
             dft_vec_re=tuple(state.dft_vec_re[key] for key in values),
             dft_vec_im=tuple(state.dft_vec_im[key] for key in values),
-            dft_weight_sum=tuple(state.dft_weight_sum[key] for key in weights),
+            dft_weight_sum=tuple(
+                state.dft_weight_sum[mon.dft_weight_slice] for mon in program.monitors
+            ),
         )
 
     def pack_dft(state):
@@ -528,14 +523,8 @@ class DifferentiableSimulation:
         an explicit part of the caller's objective.
         """
         spec = self._monitor(monitor)
-        count = 6 * spec.freq_count * spec.dft_point_count
-        start = spec.dft_value_offset
-        values = (
-            state.dft_vec_re[start : start + count]
-            + 1j * state.dft_vec_im[start : start + count]
-        ).reshape((6, spec.freq_count, spec.dft_point_count))
-        start = spec.dft_weight_offset
-        weights = state.dft_weight_sum[start : start + spec.freq_count]
+        values = spec.complex_dft(state)
+        weights = state.dft_weight_sum[spec.dft_weight_slice]
         values = values * (2.0 / jnp.maximum(weights, 1e-18))[None, :, None]
         h_phase = jnp.exp(-1j * jnp.pi * spec.freq_hz * self.program.config.dt)
         return values.at[3:].multiply(h_phase[None, :, None])

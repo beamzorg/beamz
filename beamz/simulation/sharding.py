@@ -13,8 +13,9 @@ import jax.numpy as jnp
 import numpy as np
 
 from beamz._region_array import RegionArray, place_region_array
+from beamz.lattice import _FIELD_COMPONENTS
+from beamz.simulation.distributed import MESH_AXIS, field_spec
 from beamz.simulation.model import (
-    CpmlPackedSlabSpec,
     DerivativeMetricPlan,
     ShardingConfig,
     ShardingLayout,
@@ -24,24 +25,14 @@ from beamz.simulation.preparation_trace import trace_preparation
 
 # Sharding may pad the high side for equal device partitions. Padding is storage-only;
 # logical component shapes remain authoritative for curls, monitors, and result crops.
-_COMPONENT_NAMES = ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
-_AXIS_TO_INDEX = {"z": 0, "y": 1, "x": 2}
-_INDEX_TO_AXIS = ("z", "y", "x")
-_MESH_AXIS = "fdtd"
-
-
-def _disabled_sharding_config() -> ShardingConfig:
-    # Use one canonical disabled value so cache tokens do not depend on input spelling.
-    return ShardingConfig(enabled=False)
+_AXES = ("z", "y", "x")
 
 
 def normalize_sharding_config(value) -> ShardingConfig:
     """Normalize public sharding input into a stable configuration."""
 
-    # Resolve device layout once on the host so execution receives concrete placement
-    # objects.
     if value is None or value is False:
-        return _disabled_sharding_config()
+        return ShardingConfig()
     if isinstance(value, ShardingConfig):
         return value
     if value is True:
@@ -64,16 +55,12 @@ def sharding_cache_token(value) -> tuple[bool, str, int | None, str | None]:
 
 
 def _select_sharding_axis(axis: str, grid_shape: tuple[int, int, int]) -> str:
-    # Resolve device layout once on the host so execution receives concrete placement
-    # objects.
     axis = str(axis).lower()
-    if axis != "auto":
-        if axis not in _AXIS_TO_INDEX:
-            raise ValueError("sharding axis must be one of: 'auto', 'z', 'y', 'x'")
-        return axis
-    lengths = tuple(int(v) for v in grid_shape)
-    best = max(range(3), key=lambda idx: (lengths[idx], -idx))
-    return _INDEX_TO_AXIS[best]
+    if axis == "auto":
+        return _AXES[max(range(3), key=grid_shape.__getitem__)]
+    if axis not in _AXES:
+        raise ValueError("sharding axis must be one of: 'auto', 'z', 'y', 'x'")
+    return axis
 
 
 def _jax_devices_for_config(cfg: ShardingConfig) -> tuple[object, ...]:
@@ -104,19 +91,6 @@ def _jax_devices_for_config(cfg: ShardingConfig) -> tuple[object, ...]:
     return devices[:num_devices]
 
 
-def _pad_shape_for_devices(
-    shape: tuple[int, ...], axis: int, num_devices: int
-) -> tuple[int, ...]:
-    # Read dimensions from the authoritative layout so all allocations share one
-    # static contract.
-    out = list(int(v) for v in shape)
-    size = out[int(axis)]
-    remainder = size % int(num_devices)
-    if remainder:
-        out[int(axis)] = size + (int(num_devices) - remainder)
-    return tuple(out)
-
-
 def build_sharding_plan(
     fields,
     cfg: ShardingConfig,
@@ -124,112 +98,43 @@ def build_sharding_plan(
     is_3d: bool,
     aligned_components: bool = False,
 ) -> ShardingPlan:
-    # 1. Normalize the material-grid rank to canonical z-y-x order so every later shape
-    # calculation starts from the same physical domain contract.
-    logical_base_values = tuple(int(v) for v in fields.permittivity.shape)
-    if len(logical_base_values) == 2:
-        logical_base_shape = (
-            1,
-            logical_base_values[0],
-            logical_base_values[1],
-        )
-    elif len(logical_base_values) == 3:
-        logical_base_shape = (
-            logical_base_values[0],
-            logical_base_values[1],
-            logical_base_values[2],
-        )
-    else:
+    """Resolve one logical layout, padding only the selected partition axis."""
+    shape = tuple(map(int, fields.permittivity.shape))
+    if len(shape) == 2:
+        shape = (1, *shape)
+    if len(shape) != 3:
         raise ValueError(
-            f"Compiled storage requires a rank-2 or rank-3 material grid, got "
-            f"{logical_base_values!r}."
+            f"Compiled storage requires a rank-2 or rank-3 material grid, got {shape!r}."
         )
-    # 2. Build the unsharded layout directly from the canonical physical supports.
-    if not cfg.enabled:
-        logical_shapes = {
-            name: tuple(int(v) for v in getattr(fields, name).shape)
-            for name in _COMPONENT_NAMES
-        }
-        return ShardingPlan(
-            ShardingLayout(
-                enabled=False,
-                axis_name="z",
-                axis=0,
-                num_devices=1,
-                backend=cfg.backend,
-                logical_shapes=logical_shapes,
-                padded_shapes=dict(logical_shapes),
-            ),
-            None,
-        )
-    # 3. Validate the sharded path early because its partitioning assumptions only hold
-    # for three-dimensional component grids.
-    if not is_3d:
+    if cfg.enabled and not is_3d:
         raise NotImplementedError("compiled sharding currently supports 3D runs only")
-    if len(logical_base_shape) != 3:
-        raise ValueError(
-            f"3D sharding requires a 3-axis grid, got {logical_base_shape}"
-        )
-
-    # 4. Resolve eligible devices, falling back through this same planner when the
-    # requested backend supplies none.
-    devices = _jax_devices_for_config(cfg)
-    if not devices:
-        return build_sharding_plan(
-            fields,
-            ShardingConfig(enabled=False, backend=cfg.backend),
-            is_3d=is_3d,
-        )
-    # 5. Select the partition axis and pad every staggered component independently so
-    # each device receives an equal static extent.
-    axis_name = _select_sharding_axis(cfg.axis, logical_base_shape)
-    axis = _AXIS_TO_INDEX[axis_name]
-    num_devices = len(devices)
+    devices = _jax_devices_for_config(cfg) if cfg.enabled else ()
     logical_shapes = {
-        name: tuple(int(v) for v in getattr(fields, name).shape)
-        for name in _COMPONENT_NAMES
+        name: tuple(map(int, getattr(fields, name).shape)) for name in _FIELD_COMPONENTS
     }
-    padded_shapes = {
-        name: _pad_shape_for_devices(shape, axis, num_devices)
-        for name, shape in logical_shapes.items()
-    }
-    if aligned_components:
-        # Explicit local stencils use the same coordinate for every component.
-        # Independent rounding can otherwise put their interfaces on different
-        # global cells (for example 16 versus 18 cells split across two GPUs).
-        extent = max(shape[axis] for shape in padded_shapes.values())
-        padded_shapes = {
-            name: tuple(extent if i == axis else size for i, size in enumerate(shape))
-            for name, shape in padded_shapes.items()
-        }
-    # 6. Resolve the mesh once; every later placement reuses this exact object.
+    padded_shapes = logical_shapes.copy()
+    mesh = None
+    axis = 0
+    if devices:
+        axis = _AXES.index(_select_sharding_axis(cfg.axis, shape))
+        extent = max(sizes[axis] for sizes in logical_shapes.values())
+        for name, sizes in logical_shapes.items():
+            width = extent if aligned_components else sizes[axis]
+            width += -width % len(devices)
+            padded_shapes[name] = (*sizes[:axis], width, *sizes[axis + 1 :])
+        mesh = jax.sharding.Mesh(np.asarray(devices, dtype=object), (MESH_AXIS,))
     return ShardingPlan(
         ShardingLayout(
-            enabled=True,
-            axis_name=axis_name,
+            enabled=bool(devices),
+            axis_name=_AXES[axis],
             axis=axis,
-            num_devices=num_devices,
+            num_devices=len(devices) or 1,
             backend=cfg.backend,
             logical_shapes=logical_shapes,
             padded_shapes=padded_shapes,
         ),
-        jax.sharding.Mesh(np.asarray(devices, dtype=object), (_MESH_AXIS,)),
+        mesh,
     )
-
-
-def _array_shape(arr) -> tuple[int, ...]:
-    # Read dimensions from the authoritative layout so all allocations share one
-    # static contract.
-    return tuple(int(v) for v in getattr(arr, "shape", np.shape(arr)))
-
-
-def _array_ndim(arr) -> int:
-    # Make conversion explicit to keep dtype and device placement from changing
-    # tracing signatures.
-    ndim = getattr(arr, "ndim", None)
-    if ndim is not None:
-        return int(ndim)
-    return len(_array_shape(arr))
 
 
 def _pad_high_to_shape(arr, shape: tuple[int, ...], *, pad_value=0.0):
@@ -297,28 +202,15 @@ def _lower_coefficients(coefficients, layout: ShardingLayout):
     updates = {}
     for name, component in _COEFFICIENT_COMPONENTS.items():
         value = getattr(coefficients, name)
-        if _array_ndim(value) == 0 or not int(np.prod(_array_shape(value))):
+        shape = np.shape(value)
+        if not shape or 0 in shape:
             continue
-        is_tensor = name == "e_inverse_offdiagonal"
-        neutral = (
-            1.0
-            if "_decay_" in name or ("_permittivity_" in name and not is_tensor)
-            else 0.0
-        )
-        target_shape = (
-            _pad_shape_for_devices(
-                tuple(
-                    max(shape[axis] for shape in layout.logical_shapes.values())
-                    for axis in range(len(next(iter(layout.logical_shapes.values()))))
-                ),
-                layout.axis,
-                layout.num_devices,
-            )
-            if component == "Node"
-            else layout.padded_shapes[component]
-        )
-        if is_tensor:
-            target_shape = (*target_shape, int(value.shape[-1]))
+        neutral = 1.0 if "_decay_" in name or "_permittivity_" in name else 0.0
+        if component == "Node":
+            axes = zip(*layout.padded_shapes.values(), strict=True)
+            target_shape = (*map(max, axes), shape[-1])
+        else:
+            target_shape = layout.padded_shapes[component]
         updates[name] = _pad_high_to_shape(value, target_shape, pad_value=neutral)
     return coefficients._replace(**updates)
 
@@ -328,13 +220,6 @@ def _lower_cpml_term(term, layout: ShardingLayout):
     target_shape = list(layout.padded_shapes[term.component])
     target_shape[term.axis] = term.slab.low + term.slab.high
     target_shape = tuple(target_shape)
-    slab = CpmlPackedSlabSpec(
-        term.axis,
-        term.slab.low,
-        term.slab.high,
-        target_shape,
-        term.slab.logical_stop,
-    )
 
     def profile(value, neutral):
         # Separable profiles broadcast across transverse dimensions. Expanding
@@ -353,7 +238,7 @@ def _lower_cpml_term(term, layout: ShardingLayout):
         a=profile(term.a, 0.0),
         b=profile(term.b, 1.0),
         inv_kappa=profile(term.inv_kappa, 1.0),
-        slab=slab,
+        slab=term.slab._replace(shape=target_shape),
     )
 
 
@@ -374,7 +259,7 @@ def lower_compiled_arrays(coefficients, boundary, layout: ShardingLayout):
             # Storage-only cells behave like PEC cells and remain identically zero.
             pad_value=True,
         )
-        for component in _COMPONENT_NAMES
+        for component in _FIELD_COMPONENTS
     }
     return coefficients, replace(
         boundary,
@@ -426,44 +311,36 @@ def _replicated_sharding(mesh):
 
 
 def _array_sharding(program, arr, mesh):
-    shape, axis = _array_shape(arr), int(program.sharding.layout.axis)
+    shape, axis = np.shape(arr), int(program.sharding.layout.axis)
     if (
         len(shape) > axis
         and int(shape[axis]) > 0
         and int(shape[axis]) % int(program.sharding.layout.num_devices) == 0
     ):
-        spec: list[str | None] = [None] * len(shape)
-        spec[axis] = _MESH_AXIS
-        return jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec(*spec))
+        return jax.sharding.NamedSharding(mesh, field_spec(axis, len(shape)))
     return _replicated_sharding(mesh)
 
 
 @trace_preparation("placement")
-def place_tree(program, tree, *, shard_arrays: bool = True):
+def place_tree(program, tree, *, shard_arrays: bool = True, replicate=None):
     """Place one complete pytree according to the program's backend plan."""
     if not program.sharding.layout.enabled:
         try:
             devices = jax.devices(jax.default_backend())
         except Exception:
             devices = jax.devices()
-        return jax.tree_util.tree_map(
-            lambda value: (
-                jax.device_put(jnp.asarray(value), devices[0])
-                if devices
-                else jnp.asarray(value)
-            ),
-            tree,
-        )
+        arrays = jax.tree_util.tree_map(jnp.asarray, tree)
+        return jax.device_put(arrays, devices[0]) if devices else arrays
     mesh = program.sharding.mesh
-    trace_path = os.getenv("BEAMZ_TRACE_PLACEMENT")
-    if trace_path:
+    trace = os.getenv("BEAMZ_TRACE_PLACEMENT")
 
-        def traced_place(path, value):
-            target = (
-                _array_sharding(program, value, mesh)
-                if shard_arrays
-                else _replicated_sharding(mesh)
-            )
+    def place(path, value):
+        target = (
+            _replicated_sharding(mesh)
+            if not shard_arrays or (replicate is not None and replicate(path))
+            else _array_sharding(program, value, mesh)
+        )
+        if trace:
             return _trace_placement(
                 jax.tree_util.keystr(path),
                 value,
@@ -471,16 +348,9 @@ def place_tree(program, tree, *, shard_arrays: bool = True):
                 lambda: _place_array(value, target),
             )
 
-        return jax.tree_util.tree_map_with_path(traced_place, tree)
-    return jax.tree_util.tree_map(
-        lambda value: _place_array(
-            value,
-            _array_sharding(program, value, mesh)
-            if shard_arrays
-            else _replicated_sharding(mesh),
-        ),
-        tree,
-    )
+        return _place_array(value, target)
+
+    return jax.tree_util.tree_map_with_path(place, tree)
 
 
 def _trace_placement(path, value, target, operation):
@@ -610,10 +480,8 @@ def crop_component(program, component: str, value):
         )
         for axis in axes:
             if shape[axis] > 0 and shape[axis] % layout.num_devices == 0:
-                spec: list[str | None] = [None] * len(shape)
-                spec[axis] = _MESH_AXIS
                 sharding = jax.sharding.NamedSharding(
-                    program.sharding.mesh, jax.sharding.PartitionSpec(*spec)
+                    program.sharding.mesh, field_spec(axis, len(shape))
                 )
                 return _component_crop(sharding)(value, shape)
     return _crop_high_to_shape(value, shape)
@@ -626,40 +494,40 @@ def _component_crop(sharding):
 
 
 def prepare_state(program, state, *, replicated_fields):
-    """Pad and place a logical runtime state for execution."""
+    """Place each state leaf directly in its scan input layout."""
+    layout = program.sharding.layout
     state = state._replace(
         **{
             name.lower(): _prepare_component(
                 program, name, getattr(state, name.lower())
             )
-            for name in _COMPONENT_NAMES
+            for name in _FIELD_COMPONENTS
+            if getattr(state, name.lower()).shape != layout.padded_shapes[name]
         }
     )
-    placed = place_tree(program, state)
-    if not program.sharding.layout.enabled:
-        return placed
+    if not layout.enabled:
+        return place_tree(program, state)
     from beamz.simulation import jax_sharding
 
+    normal = {}
     if program.config.backend == "cuda_streamed" or jax_sharding.supported(program):
         # Public scan inputs replicate normal slabs; the scan distributes their
         # recurrence entries internally. Transverse slabs follow field ownership.
-        updates = {}
         for phase in ("h", "e"):
             name = f"cpml_psi_{phase}_terms"
             terms = getattr(program.boundary.cpml, f"{phase}_terms")
-            updates[name] = tuple(
-                place_tree(program, value, shard_arrays=False)
-                if term.axis == program.sharding.layout.axis
-                else value
-                for value, term in zip(getattr(placed, name), terms, strict=True)
+            normal[name] = tuple(
+                term.axis == layout.axis
+                for _, term in zip(getattr(state, name), terms, strict=True)
             )
-        placed = placed._replace(**updates)
-    return placed._replace(
-        **{
-            name: place_tree(program, getattr(state, name), shard_arrays=False)
-            for name in replicated_fields
-        }
-    )
+
+    def replicate(path):
+        name = path[0].name
+        return name in replicated_fields or (
+            name in normal and normal[name][path[1].idx]
+        )
+
+    return place_tree(program, state, replicate=replicate)
 
 
 def crop_state(program, state):
@@ -668,7 +536,7 @@ def crop_state(program, state):
         return state
     updates: dict[str, jax.Array | tuple[jax.Array, ...]] = {
         name.lower(): crop_component(program, name, getattr(state, name.lower()))
-        for name in _COMPONENT_NAMES
+        for name in _FIELD_COMPONENTS
     }
     for phase in ("h", "e"):
         terms = getattr(program.boundary.cpml, f"{phase}_terms")

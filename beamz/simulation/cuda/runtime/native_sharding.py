@@ -4,18 +4,27 @@ from __future__ import annotations
 
 import threading
 import weakref
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from math import prod
 from time import perf_counter
-from types import MappingProxyType
 from typing import Any, cast
 
 import numpy as np
 
+from beamz.devices.monitors.compiler import dft_sizes, pack_monitor_layout
+from beamz.simulation import _cuda_abi as abi
 from beamz.simulation.backend import CudaBackendUnavailable, _CudaOptions
 from beamz.simulation.cuda.engine._capabilities import _Unsupported, _validate
-from beamz.simulation.cuda.engine._contracts import _CPML, _DFT, _FIELDS, _YEE
+from beamz.simulation.cuda.engine._contracts import (
+    _CPML,
+    _DFT,
+    _FIELDS,
+    _YEE,
+    _fields,
+    _graph_leaves,
+    _graph_updates,
+)
 from beamz.simulation.cuda.engine._plan import (
     _admit_rolling,
     _resident_packet_bytes,
@@ -42,6 +51,10 @@ def _slice(axis, lo, hi):
     )
 
 
+def _face_bytes(shape, axis):
+    return 4 * prod(shape[:axis]) * prod(shape[axis + 1 :])
+
+
 def _material_slice(value, axis, lo, hi):
     from beamz._region_array import RegionArray
 
@@ -58,29 +71,21 @@ def _material_slice(value, axis, lo, hi):
     return RegionArray(tuple(shape), value.dtype, read)
 
 
-def _compact_psi(term, axis, lo, hi, shape):
-    """Keep packed CPML entries whose physical coordinates this rank owns."""
-    packed_shape = list(shape)
-    packed_shape[term.axis] = term.slab.low + term.slab.high
-    if term.axis != axis:
-        packed_shape[axis] = min(hi, shape[axis]) - lo
-        return packed_shape, 0
-    low, high = term.slab.low, term.slab.high
-    stop = term.slab.logical_stop
-    high_origin = stop - high
-    low_start, low_stop = min(lo, low), min(hi, low)
-    high_start = low + min(high, max(0, lo - high_origin))
-    high_stop = low + min(high, max(0, hi - high_origin))
-    start = low_start if low_stop > low_start else high_start
-    end = high_stop if high_stop > high_start else max(start, low_stop)
-    packed_shape[axis] = end - start
-    return packed_shape, start
+def _packed_slice(slab, lo, hi):
+    """Map a physical interval to consecutive entries in the low/high CPML bank."""
+    high_origin = slab.logical_stop - slab.high
+
+    def prefix(position):
+        return min(position, slab.low) + min(slab.high, max(0, position - high_origin))
+
+    return slice(prefix(lo), prefix(hi))
 
 
 def _local_sources(groups, axis, lo, stops, runtime):
     """Clip owned source slabs before upload, leaving time samples intact."""
-    arguments = []
-    coincident, disjoint = 0, 0
+    from . import _slab_masks
+
+    arguments, boxes = [], []
     for index, group in enumerate(groups):
         if group is None:
             arguments.extend(runtime._EMPTY_SOURCE_GROUP)
@@ -111,27 +116,36 @@ def _local_sources(groups, axis, lo, stops, runtime):
                 (src, *_slice(axis, begin - start, end - start))
             ]
             local_starts[dst, axis] = aligned - lo
-        if np.all(local_starts == local_starts[0]):
-            coincident |= 1 << index
         # Padded slab boxes can overlap after clipping even if the original
         # contribution regions did not. Certify the actual launch boxes.
-        elif all(
-            np.any(np.abs(start - previous) >= shape[1:])
-            for n, start in enumerate(local_starts)
-            for previous in local_starts[:n]
-        ):
-            disjoint |= 1 << index
+        boxes.append((index, local_starts.tolist(), shape[1:]))
         arguments.extend(
             (local, samples[[i for i, _, _ in intersections]], local_starts)
         )
-    return tuple(arguments), coincident, disjoint
+    return tuple(arguments), *_slab_masks(boxes)
+
+
+def _slab_indices(raw, shape, local, axis, origin, begin, end):
+    """Change the cut-axis stride in flat Yee indices before narrowing to int32."""
+    stride = prod(shape[axis + 1 :])
+    outer, offset = np.divmod(np.asarray(raw, np.int64), shape[axis] * stride)
+    owned = (outer >= 0) & (outer < prod(shape[:axis]))
+    owned &= (offset >= begin * stride) & (offset < end * stride)
+    return outer * (local[axis] * stride) + offset - origin * stride, owned
+
+
+def _slab_rows(shape, axis, start, extent):
+    """Enumerate a full-volume recorder slab in C order without coordinate grids."""
+    stride = prod(shape[axis + 1 :])
+    bases = np.arange(prod(shape[:axis]), dtype=np.int64) * (shape[axis] * stride)
+    offsets = np.arange(start * stride, (start + extent) * stride, dtype=np.int64)
+    return (bases[:, None] + offsets).ravel()
 
 
 def _local_monitors(monitors, logical, owned, axis, lo, hi, origin=None):
     """Remap only owned interpolation neighbors into ragged local DFT rows."""
     origin = lo if origin is None else origin
     local_specs, scatter = [], []
-    value_offset = weight_offset = 0
     for spec in monitors:
         indices, weights = [], []
         active = np.zeros(spec.dft_point_count, dtype=bool)
@@ -139,26 +153,12 @@ def _local_monitors(monitors, logical, owned, axis, lo, hi, origin=None):
         for index, (component, raw, weight) in enumerate(
             zip(_FIELD_ORDER, spec.dft_flat_idx, spec.dft_weights, strict=True)
         ):
-            shape = logical[component]
-            raw = np.asarray(raw)
-            coordinate = list(
-                np.unravel_index(np.clip(raw, 0, np.prod(shape) - 1), shape)
+            flat, local = _slab_indices(
+                raw, logical[component], owned[component], axis, origin, lo, hi
             )
-            local = (
-                (coordinate[axis] >= lo)
-                & (coordinate[axis] < hi)
-                & (raw >= 0)
-                & (raw < np.prod(shape))
-                & (np.asarray(weight) != 0)
-                & component_mask[index]
-            )
+            local &= (np.asarray(weight) != 0) & component_mask[index]
             active |= np.any(local, axis=1)
-            coordinate[axis] = np.clip(
-                coordinate[axis] - origin, 0, owned[component][axis] - 1
-            )
-            flat = np.where(
-                local, np.ravel_multi_index(coordinate, owned[component]), -1
-            )
+            flat = np.where(local, flat, -1)
             if np.any(flat > np.iinfo(np.int32).max):
                 raise _Unsupported(
                     "A local CUDA monitor index exceeds int32; increase the shard count"
@@ -181,28 +181,22 @@ def _local_monitors(monitors, logical, owned, axis, lo, hi, origin=None):
                 dft_flat_idx=tuple(x[points] for x in indices),
                 dft_weights=tuple(x[points] for x in weights),
                 dft_point_count=len(points),
-                dft_value_offset=value_offset,
-                dft_weight_offset=weight_offset,
             )
         )
         scatter.append((spec, points))
-        value_offset += 6 * spec.freq_count * len(points)
-        weight_offset += spec.freq_count
-    return tuple(local_specs), tuple(scatter)
+    return pack_monitor_layout(local_specs), tuple(scatter)
 
 
 def _local_scatters(sources, logical, shapes, axis, lo):
     packets = []
     for timing, component, indices, ends, coefficients, waveform in sources:
         name = _FIELDS[(0 if timing == 1 else 3) + component]
-        coordinates = list(np.unravel_index(indices, logical[name]))
-        coordinates[axis] -= lo
-        keep = (coordinates[axis] >= 0) & (coordinates[axis] < shapes[name][axis])
+        local, keep = _slab_indices(
+            indices, logical[name], shapes[name], axis, lo, lo, lo + shapes[name][axis]
+        )
         if not np.any(keep):
             continue
-        local = np.ravel_multi_index(
-            tuple(values[keep] for values in coordinates), shapes[name]
-        )
+        local = local[keep]
         if np.max(local) > np.iinfo(np.int32).max:
             raise _Unsupported("A local CUDA sparse source index exceeds int32")
         if ends.size:
@@ -218,75 +212,41 @@ def _local_scatters(sources, logical, shapes, axis, lo):
 
 
 def _local_recorders(monitors, state, logical, shapes, axis, lo, begin, end, window):
+    from beamz.simulation.cuda.engine._prepare import (
+        _recorder_channels,
+        _recorder_packet,
+        _recording_bytes,
+    )
+
     plans, outputs = [], []
-    payload = 0
-    for spec in monitors:
-        if spec.recorder_index < 0:
-            continue
-        interval = spec.record_interval
-        for component, sign, index, raw, weights in zip(
-            spec.canonical_components,
-            spec.component_signs,
-            spec.field_buffer_indices,
-            spec.field_interp_flat_idx,
-            spec.field_interp_weights,
-            strict=True,
-        ):
-            name = component.lower()
-            shape = logical[name]
-            if not np.size(raw):
-                extent = min(end, shape[axis]) - begin
-                if extent <= 0:
-                    continue
-                region = tuple(extent if k == axis else n for k, n in enumerate(shape))
-                positions = np.unravel_index(np.arange(prod(region)), region)
-                global_positions = tuple(
-                    pos + begin if k == axis else pos for k, pos in enumerate(positions)
-                )
-                rows = np.ravel_multi_index(global_positions, shape)
-                positions = tuple(
-                    pos + begin - lo if k == axis else pos
-                    for k, pos in enumerate(positions)
-                )
-                indices = np.ravel_multi_index(positions, shapes[name]).reshape(-1, 1)
-                weights = np.ones(indices.shape, dtype=np.float32)
-            else:
-                raw, weights = np.asarray(raw), np.asarray(weights)
-                coordinates = list(np.unravel_index(np.maximum(raw, 0), shape))
-                owned = (raw >= 0) & (weights != 0)
-                owned &= (coordinates[axis] >= begin) & (coordinates[axis] < end)
-                rows = np.flatnonzero(np.any(owned, axis=1))
-                if not rows.size:
-                    continue
-                positions = [coordinate[rows] for coordinate in coordinates]
-                positions[axis] = np.clip(
-                    positions[axis] - lo, 0, shapes[name][axis] - 1
-                )
-                indices = np.ravel_multi_index(positions, shapes[name])
-                keep = owned[rows]
-                # Zero-weight neighbors must still have a valid local index.
-                anchor = np.take_along_axis(
-                    indices, np.argmax(keep, axis=1)[:, None], axis=1
-                )
-                indices = np.where(keep, indices, anchor)
-                weights = np.ascontiguousarray(
-                    np.where(keep, weights[rows], 0), dtype=np.float32
-                )
-            if np.max(indices) > np.iinfo(np.int32).max:
-                raise _Unsupported("A local CUDA recorder index exceeds int32")
-            indices = indices.astype(np.int32)
-            count = state.recorded_fields[index].shape[0]
-            history = np.zeros((count, rows.size), dtype=np.float32)
-            plans.append(
-                (_FIELDS.index(name), interval, sign, indices, weights, history)
+    for name, interval, sign, index, raw, weights in _recorder_channels(monitors):
+        shape, local = logical[name], shapes[name]
+        if not np.size(raw):
+            extent = min(end, shape[axis]) - begin
+            if extent <= 0:
+                continue
+            rows = _slab_rows(shape, axis, begin, extent)
+            indices = _slab_rows(local, axis, begin - lo, extent)[:, None]
+            weights = np.ones(indices.shape, dtype=np.float32)
+        else:
+            indices, owned = _slab_indices(raw, shape, local, axis, lo, begin, end)
+            weights = np.asarray(weights)
+            owned &= weights != 0
+            rows = np.flatnonzero(np.any(owned, axis=1))
+            if not rows.size:
+                continue
+            indices, keep = indices[rows], owned[rows]
+            # Zero-weight neighbors must still have a valid local index.
+            anchor = np.take_along_axis(
+                indices, np.argmax(keep, axis=1)[:, None], axis=1
             )
-            outputs.append((index, rows, history, interval))
-            payload += (
-                indices.nbytes
-                + weights.nbytes
-                + 4 * rows.size * min(count, (window + interval - 1) // interval)
-            )
-    return plans, outputs, payload
+            indices = np.where(keep, indices, anchor)
+            weights = np.where(keep, weights[rows], 0)
+        count = state.recorded_fields[index].shape[0]
+        history = np.zeros((count, rows.size), dtype=np.float32)
+        plans.append(_recorder_packet(name, interval, sign, indices, weights, history))
+        outputs.append((index, rows, history, interval))
+    return plans, outputs, _recording_bytes(plans, window)
 
 
 def _local_coefficients(
@@ -333,26 +293,80 @@ def _local_coefficients(
     return program.coefficients._replace(**changes)
 
 
-def _local_cpml_profiles(terms, profiles, axis, runtime):
-    metadata = np.asarray(runtime._term_metadata(terms)).copy()
-    values = []
-    for index, (term, (shape, offset)) in enumerate(zip(terms, profiles, strict=True)):
-        if term.axis == axis:
-            low = min(shape[axis], max(0, term.slab.low - offset))
-            metadata[index, 2:4] = (low, shape[axis] - low)
-        for value in (term.a, term.b, term.inv_kappa):
-            if not value.size or not shape[term.axis]:
-                empty = tuple(
-                    0 if dimension == term.axis else 1 for dimension in range(3)
-                )
-                values.append(np.empty(empty, dtype=np.float32))
-            elif term.axis == axis:
-                values.append(
-                    np.asarray(value)[_slice(axis, offset, offset + shape[axis])]
-                )
-            else:
-                values.append(value)
-    return metadata, *values
+def _local_term(term, support, packed, transparent):
+    """Slice a recurrence, or keep its fixed bank and neutralize internal faces."""
+    axis = term.axis
+    width = packed.stop - packed.start
+    low = min(width, max(0, term.slab.low - packed.start))
+    shape = list(support)
+    shape[axis] = width
+    slab = term.slab._replace(
+        low=low, high=width - low, shape=tuple(shape), logical_stop=support[axis]
+    )
+
+    def profile(value, identity):
+        if not value.size or not width:
+            empty = tuple(0 if dim == axis else 1 for dim in range(3))
+            return np.empty(empty, np.float32)
+        if not transparent:
+            return np.asarray(value)[_slice(axis, packed.start, packed.stop)]
+        samples = np.array(value, dtype=np.float32, copy=True)
+        if transparent[0]:
+            samples.flat[:low] = identity
+        if transparent[1]:
+            samples.flat[low:] = identity
+        return samples
+
+    return replace(
+        term,
+        slab=slab,
+        a=profile(term.a, 0),
+        b=profile(term.b, 0),
+        inv_kappa=profile(term.inv_kappa, 1),
+    )
+
+
+def _shard_graph(context, logical, owned, axis, lo, *, compact, fixed, transparent):
+    """Derive local graph inputs and global exchange geometry from the same cuts."""
+    cpml = context.boundary.cpml
+    memory, geometry, profiles, metrics = {}, [], {}, {}
+    phases = (("h", _FIELDS, "e_to_h"), ("e", _FIELD_ORDER, "h_to_e"))
+    for phase, names, metric in phases:
+        terms = getattr(cpml, phase + "_terms")
+        offsets = [0] * abi.CPML_TERM_COUNT
+        local, psi = [], []
+        for index, term in enumerate(terms):
+            support = owned[term.component.lower()]
+            slab = term.slab
+            normal = term.axis == axis
+            packed = slice(0, slab.low + slab.high)
+            if normal and not fixed:
+                packed = _packed_slice(slab, lo, lo + support[axis])
+                offsets[index] = packed.start
+            if compact or (normal and transparent):
+                term = _local_term(term, support, packed, transparent)
+            local.append(term)
+            shape = list(slab.shape)
+            shape[axis] = packed.stop - packed.start if normal else support[axis]
+            psi.append(np.broadcast_to(np.float32(0), shape))
+        memory[f"cpml_psi_{phase}_terms"] = tuple(psi)
+        profiles[phase + "_terms"] = tuple(local)
+        shapes = [logical[name] for name in names]
+        geometry.append(
+            np.asarray([(axis, lo, 0), *shapes, offsets[:3], offsets[3:]], np.int32)
+        )
+        if compact:
+            key = f"{metric}_{'zyx'[axis]}"
+            values = getattr(context.metrics, key)
+            if values.size > 1:
+                extent = max(owned[name][axis] for name in names[:3])
+                metrics[key] = np.asarray(values)[lo : lo + extent]
+    if cpml.enabled and (compact or transparent):
+        boundary = replace(context.boundary, cpml=replace(cpml, **profiles))
+        context = replace(context, boundary=boundary)
+    if metrics:
+        context = replace(context, metrics=context.metrics._replace(**metrics))
+    return context, memory, tuple(geometry)
 
 
 def _local_tensor(payload, module, axis, start, stop):
@@ -392,44 +406,6 @@ def _local_tensor(payload, module, axis, start, stop):
     return np.ascontiguousarray(cross), origin, *widths, *scratch
 
 
-def _local_effects(
-    module,
-    program,
-    state,
-    logical,
-    args,
-    axis,
-    lo,
-    hi,
-    ownership,
-    temporal,
-    tensor_payload,
-    scatter_sources,
-):
-    if not temporal or not (tensor_payload or scatter_sources or state.recorded_fields):
-        return (), (), (), (), 0
-    shapes = {name: arg.shape for name, arg in zip(_FIELDS, args[:6], strict=True)}
-    tensor = (
-        _local_tensor(tensor_payload, module, axis, lo, hi) if tensor_payload else ()
-    )
-    scatters = _local_scatters(scatter_sources, logical, shapes, axis, lo)
-    assert ownership is not None
-    recorders, outputs, bytes_ = _local_recorders(
-        program.monitors,
-        state,
-        logical,
-        shapes,
-        axis,
-        lo,
-        ownership[0],
-        ownership[1],
-        temporal[0],
-    )
-    bytes_ += sum(array.nbytes for array in tensor)
-    bytes_ += sum(array.nbytes for packet in scatters for array in packet[2:])
-    return tensor, scatters, recorders, outputs, bytes_
-
-
 def _local_packet(
     program,
     context,
@@ -440,18 +416,20 @@ def _local_packet(
     lo,
     hi,
     logical,
-    ownership=None,
+    ownership: tuple[int, int] | None = None,
     staged=(True, True),
     coefficient_table=None,
     tensor_coefficients=None,
     fixed_cpml=False,
+    window=0,
+    tensor_payload=(),
+    scatter_sources=(),
 ):
-    from beamz.simulation import _cuda_abi as abi
     from beamz.simulation import execute
     from beamz.simulation.cuda import runtime as rt
+    from beamz.simulation.cuda.engine._prepare import _host_buffers, _host_program
 
     cpml = program.boundary.cpml
-    psi_zero = np.zeros((), dtype=np.float32)
     # Each halo uses the staggered supports of a standalone Yee grid.
     minimum = min(shape[axis] for shape in logical.values())
     stops = {
@@ -464,56 +442,18 @@ def _local_packet(
     }
     if any(min(shape) < 1 for shape in owned.values()):
         raise _Unsupported("native shard count leaves an empty Yee component")
-    relative = {}
-    local_profiles = {}
-    geometry = []
-    for phase in ("h", "e"):
-        terms = getattr(cpml, phase + "_terms")
-        if fixed_cpml:
-            profiles = [
-                (
-                    tuple(
-                        term.slab.low + term.slab.high if k == term.axis else n
-                        for k, n in enumerate(owned[term.component.lower()])
-                    ),
-                    0,
-                )
-                for term in terms
-            ]
-        else:
-            profiles = [
-                _compact_psi(
-                    term,
-                    axis,
-                    lo,
-                    stops[term.component.lower()],
-                    logical[term.component.lower()],
-                )
-                for term in terms
-            ]
-        if ownership and not fixed_cpml and terms:
-            local_profiles[phase] = _local_cpml_profiles(terms, profiles, axis, rt)
-        relative[f"cpml_psi_{phase}_terms"] = tuple(
-            np.broadcast_to(psi_zero, shape) for shape, _ in profiles
-        )
-        target_names = tuple(phase + c for c in "xyz")
-        other = "e" if phase == "h" else "h"
-        source_names = tuple(other + c for c in "xyz")
-        geometry.append(
-            np.asarray(
-                [
-                    (axis, lo, 0),
-                    *(logical[n] for n in (*target_names, *source_names)),
-                    tuple(offset for _, offset in profiles[:3])
-                    if profiles
-                    else (0, 0, 0),
-                    tuple(offset for _, offset in profiles[3:])
-                    if profiles
-                    else (0, 0, 0),
-                ],
-                dtype=np.int32,
-            )
-        )
+    compact = ownership is not None and not fixed_cpml
+    transparent = fixed_cpml and getattr(module, "compiled_transparent_halos", False)
+    graph_context, relative, geometry = _shard_graph(
+        context,
+        logical,
+        owned,
+        axis,
+        lo,
+        compact=compact,
+        fixed=fixed_cpml,
+        transparent=(lo > 0, hi < minimum) if transparent else (),
+    )
     specs, scatter = _local_monitors(
         (
             spec
@@ -547,56 +487,8 @@ def _local_packet(
         logical,
         pack_lossless=tensor_coefficients is None,
     )
-    args, values, aliases = rt._graph_io(state, context, coefficients)
-    graph_count = len(args)
-    if ownership and not fixed_cpml:
-        values_in = list(args)
-        for phase, start in (("h", 12), ("e", abi.CPML_E_PSI_INPUT_OFFSET - 19)):
-            if phase in local_profiles:
-                values_in[start : start + 19] = local_profiles[phase]
-        for phase, names in enumerate((_FIELDS[:3], _FIELDS[3:])):
-            index = graph_count - 6 + 3 * phase + axis
-            metric = np.asarray(values_in[index])
-            if metric.size > 1:
-                # One metric per target Yee coordinate. Components in a phase
-                # share the largest derivative support on the cut axis.
-                stop = max(stops[name] for name in names)
-                values_in[index] = metric[lo:stop]
-        args = tuple(values_in)
-    if (
-        fixed_cpml
-        and cpml.enabled
-        and getattr(module, "compiled_transparent_halos", False)
-    ):
-        # A cut is an internal Yee interface. Keep packed CPML12 storage for
-        # the CUDA kernels and give only the artificial sides identity response.
-        values_in = list(args)
-        for start, terms in (
-            (abi.CPML_H_PSI_INPUT_OFFSET - 18, cpml.h_terms),
-            (abi.CPML_E_PSI_INPUT_OFFSET - 18, cpml.e_terms),
-        ):
-            for j, term in enumerate(terms):
-                if term.axis != axis:
-                    continue
-                for kind in range(3):
-                    idx = start + 3 * j + kind
-                    profile = np.array(args[idx], dtype=np.float32, copy=True)
-                    samples = profile.reshape(-1)
-                    if lo > 0:
-                        samples[:12] = float(kind == 2)
-                    if hi < minimum:
-                        samples[12:] = float(kind == 2)
-                    values_in[idx] = profile
-        args = tuple(values_in)
-    if ownership:
-        virtual = tuple(
-            np.broadcast_to(np.float32(0), shape) for shape in owned.values()
-        )
-        virtual += (np.empty(0, np.float32),) * 6
-        for buffer in virtual:
-            aliases[len(args)] = len(values)
-            args, values = (*args, buffer), (*values, buffer)
-    sources, coincident, disjoint = _local_sources(groups, axis, lo, stops, rt)
+    graph = rt._graph_io(state, graph_context, coefficients)
+    sources = _local_sources(groups, axis, lo, stops, rt)
     packed = (
         rt.pack_dft_monitors(
             specs,
@@ -606,37 +498,30 @@ def _local_packet(
         if specs
         else None
     )
-    args, _, _, _, count = rt._monitor_io(
+    args, _, _, attributes = _host_program(
         state,
+        context,
+        coefficients,
+        graph,
+        sources,
         packed,
-        (*args, *sources),
-        values,
-        aliases,
-        observation_origin=state.t,
-        observation_step_offset=np.int32(0),
-        host=True,
+        program.config.num_steps,
+        ownership=bool(ownership),
     )
+    layout = _CPML if cpml.enabled else _YEE
+    zeroable = layout.zeroable - layout.deferred
     if ownership:
-        args = (*args, *((np.empty(0, np.int32),) * 5))
-    schedule = rt.NativeSchedulePlan(
-        layout=abi.PROGRAM_LAYOUT_YEE_IN_PLACE,
-        flags=rt._native_schedule_flags(
-            context, coefficients, sources=True, monitors=count
-        )
-        if ownership
-        else 0,
-        temporal_steps=2 if ownership else 1,
-        monitor_count=count,
-        coincident_source_group_mask=coincident,
-        disjoint_source_group_mask=disjoint,
+        workspace = layout.inputs["workspace_hx"]
+        zeroable = zeroable.union(range(workspace, workspace + abi.FIELD_COUNT))
+    else:
+        zeroable = {
+            index if index < layout.monitor else index - 2 * abi.FIELD_COUNT
+            for index in zeroable
+        }
+    buffers, attributes = _host_buffers(
+        module, args, attributes, zeroable, known_zero=True
     )
-    attributes = {
-        key: value.item() if hasattr(value, "item") else value
-        for key, value in rt._program_attributes(
-            context, program.config.num_steps, schedule
-        ).items()
-    }
-    if ownership and not fixed_cpml:
+    if compact:
         # Local metadata is authoritative. Internal Yee faces are transparent.
         boundary_code = attributes["boundary_code"] & 0x3F
         if lo:
@@ -644,28 +529,23 @@ def _local_packet(
         if hi < minimum:
             boundary_code &= ~(2 << (2 * axis))
         attributes["boundary_code"] = boundary_code
-    zeroable = set(range(len(_FIELDS)))
+    packet = buffers, attributes, geometry, specs, scatter
     if ownership:
-        zeroable.update(range(graph_count, graph_count + 6))
-        graph_count += len(virtual)
-    if cpml.enabled:
-        for offset in (abi.CPML_H_PSI_INPUT_OFFSET, abi.CPML_E_PSI_INPUT_OFFSET):
-            zeroable.update(range(offset, offset + abi.CPML_TERM_COUNT))
-    monitor_offset = (
-        graph_count + abi.SOURCE_GROUP_COUNT * abi.SOURCE_GROUP_BUFFER_COUNT
-    )
-    zeroable.update(range(monitor_offset + 7, monitor_offset + 10))
-    buffers = []
-    for index, value in enumerate(args):
-        array = np.asarray(value)
-        if index in zeroable and array.ndim:
-            buffers.append(module.ZeroBuffer(list(array.shape), array.dtype.name))
-        else:
-            buffers.append(np.ascontiguousarray(array) if array.ndim else array)
-    if ownership:
-        layout = _CPML if cpml.enabled else _YEE
         payload = _resident_packet_bytes(buffers, module, layout)
-        return tuple(buffers), attributes, tuple(geometry), specs, scatter, payload
+        if not (tensor_payload or scatter_sources or initial.recorded_fields):
+            return packet, ((), (), (), ()), payload
+        tensor = (
+            _local_tensor(tensor_payload, module, axis, lo, hi)
+            if tensor_payload
+            else ()
+        )
+        scatters = _local_scatters(scatter_sources, logical, owned, axis, lo)
+        recorders, outputs, staging = _local_recorders(
+            program.monitors, initial, logical, owned, axis, lo, *ownership, window
+        )
+        payload += staging + sum(array.nbytes for array in tensor)
+        payload += sum(array.nbytes for source in scatters for array in source[2:])
+        return packet, (tensor, scatters, recorders, outputs), payload
     surface_bytes = 0
     for name in _FIELDS:
         if "xyz".index(name[1]) == 2 - axis:
@@ -674,21 +554,16 @@ def _local_packet(
             name[0] == "e"
         )  # E arrives from the upper neighbor, H from the lower.
         copies = int(staged[incoming]) + int(axis != 0 and staged[1 - incoming])
-        surface_bytes += (
-            4 * prod(n for d, n in enumerate(owned[name]) if d != axis) * copies
-        )
+        surface_bytes += _face_bytes(owned[name], axis) * copies
     payload = sum(a.nbytes for a in buffers) + surface_bytes
     payload += 4 + sum(x.nbytes for x in geometry)
-    return tuple(buffers), attributes, tuple(geometry), specs, scatter, payload
+    return packet, ((), (), (), ()), payload
 
 
 def _download_dft(session, specs, scatter, cpml, target, temporal=False):
-    from beamz.simulation import _cuda_abi as abi
-
     if not specs:
         return
-    value_count = sum(6 * spec.freq_count * spec.dft_point_count for spec in specs)
-    weight_count = sum(spec.freq_count for spec in specs)
+    value_count, weight_count = dft_sizes(specs)
     parts = tuple(
         np.empty(n, dtype=np.float32) for n in (value_count, value_count, weight_count)
     )
@@ -698,19 +573,9 @@ def _download_dft(session, specs, scatter, cpml, target, temporal=False):
     for i, part in enumerate(parts):
         session.download_into(offset + i, part)
     for local, (full, points) in zip(specs, scatter, strict=True):
-        length = 6 * full.freq_count
         for dst, src in zip(target[:2], parts[:2], strict=True):
-            local_offset = local.dft_value_offset
-            full_offset = full.dft_value_offset
-            row = dst[full_offset : full_offset + length * full.dft_point_count]
-            row.reshape(6, full.freq_count, full.dft_point_count)[:, :, points] += src[
-                local_offset : local_offset + length * len(points)
-            ].reshape(6, full.freq_count, len(points))
-        target[2][full.dft_weight_offset : full.dft_weight_offset + full.freq_count] = (
-            parts[2][
-                local.dft_weight_offset : local.dft_weight_offset + full.freq_count
-            ]
-        )
+            full.dft_view(dst)[:, :, points] += local.dft_view(src)
+        target[2][full.dft_weight_slice] = parts[2][local.dft_weight_slice]
 
 
 @dataclass
@@ -720,6 +585,7 @@ class _ShardStepper:
     initial: SimulationState
     shards: tuple
     domain_measure: float
+    axis: int
     edges: tuple
     payloads: tuple
     temporal: tuple
@@ -729,7 +595,7 @@ class _ShardStepper:
     device_uuids: tuple
     release: weakref.finalize
     lock: Any = field(default_factory=threading.RLock)
-    completed: int = 0
+    _completed: int = 0
     temporal_windows: int = 0
     prefix: SimulationState | None = None
     observation_step: int = 0
@@ -742,27 +608,26 @@ class _ShardStepper:
         for ordinal, owner, _, _ in self.shards:
             with _on_device(self.module, ordinal):
                 owner.reset()
-        self.completed = 0
+        self._completed = 0
         self.temporal_windows = 0
         self.prefix = None
         self.observation_step = 0
 
-    def _checkpoint_slices(self, axis, lo, hi, *, staggered_high=True):
-        def stop(shape):
-            return hi + int(staggered_high and shape[axis] > self.edges[-1])
+    def _checkpoint_slices(self, lo, hi, *, staggered_high=True):
+        """Select physical and packed intervals in CUDA graph bank order."""
 
-        for name in _FIELDS:
-            yield name, _slice(axis, lo, stop(getattr(self.initial, name).shape))
+        def stop(length):
+            return hi + int(staggered_high and length > self.edges[-1])
+
+        for value in _fields(self.initial):
+            yield slice(lo, stop(value.shape[self.axis]))
         cpml = self.program.boundary.cpml
-        for phase in ("h", "e"):
-            for i, term in enumerate(getattr(cpml, phase + "_terms")):
-                shape = getattr(self.initial, term.component.lower()).shape
-                if term.axis == axis:
-                    packed, offset = _compact_psi(term, axis, lo, stop(shape), shape)
-                    selection = _slice(axis, offset, offset + packed[axis])
-                else:
-                    selection = _slice(axis, lo, stop(shape))
-                yield (phase, i), selection
+        for term in (*cpml.h_terms, *cpml.e_terms):
+            slab = term.slab
+            if term.axis == self.axis:
+                yield _packed_slice(slab, lo, stop(slab.logical_stop))
+            else:
+                yield slice(lo, stop(slab.shape[self.axis]))
 
     def restore_checkpoint(self, simulation, state, contract):
         from beamz.simulation.execute import runtime_inputs
@@ -786,82 +651,58 @@ class _ShardStepper:
         if not on_grid:
             origin = time
             self.observation_step = step
-        axis = self.temporal[1]
+        leaves = _graph_leaves(self.prefix)
         for (ordinal, owner, specs, _), (lo, hi) in zip(
             self.shards, self.regions, strict=True
         ):
-            packet = []
-            for name, selection in self._checkpoint_slices(axis, lo, hi):
-                if isinstance(name, tuple):
-                    phase, index = name
-                    value = getattr(self.prefix, f"cpml_psi_{phase}_terms")[index]
-                else:
-                    value = getattr(self.prefix, name)
-                packet.append(np.ascontiguousarray(np.asarray(value)[selection]))
-            lengths = (
-                sum(6 * spec.freq_count * spec.dft_point_count for spec in specs),
-                sum(spec.freq_count for spec in specs),
-            )
+            sections = self._checkpoint_slices(lo, hi)
+            packet = [
+                np.ascontiguousarray(
+                    np.asarray(value)[_slice(self.axis, cut.start, cut.stop)]
+                )
+                for value, cut in zip(leaves, sections, strict=True)
+            ]
+            lengths = dft_sizes(specs)
             packet.extend(np.zeros(n, np.float32) for n in (lengths[0], *lengths))
             with _on_device(self.module, ordinal):
                 owner.restore_state(
                     packet, float(origin), step, step - self.observation_step
                 )
-        self.prefix = self.prefix._replace(
-            **{name: getattr(self.initial, name) for name in _FIELDS},
-            cpml_psi_h_terms=(),
-            cpml_psi_e_terms=(),
-        )
-        self.completed = step
+        self.prefix = self.prefix._replace(**_graph_updates(_fields(self.initial)))
+        self._completed = step
 
-    def checkpoint(self, state):
-        axis = self.temporal[1]
-        leaves: dict[str | tuple[str, int], np.ndarray] = {
-            name: np.empty(getattr(self.initial, name).shape, np.float32)
-            for name in _FIELDS
-        }
+    def checkpoint(self):
+        state = self._snapshot()
+        axis = self.axis
         cpml = self.program.boundary.cpml
-        for phase in ("h", "e"):
-            leaves.update(
-                {
-                    (phase, i): np.empty(term.slab.shape, dtype=np.float32)
-                    for i, term in enumerate(getattr(cpml, phase + "_terms"))
-                }
-            )
+        shapes = [value.shape for value in _fields(self.initial)]
+        shapes.extend(term.slab.shape for term in (*cpml.h_terms, *cpml.e_terms))
+        leaves = tuple(np.empty(shape, np.float32) for shape in shapes)
         for rank, ((ordinal, owner, _, _), (lo, hi)) in enumerate(
             zip(self.shards, self.regions, strict=True)
         ):
             begin, end = self.edges[rank : rank + 2]
             # Internal cuts assign the staggered interface sample to the upper
             # owner. The final rank owns the actual staggered exterior sample.
-            local = self._checkpoint_slices(axis, lo, hi)
+            local = self._checkpoint_slices(lo, hi)
             owned = self._checkpoint_slices(
-                axis, begin, end, staggered_high=end == self.edges[-1]
+                begin, end, staggered_high=end == self.edges[-1]
             )
             with _on_device(self.module, ordinal):
-                for index, ((name, region), (_, target)) in enumerate(
-                    zip(local, owned, strict=True)
+                for index, (array, region, target) in enumerate(
+                    zip(leaves, local, owned, strict=True)
                 ):
-                    region, target = region[axis], target[axis]
                     if target.start == target.stop:
                         continue
-                    array = leaves[name]
                     shape = list(array.shape)
                     shape[axis] = region.stop - region.start
                     values = np.empty(shape, dtype=array.dtype)
                     owner.download_into(index, values)
+                    start = target.start - region.start
                     array[_slice(axis, target.start, target.stop)] = values[
-                        _slice(
-                            axis,
-                            target.start - region.start,
-                            target.stop - region.start,
-                        )
+                        _slice(axis, start, target.stop - region.start)
                     ]
-        return state._replace(
-            **{name: leaves[name] for name in _FIELDS},
-            cpml_psi_h_terms=tuple(leaves["h", i] for i in range(len(cpml.h_terms))),
-            cpml_psi_e_terms=tuple(leaves["e", i] for i in range(len(cpml.e_terms))),
-        )
+        return state._replace(**_graph_updates(leaves))
 
     def _advance(self, steps, *, snapshot=True):
         owners = [owner for _, owner, _, _ in self.shards]
@@ -873,7 +714,7 @@ class _ShardStepper:
             self.temporal_windows += steps // window
         else:
             elapsed = self.module.NativeSession._run_shards(owners, steps)
-        self.completed += steps
+        self._completed += steps
         return self._snapshot(include_recorders=False) if snapshot else None, elapsed
 
     def _clock_state(self):
@@ -884,7 +725,39 @@ class _ShardStepper:
             current_step=clock["current_step"], t=np.float32(clock["time"])
         )
 
-    def _recording_result_options(self):
+    def _report(self):
+        devices = tuple(ordinal for ordinal, *_ in self.shards)
+        plan = dict(
+            backend="cuda",
+            binding="native",
+            schedule="mstep" if self.temporal else "ordinary",
+            payload_bytes=sum(self.payloads),
+            shard_payload_bytes=self.payloads,
+            reserve_bytes=512 << 20,
+            shard_axis="zyx"[self.axis],
+            shard_devices=tuple(dict.fromkeys(devices)),
+            partition_devices=devices,
+            shard_edges=self.edges,
+            reason=(
+                "temporal wavefronts with overlapped boundary exchange"
+                if self.temporal
+                else "native slab partitions with peer halo exchange"
+            ),
+        )
+        if self.temporal:
+            plan.update(
+                exchange_window=self.temporal[2],
+                temporal_windows=self.temporal_windows,
+                moving_depth=self.temporal[3],
+                overlap_slots=self.temporal[4],
+                rolling_bands=tuple(
+                    owner.metadata().get("rolling_band", 0)
+                    for _, owner, _, _ in self.shards
+                ),
+            )
+        return plan
+
+    def _recording_result_options(self, *, checkpoint=False):
         return {"owned_recordings": True}
 
     def _final_observations(self):
@@ -894,12 +767,13 @@ class _ShardStepper:
         dft = tuple(
             np.zeros(getattr(self.initial, name).shape, np.float32) for name in _DFT
         )
+        elapsed = self._completed - self.observation_step
         for ordinal, owner, specs, scatter in self.shards:
             with _on_device(self.module, ordinal):
                 clocks = owner.clocks()
                 if (
-                    clocks["current_step"] != self.completed
-                    or clocks["elapsed_steps"] != self.completed - self.observation_step
+                    clocks["current_step"] != self._completed
+                    or clocks["elapsed_steps"] != elapsed
                 ):
                     raise RuntimeError(
                         "native shards diverged in their physical clocks"
@@ -917,54 +791,39 @@ class _ShardStepper:
                 values += np.asarray(getattr(self.prefix, name))
         recordings = {}
         if include_recorders and self.initial.recorded_fields:
+            from beamz.simulation.cuda.engine._runtime import _recording_state
+
             specs = tuple(
                 spec for spec in self.program.monitors if spec.recorder_index >= 0
-            )
-            counts = tuple(self.completed // spec.record_interval for spec in specs)
-            indices = tuple(
-                np.arange(1, count + 1, dtype=np.int32) * spec.record_interval
-                for count, spec in zip(counts, specs, strict=True)
             )
             histories = tuple(
                 np.zeros_like(history) for history in self.initial.recorded_fields
             )
+            prefix = []
             previous_steps = 0 if self.prefix is None else int(self.prefix.current_step)
             if self.prefix is not None and previous_steps:
                 for spec in specs:
                     count = previous_steps // spec.record_interval
+                    prefix.append(
+                        self.prefix.recorded_times[spec.recorder_index][:count]
+                    )
                     for index in spec.field_buffer_indices:
                         histories[index][:count] = self.prefix.recorded_fields[index][
                             :count
                         ]
-            for shard in self.recordings:
-                for index, rows, history, interval in shard:
-                    count = self.completed // interval
-                    start = previous_steps // interval
-                    histories[index].reshape(history.shape[0], -1)[
-                        start:count, rows
-                    ] += history[start:count]
-            times = tuple(
-                np.float32(clocks["observation_origin"])
-                + (steps - self.observation_step).astype(np.float32)
-                * np.float32(self.program.config.dt)
-                for steps in indices
-            )
-            if self.prefix is not None and previous_steps:
-                for target, original, spec in zip(
-                    times, self.prefix.recorded_times, specs, strict=True
-                ):
-                    count = previous_steps // spec.record_interval
-                    target[:count] = original[:count]
-            recordings = dict(
-                recorded_fields=histories,
-                recorded_steps=indices,
-                recorded_times=times,
-                recorded_counts=tuple(np.asarray(n, np.int32) for n in counts),
+            for index, rows, history, interval in self.recordings:
+                count = self._completed // interval
+                start = previous_steps // interval
+                histories[index].reshape(history.shape[0], -1)[start:count, rows] += (
+                    history[start:count]
+                )
+            recordings = _recording_state(
+                specs, histories, clocks, self.program.config.dt, prefix
             )
         return self.initial._replace(
             **dict(zip(_DFT, dft, strict=True)),
             **recordings,
-            current_step=np.asarray(self.completed, np.int32),
+            current_step=np.asarray(self._completed, np.int32),
             t=np.asarray(clocks["time"], np.float32),
         )
 
@@ -1034,7 +893,8 @@ def _prepare_shards(
     from beamz.simulation.compile import compile_program
     from beamz.simulation.cuda.engine._prepare import (
         _coefficient_table,
-        _source_scatter,
+        _host_sources,
+        _host_tensor,
     )
 
     program = compile_program(
@@ -1054,41 +914,15 @@ def _prepare_shards(
             raise _Unsupported(
                 "Sharded tensor CUDA requires a tensor-capable temporal component"
             )
-        from beamz.simulation.cuda.storage import tensor as tensors
-
-        tensor_payload = tensors.payload(
-            context,
-            program.coefficients,
-            scratch_factory=lambda shape, dtype: np.broadcast_to(
-                np.zeros((), dtype), shape
-            ),
+        tensor_coefficients, tensor_payload = _host_tensor(
+            context, program.coefficients
         )
-        tensor_coefficients = tensors.coefficients(context, program.coefficients)
-    groups = tuple(
-        context.source_batches[(phase, component)][0]
-        for phase, components in execute.SOURCE_PHASE_COMPONENTS.items()
-        for component in components
-    )
     logical = {
         name: tuple(getattr(program.grid, name.capitalize()).shape) for name in _FIELDS
     }
-    scatter_sources = []
-    if temporal:
-        for timing, (phase, components) in enumerate(
-            execute.SOURCE_PHASE_COMPONENTS.items()
-        ):
-            for component, name in enumerate(components):
-                _, rest = context.source_batches[(phase, name)]
-                for spec in rest:
-                    packet = _source_scatter(
-                        spec,
-                        logical[name.lower()],
-                        timing,
-                        component,
-                        index_dtype=np.int64,
-                    )
-                    if packet is not None:
-                        scatter_sources.append(packet)
+    groups, scatter_sources = _host_sources(
+        context, logical.__getitem__, index_dtype=np.int64
+    )
     length = max(shape[axis] for shape in logical.values())
     window = depth = slots = exchange = guard = 0
     fast_cpml = False
@@ -1136,15 +970,22 @@ def _prepare_shards(
     reserve = 512 << 20
     remaining = {}
     shard_recordings, shard_regions = [], []
+    neighbor_storage = not temporal and getattr(module, "compiled_shard_rows", False)
     per_link_packets = (
         temporal
         and axis == 0
-        and getattr(
-            module,
-            "compiled_temporal_packet_links",
-            False,
-        )
+        and getattr(module, "compiled_temporal_packet_links", False)
     )
+    staging_per_peer = 0
+    if temporal and axis != 0:
+        cpml = program.boundary.cpml
+        faces = sum(_face_bytes(shape, axis) for shape in logical.values())
+        faces += sum(
+            _face_bytes(term.slab.shape, axis)
+            for term in (*cpml.h_terms, *cpml.e_terms)
+            if term.axis != axis or not fast_cpml
+        )
+        staging_per_peer = 2 * (exchange + 1) * faces
 
     def close(owner, device):
         with _on_device(module, device):
@@ -1162,22 +1003,17 @@ def _prepare_shards(
                 ownership = (begin, end + int(rank == len(devices) - 1))
                 spans.append((lo, begin, end))
             shard_regions.append((lo, hi))
-            neighbor_storage = not temporal and getattr(
-                module, "compiled_shard_rows", False
-            )
             neighbors = (
                 devices[rank - 1] if rank else -1,
                 devices[rank + 1] if rank + 1 < len(devices) else -1,
             )
-            staged = (
-                tuple(
+            staged = (True, True)
+            if neighbor_storage or staging_per_peer:
+                staged = tuple(
                     peer >= 0 and not module._has_direct_exchange(ordinal, peer)
                     for peer in neighbors
                 )
-                if neighbor_storage
-                else (True, True)
-            )
-            args, attrs, geometry, specs, scatter, payload = _local_packet(
+            packet, effects, payload = _local_packet(
                 program,
                 context,
                 groups,
@@ -1191,24 +1027,14 @@ def _prepare_shards(
                 staged,
                 coefficient_table=_coefficient_table(simulation, module),
                 tensor_coefficients=tensor_coefficients,
-                fixed_cpml=bool(temporal and fast_cpml),
+                fixed_cpml=fast_cpml,
+                window=window,
+                tensor_payload=tensor_payload,
+                scatter_sources=scatter_sources,
             )
-            local_tensor, scatters, recorders, outputs, effect_bytes = _local_effects(
-                module,
-                program,
-                initial,
-                logical,
-                args,
-                axis,
-                lo,
-                hi,
-                ownership,
-                temporal,
-                tensor_payload,
-                scatter_sources,
-            )
-            shard_recordings.append(outputs)
-            payload += effect_bytes
+            args, attrs, geometry, specs, scatter = packet
+            local_tensor, scatters, recorders, outputs = effects
+            shard_recordings.extend(outputs)
             diagnostics = (
                 _shard_diagnostics(program, axis, lo, hi, begin, end, ownership, tensor)
                 if adaptive
@@ -1217,39 +1043,13 @@ def _prepare_shards(
             if diagnostics is not None:
                 payload += diagnostics[3]
             info = module.device_info()
-            available = remaining.setdefault(
-                ordinal,
-                min(
-                    cuda.budget or int(info["total_memory_bytes"] * 0.9),
-                    info["free_memory_bytes"],
-                )
-                - reserve,
+            budget = cuda.budget or int(info["total_memory_bytes"] * 0.9)
+            available = min(
+                remaining.get(ordinal, budget - reserve),
+                info["free_memory_bytes"] - reserve,
             )
             if temporal:
-                if axis != 0:
-                    from beamz.simulation import _cuda_abi as abi
-
-                    staged = sum(
-                        peer >= 0 and not module._has_direct_exchange(ordinal, peer)
-                        for peer in neighbors
-                    )
-                    if staged:
-                        fields = list(args[:6])
-                        cpml = program.boundary.cpml
-                        for start, terms in (
-                            (abi.CPML_H_PSI_INPUT_OFFSET, cpml.h_terms),
-                            (abi.CPML_E_PSI_INPUT_OFFSET, cpml.e_terms),
-                        ):
-                            fields.extend(
-                                args[start + j]
-                                for j, t in enumerate(terms)
-                                if t.axis != axis or not fast_cpml
-                            )
-                        face_bytes = sum(
-                            4 * prod(n for k, n in enumerate(f.shape) if k != axis)
-                            for f in fields
-                        )
-                        payload += staged * 2 * (exchange + 1) * face_bytes
+                payload += staging_per_peer * sum(staged)
                 cut = {}
                 if getattr(module, "compiled_shard_resource_cuts", False):
                     cut = {
@@ -1282,9 +1082,6 @@ def _prepare_shards(
                     tensor=tensor,
                     **cut,
                 )
-                available_extra = (
-                    min(available, info["free_memory_bytes"] - reserve) - payload
-                )
                 envelope = None
                 if reference and resource_plan.get("rolling_extra_bytes") is not None:
                     # Shortening the exchange removes entire resident Yee planes.
@@ -1315,7 +1112,7 @@ def _prepare_shards(
                         resource_plan,
                         prod(local_shape),
                         band,
-                        available_extra,
+                        available - payload,
                         envelope=envelope,
                     )
                     if band
@@ -1333,13 +1130,11 @@ def _prepare_shards(
                 if axis == 0 and not per_link_packets:
                     # Older binaries can still exchange dense faces without scratch.
                     attrs = dict(attrs, allow_peer_packets=0)
-            if payload > min(available, info["free_memory_bytes"] - reserve):
+            if payload > available:
                 raise MemoryError(
                     f"CUDA shard {rank} needs {payload} bytes plus {reserve} reserve"
                 )
-            remaining[ordinal] = (
-                min(available, info["free_memory_bytes"] - reserve) - payload
-            )
+            remaining[ordinal] = available - payload
             kind = "mstep" if temporal else "generated"
             if neighbor_storage and (info.get("major"), info.get("minor")) in (
                 (8, 0),
@@ -1384,7 +1179,7 @@ def _prepare_shards(
                 if temporal
                 else int(owner.metadata()["allocated_payload_bytes"])
             )
-            del args, geometry
+            del packet, args, geometry
     packet_links = (
         (_admit_peer_packets(devices, remaining, payloads, module),)
         if per_link_packets
@@ -1395,6 +1190,7 @@ def _prepare_shards(
         initial,
         tuple(shards),
         domain_measure,
+        axis,
         tuple(edges),
         tuple(payloads),
         (tuple(spans), axis, *temporal, *packet_links) if temporal else (),
@@ -1424,28 +1220,22 @@ def _run_shards(
     """Execute spatial partitions on their assigned CUDA devices."""
     import jax
 
-    from beamz.simulation import execute
     from beamz.simulation.cuda.engine._runtime import (
-        _DEVICE_LOCKS,
         _LOCK,
         _SESSIONS,
         _clear,
+        _device_ownership,
+        _reserve,
         _retire_overlapping,
+        _run_native,
     )
-    from beamz.simulation.results import SimulationRun
 
-    callback_start = perf_counter() if wall_start is None else wall_start
+    if progress_callback is not None and wall_start is None:
+        wall_start = perf_counter()
     checkpoint = segment is not None
-    steps_requested = segment.steps if checkpoint else simulation.num_steps
     infos = {ordinal: dict(module.device_info(ordinal)) for ordinal in set(devices)}
     uuids = sorted({str(info["uuid"]) for info in infos.values()})
-    with _LOCK:
-        locks = tuple(
-            _DEVICE_LOCKS.setdefault(uuid, threading.RLock()) for uuid in uuids
-        )
-    with ExitStack() as stack, jax.default_device(jax.devices("cpu")[0]):
-        for lock in locks:
-            stack.enter_context(lock)
+    with _device_ownership(uuids) as stack, jax.default_device(jax.devices("cpu")[0]):
         cuda = cuda or _CudaOptions.from_env()
         key = (
             "sharded",
@@ -1458,6 +1248,30 @@ def _run_shards(
             checkpoint,
             termination is not None,
         )
+
+        def prepare(choice, reference=()):
+            with ExitStack() as resources:
+                parts = _prepare_shards(
+                    simulation,
+                    module,
+                    devices,
+                    axis,
+                    termination is not None,
+                    cuda,
+                    resources,
+                    choice,
+                    reference,
+                    minimum_band,
+                    checkpoint,
+                )
+                return _ShardStepper(
+                    module,
+                    *parts,
+                    key=key,
+                    device_uuids=tuple(uuids),
+                    release=weakref.finalize(simulation, resources.pop_all().close),
+                )
+
         with _LOCK:
             _retire_overlapping(simulation, set(uuids))
             stepper = cast("_ShardStepper | None", _SESSIONS.get(simulation))
@@ -1465,162 +1279,49 @@ def _run_shards(
                 _clear(simulation)
                 stepper = None
             reused = stepper is not None
+            if (
+                not reused
+                and not checkpoint
+                and temporal
+                and temporal[0] > 16
+                and axis == 0
+                and getattr(module, "compiled_rolling_tiles", False)
+            ):
+                shape = simulation.grid.shape_zyx
+                owned = (shape[0] // len(devices), *shape[1:])
+                if _rolling_band(owned, infos[devices[0]], simulation.num_steps):
+                    with suppress(_RollingUnavailable):
+                        stepper = prepare((16, 8, 6), temporal)
             if stepper is None:
-                with ExitStack() as resources:
-                    preparation = (
-                        simulation,
-                        module,
-                        devices,
-                        axis,
-                        termination is not None,
-                        cuda,
-                    )
-                    parts = None
-                    if (
-                        not checkpoint
-                        and temporal
-                        and axis == 0
-                        and getattr(module, "compiled_rolling_tiles", False)
-                    ):
-                        shape = simulation.grid.shape_zyx
-                        owned = (shape[0] // len(devices), *shape[1:])
-                        if temporal[0] > 16 and _rolling_band(
-                            owned, infos[devices[0]], simulation.num_steps
-                        ):
-                            with ExitStack() as trial:
-                                try:
-                                    parts = _prepare_shards(
-                                        *preparation,
-                                        trial,
-                                        (16, 8, 6),
-                                        temporal,
-                                        minimum_band,
-                                    )
-                                except _RollingUnavailable:
-                                    pass
-                                else:
-                                    resources.enter_context(trial.pop_all())
-                    if parts is None:
-                        if minimum_band:
-                            raise _Unsupported(
-                                "The admitted rolling band underfills this GPU"
-                            )
-                        parts = _prepare_shards(
-                            *preparation, resources, temporal, checkpoint=checkpoint
-                        )
-                    release = weakref.finalize(simulation, resources.pop_all().close)
-                    stepper = _ShardStepper(
-                        module,
-                        *parts,
-                        key=key,
-                        device_uuids=tuple(uuids),
-                        release=release,
-                    )
+                if minimum_band:
+                    raise _Unsupported("The admitted rolling band underfills this GPU")
+                stepper = prepare(temporal)
+            if not reused:
                 _SESSIONS[simulation] = stepper
-
-            # Drop the rank locks before taking the registry lock on failure.
-            # A partial advance cannot become the next cached starting state.
-            def discard_failed(exc_type, _error, _traceback):
-                if exc_type is not None:
-                    with _LOCK:
-                        if _SESSIONS.get(simulation) is stepper:
-                            _clear(simulation)
-
-            stack.push(discard_failed)
-            stack.enter_context(stepper.lock)
+            _reserve(stack, simulation, stepper)
         if reused:
             stepper.reset()
         if checkpoint and state is not None:
             stepper.restore_checkpoint(simulation, state, segment)
-        program = stepper.program
-        payloads, edges = stepper.payloads, stepper.edges
-        reserve = 512 << 20
-        if termination is not None:
-            result = execute.run_until_terminated(
-                simulation,
-                termination,
-                backend="cuda",
-                progress=progress,
-                store_full_materials=store_full_materials,
-                performance=performance,
-                sharding=None,
-                _native=stepper,
-                _wall_start=callback_start
-                if progress_callback is not None
-                else wall_start,
-                progress_callback=progress_callback,
-            )
-        else:
-            alignment = (
-                stepper.temporal[2]
-                if progress_callback is not None and stepper.temporal
-                else 1
-            )
-            _, elapsed = execute._run_chunks(
-                stepper,
-                execute._chunk_lengths(
-                    steps_requested, progress, progress_callback, alignment=alignment
-                ),
-                initial_step=stepper.completed,
-                progress=progress,
-                snapshot=False,
-                progress_callback=progress_callback,
-                wall_start=callback_start,
-            )
-            snapshot = stepper._snapshot()
-            if checkpoint:
-                snapshot = stepper.checkpoint(snapshot)
-            result = execute._run_results(
-                simulation,
-                program,
-                snapshot,
-                steps=steps_requested,
-                completed_steps=stepper.completed,
-                runtime_s=elapsed if performance else None,
-                store_full_materials=store_full_materials,
-                owned_recordings=True,
-            )
-        object.__setattr__(
-            result,
-            "_cuda_plan",
-            MappingProxyType(
-                dict(
-                    backend="cuda",
-                    binding="native",
-                    schedule="mstep" if temporal else "ordinary",
-                    **(
-                        dict(
-                            exchange_window=stepper.temporal[2],
-                            temporal_windows=stepper.temporal_windows,
-                            moving_depth=stepper.temporal[3],
-                            overlap_slots=stepper.temporal[4],
-                            rolling_bands=tuple(
-                                owner.metadata().get("rolling_band", 0)
-                                for _, owner, _, _ in stepper.shards
-                            ),
-                        )
-                        if temporal
-                        else {}
-                    ),
-                    state_ownership=segment.ownership if checkpoint else "private",
-                    initial_step=segment.initial_step if checkpoint else 0,
-                    final_step=stepper.completed,
-                    payload_bytes=sum(payloads),
-                    shard_payload_bytes=tuple(payloads),
-                    reserve_bytes=reserve,
-                    shard_axis="zyx"[axis],
-                    shard_devices=tuple(dict.fromkeys(devices)),
-                    partition_devices=tuple(devices),
-                    shard_edges=tuple(edges),
-                    reason=(
-                        "temporal wavefronts with overlapped boundary exchange"
-                        if temporal
-                        else "native slab partitions with peer halo exchange"
-                    ),
-                )
-            ),
+        alignment = (
+            stepper.temporal[2]
+            if progress_callback is not None and stepper.temporal
+            else 1
         )
-        return SimulationRun(results=result, state=snapshot) if checkpoint else result
+        return _run_native(
+            stepper,
+            simulation,
+            alignment=alignment,
+            report=stepper._report,
+            collect=stepper.checkpoint if checkpoint else stepper._snapshot,
+            segment=segment,
+            termination=termination,
+            progress=progress,
+            progress_callback=progress_callback,
+            wall_start=wall_start,
+            store_full_materials=store_full_materials,
+            performance=performance,
+        )
 
 
 def _native_shard_axis(request, shape, count):

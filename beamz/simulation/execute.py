@@ -26,6 +26,7 @@ from beamz._helpers import (
     _print_inline_status,
 )
 from beamz.const import EPS_0, MU_0
+from beamz.devices.monitors.compiler import vector_dft_only
 from beamz.devices.sources.compiler import (
     BatchedSlabGroup,
     CompiledSourceSpec,
@@ -53,6 +54,7 @@ from .results import (
     SimulationPerformance,
     SimulationResults,
     SimulationRun,
+    _raw_dft_fields,
 )
 
 SOURCE_PHASE_COMPONENTS = {
@@ -318,9 +320,9 @@ def _source_residual(remaining_activity: np.ndarray, current_step: int) -> float
     return float(remaining_activity[index]) if index < remaining_activity.size else 0.0
 
 
-def _selected_monitor_names(program: CompiledProgram, policy: AutoTermination):
+def _selected_monitors(program: CompiledProgram, policy: AutoTermination):
     available = {
-        spec.name
+        spec.name: spec
         for spec in program.monitors
         if spec.dft_enabled
         and spec.freq_count > 0
@@ -328,30 +330,25 @@ def _selected_monitor_names(program: CompiledProgram, policy: AutoTermination):
         and np.any(np.asarray(spec.dft_component_mask) > 0.0)
     }
     if policy.monitor_names:
-        missing = set(policy.monitor_names) - available
+        missing = set(policy.monitor_names) - available.keys()
         if missing:
             names = ", ".join(sorted(missing))
             raise ValueError(
                 "Automatic termination monitors must be applicable "
                 f"frequency-domain monitors: {names}."
             )
-        return policy.monitor_names
-    return tuple(spec.name for spec in program.monitors if spec.name in available)
+        return {name: available[name] for name in policy.monitor_names}
+    return available
 
 
-def _monitor_vectors(
-    monitors: dict[str, MonitorResults], names: tuple[str, ...]
-) -> dict[tuple[str, str, int], np.ndarray]:
+def _monitor_vectors(monitors, state, config) -> dict[tuple[str, str, int], np.ndarray]:
     """Return one raw DFT convergence vector per monitor, component, and frequency."""
     values = {}
-    for name in names:
-        monitor = monitors[name]
-        fields = monitor._raw_dft_fields or monitor.dft_fields
-        for component in sorted(fields):
-            field = np.asarray(fields[component], dtype=np.complex128)
-            for frequency, vector in enumerate(field.reshape(field.shape[0], -1)):
+    for name, spec in monitors.items():
+        for component, vectors in _raw_dft_fields(spec, state, config).items():
+            for frequency, vector in enumerate(vectors):
                 values[(name, component, frequency)] = vector
-    if names and not values:
+    if monitors and not values:
         raise ValueError("Automatic termination monitors produced no DFT data.")
     return values
 
@@ -401,23 +398,6 @@ def _configured_dft_weight_sum(simulation, spec) -> float:
     span = max(float(spec.dft_t_end) - float(spec.dft_t_start), 1e-30)
     tau = np.clip((times[selected] - float(spec.dft_t_start)) / span, 0.0, 1.0)
     return float(np.sum(0.5 * (1.0 - np.cos(2.0 * np.pi * tau))))
-
-
-def _complete_converged_dft_weights(
-    monitors: dict[str, MonitorResults], simulation, program: CompiledProgram
-) -> dict[str, MonitorResults]:
-    """Complete raw DFT weights before the final source normalization."""
-    monitors = dict(monitors)
-    for spec in program.monitors:
-        if not spec.dft_enabled or spec.freq_count <= 0:
-            continue
-        monitor = simulation.monitors[int(spec.monitor_index)]
-        name = str(getattr(monitor, "name", None) or f"monitor_{spec.monitor_index}")
-        result = monitors[name]
-        total_weight = _configured_dft_weight_sum(simulation, spec)
-        weights = np.full(result.dft_weight_sum.shape, total_weight, dtype=np.float64)
-        monitors[name] = replace(result, dft_weight_sum=weights)
-    return monitors
 
 
 def compiled_source_batches(
@@ -605,6 +585,39 @@ def _known_primal_backward(_residuals, cotangent):
 _known_primal.defvjp(_known_primal_forward, _known_primal_backward)
 
 
+def constrain_phase(
+    state, boundary, timing, *, kernel_owns_pec=False, known_fields=None
+):
+    """Restore the phase boundary before substituting any saved primal fields."""
+    if kernel_owns_pec and known_fields is None:
+        return state
+    components = SOURCE_PHASE_COMPONENTS[timing]
+    names = tuple(component.lower() for component in components)
+    values = tuple(getattr(state, name) for name in names)
+    if not kernel_owns_pec:
+        metallic = boundary.metallic
+        masks = (
+            (metallic.hx_mask, metallic.hy_mask, metallic.hz_mask)
+            if timing == "h"
+            else (metallic.ex_mask, metallic.ey_mask, metallic.ez_mask)
+        )
+        values = update_runtime.apply_post_source_boundaries(
+            values,
+            masks,
+            components=components,
+            periodic_axes=boundary.periodic_axes,
+            periodic_phases=boundary.periodic_phases,
+            material_shape=boundary.material_shape,
+            logical_shapes=boundary.logical_component_shapes,
+        )
+    if known_fields is not None:
+        values = tuple(
+            _known_primal(value, getattr(known_fields, name))
+            for name, value in zip(names, values, strict=True)
+        )
+    return state._replace(**dict(zip(names, values, strict=True)))
+
+
 def forward_step(
     carry,
     *,
@@ -617,30 +630,23 @@ def forward_step(
 ):
     """Advance one compiled timestep."""
     cfg = ctx.config
-    metallic = ctx.boundary.metallic
+
+    def inject(state, timing):
+        return apply_source_phase(
+            state,
+            state.current_step,
+            ctx.source_batches,
+            timing,
+            dense_single_slab=cfg.source_single_slab_dense,
+            sharding_plan=program.sharding,
+            local_single_owner=cfg.backend == "cuda_streamed",
+        )
 
     # 1. Pre-E sources precede H because their waveform is normalized at this leapfrog
     # phase; the selected kernel then advances the canonical magnetic fields.
-    state = apply_source_phase(
-        carry,
-        carry.current_step,
-        ctx.source_batches,
-        "pre_e",
-        dense_single_slab=cfg.source_single_slab_dense,
-        sharding_plan=program.sharding,
-        local_single_owner=cfg.backend == "cuda_streamed",
-    )
+    state = inject(carry, "pre_e")
     if ctx.boundary.periodic_axes:
-        ex, ey, ez = update_runtime.apply_post_source_boundaries(
-            (state.ex, state.ey, state.ez),
-            (metallic.ex_mask, metallic.ey_mask, metallic.ez_mask),
-            components=("Ex", "Ey", "Ez"),
-            periodic_axes=ctx.boundary.periodic_axes,
-            periodic_phases=ctx.boundary.periodic_phases,
-            material_shape=ctx.boundary.material_shape,
-            logical_shapes=ctx.boundary.logical_component_shapes,
-        )
-        state = state._replace(ex=ex, ey=ey, ez=ez)
+        state = constrain_phase(state, ctx.boundary, "pre_e")
     dispersion = program.dispersion
     anisotropic = dispersion.anisotropic if dispersion is not None else None
     if anisotropic is not None:
@@ -662,15 +668,7 @@ def forward_step(
 
     # 2. H-phase sources may overwrite constrained cells, so reapply the compiled masks
     # before E consumes the half-step magnetic fields.
-    state = apply_source_phase(
-        state,
-        state.current_step,
-        ctx.source_batches,
-        "h",
-        dense_single_slab=cfg.source_single_slab_dense,
-        sharding_plan=program.sharding,
-        local_single_owner=cfg.backend == "cuda_streamed",
-    )
+    state = inject(state, "h")
     kernel_owns_pec = (
         cfg.backend in {"cuda_streamed", "cuda_mstep"}
         and not cfg.sharding.enabled
@@ -688,24 +686,17 @@ def forward_step(
         kernel_owns_pec = sources_are_interior(
             state, ctx.source_batches, program.sharding
         )
-    if not kernel_owns_pec:
-        hx, hy, hz = update_runtime.apply_post_source_boundaries(
-            (state.hx, state.hy, state.hz),
-            (metallic.hx_mask, metallic.hy_mask, metallic.hz_mask),
-            components=("Hx", "Hy", "Hz"),
-            periodic_axes=ctx.boundary.periodic_axes,
-            periodic_phases=ctx.boundary.periodic_phases,
-            material_shape=ctx.boundary.material_shape,
-            logical_shapes=ctx.boundary.logical_component_shapes,
+
+    def finish(state, timing):
+        return constrain_phase(
+            state,
+            ctx.boundary,
+            timing,
+            kernel_owns_pec=kernel_owns_pec,
+            known_fields=known_fields,
         )
-        state = state._replace(hx=hx, hy=hy, hz=hz)
-    if known_fields is not None:
-        state = state._replace(
-            **{
-                name: _known_primal(getattr(state, name), getattr(known_fields, name))
-                for name in ("hx", "hy", "hz")
-            }
-        )
+
+    state = finish(state, "h")
 
     # 3. Advance E, inject its sources, and restore its masks before observation.
     old_e_state = state
@@ -718,15 +709,7 @@ def forward_step(
         # Map the vacuum increment through the full static tensors before E
         # sources inject, mirroring the permeability mapping above.
         state = update_static_electric(old_e_boxes, state, anisotropic, native_tensor)
-    state = apply_source_phase(
-        state,
-        state.current_step,
-        ctx.source_batches,
-        "e",
-        dense_single_slab=cfg.source_single_slab_dense,
-        sharding_plan=program.sharding,
-        local_single_owner=cfg.backend == "cuda_streamed",
-    )
+    state = inject(state, "e")
     from beamz.simulation.dispersion import update_dispersion
 
     if dispersion is not None:
@@ -735,24 +718,7 @@ def forward_step(
         state = update_anisotropic_electric(
             old_e_boxes, state, dispersion, native_tensor
         )
-    if not kernel_owns_pec:
-        ex, ey, ez = update_runtime.apply_post_source_boundaries(
-            (state.ex, state.ey, state.ez),
-            (metallic.ex_mask, metallic.ey_mask, metallic.ez_mask),
-            components=("Ex", "Ey", "Ez"),
-            periodic_axes=ctx.boundary.periodic_axes,
-            periodic_phases=ctx.boundary.periodic_phases,
-            material_shape=ctx.boundary.material_shape,
-            logical_shapes=ctx.boundary.logical_component_shapes,
-        )
-        state = state._replace(ex=ex, ey=ey, ez=ez)
-    if known_fields is not None:
-        state = state._replace(
-            **{
-                name: _known_primal(getattr(state, name), getattr(known_fields, name))
-                for name in ("ex", "ey", "ez")
-            }
-        )
+    state = finish(state, "e")
 
     # 4. Observe only fully constrained end-of-step fields, then advance both clocks.
     # Derive the default from the absolute source index, retaining explicit
@@ -905,24 +871,12 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
         from beamz.simulation.cuda import pack_dft_monitors
 
         cuda_multi_step = not jax.config.read("jax_enable_x64") and all(
-            monitor.recorder_index < 0
-            and not monitor.accumulate_power
-            and not monitor.accumulate_frequency
-            and monitor.dft_enabled
-            and monitor.freq_count > 0
-            and monitor.dft_point_count > 0
-            for monitor in program.monitors
+            map(vector_dft_only, program.monitors)
         )
         if cuda_multi_step:
             packed_graph_monitors = pack_dft_monitors(program.monitors)
     graph_source_groups = (
-        tuple(
-            source_batches[(timing, component)][0]
-            for timing, components in SOURCE_PHASE_COMPONENTS.items()
-            for component in components
-        )
-        if cuda_multi_step
-        else ()
+        tuple(group for group, _ in source_batches.values()) if cuda_multi_step else ()
     )
     from beamz.simulation.cuda.mstep.schedule import choose_execution_schedule
 
@@ -1043,6 +997,18 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
                         material_values(epsilon) + 0.5 * dt_eps * sigma_e
                     )
             coeffs = coeffs._replace(**scales)
+
+        def step(carry, step_index):
+            return forward_step(
+                carry,
+                ctx=step_context,
+                coeffs=coeffs,
+                program=runtime_program,
+                update_kernel=update_kernel,
+                observation_time=observation_origin
+                + dt_scalar * (observation_offset + step_index + 1).astype(jnp.float32),
+            ), None
+
         # 4. Run the same transition through scan or fori_loop. The choice changes the
         # lowering strategy, not timestep semantics.
         if cuda_multi_step:
@@ -1076,18 +1042,18 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
                         advance_cuda, cfg.cuda_storage_axes
                     )
 
-            def advance_native_chunk(chunk_state, chunk_steps: int, elapsed_steps):
-                elapsed_steps = jnp.asarray(elapsed_steps, dtype=jnp.int32)
-                chunk_state = chunk_state._replace(
-                    # Derive clocks from the simulation origin, including across
-                    # separate advance() calls and automatic-termination chunks.
+            def at_step(chunk_state, elapsed_steps):
+                return chunk_state._replace(
                     t=observation_origin
                     + dt_scalar
                     * (observation_offset + elapsed_steps).astype(jnp.float32),
                     current_step=state.current_step + elapsed_steps,
                 )
+
+            def advance_native_chunk(chunk_state, chunk_steps: int, elapsed_steps):
+                elapsed_steps = jnp.asarray(elapsed_steps, dtype=jnp.int32)
                 chunk_out = advance_cuda(
-                    chunk_state,
+                    at_step(chunk_state, elapsed_steps),
                     step_context,
                     coeffs,
                     graph_source_groups,
@@ -1099,12 +1065,7 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
                 completed_steps = elapsed_steps + jnp.asarray(
                     chunk_steps, dtype=jnp.int32
                 )
-                return chunk_out._replace(
-                    t=observation_origin
-                    + dt_scalar
-                    * (observation_offset + completed_steps).astype(jnp.float32),
-                    current_step=state.current_step + completed_steps,
-                )
+                return at_step(chunk_out, completed_steps)
 
             if cfg.num_steps <= CUDA_GRAPH_MAX_STEPS:
                 scan_out = advance_native_chunk(state, cfg.num_steps, 0)
@@ -1131,18 +1092,6 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
                     )
         elif checkpoint_interval is not None:
 
-            def step(carry, step_index):
-                return forward_step(
-                    carry,
-                    ctx=step_context,
-                    coeffs=coeffs,
-                    program=runtime_program,
-                    update_kernel=update_kernel,
-                    observation_time=observation_origin
-                    + dt_scalar
-                    * (observation_offset + step_index + 1).astype(jnp.float32),
-                ), None
-
             def chunk(carry, chunk_index):
                 indices = chunk_index * checkpoint_interval + jnp.arange(
                     checkpoint_interval, dtype=jnp.int32
@@ -1161,45 +1110,13 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
                         chunks * checkpoint_interval, cfg.num_steps, dtype=jnp.int32
                     ),
                 )
-        # Every observation uses the simulation origin and absolute integer
-        # step, including continuation calls, as native CUDA does.
         elif cfg.loop_kind == "scan":
-
-            def _scan_body(carry, step_index):
-                # Emit no per-step output because final state and explicit buffers hold results.
-                return (
-                    forward_step(
-                        carry,
-                        ctx=step_context,
-                        coeffs=coeffs,
-                        program=runtime_program,
-                        update_kernel=update_kernel,
-                        observation_time=observation_origin
-                        + dt_scalar
-                        * (observation_offset + step_index + 1).astype(jnp.float32),
-                    ),
-                    None,
-                )
-
             scan_out, _ = jax.lax.scan(
-                _scan_body,
-                state,
-                xs=jnp.arange(cfg.num_steps, dtype=jnp.int32),
+                step, state, jnp.arange(cfg.num_steps, dtype=jnp.int32)
             )
         else:
             scan_out = jax.lax.fori_loop(
-                0,
-                cfg.num_steps,
-                lambda _i, c: forward_step(
-                    c,
-                    ctx=step_context,
-                    coeffs=coeffs,
-                    program=runtime_program,
-                    update_kernel=update_kernel,
-                    observation_time=observation_origin
-                    + dt_scalar * (observation_offset + _i + 1).astype(jnp.float32),
-                ),
-                state,
+                0, cfg.num_steps, lambda index, carry: step(carry, index)[0], state
             )
         if local_cuda_cpml or local_jax_cpml:
             scan_out = scan_local_cpml(scan_out, program, assemble=True)
@@ -1565,19 +1482,18 @@ def _decode_monitor_results(
     program,
     state,
     *,
-    include_recorders: bool = True,
     owned_recordings: bool = False,
 ) -> dict[str, MonitorResults]:
     """Detach packed monitor rows into the user-visible named mapping."""
     return {
-        str(
-            getattr(monitor, "name", None) or f"monitor_{spec.monitor_index}"
-        ): MonitorResults.from_compiled_state(
-            monitor, spec, state, program.config, owned_recordings=owned_recordings
+        spec.name: MonitorResults.from_compiled_state(
+            sim.monitors[spec.monitor_index],
+            spec,
+            state,
+            program.config,
+            owned_recordings=owned_recordings,
         )
         for spec in program.monitors
-        if include_recorders or spec.recorder_index < 0
-        for monitor in (sim.monitors[spec.monitor_index],)
     }
 
 
@@ -1711,7 +1627,6 @@ def _run_results(
     runtime_s,
     completed_steps,
     store_full_materials,
-    monitor_results=None,
     termination=None,
     **decode_options,
 ) -> SimulationResults:
@@ -1723,14 +1638,12 @@ def _run_results(
             cells=int(np.prod(program.grid.permittivity.shape)),
             steps=steps,
         )
-    if monitor_results is None:
-        monitor_results = _decode_monitor_results(
-            simulation, program, state, **decode_options
-        )
     results = SimulationResults.from_run(
         simulation,
         runtime_fields=program.grid,
-        monitor_results=monitor_results,
+        monitor_results=_decode_monitor_results(
+            simulation, program, state, **decode_options
+        ),
         completed_steps=completed_steps,
         store_full_materials=store_full_materials,
         source_launch_powers=_compiled_source_launch_powers(
@@ -2019,11 +1932,11 @@ def run_until_terminated(
         raise ValueError(
             "Automatic energy termination does not yet include dispersive material energy. Use a fixed run_time and check spectral convergence with advance()."
         )
-    monitor_names = _selected_monitor_names(first_program, policy)
+    monitors = _selected_monitors(first_program, policy)
     monitor_tolerance = (
         None if policy.monitor_change is None else float(policy.monitor_change)
     )
-    use_monitor = monitor_tolerance is not None and bool(monitor_names)
+    use_monitor = monitor_tolerance is not None and bool(monitors)
     if policy.field_decay == 0.0 and not use_monitor:
         raise ValueError(
             "Automatic termination has no applicable field or monitor criterion."
@@ -2031,7 +1944,9 @@ def run_until_terminated(
 
     monitor_session = None
     if _native is not None and hasattr(_native, "_configure_monitor_checks"):
-        _native._monitor_check_bytes = _native._configure_monitor_checks(monitor_names)
+        _native._monitor_check_bytes = _native._configure_monitor_checks(
+            tuple(monitors)
+        )
         if _native._monitor_check_bytes >= 0:
             monitor_session = _native
 
@@ -2050,10 +1965,6 @@ def run_until_terminated(
     source_decay = _source_residual(source_activity, 0)
     successful_checks = growth_checks = 0
     reason = "time_limit"
-    monitor_results: dict[str, MonitorResults] | None = None
-    defer_recorders = _native is not None and any(
-        spec.recorder_index >= 0 for spec in first_program.monitors
-    )
     program = first_program
     runtime_s = 0.0
     compiling = (
@@ -2124,12 +2035,7 @@ def run_until_terminated(
                 current_monitor = None
                 change, monitors_finite = monitor_session._monitor_check()
             else:
-                # Convergence reads raw acquisitions without normalizing or copying
-                # a complete result at every chunk boundary.
-                monitor_results = _decode_monitor_results(
-                    simulation, program, state, include_recorders=not defer_recorders
-                )
-                current_monitor = _monitor_vectors(monitor_results, monitor_names)
+                current_monitor = _monitor_vectors(monitors, state, program.config)
                 monitors_finite = all(
                     np.isfinite(value).all() for value in current_monitor.values()
                 )
@@ -2192,26 +2098,20 @@ def run_until_terminated(
                 break
 
             previous_energy = energy
-            previous_monitor = current_monitor
+            previous_monitor = current_monitor if use_monitor else None
     finally:
         if progress:
             _finish_inline_progress()
 
-    if monitor_session is not None and int(state.current_step) > 0:
-        state = monitor_session._final_observations()
-        options = (
-            _native._recording_result_options()
-            if defer_recorders and _native is not None
-            else {}
-        )
-        monitor_results = _decode_monitor_results(simulation, program, state, **options)
-    if monitor_results is None:
+    if not current_step:
         raise RuntimeError("Automatic termination executed no simulation steps.")
-    if _native is not None and defer_recorders and monitor_session is None:
-        state = _native._final_observations()
-        monitor_results = _decode_monitor_results(
-            simulation, program, state, **_native._recording_result_options()
-        )
+    options = {}
+    if _native is not None:
+        recorded = any(spec.recorder_index >= 0 for spec in program.monitors)
+        if monitor_session is not None or recorded:
+            state = _native._final_observations()
+        if recorded:
+            options = _native._recording_result_options()
     report = RunTermination(
         reason=reason,
         steps=int(state.current_step),
@@ -2225,10 +2125,14 @@ def run_until_terminated(
         max_field=max_field,
         consecutive_checks=successful_checks,
     )
-    if reason == "converged":
-        monitor_results = _complete_converged_dft_weights(
-            monitor_results, simulation, first_program
-        )
+    if report.converged and state.dft_weight_sum.size:
+        weights = np.array(state.dft_weight_sum, dtype=np.float64, copy=True)
+        for spec in first_program.monitors:
+            if spec.dft_enabled and spec.freq_count > 0:
+                weights[spec.dft_weight_slice] = _configured_dft_weight_sum(
+                    simulation, spec
+                )
+        state = state._replace(dft_weight_sum=weights)
     results = _run_results(
         simulation,
         program,
@@ -2237,8 +2141,8 @@ def run_until_terminated(
         runtime_s=runtime_s if performance else None,
         completed_steps=report.steps if reason == "wall_time_limit" else None,
         store_full_materials=store_full_materials,
-        monitor_results=monitor_results,
         termination=report,
+        **options,
     )
     if _native is None:
         object.__setattr__(

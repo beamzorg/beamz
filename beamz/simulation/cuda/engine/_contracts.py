@@ -24,6 +24,15 @@ class _Layout:
     deferred: frozenset[int] = frozenset()
     zeroable: frozenset[int] = frozenset()
 
+    def unpack_state(self, leaves):
+        """Decode the physical banks followed by the three DFT accumulators."""
+        if len(leaves) != len(self.outputs):
+            raise ValueError("Unexpected CUDA checkpoint buffer count")
+        return {
+            **_graph_updates(leaves[:-len(_DFT)]),
+            **dict(zip(_DFT, leaves[-len(_DFT):], strict=True)),
+        }
+
 
 def _layout(cpml: bool = True) -> _Layout:
     graph = abi.CPML_GRAPH_INPUT_COUNT if cpml else abi.YEE_GRAPH_INPUT_COUNT
@@ -42,12 +51,11 @@ def _layout(cpml: bool = True) -> _Layout:
         **{n:monitor+i for n,i in (("monitor_frequencies",abi.MONITOR_FREQUENCIES_INPUT),("time",abi.MONITOR_TIME_INPUT),("current_step",abi.MONITOR_CURRENT_STEP_INPUT),("elapsed_steps",abi.MONITOR_ELAPSED_STEPS_INPUT))},
         "e_term_metadata":electric+abi.FIELD_COUNT, "workspace_hx":graph, "workspace_psi_0":graph+abi.FIELD_COUNT}
     deferred = frozenset((*range(graph,source), *range(monitor+abi.MONITOR_INPUT_COUNT,count)))
-    zeroable = deferred | frozenset((*range(abi.FIELD_COUNT),*(indices[n] for n in _DFT),*(indices[f"{p}_psi_{i}"] for p in ("h","e") for i in range(abi.CPML_TERM_COUNT) if cpml)))
-    outputs = MappingProxyType({**dict(zip(_FIELDS,range(abi.FIELD_COUNT),strict=True)),
-        **{f"{phase}_psi_{i}": abi.FIELD_COUNT + phase_index * abi.CPML_TERM_COUNT + i
-            for phase_index, phase in enumerate(("h", "e"))
-            for i in range(abi.CPML_TERM_COUNT) if cpml},
+    physical = (*_FIELDS, *(f"{phase}_psi_{index}" for phase in ("h", "e")
+                            for index in range(abi.CPML_TERM_COUNT) if cpml))
+    outputs = MappingProxyType({**dict(zip(physical, range(state), strict=True)),
         **{n:state+2*abi.FIELD_COUNT+i for i,n in enumerate(_DFT)}})
+    zeroable = deferred | frozenset(indices[name] for name in outputs)
     return _Layout(source,monitor,count,state+2*abi.FIELD_COUNT+2*len(_DFT),MappingProxyType(indices),outputs,deferred,zeroable)
 
 
@@ -56,6 +64,22 @@ _SOURCE, _MONITOR, _INPUT_COUNT, _OUTPUT_COUNT = _CPML.source, _CPML.monitor, _C
 _IN, _OUT, _DEFERRED, _ZEROABLE = _CPML.inputs, _CPML.outputs, _CPML.deferred, _CPML.zeroable
 _H_PSI = slice(abi.FIELD_COUNT, abi.FIELD_COUNT + abi.CPML_TERM_COUNT)
 _E_PSI = slice(_H_PSI.stop, abi.CPML_GRAPH_OUTPUT_COUNT)
+
+
+def _fields(state):
+    return tuple(getattr(state, name) for name in _FIELDS)
+
+
+def _graph_leaves(state):
+    return (*_fields(state), *state.cpml_psi_h_terms, *state.cpml_psi_e_terms)
+
+
+def _graph_updates(outputs, *, field_start=0, cpml=True):
+    fields = outputs[field_start:field_start + abi.FIELD_COUNT]
+    updates: dict[str, Any] = dict(zip(_FIELDS, fields, strict=True))
+    if cpml:
+        updates.update(cpml_psi_h_terms=outputs[_H_PSI], cpml_psi_e_terms=outputs[_E_PSI])
+    return updates
 
 
 class _Buffer(Protocol):
@@ -95,6 +119,5 @@ class _Packet:
         return self.arguments[self._layout.inputs[name]]
 
     def _state_inputs(self) -> dict[str, Any]:
-        return {**{n:self._buffer(n) for n in (*_FIELDS,*_DFT)},
-            "cpml_psi_h_terms":tuple(self._buffer(f"h_psi_{i}") for i in range(abi.CPML_TERM_COUNT) if self._layout is _CPML),
-            "cpml_psi_e_terms":tuple(self._buffer(f"e_psi_{i}") for i in range(abi.CPML_TERM_COUNT) if self._layout is _CPML)}
+        layout = self._layout
+        return layout.unpack_state(tuple(self._buffer(name) for name in layout.outputs))

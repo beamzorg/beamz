@@ -261,6 +261,33 @@ def test_temporal_shard_choice_uses_local_domain_and_hardware():
     assert _temporal_shard_choice(mmi, 2, 2, 512, {"name": "other"}, automatic=False)
 
 
+def test_shard_cpml_slices_keep_physical_faces_and_neutralize_only_halos():
+    from beamz.simulation.cuda.runtime.native_sharding import _local_term, _packed_slice
+    from beamz.simulation.model import CpmlPackedSlabSpec, CpmlTerm
+
+    slab = CpmlPackedSlabSpec(1, 2, 3, (4, 5, 6), logical_stop=11)
+    positions = np.array([0, 1, 8, 9, 10], np.float32)
+    profile = (positions + 2).reshape(1, 5, 1)
+    term = CpmlTerm("Hx", 1, 1.0, profile, profile, profile, slab)
+    for lo, hi in ((0, 1), (1, 9), (3, 7), (8, 11), (10, 11)):
+        packed = _packed_slice(slab, lo, hi)
+        local = _local_term(term, (4, hi - lo, 6), packed, ())
+        owned = positions[(positions >= lo) & (positions < hi)]
+        assert local.slab.low == np.count_nonzero(owned < 2)
+        assert local.slab.high == np.count_nonzero(owned >= 8)
+        assert local.slab.shape == (4, len(owned), 6)
+        np.testing.assert_array_equal(local.a.ravel(), owned + 2)
+
+    for left, right in ((True, False), (False, True), (True, True)):
+        local = _local_term(term, (4, 11, 6), slice(0, 5), (left, right))
+        halo = np.where(positions < 2, left, right)
+        for values, identity in ((local.a, 0), (local.b, 0), (local.inv_kappa, 1)):
+            np.testing.assert_array_equal(
+                values.ravel(), np.where(halo, identity, positions + 2)
+            )
+    np.testing.assert_array_equal(profile.ravel(), positions + 2)
+
+
 def test_shard_source_padding_stays_inside_both_local_faces():
     from types import SimpleNamespace
 
@@ -274,9 +301,20 @@ def test_shard_source_padding_stays_inside_both_local_faces():
         waveforms=np.ones((2, 3), np.float32),
         starts=np.array([[0, 0, 3], [0, 0, 13]], np.int32),
     )
-    (values, _, starts), _, _ = _local_sources([group], 2, 5, {"ex": 15}, None)
+    (values, _, starts), same, disjoint = _local_sources(
+        [group], 2, 5, {"ex": 15}, None
+    )
+    assert (same, disjoint) == (0, 1)
     np.testing.assert_array_equal(starts[:, 2], [0, 6])
     np.testing.assert_array_equal(values[:, 0, 0], [[3, 4, 5, 6], [0, 0, 7, 8]])
+
+    group.starts[1, 2] = 9
+    (values, _, starts), same, disjoint = _local_sources(
+        [group], 2, 5, {"ex": 12}, None
+    )
+    np.testing.assert_array_equal(starts[:, 2], [0, 3])
+    assert values.shape[-1] == 4
+    assert (same, disjoint) == (0, 0)
 
 
 def test_sharded_capacity_policy_uses_ordinary_and_rejects_forced_workspace(

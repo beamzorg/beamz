@@ -28,6 +28,7 @@ import jax
 import numpy as np
 
 from beamz._cache_tokens import cache_token
+from beamz.devices.monitors.compiler import vector_dft_only
 from beamz.simulation import _cuda_abi as abi
 
 _SCHEMA = 2
@@ -429,15 +430,7 @@ def _eligible(program):
         return False
     if not all(s.is_slab for s in program.sources):
         return False
-    return all(
-        m.recorder_index < 0
-        and not m.accumulate_power
-        and not m.accumulate_frequency
-        and m.dft_enabled
-        and m.freq_count > 0
-        and m.dft_point_count > 0
-        for m in program.monitors
-    )
+    return all(map(vector_dft_only, program.monitors))
 
 
 def _state_hashes(state):

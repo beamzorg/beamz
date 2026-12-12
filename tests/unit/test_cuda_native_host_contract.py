@@ -328,15 +328,25 @@ def test_recorded_checkpoints_are_detached_and_restored_on_branch(driver):
         )
 
 
-def test_complete_recorder_transfers_ownership_before_session_reuse(driver):
+@pytest.mark.parametrize("checks", [None, "host", "device"])
+def test_complete_recorder_transfers_ownership_before_session_reuse(
+    driver, monkeypatch, checks
+):
     sim = scene(recorder=True)
-    first = sim.run(backend="cuda", performance=False)
+    if checks == "host":
+        monkeypatch.delattr(driver.NativeSession, "_configure_monitor_diagnostics")
+    policy = bz.AutoTermination(chunk_steps=3, min_steps=12) if checks else None
+    first = sim.run(backend="cuda", performance=False, termination=policy)
+    if checks:
+        assert first.cuda_plan["monitor_convergence"] == checks
+    np.testing.assert_array_equal(first["frames"].field_steps, [2, 4, 6, 8, 10])
+    np.testing.assert_array_equal(first["dft"].dft_fields["Ez"], 22)
     session = driver.sessions[-1]
     original = first["frames"].fields["Ez"]
     assert np.shares_memory(original, session.recorders[0][-1])
     assert not original.flags.writeable
     expected = original.copy()
-    second = sim.run(backend="cuda", performance=False)
+    second = sim.run(backend="cuda", performance=False, termination=policy)
     assert driver.sessions[-1] is session
     assert not np.shares_memory(original, session.recorders[0][-1])
     np.testing.assert_array_equal(second["frames"].fields["Ez"], expected)
@@ -360,6 +370,57 @@ def test_explicit_temporal_recording_can_stage_a_full_block(monkeypatch):
     state = SimpleNamespace(recorded_fields=(np.zeros((80, 2, 2), np.float32),))
     assert _prepare._recorder_inputs(program, state)[1:] == (1, 16)
     assert _prepare._recorder_inputs(program, state, minimum_chunk=16)[1:] == (16, 256)
+
+
+def test_virtual_zero_storage_preserves_negative_zero_and_aliases():
+    from beamz.simulation.cuda.engine._prepare import _host_buffers
+
+    virtual = object()
+    module = SimpleNamespace(ZeroBuffer=lambda shape, dtype: virtual)
+    positive = np.broadcast_to(np.float32(0), (3, 5))
+    negative = np.broadcast_to(np.float32(-0.0), (3, 5))
+    mixed = np.zeros_like(positive)
+    mixed[1, 2] = -0.0
+    arguments = positive, negative, mixed.T, positive
+    buffers, _ = _host_buffers(module, arguments, {}, {0, 1, 2})
+    assert buffers[0] is virtual
+    for actual, expected in zip(buffers[1:], arguments[1:], strict=True):
+        assert actual.flags.c_contiguous
+        np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+
+
+@pytest.mark.parametrize("axis", [0, 1, 2])
+def test_shard_recorder_rows_use_local_stride_and_exclude_halo(axis):
+    from beamz.simulation.cuda.runtime.native_sharding import _local_recorders
+
+    shape = (7, 8, 9)
+    local = list(shape)
+    local[axis] = 5
+    domain = np.arange(np.prod(shape)).reshape(shape)
+    slab = np.take(domain, range(1, 6), axis=axis)
+    rows = np.take(domain, range(2, 5), axis=axis).ravel()
+    expected = np.take(np.arange(slab.size).reshape(local), range(1, 4), axis=axis)
+    raw = np.column_stack((rows, np.full_like(rows, slab.flat[0])))
+    recorder = SimpleNamespace(
+        recorder_index=0,
+        record_interval=2,
+        canonical_components=("Ez", "Ez"),
+        component_signs=(1, -1),
+        field_buffer_indices=(0, 1),
+        field_interp_flat_idx=(np.empty(0, np.int32), raw),
+        field_interp_weights=(np.empty(0, np.float32), np.ones_like(raw)),
+    )
+    state = SimpleNamespace(recorded_fields=(np.empty(3), np.empty(3)))
+    plans, outputs, _ = _local_recorders(
+        (recorder,), state, {"ez": shape}, {"ez": local}, axis, 1, 2, 5, 8
+    )
+    np.testing.assert_array_equal(outputs[0][1], rows)
+    np.testing.assert_array_equal(outputs[1][1], np.arange(rows.size))
+    np.testing.assert_array_equal(plans[0][3][:, 0], expected.ravel())
+    for column in plans[1][3].T:
+        np.testing.assert_array_equal(column, expected.ravel())
+    np.testing.assert_array_equal(plans[1][4][:, 0], 1)
+    np.testing.assert_array_equal(plans[1][4][:, 1], 0)
 
 
 @pytest.mark.parametrize("graded,cpml", [(True, True), (False, False)])
@@ -436,6 +497,29 @@ def test_shard_clock_mismatch_discards_partial_results(driver):
     with pytest.raises(RuntimeError, match="diverged in their physical clocks"):
         scene().run(backend="cuda", sharding=dict(axis="z", num_devices=2))
     assert len(driver.sessions) == 2 and all(owner.closed for owner in driver.sessions)
+
+
+@pytest.mark.parametrize("sharding", [None, {"axis": "z", "num_devices": 2}])
+def test_callback_failure_retires_partial_native_owners(driver, sharding):
+    sim = scene()
+    options = dict(backend="cuda_streamed", sharding=sharding, performance=False)
+    reference = sim.run(**options)
+    active = tuple(driver.sessions)
+
+    def interrupt(event):
+        assert 0 < event.step < sim.num_steps
+        raise RuntimeError("callback interrupted simulation")
+
+    with pytest.raises(RuntimeError, match="callback interrupted simulation"):
+        sim.run(progress_callback=interrupt, **options)
+    assert sim not in _runtime._SESSIONS
+    assert all(owner.closed for owner in active)
+    retry = sim.run(**options)
+    assert len(driver.sessions) == 2 * len(active)
+    assert dict(retry.cuda_plan) == dict(reference.cuda_plan)
+    np.testing.assert_array_equal(
+        retry["dft"].dft_fields["Ez"], reference["dft"].dft_fields["Ez"]
+    )
 
 
 def test_off_grid_continuation_preserves_the_recorder_prefix(driver):

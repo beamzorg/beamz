@@ -265,7 +265,6 @@ def run_mstep(
     """Lower the shared CUDA program with compact intermediate field storage."""
     import jax.numpy as jnp
 
-    from beamz.simulation import _cuda_abi as abi
     from beamz.simulation.cuda import runtime as rt
 
     if nsteps < 2 or not plan.core_cells:
@@ -291,10 +290,9 @@ def run_mstep(
     final = tuple(jnp.empty_like(f) for f in fields)
     target, scratch_cells = plan.allocation
     scratch = tuple(jnp.zeros((scratch_cells,), jnp.float32) for _ in fields)
-    for value in (*final, *scratch):
-        aliases[len(arguments)] = len(values)
-        arguments = (*arguments, value)
-        values = (*values, value)
+    arguments, values, aliases = rt._append_inout(
+        arguments, values, aliases, (*final, *scratch)
+    )
     arguments = (*arguments, *rt._source_group_arguments(groups))
     arguments, values, aliases, monitor_start, count = rt._monitor_io(
         state,
@@ -308,27 +306,15 @@ def run_mstep(
     if plan_buffers is None:
         plan_buffers = tuple(jnp.asarray(a) for a in _plan_arrays(plan))
     arguments = (*arguments, *plan_buffers)
-    flags = rt._native_schedule_flags(ctx, coeffs, sources=True, monitors=count)
-    schedule = rt.NativeSchedulePlan(
-        layout=abi.PROGRAM_LAYOUT_YEE_IN_PLACE,
-        flags=flags,
-        monitor_count=count,
-        coincident_source_group_mask=rt._coincident_source_group_mask(groups),
-        disjoint_source_group_mask=rt._disjoint_source_group_mask(groups),
-        temporal_steps=2,
+    attributes = rt._mstep_attributes(
+        ctx, coeffs, nsteps, count, rt._source_group_masks(groups)
     )
-    outputs = rt._ffi_call(target, values, aliases)(
-        *arguments, **rt._program_attributes(ctx, nsteps, schedule)
-    )
+    outputs = rt._ffi_call(target, values, aliases)(*arguments, **attributes)
     bank = state_count if (nsteps // 2) % 2 else 0
-    result = rt._replace_fields(state, outputs, bank)
-    if ctx.boundary.cpml.enabled:
-        result = result._replace(
-            cpml_psi_h_terms=outputs[6:12], cpml_psi_e_terms=outputs[12:18]
-        )
-    if count:
-        result = rt._replace_dft(result, outputs, monitor_start)
-    return result
+    result = state._replace(
+        **rt._graph_updates(outputs, field_start=bank, cpml=ctx.boundary.cpml.enabled)
+    )
+    return rt._replace_dft(result, outputs, monitor_start) if count else result
 
 
 def _plan_arrays(plan):

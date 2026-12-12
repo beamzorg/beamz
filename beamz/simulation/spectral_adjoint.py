@@ -24,7 +24,7 @@ from beamz.simulation.differentiable import (
     topology_coefficients,
     topology_yee_permittivity,
 )
-from beamz.simulation.execute import build_step_context, forward_step
+from beamz.simulation.execute import build_step_context, constrain_phase, forward_step
 from beamz.simulation.observe import monitor_dft_sample_scale
 
 _IMPEDANCE = np.sqrt(MU_0 / EPS_0)
@@ -155,6 +155,13 @@ class SpectralAdjoint:
         frequencies = jnp.asarray(self.frequencies)
         indices = tuple(jnp.asarray(idx) for idx in self.design_indices)
 
+        def energy(state):
+            return sum(
+                jnp.sum(getattr(state, name) ** 2)
+                * (1 if name in self.e_names else _IMPEDANCE**2)
+                for name in self.names
+            )
+
         def run(density, beta):
             eps = problem._permittivity(density, beta)
             coefficients = topology_coefficients(program, eps, problem._mask)
@@ -179,12 +186,7 @@ class SpectralAdjoint:
                     acc + phase[:, None] * getattr(state, name).ravel()[idx][None, :]
                     for acc, name, idx in zip(dfts, self.e_names, indices, strict=True)
                 )
-                energy = sum(
-                    jnp.sum(getattr(state, name) ** 2)
-                    * (1 if name in self.e_names else _IMPEDANCE**2)
-                    for name in self.names
-                )
-                return (state, dfts, jnp.maximum(peak, energy)), None
+                return (state, dfts, jnp.maximum(peak, energy(state))), None
 
             (state, dfts, peak), _ = jax.lax.scan(
                 step,
@@ -192,12 +194,7 @@ class SpectralAdjoint:
                 None,
                 length=program.config.num_steps,
             )
-            terminal = sum(
-                jnp.sum(getattr(state, name) ** 2)
-                * (1 if name in self.e_names else _IMPEDANCE**2)
-                for name in self.names
-            )
-            return state, dfts, jnp.sqrt(terminal / jnp.maximum(peak, 1e-30))
+            return state, dfts, jnp.sqrt(energy(state) / jnp.maximum(peak, 1e-30))
 
         self._forward = jax.jit(run)
 
@@ -236,18 +233,9 @@ class SpectralAdjoint:
                 cpml_psi_e_terms=values[nfields + nhpsi :],
             )
             state = kernel.update_h(state, ctx, coefficients)
-            metallic = ctx.boundary.metallic
-            hx, hy, hz = kernels.apply_post_source_boundaries(
-                (state.hx, state.hy, state.hz),
-                (metallic.hx_mask, metallic.hy_mask, metallic.hz_mask),
-            )
-            state = state._replace(hx=hx, hy=hy, hz=hz)
+            state = constrain_phase(state, ctx.boundary, "h")
             state = kernel.update_e(state, ctx, coefficients)
-            ex, ey, ez = kernels.apply_post_source_boundaries(
-                (state.ex, state.ey, state.ez),
-                (metallic.ex_mask, metallic.ey_mask, metallic.ez_mask),
-            )
-            state = state._replace(ex=ex, ey=ey, ez=ez)
+            state = constrain_phase(state, ctx.boundary, "e")
             fields = tuple(getattr(state, name) for name in self.names)
             values = fields + state.cpml_psi_h_terms + state.cpml_psi_e_terms
             return tuple(v * scale for v, scale in zip(values, scales, strict=True))
@@ -336,12 +324,10 @@ class SpectralAdjoint:
     def _adjoint_sources(self, grad_re, grad_im):
         plans = []
         for mon in self.program.monitors:
-            count = 6 * mon.freq_count * mon.dft_point_count
-            start = mon.dft_value_offset
             gradients = (
-                np.asarray(grad_re[start : start + count])
-                - 1j * np.asarray(grad_im[start : start + count])
-            ).reshape(6, mon.freq_count, mon.dft_point_count)
+                np.asarray(grad_re[mon.dft_value_slice])
+                - 1j * np.asarray(grad_im[mon.dft_value_slice])
+            ).reshape(mon.dft_shape)
             scale = float(
                 monitor_dft_sample_scale(
                     1.0,

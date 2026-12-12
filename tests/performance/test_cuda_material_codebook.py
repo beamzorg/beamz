@@ -50,6 +50,52 @@ def test_cuda_lossless_codebook_requires_scalar_unit_decay():
     )
 
 
+def test_mixed_block_candidates_fall_back_to_one_exact_byte_encoding():
+    import beamz as bz
+    from beamz.design.discretization import MaterialGrid
+    from beamz.lattice import component_shapes
+    from beamz.simulation.backend import CUDA_DEFAULT_FLAGS, _CudaOptions
+    from beamz.simulation.compile import compile_program
+    from beamz.simulation.region_materials import lossless_electric_source
+
+    shape = (16, 18, 64)
+    supports = {}
+    shapes = component_shapes(shape)
+    for index, axis in enumerate("xyz"):
+        stagger = shapes["E" + axis]
+        if axis == "y":
+            epsilon = np.resize(np.arange(1, 10, dtype=np.float32), stagger)
+        else:
+            epsilon = np.full(stagger, 2 + index, np.float32)
+            epsilon[:8] = 6
+        supports["eps_" + axis] = epsilon
+    grid = MaterialGrid(
+        1.0,
+        0.0,
+        1.0,
+        20e-9,
+        shape,
+        yee_materials=supports,
+        smoothing="farjadpour_diagonal",
+    )
+    simulation = bz.Simulation(
+        material_grid=grid, time=np.arange(4) * 1e-17, boundaries=[bz.PEC()]
+    )
+    program = compile_program(
+        simulation,
+        backend="cuda_streamed",
+        native_options=_CudaOptions(CUDA_DEFAULT_FLAGS, 32, (0, 1, 2), "auto", 0, ()),
+    )
+    for axis in "xyz":
+        table = getattr(program.coefficients, "e_decay_" + axis)
+        words = getattr(program.coefficients, "e_source_" + axis)
+        assert words.dtype == np.int32 and words.ndim == 1
+        expected = lossless_electric_source(supports["eps_" + axis], program.config.dt)
+        np.testing.assert_array_equal(
+            _unpack(table, words, expected.size), expected.ravel()
+        )
+
+
 def test_codebook_blocks_match_dense_encoding_with_late_values_and_padding(monkeypatch):
     import importlib
 

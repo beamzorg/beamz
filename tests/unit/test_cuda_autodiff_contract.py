@@ -216,7 +216,9 @@ def native_model(monkeypatch):
 
 
 @pytest.mark.parametrize("nsteps", [1, 2, 3])
-@pytest.mark.parametrize("train", ["state", "material", "all", "source", "clock"])
+@pytest.mark.parametrize(
+    "train", ["state", "material", "all", "source", "clock", "partial_loss", "mixed"]
+)
 def test_native_step_and_chunk_vjps_match_unrolled_model(native_model, nsteps, train):
     program, state, ctx, coeffs, forward = native_model
     stepper = diff.build_native_step(program, ctx, None, lambda s: s, lambda s: s)
@@ -224,21 +226,23 @@ def test_native_step_and_chunk_vjps_match_unrolled_model(native_model, nsteps, t
 
     def loss(value, native):
         initial, dynamic, context, clock = state, coeffs, ctx, origin
-        if train == "state":
+        if train in ("state", "mixed"):
             initial = state._replace(
                 ex=value, cpml_psi_h_terms=(value,), cpml_psi_e_terms=(value,)
             )
-        elif train == "material":
+        if train == "material":
             dynamic = coeffs._replace(e_source_x=value)
+        elif train in ("partial_loss", "mixed"):
+            dynamic = coeffs._replace(e_source_x=value, e_decay_z=value)
         elif train == "all":
             dynamic = Coefficients(*(v * value for v in coeffs))
-        elif train == "source":
+        if train in ("source", "mixed"):
             group, rest = ctx.source_batches["source"]
             group = SimpleNamespace(**{**vars(group), "coeffs": group.coeffs * value})
             context = replace(
                 ctx, source_batches={**ctx.source_batches, "source": (group, rest)}
             )
-        else:
+        if train in ("clock", "mixed"):
             clock = value
         if native:
             run = stepper if nsteps == 1 else stepper.for_steps(nsteps)

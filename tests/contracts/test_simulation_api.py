@@ -356,6 +356,27 @@ def test_run_treats_a_short_custom_waveform_like_the_runtime_kernel():
     assert result.termination.steps == time.size
 
 
+def test_nonfinite_dft_stops_even_without_a_monitor_tolerance(monkeypatch):
+    monitor = FieldMonitor(
+        center=(um, um, 0.0), size=(0.0, um, 0.0), freqs=(2e14,), fields=("Ez",)
+    )
+    simulation = _simulation(monitors=(monitor,))
+    advance = execution_runtime._ProgramStepper._advance
+
+    def corrupt_dft(*args, **kwargs):
+        state, elapsed = advance(*args, **kwargs)
+        corrupted = np.full_like(state.dft_vec_re, np.nan)
+        return state._replace(dft_vec_re=corrupted), elapsed
+
+    monkeypatch.setattr(execution_runtime._ProgramStepper, "_advance", corrupt_dft)
+    result = simulation.run(
+        backend="jax", termination=AutoTermination(chunk_steps=1, monitor_change=None)
+    )
+    assert result.termination.reason == "nonfinite"
+    assert result.termination.steps == 1
+    assert result.termination.monitor_change is None
+
+
 def test_run_reports_nonfinite_fields(monkeypatch):
     sim = _simulation(time=np.arange(6, dtype=float) * 1e-16)
     monkeypatch.setattr(

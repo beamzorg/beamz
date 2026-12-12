@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 from contextlib import contextmanager
+from itertools import product
 from unittest.mock import patch
 
 import jax
@@ -296,8 +297,8 @@ def test_native_sharded_feature_parity_on_cpu(case):
 
 
 def check_normal_cpml_placement():
-    from beamz.simulation.execute import runtime_inputs
-    from beamz.simulation.sharding import prepare_state
+    from beamz.simulation.execute import build_scan, runtime_inputs
+    from beamz.simulation.sharding import place_tree, prepare_state
     from tests.performance.h100_workloads import H100Workload
 
     with native_cpu_backend():
@@ -310,14 +311,18 @@ def check_normal_cpml_placement():
             cpml=True,
             heterogeneous=True,
         ).build()
-        for axis in ("z", "y", "x"):
+        for binding, axis in product(("jax", "cuda_streamed"), "zyx"):
             program = sim.compile(
                 num_steps=2,
-                backend="cuda_streamed",
+                backend=binding,
                 sharding=dict(axis=axis, num_devices=4, backend="cpu"),
             )
             state = runtime_inputs(program, sim.initial_state(), monitor_steps=2)
-            placed = prepare_state(program, state, replicated_fields=())
+            with patch(
+                "beamz.simulation.sharding._device_reshard",
+                side_effect=AssertionError("Host CPML slabs must be placed directly"),
+            ):
+                placed = prepare_state(program, state, replicated_fields=())
             partition_axis = program.sharding.layout.axis
             for phase in ("h", "e"):
                 values = getattr(placed, f"cpml_psi_{phase}_terms")
@@ -328,6 +333,10 @@ def check_normal_cpml_placement():
                         assert spec == jax.sharding.PartitionSpec()
                     else:
                         assert spec[partition_axis] == "fdtd"
+            coefficients = place_tree(program, program.coefficients)
+            graph = build_scan(program).lower(placed, coefficients).as_text()
+            assert graph.count("stablehlo.collective_permute") == 4
+            assert "all_gather" not in graph
 
 
 def test_normal_cpml_slabs_remain_replicated_between_native_phases():
