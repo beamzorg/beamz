@@ -206,10 +206,73 @@ Keep the region outside the absorber and fixed mode planes. The spectral adjoint
 rectangular DFT monitors and nonperiodic boundaries. Use autodiff for periodic
 boundaries; nonzero Bloch wavevectors do not support mode sources or monitors.
 
-`FilterProject` and `ErosionDilationPenalty` provide differentiable smoothing,
-projection, and soft geometric penalties. They do not guarantee minimum feature
-sizes, connectivity, or a binary final design. Verify the exported geometry with
-an independent simulation and resolution checks.
+`FilterProject` and `ErosionDilationPenalty` provide smoothing, projection
+and soft geometric penalties. For separate width and gap limits, set
+`penalties=(MinimumFeaturePenalty(min_width=200e-9, min_spacing=150e-9),)`
+on the region. A zero limit disables that rule. Limits round up to design
+pixels. Each solid pixel must fit inside an all-solid axis-aligned square
+of the required width. Each void pixel must likewise fit inside an all-void
+square of the required spacing. Squares stay inside the region and each
+z layer is checked independently.
+
+During optimization the penalty measures the mean squared density change
+needed to open each phase with its square. For a binary design it equals
+the weighted fraction of violating pixels. To locate failures, pass the
+physical density to `rule.violations(density, region.pixel_size)` and inspect
+the boolean `width` and `spacing` masks. The default threshold is 0.5.
+
+`result.export_design(mode="pixel_exact", check_features=True)` rejects
+violations of any configured minimum feature rule after thresholding,
+including fixed pixels. This grid check does not certify diagonal distances,
+connectivity, contour geometry or joins to external structures.
+
+### Layout checks
+
+Install the optional `beamz[layout]` extra to use KLayout.
+`result.export_design(check_features="layout")` checks the final high-index
+material against every configured `MinimumFeaturePenalty` and rejects
+violations. Both contour and pixel-exact export support this option. Each
+distinct xy cross-section is checked inside the design domain, including
+fixed geometry, holes and joins. Later structures overwrite earlier ones.
+
+For diagnostics, export without the guard and call
+`rule.layout_violations(exported, material, grid_size=1e-9)` with the BeamZ
+material to check. Each result identifies the rule, two offending edge
+segments (`first` and `second`) and their `z_range`, all in metres.
+Multiple edge pairs can describe one defect.
+
+The Euclidean checks snap xy vertices to the nearest database unit and
+round rule limits up to whole units. Set `layout_grid_size` on export to
+match the fabrication grid (default 1 nm). Snapping only affects the check.
+Use a finer grid if a polygon collapses. The checker supports vertical
+polygon extrusions and boxes. Connectivity, vertical clearance and other
+process rules still require separate verification.
+
+### Etch robustness
+
+Set `etch_robustness=EtchRobustness(over_etch=20e-9, under_etch=30e-9)` on
+`InverseDesign` to evaluate the nominal design, a 20 nm loss of solid per
+edge and a 30 nm gain per edge. Both magnitudes are in metres. Zero omits
+that case. Each case adds a field solve using the same grid and port modes.
+
+The optimizer maximizes the lowest score or minimizes the highest score.
+A positive `temperature` in objective units replaces the worst score with
+a smooth approximation using the log of the mean exponential. Equal scores
+retain their value. The region penalty is applied once to the nominal design.
+Changing the etch settings requires a new optimizer checkpoint.
+
+Use `design.etch_scores(result.final_params, objective, beta=result.beta)`
+to inspect individual scores before penalties. Pass the same objective
+settings through `post_process_kwargs` if using scheduled weights.
+`design.to_simulation` accepts a signed `etch_bias` in metres for verification.
+Positive values grow the solid. Ordinary simulation and export default to
+the nominal design.
+
+This model applies square erosion or dilation to the transformed density
+in each xy layer, interpolating between adjacent pixel radii along each
+axis. Fixed pixels stay pinned. Only pixels inside the region contribute.
+It approximates lateral bias and leaves layer thickness, external structures
+and sidewall angles unchanged.
 
 Use `OptimizationSchedule` with `LinearSchedule` or `StepSchedule` for projection,
 penalty, and objective-weight continuation. A schedule has its own fixed horizon;

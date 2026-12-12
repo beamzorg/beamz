@@ -1,10 +1,12 @@
 """Topology design regions, initialization, and transforms in metre units."""
 
 from dataclasses import dataclass, field, replace
+from numbers import Real
 from typing import Any
 
 import jax.numpy as jnp
 import numpy as np
+from jax import lax
 from jax.scipy.signal import convolve
 
 from ._validation import check_density, fixed_density_masks
@@ -166,6 +168,156 @@ class ErosionDilationPenalty(Specification):
 
 
 @dataclass(frozen=True)
+class EtchRobustness(Specification):
+    """Lateral losses and gains per edge in metres, with optional soft worst case."""
+
+    over_etch: float
+    under_etch: float
+    temperature: float = 0.0
+
+    def __post_init__(self):
+        for name in ("over_etch", "under_etch", "temperature"):
+            value = getattr(self, name)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, Real)
+                or not np.isfinite(float(value))
+                or value < 0
+            ):
+                raise ValueError(
+                    "Etch magnitudes and temperature must be finite nonnegative scalars."
+                )
+            object.__setattr__(self, name, float(value))
+        if self.over_etch == self.under_etch == 0:
+            raise ValueError("Specify at least one positive etch magnitude.")
+
+    @property
+    def biases(self):
+        cases = {"nominal": 0.0}
+        if self.over_etch:
+            cases["over_etch"] = -self.over_etch
+        if self.under_etch:
+            cases["under_etch"] = self.under_etch
+        return cases
+
+    def aggregate(self, scores, *, maximize):
+        """Return the worst objective or its normalized log-sum-exp approximation."""
+        signed = jnp.stack(tuple(scores.values()))
+        if not maximize:
+            signed = -signed
+        worst = jnp.min(signed)
+        if self.temperature:
+            t = self.temperature
+            worst = worst - t * jnp.log1p(jnp.mean(jnp.expm1((worst - signed) / t)))
+        return worst if maximize else -worst
+
+
+def _extreme(values, axis, size, pad, maximum):
+    window = [1] * values.ndim
+    window[axis] = size
+    padding = [(0, 0)] * values.ndim
+    padding[axis] = (pad, pad)
+    initial, reduce = (-np.inf, lax.max) if maximum else (np.inf, lax.min)
+    return lax.reduce_window(
+        values, initial, reduce, tuple(window), (1,) * values.ndim, padding
+    )
+
+
+def _etch(density, radius, grow):
+    # Separable square dilation/erosion. At each edge interpolate between
+    # adjacent integer radii, keeping the exterior out of the reduction.
+    values = jnp.asarray(density, dtype=jnp.result_type(density, jnp.float32))
+    for axis in (-1, -2):
+        reach = min(radius, values.shape[axis] - 1)
+        n = int(reach)
+        fraction = reach - n
+        inner = _extreme(values, axis, 2 * n + 1, n, grow) if n else values
+        if fraction:
+            outer = _extreme(values, axis, 2 * n + 3, n + 1, grow)
+            inner = inner + fraction * (outer - inner)
+        values = inner
+    return values
+
+
+def _uncovered(density, length, pixel_size):
+    """Residual of opening by every in-bounds square, including even sizes."""
+    ratio = length / pixel_size
+    # Avoid rounding an exact SI multiple up by a whole pixel due to float noise.
+    n = int(np.ceil(np.nextafter(ratio, -np.inf)))
+    if n <= 1:
+        return jnp.zeros_like(density)
+    if n > min(density.shape[-2:]):
+        return density
+    # First find the weakest pixel of each square, then the strongest square
+    # covering each pixel. Full dilation aligns the result without an anchor.
+    values = density
+    for maximum, pad in ((False, 0), (True, n - 1)):
+        for axis in (-1, -2):
+            values = _extreme(values, axis, n, pad, maximum)
+    return density - values
+
+
+@dataclass(frozen=True)
+class MinimumFeaturePenalty(Specification):
+    """Penalize solid and void pixels uncovered by full squares of their phase.
+
+    Width and spacing are in metres, rounded up to design pixels. Zero disables
+    a rule. Squares must fit inside the region. Each z layer is independent.
+    The squared grayscale residual is piecewise differentiable. On binary
+    inputs the penalty is the weighted fraction of violating pixels.
+    """
+
+    min_width: float = 0.0
+    min_spacing: float = 0.0
+    weight: float = 1.0
+
+    def __post_init__(self):
+        values = (self.min_width, self.min_spacing, self.weight)
+        if not np.isfinite(values).all() or min(values) < 0:
+            raise ValueError(
+                "Width, spacing and weight must be finite and nonnegative."
+            )
+        if self.min_width == self.min_spacing == 0:
+            raise ValueError("Specify a positive min_width or min_spacing.")
+
+    def _residuals(self, density, pixel_size):
+        if not np.isfinite(pixel_size) or pixel_size <= 0:
+            raise ValueError("pixel_size must be finite and positive.")
+        density = jnp.asarray(density, dtype=jnp.result_type(density, jnp.float32))
+        if density.ndim not in (2, 3) or not density.size:
+            raise ValueError("Expected a nonempty 2D or 3D density array.")
+        return (
+            _uncovered(density, self.min_width, pixel_size),
+            _uncovered(1 - density, self.min_spacing, pixel_size),
+        )
+
+    def evaluate(self, density, pixel_size):
+        width, spacing = self._residuals(density, pixel_size)
+        return self.weight * jnp.mean(width**2 + spacing**2)
+
+    __call__ = evaluate
+
+    def violations(self, density, pixel_size, *, threshold=0.5):
+        """Return boolean width and spacing masks at the pixel_exact threshold."""
+        if not 0 < threshold < 1:
+            raise ValueError("threshold must lie strictly between zero and one.")
+        density = np.asarray(density)
+        check_density(density, density.shape)
+        width, spacing = self._residuals(density > threshold, pixel_size)
+        return {"width": np.asarray(width, bool), "spacing": np.asarray(spacing, bool)}
+
+    def layout_violations(self, design, material, *, grid_size=1e-9):
+        """Check the painted material on a KLayout grid, returning edge pairs.
+
+        Each record has rule, first and second edge endpoints, and z_range.
+        All coordinates are in metres. An empty tuple means no violations.
+        """
+        from ._layout import layout_violations
+
+        return layout_violations(design, material, self, grid_size)
+
+
+@dataclass(frozen=True)
 class TopologyDesignRegion(Specification):
     """Planar or volumetric density region in public simulation coordinates.
 
@@ -263,7 +415,8 @@ class TopologyDesignRegion(Specification):
     def check_params(self, params):
         check_density(params, self.params_shape, "Parameters")
 
-    def material_density(self, params, *, beta=None):
+    def material_density(self, params, *, beta=None, etch_bias=0.0):
+        """Apply a signed lateral bias in metres after transforms. Positive grows solid."""
         params = jnp.asarray(params)
         if params.shape != self.params_shape:
             raise ValueError("Parameters must match design_region.params_shape.")
@@ -278,6 +431,11 @@ class TopologyDesignRegion(Specification):
                 if isinstance(transform, FilterProject)
                 else transform(params, self.pixel_size)
             )
+            params = apply_fixed_density(params, self.fixed_solid, self.fixed_void)
+        if not np.isfinite(etch_bias):
+            raise ValueError("etch_bias must be finite.")
+        if etch_bias:
+            params = _etch(params, abs(etch_bias) / self.pixel_size, etch_bias > 0)
             params = apply_fixed_density(params, self.fixed_solid, self.fixed_void)
         return params
 

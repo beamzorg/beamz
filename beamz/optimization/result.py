@@ -95,15 +95,26 @@ class InverseDesignResult:
         return self.design.to_simulation_data(self.params[index], beta=beta)
 
     def export_design(
-        self, index=-1, *, threshold=0.5, mode="contour", sample_spacing=None
+        self,
+        index=-1,
+        *,
+        threshold=0.5,
+        mode="contour",
+        sample_spacing=None,
+        check_features=False,
+        layout_grid_size=1e-9,
     ):
         """Export physical density as contours or exact pixels (lengths in metres)."""
         options = dict(threshold=threshold, mode=mode, sample_spacing=sample_spacing)
         if hasattr(self.design, "topology"):
+            if check_features:
+                raise ValueError("Feature checks require an InverseDesign region.")
             return self.design.export_design(self, **options)
         return self.design.export_design(
             self.params[index],
             **options,
+            check_features=check_features,
+            layout_grid_size=layout_grid_size,
             beta=self.settings(index).get("beta"),
         )
 

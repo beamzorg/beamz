@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 import beamz as bz
-from beamz.optimization import AdamOptimizer
+from beamz.optimization import AdamOptimizer, MinimumFeaturePenalty
 from tests.topology_3d_case import make_3d_design, mode_power
 
 
@@ -143,3 +143,45 @@ def test_unequal_axes_preserve_integrated_volume_and_fixed_pixels(base):
         )
         np.testing.assert_allclose(grad, expected * (~fixed), rtol=1e-6)
         np.testing.assert_allclose(value, expected * rho[~fixed].sum(), rtol=2e-6)
+
+
+def test_checked_export_uses_physical_pixels_and_export_threshold(base):
+    design = _shifted(base, False)
+    options = dict(mode="pixel_exact", check_features=True)
+    rho = np.zeros(design.design_region.params_shape, dtype=np.float32)
+    rho[:, 2:4] = 0.75
+    rho[:, 3] = 0.6
+    with pytest.raises(ValueError, match="MinimumFeaturePenalty"):
+        design.export_design(rho, **options)
+    region = design.design_region.updated_copy(
+        penalties=(MinimumFeaturePenalty(200e-9, 200e-9),)
+    )
+    design = design.updated_copy(design_region=region)
+    design.export_design(rho, **options)
+    with pytest.raises(ValueError, match="8 width pixels, 0 spacing pixels"):
+        design.export_design(rho, threshold=0.65, **options)
+    with pytest.raises(ValueError, match="pixel_exact"):
+        design.export_design(rho, check_features=True)
+    fixed = np.zeros_like(rho, dtype=bool)
+    fixed[:, 1] = True
+    pinned = design.updated_copy(design_region=region.updated_copy(fixed_solid=fixed))
+    with pytest.raises(ValueError, match="0 width pixels, 8 spacing pixels"):
+        pinned.export_design(rho, **options)
+
+
+@pytest.mark.parametrize("mode", ["contour", "pixel_exact"])
+def test_geometric_export_guard_includes_fixed_guides(base, mode):
+    pytest.importorskip("klayout.db")
+    rule = MinimumFeaturePenalty(min_width=150e-9, min_spacing=150e-9)
+    region = base.design_region.updated_copy(transformations=(), penalties=(rule,))
+    design = base.updated_copy(design_region=region)
+    rho = np.zeros(region.params_shape, dtype=np.float32)
+    rho[1:-1, :] = 1
+    design.export_design(rho, mode=mode, check_features="layout")
+    # A single pixel separates the new strip from the fixed input guide.
+    rho[:, 0] = 0
+    exported = design.export_design(rho, mode=mode)
+    errors = rule.layout_violations(exported, bz.Material(4))
+    assert any(v.rule == "spacing" for v in errors)
+    with pytest.raises(ValueError, match="layout violations"):
+        design.export_design(rho, mode=mode, check_features="layout")
