@@ -87,3 +87,39 @@ def test_cuda_graded_subpixel_gradient_with_mixed_boundaries():
     assert np.linalg.norm(reference) > 1e-7
     np.testing.assert_allclose(value, expected, rtol=5e-5)
     assert np.linalg.norm(gradient - reference) / np.linalg.norm(reference) < 5e-4
+
+
+@pytest.mark.hardware
+def test_polygon_etch_optimization_survives_contour_export_and_refinement(tmp_path):
+    status = cuda_backend_status()
+    if not status.available:
+        pytest.skip(status.reason or "CUDA unavailable")
+    pytest.importorskip("klayout.db")
+    from beamz.optimization import AdamOptimizer
+    from tests.topology_3d_case import make_polygon_design, mode_power
+
+    base = make_polygon_design()
+    design = base.updated_copy(
+        simulation=base.simulation.updated_copy(resolution=50e-9, run_time=140e-15),
+        backend="cuda",
+    )
+    optimizer = AdamOptimizer(design, learning_rate=0.035, store_full_results=True)
+    path = tmp_path / "taper.npz"
+    result = optimizer.run(mode_power, steps=4, checkpoint=path)
+    restored = optimizer.load_result(path, mode_power)
+    np.testing.assert_array_equal(restored.final_params, result.final_params)
+
+    def worst(params):
+        return min(float(v) for v in design.etch_scores(params, mode_power).values())
+
+    assert worst(result.final_params) > worst(result.params[0])
+    layouts = [result.export_design(i, check_features="layout") for i in (0, -1)]
+    for dx in (50e-9, 100e-9 / 3, 25e-9):
+        powers = []
+        for layout in layouts:
+            sim = design.simulation.updated_copy(design=layout, resolution=dx)
+            out = sim.run(backend="cuda", performance=False).mode("output")
+            powers.append(
+                float(abs(out.amps.sel(direction="+", mode_index=0).values[0]) ** 2)
+            )
+        assert powers[1] > powers[0]

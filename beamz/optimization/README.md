@@ -186,6 +186,32 @@ and a low-index fill throughout all affected supports. Geometry export requires
 the original `Design`. Volumetric parameters and the spectral adjoint remain
 available with the default cell mapping.
 
+### Polygon shape optimization
+
+Use `PolygonDesignRegion` instead of `TopologyDesignRegion` to move vertices
+of one simple polygon. Supply `vertices` as ordered xy pairs in metres
+relative to the region center. Omit the closing duplicate. Either winding
+works, including concave shapes. Set `max_displacement` in metres as a
+scalar, an xy pair or one xy pair per vertex. A zero pins that coordinate.
+The region rejects motion bounds that could collapse edges, allow crossings
+or move vertices outside the region.
+
+Adam updates an array of shape `(vertex_count, 2)`. A parameter of 0.5
+corresponds to the supplied vertex. Values 0 and 1 reach the negative and
+positive displacement limits. Use `region.vertices_at(result.final_params)`
+to inspect the optimized control polygon.
+
+The solver samples signed distance at pixel centers. A cubic transition
+of full width `smoothing` (default twice `pixel_size`) converts that distance
+to density. Very narrow transitions can leave no pixels with useful gradients.
+At equal distances the derivative follows one nearest edge. Masks use
+`region.density_shape` and penalties act on physical density. The usual
+filters, etch cases and material mappings apply. Export thresholds the
+processed density, so the final contour can differ from the control polygon.
+Check the exported layout and repeat the solve at finer resolution.
+
+### Source and monitor placement
+
 A simulation may use one fixed `ModeSource` or 3D `GaussianBeamSource`. Its
 source spectrum normalizes the modal amplitudes; `ModePower` divides by incident
 source power to give coupling efficiency. Keep density away from source and

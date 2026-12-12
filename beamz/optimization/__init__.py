@@ -23,6 +23,7 @@ from .region import (
 )
 from .result import InverseDesignResult, OptimizationStep, TopologyResult
 from .schedules import LinearSchedule, OptimizationSchedule, StepSchedule
+from .shape import PolygonDesignRegion
 from .topology import TopologySpec, TopologyState
 
 __all__ = [
@@ -38,6 +39,7 @@ __all__ = [
     "InverseDesign",
     "InverseDesignResult",
     "OptimizationStep",
+    "PolygonDesignRegion",
     "RandomInitializationSpec",
     "TopologyDesignRegion",
     "UniformInitializationSpec",

@@ -82,7 +82,7 @@ class PlanarBinding:
         upper = center + np.asarray(region.size) / 2
         if np.any(lower <= 0) or np.any(upper >= grid.extent):
             raise ValueError("The design region must stay inside the domain boundary.")
-        self.shape = region.params_shape
+        self.shape = region.density_shape
         self.contrast = region.eps_bounds[1] - region.eps_bounds[0]
         maps = {}
         for axis, lo, hi, count in zip(

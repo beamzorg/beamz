@@ -393,13 +393,17 @@ class TopologyDesignRegion(Specification):
             raise TypeError("Transformations and penalties must be callable.")
 
         solid, void = fixed_density_masks(
-            self.fixed_solid, self.fixed_void, self.params_shape
+            self.fixed_solid, self.fixed_void, self.density_shape
         )
         object.__setattr__(self, "fixed_solid", solid)
         object.__setattr__(self, "fixed_void", void)
 
     @property
     def params_shape(self):
+        return self.density_shape
+
+    @property
+    def density_shape(self):
         sizes = self.size if self.parameterization == "volumetric" else self.size[:2]
         return tuple(int(round(size / self.pixel_size)) for size in sizes[::-1])
 
@@ -415,6 +419,9 @@ class TopologyDesignRegion(Specification):
     def check_params(self, params):
         check_density(params, self.params_shape, "Parameters")
 
+    def _parameter_density(self, params):
+        return params
+
     def material_density(self, params, *, beta=None, etch_bias=0.0):
         """Apply a signed lateral bias in metres after transforms. Positive grows solid."""
         params = jnp.asarray(params)
@@ -424,7 +431,9 @@ class TopologyDesignRegion(Specification):
             isinstance(t, FilterProject) for t in self.transformations
         ):
             raise ValueError("A beta override requires a FilterProject transformation.")
-        params = apply_fixed_density(params, self.fixed_solid, self.fixed_void)
+        params = apply_fixed_density(
+            self._parameter_density(params), self.fixed_solid, self.fixed_void
+        )
         for transform in self.transformations:
             params = (
                 transform.evaluate(params, self.pixel_size, beta=beta)

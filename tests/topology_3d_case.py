@@ -75,3 +75,44 @@ def make_3d_design(
 
 def mode_power(data):
     return abs(data["output"].amps.sel(direction="+", mode_index=0).values[0]) ** 2
+
+
+def make_polygon_design():
+    """A movable taper between two fixed guides, with lateral etch cases."""
+    import numpy as np
+
+    from beamz.optimization import (
+        EtchRobustness,
+        MinimumFeaturePenalty,
+        PolygonDesignRegion,
+    )
+
+    base = make_3d_design(run_time=70e-15)
+    region = PolygonDesignRegion(
+        center=base.design_region.center,
+        size=base.design_region.size,
+        eps_bounds=(1, 4),
+        pixel_size=25e-9,
+        vertices=np.array(
+            [
+                [-300, -300],
+                [-200, -300],
+                [0, -164],
+                [200, -300],
+                [300, -300],
+                [300, 300],
+                [200, 300],
+                [0, 177],
+                [-200, 300],
+                [-300, 300],
+            ]
+        )
+        * 1e-9,
+        max_displacement=np.array([[0, 0], [0, 0], [0, 85], [0, 0], [0, 0]] * 2) * 1e-9,
+        penalties=(MinimumFeaturePenalty(100e-9, 100e-9, weight=1e-5),),
+    )
+    return base.updated_copy(
+        design_region=region,
+        material_mapping="subpixel",
+        etch_robustness=EtchRobustness(10e-9, 15e-9, temperature=1e-5),
+    )

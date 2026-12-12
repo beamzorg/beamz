@@ -177,6 +177,7 @@ EXPECTED_EXPORTS = {
         "InverseDesign",
         "InverseDesignResult",
         "OptimizationStep",
+        "PolygonDesignRegion",
         "RandomInitializationSpec",
         "TopologyDesignRegion",
         "UniformInitializationSpec",
