@@ -31,7 +31,7 @@ shapes** and 35 configurations including monitor, duration, and schedule control
 Every case used 12-cell CPML and lossless materials. The primary sweep used five
 samples per case; supplementary/repeat and irregular cases used seven. Case-order
 seeds were 19, 73, and 19 respectively. Each table value links to its raw record;
-the [combined CSV](rtx3090-2026-09-18-shapes/summary.csv) includes all 40 runs.
+the [combined CSV](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes/summary.csv) includes all 40 runs.
 
 ### Equal-volume aspect ratios
 
@@ -42,12 +42,12 @@ with x=256 uses the same schedule, so its difference is not a dispatch switch.
 
 | Case | z × y × x | First GCUPS | Repeat GCUPS |
 | --- | --- | ---: | ---: |
-| aspect | 1024 × 256 × 64 | [6.99](rtx3090-2026-09-18-shapes/aspect_1024_256_64.json) | — |
-| aspect | 1024 × 64 × 256 | [8.31](rtx3090-2026-09-18-shapes/aspect_1024_64_256.json) | [7.97](rtx3090-2026-09-18-shapes-checks/aspect_1024_64_256.json) |
-| aspect | 256 × 1024 × 64 | [6.95](rtx3090-2026-09-18-shapes/aspect_256_1024_64.json) | — |
-| aspect | 256 × 64 × 1024 | [8.35](rtx3090-2026-09-18-shapes/aspect_256_64_1024.json) | — |
-| aspect | 64 × 1024 × 256 | [7.09](rtx3090-2026-09-18-shapes/aspect_64_1024_256.json) | [7.38](rtx3090-2026-09-18-shapes-checks/aspect_64_1024_256.json) |
-| aspect | 64 × 256 × 1024 | [8.14](rtx3090-2026-09-18-shapes/aspect_64_256_1024.json) | — |
+| aspect | 1024 × 256 × 64 | [6.99](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes/aspect_1024_256_64.json) | — |
+| aspect | 1024 × 64 × 256 | [8.31](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes/aspect_1024_64_256.json) | [7.97](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes-checks/aspect_1024_64_256.json) |
+| aspect | 256 × 1024 × 64 | [6.95](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes/aspect_256_1024_64.json) | — |
+| aspect | 256 × 64 × 1024 | [8.35](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes/aspect_256_64_1024.json) | — |
+| aspect | 64 × 1024 × 256 | [7.09](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes/aspect_64_1024_256.json) | [7.38](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes-checks/aspect_64_1024_256.json) |
+| aspect | 64 × 256 × 1024 | [8.14](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes/aspect_64_256_1024.json) | — |
 
 ### Volume and irregular dimensions
 
@@ -57,16 +57,16 @@ the large aspect-ratio comparisons are not relying on undersized grids.
 
 | Case | z × y × x | First GCUPS | Repeat GCUPS |
 | --- | --- | ---: | ---: |
-| volume | 64 × 128 × 256 | [6.67](rtx3090-2026-09-18-shapes/volume_64_128_256.json) | — |
-| volume | 128 × 128 × 256 | [7.88](rtx3090-2026-09-18-shapes/volume_128_128_256.json) | — |
-| scale | 96 × 192 × 384 | [7.94](rtx3090-2026-09-18-shapes-checks/scale_96_192_384.json) | — |
-| volume | 128 × 256 × 256 | [8.15](rtx3090-2026-09-18-shapes/volume_128_256_256.json) | — |
-| irregular | 97 × 289 × 593 | [8.15](rtx3090-2026-09-18-shapes-irregular/irregular_97_289_593.json) | — |
-| volume | 256 × 256 × 256 | [8.83](rtx3090-2026-09-18-shapes/volume_256_256_256.json) | — |
-| volume | 128 × 256 × 512 | [8.81](rtx3090-2026-09-18-shapes/volume_128_256_512.json) | [8.58](rtx3090-2026-09-18-shapes-checks/volume_128_256_512.json) |
-| irregular | 71 × 479 × 503 | [8.20](rtx3090-2026-09-18-shapes-irregular/irregular_71_479_503.json) | — |
-| scale | 144 × 288 × 576 | [8.47](rtx3090-2026-09-18-shapes-checks/scale_144_288_576.json) | — |
-| volume | 128 × 256 × 768 | [8.66](rtx3090-2026-09-18-shapes/volume_128_256_768.json) | — |
+| volume | 64 × 128 × 256 | [6.67](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes/volume_64_128_256.json) | — |
+| volume | 128 × 128 × 256 | [7.88](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes/volume_128_128_256.json) | — |
+| scale | 96 × 192 × 384 | [7.94](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes-checks/scale_96_192_384.json) | — |
+| volume | 128 × 256 × 256 | [8.15](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes/volume_128_256_256.json) | — |
+| irregular | 97 × 289 × 593 | [8.15](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes-irregular/irregular_97_289_593.json) | — |
+| volume | 256 × 256 × 256 | [8.83](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes/volume_256_256_256.json) | — |
+| volume | 128 × 256 × 512 | [8.81](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes/volume_128_256_512.json) | [8.58](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes-checks/volume_128_256_512.json) |
+| irregular | 71 × 479 × 503 | [8.20](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes-irregular/irregular_71_479_503.json) | — |
+| scale | 144 × 288 × 576 | [8.47](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes-checks/scale_144_288_576.json) | — |
+| volume | 128 × 256 × 768 | [8.66](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes/volume_128_256_768.json) | — |
 
 ### Nearby dimensions and alignment candidates
 
@@ -76,36 +76,36 @@ of a few percent need to be interpreted alongside fresh-process repeat variation
 
 | Case | z × y × x | First GCUPS | Repeat GCUPS |
 | --- | --- | ---: | ---: |
-| volume | 128 × 256 × 512 | [8.81](rtx3090-2026-09-18-shapes/volume_128_256_512.json) | [8.58](rtx3090-2026-09-18-shapes-checks/volume_128_256_512.json) |
-| alignment | 128 × 256 × 504 | [8.76](rtx3090-2026-09-18-shapes/alignment_x_504.json) | [8.69](rtx3090-2026-09-18-shapes-checks/alignment_x_504.json) |
-| alignment | 128 × 256 × 511 | [8.82](rtx3090-2026-09-18-shapes/alignment_x_511.json) | — |
-| alignment | 128 × 256 × 513 | [8.54](rtx3090-2026-09-18-shapes/alignment_x_513.json) | — |
-| alignment | 128 × 256 × 520 | [8.70](rtx3090-2026-09-18-shapes/alignment_x_520.json) | — |
-| alignment | 128 × 256 × 536 | [8.68](rtx3090-2026-09-18-shapes/alignment_x_536.json) | — |
-| alignment | 128 × 256 × 544 | [8.50](rtx3090-2026-09-18-shapes/alignment_x_544.json) | — |
-| alignment | 128 × 255 × 512 | [8.47](rtx3090-2026-09-18-shapes/alignment_y_255.json) | — |
-| alignment | 128 × 257 × 512 | [8.50](rtx3090-2026-09-18-shapes/alignment_y_257.json) | — |
-| alignment | 127 × 256 × 512 | [8.84](rtx3090-2026-09-18-shapes/alignment_z_127.json) | [8.48](rtx3090-2026-09-18-shapes-checks/alignment_z_127.json) |
-| alignment | 129 × 256 × 512 | [8.47](rtx3090-2026-09-18-shapes/alignment_z_129.json) | — |
+| volume | 128 × 256 × 512 | [8.81](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes/volume_128_256_512.json) | [8.58](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes-checks/volume_128_256_512.json) |
+| alignment | 128 × 256 × 504 | [8.76](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes/alignment_x_504.json) | [8.69](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes-checks/alignment_x_504.json) |
+| alignment | 128 × 256 × 511 | [8.82](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes/alignment_x_511.json) | — |
+| alignment | 128 × 256 × 513 | [8.54](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes/alignment_x_513.json) | — |
+| alignment | 128 × 256 × 520 | [8.70](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes/alignment_x_520.json) | — |
+| alignment | 128 × 256 × 536 | [8.68](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes/alignment_x_536.json) | — |
+| alignment | 128 × 256 × 544 | [8.50](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes/alignment_x_544.json) | — |
+| alignment | 128 × 255 × 512 | [8.47](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes/alignment_y_255.json) | — |
+| alignment | 128 × 257 × 512 | [8.50](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes/alignment_y_257.json) | — |
+| alignment | 127 × 256 × 512 | [8.84](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes/alignment_z_127.json) | [8.48](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes-checks/alignment_z_127.json) |
+| alignment | 129 × 256 × 512 | [8.47](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes/alignment_z_129.json) | — |
 
 ### Monitor and duration controls
 
 | Case | z × y × x | First GCUPS | Repeat GCUPS |
 | --- | --- | ---: | ---: |
-| After 1,024 conditioning steps | 128 × 256 × 512 | [8.49](rtx3090-2026-09-18-shapes/developed.json) | — |
-| Full-cross-section field monitors | 1024 × 256 × 64 | [5.46](rtx3090-2026-09-18-shapes/full_field_1024_256_64.json) | — |
-| Full-cross-section field monitors | 128 × 256 × 512 | [8.33](rtx3090-2026-09-18-shapes/full_field_128_256_512.json) | — |
-| Full-cross-section field monitors | 64 × 256 × 1024 | [7.86](rtx3090-2026-09-18-shapes/full_field_64_256_1024.json) | — |
-| 1,024 steps | 128 × 256 × 512 | [8.54](rtx3090-2026-09-18-shapes/long.json) | — |
+| After 1,024 conditioning steps | 128 × 256 × 512 | [8.49](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes/developed.json) | — |
+| Full-cross-section field monitors | 1024 × 256 × 64 | [5.46](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes/full_field_1024_256_64.json) | — |
+| Full-cross-section field monitors | 128 × 256 × 512 | [8.33](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes/full_field_128_256_512.json) | — |
+| Full-cross-section field monitors | 64 × 256 × 1024 | [7.86](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes/full_field_64_256_1024.json) | — |
+| 1,024 steps | 128 × 256 × 512 | [8.54](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes/long.json) | — |
 
 ### Alternative scheduling controls
 
 | Case | z × y × x | First GCUPS | Repeat GCUPS |
 | --- | --- | ---: | ---: |
-| Force fusion on | 1024 × 256 × 64 | [5.73](rtx3090-2026-09-18-shapes-checks/dispatch_1024_256_64_on.json) | — |
-| Force fusion on | 1024 × 64 × 256 | [7.33](rtx3090-2026-09-18-shapes-checks/dispatch_1024_64_256_on.json) | — |
-| Force fusion on | 64 × 1024 × 256 | [7.41](rtx3090-2026-09-18-shapes-checks/dispatch_64_1024_256_on.json) | — |
-| Force fusion off | 64 × 256 × 1024 | [7.61](rtx3090-2026-09-18-shapes-checks/dispatch_64_256_1024_off.json) | — |
+| Force fusion on | 1024 × 256 × 64 | [5.73](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes-checks/dispatch_1024_256_64_on.json) | — |
+| Force fusion on | 1024 × 64 × 256 | [7.33](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes-checks/dispatch_1024_64_256_on.json) | — |
+| Force fusion on | 64 × 1024 × 256 | [7.41](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes-checks/dispatch_64_1024_256_on.json) | — |
+| Force fusion off | 64 × 256 × 1024 | [7.61](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-shapes-checks/dispatch_64_256_1024_off.json) | — |
 
 All runs used the same extension (`67d647a29ab09025bf13d4bdfdfc4c2e09b5ceee888b639d171553e97b5aa0be`), source
 fingerprint, and realistic benchmark fingerprint. Recomputing GCUPS from all raw

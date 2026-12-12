@@ -43,7 +43,7 @@ class ModalWorkload:
         }
 
     def build(self):
-        from benchmark_cuda_realistic import build_simulation
+        from cuda_workload import build_simulation
 
         return build_simulation(
             SimpleNamespace(

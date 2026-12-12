@@ -110,8 +110,7 @@ The phase changes by about 0.04 rad under this refinement; two meshes do not
 establish convergence. The lossless energy residual was below 2e-6, while the
 order-sum discrepancy fell from about 0.0036 to 0.0009. Refine further for phase
 accuracy, and repeat with a longer acquisition and thicker CPML to check runtime
-and absorber convergence. The full measured output is retained in
-`examples/results/meta_atom_bloch.json`.
+and absorber convergence. See the [archived measurements](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/examples/results/meta_atom_bloch.json).
 
 Independent analytical tests compare oblique dielectric and Lorentz slabs with
 Fresnel reflection and complex transmission for s and p polarization. Additional

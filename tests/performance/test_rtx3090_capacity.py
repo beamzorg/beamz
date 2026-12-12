@@ -143,19 +143,19 @@ def test_capacity_summary_reports_peak_plateau_fit_and_oom_bracket():
 
 
 def test_capacity_artifacts_include_raw_data_graph_and_report_contract(tmp_path):
-    paths = write_capacity_artifacts(_sweep(), tmp_path)
+    sweep = _sweep()
+    paths = write_capacity_artifacts(sweep, tmp_path)
 
+    assert set(paths) == {"json", "csv", "markdown", "graph"}
     payload = json.loads(paths["json"].read_text())
-    artifact = json.loads(paths["artifact"].read_text())
     assert payload["schema_version"] == "beamz.performance/rtx3090-capacity-v2"
     assert payload["execution_provenance"]["cuda_abi_version"] == 12
-    assert len(payload["measurements"]) == 10
+    decoded = map(CapacityMeasurement.from_child_payload, payload["measurements"])
+    assert tuple(decoded) == sweep.measurements
+    assert payload["failures"][0]["kind"] == "gpu_oom"
     assert paths["csv"].read_text().startswith("workload,resolution_nm")
     assert paths["graph"].read_bytes().startswith(b"\x89PNG")
-    assert artifact["surface"] == "report"
-    assert artifact["snapshot"]["status"] == "ready"
-    assert len(artifact["manifest"]["charts"]) == 3
-    assert artifact["manifest"]["blocks"][0]["body"].startswith("# RTX 3090 CUDA FDTD")
+    assert "First GPU OOM: **12 nm**" in paths["markdown"].read_text()
 
 
 @pytest.mark.parametrize(

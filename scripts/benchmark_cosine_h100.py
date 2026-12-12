@@ -17,7 +17,6 @@ import json
 import math
 import os
 import platform
-import resource
 import statistics
 import subprocess
 import sys
@@ -139,6 +138,7 @@ def stage(name):
 
 def child(args):
     import faulthandler
+    import resource
 
     faulthandler.dump_traceback_later(120, repeat=True)
     import jax

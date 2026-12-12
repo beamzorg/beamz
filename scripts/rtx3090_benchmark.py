@@ -1,4 +1,4 @@
-"""Statistical reporting and plotting for the controlled RTX 3090 comparison.
+"""Process isolation, measurement records and reports for RTX 3090 benchmarks.
 
 The benchmark runner launches both revisions in fresh Python processes.  Keeping
 the statistics and rendering here makes the report testable without a GPU and
@@ -9,11 +9,90 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import random
 import statistics
+import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Iterable
+
+
+def revision(root: Path) -> str:
+    def git(*args: str) -> str:
+        return subprocess.check_output(("git", *args), cwd=root, text=True).strip()
+
+    commit = git("rev-parse", "HEAD")
+    return commit + ("-dirty" if git("status", "--porcelain") else "")
+
+
+def child_environment(source_root: Path, *runner_roots: Path) -> dict[str, str]:
+    """Import the checkout being timed first, without persisted executables."""
+    environment = os.environ.copy()
+    paths = [str(source_root), *map(str, runner_roots)]
+    if previous := environment.get("PYTHONPATH"):
+        paths.append(previous)
+    environment["PYTHONPATH"] = os.pathsep.join(paths)
+    environment["BEAMZ_DISABLE_JAX_PERSISTENT_CACHE"] = "1"
+    environment.pop("JAX_COMPILATION_CACHE_DIR", None)
+    return environment
+
+
+def mib_to_bytes(value: str) -> int:
+    return int(float(value)) * 2**20
+
+
+def gpu_metadata(*, memory: bool = False) -> dict[str, Any]:
+    """Capacity sweeps require VRAM readings; comparisons allow missing metadata."""
+    fields = "name,driver_version" + (",memory.total,memory.used" if memory else "")
+    metadata = {}
+    try:
+        output = subprocess.check_output(
+            ("nvidia-smi", f"--query-gpu={fields}", "--format=csv,noheader,nounits"),
+            text=True,
+        )
+        name, driver, *sizes = map(str.strip, output.splitlines()[0].split(","))
+        if memory:
+            total, used = map(mib_to_bytes, sizes)
+            metadata.update(total_memory_bytes=total, used_memory_bytes=used)
+    except (OSError, subprocess.CalledProcessError, IndexError, ValueError):
+        if memory:
+            raise
+        name, driver = "unknown", None
+    try:
+        smi = subprocess.check_output(("nvidia-smi",), text=True)
+    except (OSError, subprocess.CalledProcessError):
+        if memory:
+            raise
+        smi = ""
+    cuda = next(
+        (
+            line.split(marker, 1)[1].split()[0]
+            for line in smi.splitlines()
+            for marker in ("CUDA Version:", "CUDA UMD Version:")
+            if marker in line
+        ),
+        None,
+    )
+    return dict(metadata, device=name, driver_version=driver, cuda_version=cuda)
+
+
+def measurement_fields(payload: dict[str, Any]) -> dict[str, Any]:
+    """Decode the shared part of child records and saved sweep points."""
+    return dict(
+        grid_zyx=tuple(int(value) for value in payload["grid_zyx"]),
+        timesteps=int(payload["timesteps"]),
+        trace_lower_s=float(payload["trace_lower_s"]),
+        warm_runtime_samples_s=tuple(map(float, payload["warm_runtime_samples_s"])),
+        backend=str(payload["backend"]),
+        field_precision=str(payload["field_precision"]),
+        cpml_psi_precision=str(payload["cpml_psi_precision"]),
+        python_version=str(payload["python_version"]),
+        jax_version=str(payload["jax_version"]),
+        jaxlib_version=str(payload["jaxlib_version"]),
+        beamz_version=str(payload["beamz_version"]),
+        cuda_flags=int(payload["cuda_flags"]),
+    )
 
 
 def _validate_samples(samples: Iterable[float]) -> tuple[float, ...]:

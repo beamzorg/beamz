@@ -1,5 +1,7 @@
 # H100 configuration search and split-interior experiment
 
+Run the historical commands with the [archived search script](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/scripts/search_hopper_cpml12.py).
+
 **The >30 GCUPS reference target was not reached.** The best existing configuration is original storage order (012), 32x4 queue tile, H/E fusion disabled. Three fresh-process reference results were 22.442, 22.518 and 22.529 GCUPS. No backend default was changed.
 
 ## Fixed workload and timing

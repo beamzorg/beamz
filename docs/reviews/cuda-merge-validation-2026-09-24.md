@@ -126,11 +126,11 @@ reference/merged/merged/reference order for each of the original four shapes.
 Timing excludes setup/JIT/mode solving and includes internal storage conversion.
 All initial states, material coefficients, and source arrays must match exactly.
 
-[Environment and extension hashes](pr224-merge-2026-09-24/environment.json).
-[Machine-readable comparison](pr224-merge-2026-09-24/summary.json).
-[CPU and static-check logs](pr224-merge-2026-09-24/).
-[Pre-merge comparison records](rtx3090-2026-09-24-merge-before/).
-[Current-main comparison records](rtx3090-2026-09-24-merge-main/).
+[Environment and extension hashes](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/pr224-merge-2026-09-24/environment.json).
+[Machine-readable comparison](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/pr224-merge-2026-09-24/summary.json).
+[CPU and static-check logs](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/pr224-merge-2026-09-24).
+[Pre-merge comparison records](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-24-merge-before).
+[Current-main comparison records](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-24-merge-main).
 
 ## CI cleanup before merging
 
@@ -167,5 +167,5 @@ numerical code changed for this coverage improvement. Final GitHub CI independen
 reruns the complete suite. The latest main update only adds documentation diff
 attributes in `.gitattributes`.
 
-[Focused CPU test log](pr224-merge-2026-09-24/cpu-calibration-storage-tests.log).
-[Changed-line coverage](pr224-merge-2026-09-24/changed-line-coverage.log).
+[Focused CPU test log](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/pr224-merge-2026-09-24/cpu-calibration-storage-tests.log).
+[Changed-line coverage](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/pr224-merge-2026-09-24/changed-line-coverage.log).

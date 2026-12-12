@@ -96,7 +96,8 @@ def main():
         ),
     )
     with tarfile.open(out / "branch-solver-snapshot.tar.gz", "w:gz") as archive:
-        for path in branch_paths + [Path(__file__), worker]:
+        runners = [Path(__file__), worker, worker.with_name("cuda_workload.py")]
+        for path in branch_paths + runners:
             if path.is_file():
                 archive.add(path, arcname=str(path.relative_to(ROOT)))
     records = []

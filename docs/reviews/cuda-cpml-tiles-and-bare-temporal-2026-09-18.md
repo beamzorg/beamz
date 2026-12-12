@@ -1,5 +1,7 @@
 # CPML tile generality and bare-domain temporal blocking
 
+The commands below use the [archived tile benchmark](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/scripts/benchmark_cuda_cpml_tiles.py).
+
 This study separates two questions: whether the specialized CPML queues improve
 realistic workloads generally, and whether multi-step field reuse can pay off
 without CPML, sources, or monitors. Production scheduling remains unchanged.
@@ -58,29 +60,29 @@ the ratio of the two separately computed GCUPS medians.
 
 | Case | 64×4 | 32×8 | 32×4 | 32×8 paired gain |
 | --- | ---: | ---: | ---: | ---: |
-| [aspect_1024_256_64](rtx3090-2026-09-18-cpml-tiles-expanded/aspect_1024_256_64.json) | 6.60 | 6.94 | 6.96 | +5.07% |
-| [aspect_1024_64_256](rtx3090-2026-09-18-cpml-tiles-expanded/aspect_1024_64_256.json) | 7.99 | 8.06 | 7.98 | +0.48% |
-| [aspect_256_1024_64](rtx3090-2026-09-18-cpml-tiles-expanded/aspect_256_1024_64.json) | 6.54 | 6.84 | 6.86 | +4.46% |
-| [aspect_256_64_1024](rtx3090-2026-09-18-cpml-tiles-expanded/aspect_256_64_1024.json) | 8.29 | 8.24 | 8.25 | -0.59% |
-| [aspect_64_1024_256](rtx3090-2026-09-18-cpml-tiles-expanded/aspect_64_1024_256.json) | 7.14 | 7.15 | 7.07 | +0.09% |
-| [aspect_64_256_1024](rtx3090-2026-09-18-cpml-tiles-expanded/aspect_64_256_1024.json) | 7.88 | 7.85 | 7.81 | -0.40% |
-| [developed_short_x](rtx3090-2026-09-18-cpml-tiles-expanded/developed_short_x.json) | 6.57 | 6.91 | 6.83 | +5.10% |
-| [eleven_frequencies](rtx3090-2026-09-18-cpml-tiles-expanded/eleven_frequencies.json) | 8.44 | 8.42 | 8.39 | -0.26% |
-| [field_1024_256_64](rtx3090-2026-09-18-cpml-tiles-expanded/field_1024_256_64.json) | 5.19 | 5.39 | 5.40 | +3.89% |
-| [field_128_256_512](rtx3090-2026-09-18-cpml-tiles-expanded/field_128_256_512.json) | 8.16 | 7.90 | 7.83 | -2.82% |
-| [field_64_256_1024](rtx3090-2026-09-18-cpml-tiles-expanded/field_64_256_1024.json) | 7.81 | 7.87 | 7.61 | +0.51% |
-| [irregular_1024_256_63](rtx3090-2026-09-18-cpml-tiles-expanded/irregular_1024_256_63.json) | 6.86 | 7.20 | 7.22 | +4.82% |
-| [irregular_1024_256_65](rtx3090-2026-09-18-cpml-tiles-expanded/irregular_1024_256_65.json) | 6.46 | 6.90 | 6.96 | +6.74% |
-| [irregular_71_479_503](rtx3090-2026-09-18-cpml-tiles-expanded/irregular_71_479_503.json) | 8.02 | 8.18 | 8.11 | -0.04% |
-| [irregular_97_289_593](rtx3090-2026-09-18-cpml-tiles-expanded/irregular_97_289_593.json) | 8.12 | 8.21 | 8.12 | +1.00% |
-| [long_short_x](rtx3090-2026-09-18-cpml-tiles-expanded/long_short_x.json) | 6.55 | 6.92 | 6.93 | +5.46% |
-| [smooth](rtx3090-2026-09-18-cpml-tiles-expanded/smooth.json) | 7.47 | 7.39 | 7.50 | -0.78% |
-| [volume_128_256_256](rtx3090-2026-09-18-cpml-tiles-expanded/volume_128_256_256.json) | 8.15 | 8.21 | 8.13 | +0.62% |
-| [volume_128_256_512](rtx3090-2026-09-18-cpml-tiles-expanded/volume_128_256_512.json) | 8.34 | 8.32 | 8.36 | -0.35% |
-| [volume_128_256_768](rtx3090-2026-09-18-cpml-tiles-expanded/volume_128_256_768.json) | 8.55 | 8.49 | 8.42 | -0.39% |
-| [volume_256_256_256](rtx3090-2026-09-18-cpml-tiles-expanded/volume_256_256_256.json) | 8.50 | 8.53 | 8.52 | +0.43% |
+| [aspect_1024_256_64](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cpml-tiles-expanded/aspect_1024_256_64.json) | 6.60 | 6.94 | 6.96 | +5.07% |
+| [aspect_1024_64_256](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cpml-tiles-expanded/aspect_1024_64_256.json) | 7.99 | 8.06 | 7.98 | +0.48% |
+| [aspect_256_1024_64](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cpml-tiles-expanded/aspect_256_1024_64.json) | 6.54 | 6.84 | 6.86 | +4.46% |
+| [aspect_256_64_1024](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cpml-tiles-expanded/aspect_256_64_1024.json) | 8.29 | 8.24 | 8.25 | -0.59% |
+| [aspect_64_1024_256](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cpml-tiles-expanded/aspect_64_1024_256.json) | 7.14 | 7.15 | 7.07 | +0.09% |
+| [aspect_64_256_1024](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cpml-tiles-expanded/aspect_64_256_1024.json) | 7.88 | 7.85 | 7.81 | -0.40% |
+| [developed_short_x](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cpml-tiles-expanded/developed_short_x.json) | 6.57 | 6.91 | 6.83 | +5.10% |
+| [eleven_frequencies](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cpml-tiles-expanded/eleven_frequencies.json) | 8.44 | 8.42 | 8.39 | -0.26% |
+| [field_1024_256_64](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cpml-tiles-expanded/field_1024_256_64.json) | 5.19 | 5.39 | 5.40 | +3.89% |
+| [field_128_256_512](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cpml-tiles-expanded/field_128_256_512.json) | 8.16 | 7.90 | 7.83 | -2.82% |
+| [field_64_256_1024](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cpml-tiles-expanded/field_64_256_1024.json) | 7.81 | 7.87 | 7.61 | +0.51% |
+| [irregular_1024_256_63](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cpml-tiles-expanded/irregular_1024_256_63.json) | 6.86 | 7.20 | 7.22 | +4.82% |
+| [irregular_1024_256_65](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cpml-tiles-expanded/irregular_1024_256_65.json) | 6.46 | 6.90 | 6.96 | +6.74% |
+| [irregular_71_479_503](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cpml-tiles-expanded/irregular_71_479_503.json) | 8.02 | 8.18 | 8.11 | -0.04% |
+| [irregular_97_289_593](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cpml-tiles-expanded/irregular_97_289_593.json) | 8.12 | 8.21 | 8.12 | +1.00% |
+| [long_short_x](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cpml-tiles-expanded/long_short_x.json) | 6.55 | 6.92 | 6.93 | +5.46% |
+| [smooth](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cpml-tiles-expanded/smooth.json) | 7.47 | 7.39 | 7.50 | -0.78% |
+| [volume_128_256_256](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cpml-tiles-expanded/volume_128_256_256.json) | 8.15 | 8.21 | 8.13 | +0.62% |
+| [volume_128_256_512](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cpml-tiles-expanded/volume_128_256_512.json) | 8.34 | 8.32 | 8.36 | -0.35% |
+| [volume_128_256_768](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cpml-tiles-expanded/volume_128_256_768.json) | 8.55 | 8.49 | 8.42 | -0.39% |
+| [volume_256_256_256](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cpml-tiles-expanded/volume_256_256_256.json) | 8.50 | 8.53 | 8.52 | +0.43% |
 
-[Combined CSV](rtx3090-2026-09-18-cpml-tiles-expanded/summary.csv).
+[Combined CSV](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cpml-tiles-expanded/summary.csv).
 All three variants produced **exactly identical complete output state** in all
 21 large cases, including absorber recurrence and DFT accumulators. Independent
 JAX parity was also tested on small, nonzero, randomly seeded fields so that
@@ -119,7 +121,7 @@ full-monitor regression does not repeat at the same magnitude:
 | 128×256×512, mode | 8.41 | 8.31 | −0.46% | −0.86% |
 | 128×256×512, full-field | 8.27 | 8.25 | −0.25% | −0.71% |
 
-[Raw repeats](rtx3090-2026-09-18-cpml-tiles-repeat/). All three tile outputs
+[Raw repeats](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cpml-tiles-repeat). All three tile outputs
 also agree exactly in these repeats. Together the primary study and repeats
 contain 25 case runs / 75 tile configurations and 522 timed samples. A separate
 initial smoke run is retained but excluded from these counts.
@@ -180,7 +182,7 @@ Matched-tile controls also show that this is a temporal benefit: changing
 the corresponding gain is 26–50%. Thus the benefit is not solely attributable
 to choosing a different spatial tile.
 
-[All 48 bare configurations and resource data](rtx3090-2026-09-18-bulk-temporal/summary.csv).
+[All 48 bare configurations and resource data](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-bulk-temporal/summary.csv).
 Every large final field matched the separate-phase implementation exactly.
 There are 256 timesteps, three warmups and six shuffled timing rounds per
 variant. CUDA events measure graph execution; input reset copies, allocation,

@@ -141,7 +141,10 @@ Expected failures are restricted to the known output-power or field-decay
 assertion; unrelated exceptions are ordinary failures. Artifact files additionally
 retain complex incoming/outgoing modal amplitudes and all realized grid edges.
 
-The [RTX3090 comparison report](results/pr245/README.md) consolidates the latest
+The [archived RTX 3090 comparison report](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/tests/differential/results/pr245/README.md) consolidates the
 MMI, converter, and PSR results, retained spectra, and reproduction commands.
+The [full archive](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/tests/differential/results)
+also includes the earlier runs. Keep new output in `tests/differential/results/`
+or attach it to the relevant CI run.
 
 AI-assisted implementation and investigation: OpenAI Codex.

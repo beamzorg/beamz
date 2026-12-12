@@ -77,6 +77,8 @@ validation-results.json
 /tmp/
 /wip/
 /benchmarks/results/
+/examples/results/
+/tests/differential/results/
 /benchmarks/*-results.json
 # Generated benchmark evidence belongs in results/ or an external archive.
 /benchmarks/reports/**/*.mlir

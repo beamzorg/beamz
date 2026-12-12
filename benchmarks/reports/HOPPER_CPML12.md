@@ -7,7 +7,7 @@ fusion guard: forcing the current GA102 fused kernels regresses H100 performance
 
 Solver revision: `4fd289e7e438522b5b41d297b717f36b2bd325f2`.
 One H100 SXM 80 GB, CUDA component 0.19.0, JAX/jaxlib 0.9.0, FP32 fields and CPML.
-Use `scripts/benchmark_hopper_cpml12.py`, derived from the existing paired storage
+Use the [archived CPML12 runner](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/scripts/benchmark_hopper_cpml12.py), derived from the existing paired storage
 study and `benchmark_cuda_realistic.build_simulation`.
 
 The lossless silicon waveguide uses an 80 nm uniform grid, silicon index 3.48,

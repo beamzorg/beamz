@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import jax
 import jax.numpy as jnp
 import numpy as np
-from benchmark_cuda_realistic import build_simulation
+from cuda_workload import build_simulation
 
 
 def main():

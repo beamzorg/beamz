@@ -56,6 +56,9 @@ Try out notebooks from our growing **[example library](https://beamz.tech/simula
 - [11) Scheduled Four-channel WDM](examples/notebooks/topology_wdm_4channel.ipynb)
 - [12) Choosing Interface Smoothing: Volume, Diagonal or Full Tensor (3D)](examples/notebooks/interface_smoothing_choice.ipynb)
 
+The notebooks in this checkout contain source only. Browse the
+[archived notebooks with plots](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/examples/notebooks)
+to inspect previous runs without executing them.
 
 ## Integration 
 

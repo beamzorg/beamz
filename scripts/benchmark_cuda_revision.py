@@ -10,7 +10,6 @@ import hashlib
 import importlib.util
 import json
 import os
-import resource
 import statistics
 import subprocess
 import sys
@@ -167,6 +166,8 @@ def main():
     if args.mstep_segment:
         os.environ["BEAMZ_CUDA_MSTEP_SEGMENT"] = args.mstep_segment
 
+    import resource
+
     sampler = DeviceMemorySampler(args.devices)
     import beamz._cuda as extension
     import jax
@@ -183,7 +184,7 @@ def main():
     assert Path(beamz.__file__).resolve().parent.parent == root
     # Local development may symlink the extension into this checkout's build tree.
     assert Path(extension.__file__).resolve().is_relative_to(root)
-    workload_path = Path(__file__).with_name("benchmark_cuda_realistic.py")
+    workload_path = Path(__file__).with_name("cuda_workload.py")
     spec = importlib.util.spec_from_file_location("comparison_workload", workload_path)
     workload = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(workload)
@@ -469,9 +470,12 @@ def main():
         validation_atol="max(3e-6, 1e-6 * reference_leaf_max_abs)",
     )
     assert all(dtype == "float32" for dtype in data["cpml_dtypes"])
-    if (root / "beamz/simulation/cuda/tuning.py").exists():
+    try:
         from beamz.simulation.cuda.tuning import tuning_report
-
+    except ModuleNotFoundError as error:
+        if error.name not in {"beamz.simulation.cuda", "beamz.simulation.cuda.tuning"}:
+            raise
+    else:
         data["tuning"] = tuning_report(program)
     temporary = args.output.with_suffix(args.output.suffix + ".tmp")
     temporary.write_text(json.dumps(data, indent=2) + "\n")

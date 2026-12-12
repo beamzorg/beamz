@@ -18,7 +18,7 @@ import jax
 from beamz.simulation.execute import initial_program_state
 from beamz.simulation.observe import MONITOR_FIELDS
 from beamz.simulation.sharding import place_tree, prepare_state
-from scripts.benchmark_cuda_realistic import build_simulation
+from scripts.cuda_workload import build_simulation
 
 
 def main():

@@ -44,8 +44,8 @@ shrinks its regular-grid resolution until the first GPU out-of-memory result. Ea
 resolution runs in a fresh process with XLA preallocation disabled. The realistic
 curve includes a solved mode source, heterogeneous material, and six-face CPML; a
 matched source-free PEC curve exposes the CUDA field-update ceiling. The runner
-emits raw JSON/CSV, bootstrap intervals, a static QA plot, and a portable-report
-artifact input:
+emits raw JSON, a CSV table, a Markdown report with bootstrap intervals and a
+static PNG plot:
 
 ```console
 python scripts/benchmark_rtx3090_capacity.py \

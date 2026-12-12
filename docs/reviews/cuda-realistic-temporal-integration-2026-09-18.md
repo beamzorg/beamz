@@ -97,10 +97,10 @@ temperature was 79°C. GPU utilization reached 100%.
 The largest domain has 25.17 million logical cells. These are saturated-domain
 experiments, not tiny launch-bound benchmarks.
 
-Raw data: [first ten cases](rtx3090-2026-09-18-realistic-temporal-final/),
-[remaining seven cases](rtx3090-2026-09-18-realistic-temporal-final-tail/),
-[combined CSV](rtx3090-2026-09-18-realistic-integration-validation/results.csv),
-[verification summary](rtx3090-2026-09-18-realistic-integration-validation/summary.json).
+Raw data: [first ten cases](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-realistic-temporal-final),
+[remaining seven cases](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-realistic-temporal-final-tail),
+[combined CSV](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-realistic-integration-validation/results.csv),
+[verification summary](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-realistic-integration-validation/summary.json).
 The first run stopped at the dense-material exact-equality check. Only that
 comparison's gate changed after the isolated FMA diagnostic; the native binary
 remained unchanged for all seventeen successful cases.
@@ -155,8 +155,8 @@ regression in the primary study did not repeat at that magnitude.
 
 These shares sum GPU event durations from two profiled replays per variant;
 they are attribution, not uninstrumented wall-clock timings or hardware-counter
-measurements. See the [repeat and traces](rtx3090-2026-09-18-realistic-temporal-profiles/)
-and [kernel shares](rtx3090-2026-09-18-realistic-temporal-profiles/kernel-shares.json).
+measurements. See the [repeat and traces](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-realistic-temporal-profiles)
+and [kernel shares](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-realistic-temporal-profiles/kernel-shares.json).
 Duplicate profiler exports and large XPlane protobufs were moved to the local
 cache; archive paths and hashes are recorded beside the retained Perfetto traces.
 
@@ -207,7 +207,7 @@ Final validation on the unchanged production binary:
   enabled.
 
 Logs and compiler resource usage are in the
-[validation directory](rtx3090-2026-09-18-realistic-integration-validation/).
+[validation directory](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-realistic-integration-validation).
 Across the seventeen benchmark cases, 33 optimized/reference comparisons were
 exact and the one dense rolling comparison passed the stated numerical gate.
 This establishes the tested cases; it does not prove all arbitrary shapes,

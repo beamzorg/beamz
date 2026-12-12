@@ -91,8 +91,8 @@ Padding or smaller tile dimensions alone have not supplied the required gain.
 
 Raw timing samples, native hashes, exact-state digests, telemetry, the probe,
 and the two prototype patches are in
-[the fusion directory](rtx3090-2026-09-18-narrow-fusion/) and
-[the source-check directory](rtx3090-2026-09-18-narrow-fusion-source-cull/).
+[the fusion directory](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-narrow-fusion) and
+[the source-check directory](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-narrow-fusion-source-cull).
 The tested first binary and source checkpoint remain under
 `.cache/perf/cpml-narrow-fusion-v1/`; the second is in
 `.cache/perf/cpml-narrow-fusion-build/` and its adjacent source directory.

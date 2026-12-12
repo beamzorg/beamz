@@ -35,7 +35,7 @@ Peak observed GPU temperature was 73 C; minimum free GPU memory was 19009 MiB. P
 
 Ordinary `sim.compile(num_steps=256, backend="cuda_streamed")` selects automatically when eligible. Inspect `beamz.simulation.cuda.tuning.tuning_report(program)` for the choice, measurements, cache hit and calibration cost. `BEAMZ_CUDA_AUTOTUNE=off` disables tuning; `refresh` recalibrates after clearing the program cache or restarting. `BEAMZ_CUDA_TUNING_CACHE` overrides the persistent cache directory.
 
-[Fresh comparison artifacts](rtx3090-2026-09-18-origin-main-auto-comparison/) contain raw timings, input fingerprints, numerical comparison details, telemetry and solver/source provenance. [Initial selector validation](rtx3090-2026-09-18-autotune/) contains the six-candidate profiles and cache/disable checks.
+[Fresh comparison artifacts](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-origin-main-auto-comparison) contain raw timings, input fingerprints, numerical comparison details, telemetry and solver/source provenance. [Initial selector validation](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-autotune) contains the six-candidate profiles and cache/disable checks.
 
 ## Long-run completion
 
@@ -45,4 +45,4 @@ A fresh main/automatic/automatic/main comparison of 1024×256×64 for **1,025 st
 
 Main-versus-branch CPML tolerance failures grow to 773,040 entries in this longer case, with maximum absolute error divided by its leaf peak of 6.72e-05. Fields and monitors still pass the existing tolerance. The equality to the canonical branch shows these differences are not introduced by automatic layout selection. Full equivalence to main remains unresolved.
 
-[Long-run raw evidence and final solver snapshot](rtx3090-2026-09-18-origin-main-auto-long/). Final checks: 139 CPU tests and four seeded hardware tests passed; lint and whitespace checks passed.
+[Long-run raw evidence and final solver snapshot](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-origin-main-auto-long). Final checks: 139 CPU tests and four seeded hardware tests passed; lint and whitespace checks passed.

@@ -10,83 +10,16 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-try:  # ``python scripts/...`` exposes the sibling module directly.
-    from rtx3090_benchmark import (
-        BackendMeasurement,
-        RTX3090Comparison,
-        write_report_artifacts,
-    )
-except ModuleNotFoundError:  # ``import scripts.benchmark...`` is useful in tests.
-    from scripts.rtx3090_benchmark import (
-        BackendMeasurement,
-        RTX3090Comparison,
-        write_report_artifacts,
-    )
-
-
-def _git(root: Path, *args: str) -> str:
-    return subprocess.run(
-        ("git", *args),
-        cwd=root,
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-
-
-def _nvidia_smi() -> dict[str, str | None]:
-    """Collect stable driver/CUDA metadata without making it part of timing."""
-    try:
-        output = subprocess.run(
-            (
-                "nvidia-smi",
-                "--query-gpu=name,driver_version",
-                "--format=csv,noheader",
-            ),
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
-        name, driver = (part.strip() for part in output.splitlines()[0].split(",", 1))
-    except (OSError, subprocess.CalledProcessError, IndexError, ValueError):
-        name, driver = "unknown", None
-    try:
-        output = subprocess.run(
-            ("nvidia-smi",), check=True, capture_output=True, text=True
-        ).stdout
-        cuda = next(
-            (
-                line.split(marker, 1)[1].split()[0]
-                for line in output.splitlines()
-                for marker in ("CUDA Version:", "CUDA UMD Version:")
-                if marker in line
-            ),
-            None,
-        )
-    except (OSError, subprocess.CalledProcessError):
-        cuda = None
-    return {"device": name, "driver_version": driver, "cuda_version": cuda}
-
-
-def _child_environment(source_root: Path, runner_root: Path) -> dict[str, str]:
-    environment = os.environ.copy()
-    source_paths = (str(source_root), str(runner_root))
-    previous_path = environment.get("PYTHONPATH")
-    paths = [*source_paths]
-    if previous_path:
-        paths.append(previous_path)
-    environment["PYTHONPATH"] = os.pathsep.join(paths)
-    # Persisted executables can turn a source-level comparison into a cache comparison.
-    environment["BEAMZ_DISABLE_JAX_PERSISTENT_CACHE"] = "1"
-    environment.pop("JAX_COMPILATION_CACHE_DIR", None)
-    return environment
+if __package__:
+    from . import rtx3090_benchmark as benchmark
+else:
+    import rtx3090_benchmark as benchmark
 
 
 def _run_child(
@@ -123,7 +56,7 @@ def _run_child(
     completed = subprocess.run(
         command,
         cwd=source_root,
-        env=_child_environment(source_root, script.parents[1]),
+        env=benchmark.child_environment(source_root, script.parents[1]),
         capture_output=True,
         text=True,
     )
@@ -140,27 +73,16 @@ def _run_child(
         ) from error
 
 
-def _measurement(payload: dict[str, object], label: str) -> BackendMeasurement:
-    return BackendMeasurement(
+def _measurement(
+    payload: dict[str, object], label: str
+) -> benchmark.BackendMeasurement:
+    return benchmark.BackendMeasurement(
         label=label,
         revision=str(payload["revision"]),
-        backend=str(payload["backend"]),
+        **benchmark.measurement_fields(payload),
         device=str(payload["device"]),
-        grid_zyx=tuple(int(value) for value in payload["grid_zyx"]),  # type: ignore[arg-type]
-        timesteps=int(payload["timesteps"]),
-        trace_lower_s=float(payload["trace_lower_s"]),
         compile_s=float(payload["compile_s"]),
-        warm_runtime_samples_s=tuple(
-            float(value)
-            for value in payload["warm_runtime_samples_s"]  # type: ignore[arg-type]
-        ),
         profile=str(payload["profile"]),
-        field_precision=str(payload["field_precision"]),
-        cpml_psi_precision=str(payload["cpml_psi_precision"]),
-        python_version=str(payload["python_version"]),
-        jax_version=str(payload["jax_version"]),
-        jaxlib_version=str(payload["jaxlib_version"]),
-        beamz_version=str(payload["beamz_version"]),
         cuda_component_version=(
             None
             if payload.get("cuda_component_version") is None
@@ -171,7 +93,6 @@ def _measurement(payload: dict[str, object], label: str) -> BackendMeasurement:
             if payload.get("cuda_abi_version") is None
             else int(payload["cuda_abi_version"])
         ),
-        cuda_flags=int(payload["cuda_flags"]),
         driver_version=(
             None
             if payload.get("driver_version") is None
@@ -185,10 +106,10 @@ def _measurement(payload: dict[str, object], label: str) -> BackendMeasurement:
     )
 
 
-def run_comparison(args: argparse.Namespace) -> RTX3090Comparison:
+def run_comparison(args: argparse.Namespace) -> benchmark.RTX3090Comparison:
     root = Path(__file__).resolve().parents[1]
     script = Path(__file__).resolve()
-    metadata = _nvidia_smi()
+    metadata = benchmark.gpu_metadata()
     device = str(metadata["device"])
     if not args.allow_other_gpu and "RTX 3090" not in device.upper():
         raise RuntimeError(
@@ -233,11 +154,10 @@ def run_comparison(args: argparse.Namespace) -> RTX3090Comparison:
                 check=False,
             )
         shutil.rmtree(temporary_parent, ignore_errors=True)
-    comparison = RTX3090Comparison(
+    return benchmark.RTX3090Comparison(
         _measurement(baseline_payload, "origin/main JAX/XLA"),
         _measurement(cuda_payload, "PR CUDA streamed"),
     )
-    return comparison
 
 
 def _block(value) -> None:
@@ -494,7 +414,7 @@ def _run_child_benchmark(args: argparse.Namespace) -> None:
         result = executable(state, coefficients)
         _block(result)
         samples.append(time.perf_counter() - started)
-    smi = _nvidia_smi()
+    smi = benchmark.gpu_metadata()
     resolved_backend = getattr(program.config, "backend", "jax")
     cuda_component_version = None
     cuda_abi_version = None
@@ -510,7 +430,7 @@ def _run_child_benchmark(args: argparse.Namespace) -> None:
         str(state.cpml_psi_h_terms[0].dtype) if state.cpml_psi_h_terms else "float32"
     )
     payload = {
-        "revision": _revision(Path.cwd()),
+        "revision": benchmark.revision(Path.cwd()),
         "backend": resolved_backend,
         "device": str(getattr(device, "device_kind", device)),
         "grid_zyx": shape,
@@ -532,11 +452,6 @@ def _run_child_benchmark(args: argparse.Namespace) -> None:
         "cuda_flags": int(getattr(program.config, "cuda_flags", 0)),
     }
     print(json.dumps(payload, allow_nan=False))
-
-
-def _revision(root: Path) -> str:
-    commit = _git(root, "rev-parse", "HEAD")
-    return commit + ("-dirty" if _git(root, "status", "--porcelain") else "")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -602,7 +517,7 @@ def main() -> None:
         _run_child_benchmark(args)
         return
     comparison = run_comparison(args)
-    paths = write_report_artifacts(comparison, args.output_dir)
+    paths = benchmark.write_report_artifacts(comparison, args.output_dir)
     print(
         f"CUDA {'wins' if comparison.cuda_is_faster else 'regresses'}: "
         f"{comparison.runtime_speedup:.3f}x runtime speedup"
