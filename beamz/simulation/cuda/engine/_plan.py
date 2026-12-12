@@ -318,7 +318,7 @@ def _schedule(
             # Sparse ends of each wavefront also execute. A peak frontier can
             # overstate occupancy on small cubes even with several macros live.
             frontier = min(frontier, resource["tile_count"] / max(1, resource["rank_count"]))
-            cold = startup + 4e-7 * resource.get("observation_keys", 0)
+            cold = startup + 1e-7 * resource.get("observation_keys", 0)
         utilization = max(1.0, sms / max(1, frontier))
         waves = 1 + sms * resource["macro_levels"] / max(1, resource["tile_count"] * 32)
         # The reference tile costs were collected at depth 16 on Ampere.
