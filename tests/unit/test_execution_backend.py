@@ -291,7 +291,16 @@ def test_mstep_is_explicit_and_requires_its_optional_target(monkeypatch, present
         "register_ffi_target",
         lambda name, capsule, **kwargs: registered.append(name),
     )
+    registrations = extension.registrations()
+    probes = []
+
+    def targets():
+        probes.append(True)
+        return registrations
+
+    extension.registrations = targets
     assert backend_runtime.resolve_backend("auto") == "cuda_streamed"
+    assert len(probes) == 1
     assert (CUDA_MSTEP_TARGET in registered) == present
     if present:
         assert backend_runtime.resolve_backend("cuda_mstep") == "cuda_mstep"
@@ -475,6 +484,32 @@ def test_cuda_policy_is_snapshotted_when_program_is_compiled(monkeypatch):
     assert first.config.cuda_graph_cache_capacity == 32
     assert second.config.cuda_graph_cache_capacity == 8
     assert first is not second
+
+
+@pytest.mark.parametrize("schedule", ["streamed", "mstep"])
+def test_aliases_share_one_resolved_program_and_one_material_lookup_per_request(
+    monkeypatch, schedule
+):
+    simulation = bz.Simulation(
+        domain=(0.4 * bz.um,) * 3, resolution=0.1 * bz.um, time=np.arange(3) * 1e-17
+    )
+    original = bz.Simulation._material_grid
+    lookups = []
+
+    def lookup(self, **options):
+        lookups.append(self)
+        return original(self, **options)
+
+    monkeypatch.setattr(bz.Simulation, "_material_grid", lookup)
+    monkeypatch.setattr(
+        backend_runtime,
+        "resolve_backend",
+        lambda name: "cuda_streamed" if name == "cuda" else name,
+    )
+    explicit = simulation.compile(backend="cuda", schedule=schedule)
+    assert simulation.compile(backend=f"cuda-{schedule}") is explicit
+    assert explicit.config.cuda_schedule == schedule
+    assert len(lookups) == 2
 
 
 def test_cuda_graph_cache_capacity_policy_is_bounded(monkeypatch):

@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
-from beamz.simulation._cuda_abi import CUDA_GRAPH_CACHE
+from beamz.simulation import backend as backends
 
 from ._capabilities import _Unsupported
 from ._contracts import (
@@ -48,14 +48,15 @@ def _summarize_diagnostics(diagnostics, domain_measure):
 
 
 class _Session:
-    def __init__(self, simulation: Any = "", module: Any = "", *, requested: str = "auto", budget: int = 0, memory_policy: str = "auto", diagnostics: bool = False, compact_monitors: bool = False) -> None:
+    def __init__(self, simulation: Any = "", module: Any = "", *, requested: str = "auto", cuda: backends._CudaOptions | None = None, diagnostics: bool = False, compact_monitors: bool = False) -> None:
         import jax
 
         from beamz.simulation import execute
         from beamz.simulation.model import SimulationState
 
         self.state_contract = _StateContract(total_steps=simulation.num_steps, steps=simulation.num_steps)
-        self.key = (requested, budget, memory_policy); self.lock = threading.RLock()
+        cuda = cuda or backends._CudaOptions.from_env()
+        self.lock = threading.RLock()
         self.has_diagnostics = diagnostics
         self._checkpoint_refs = ()
         self._checkpoint_tree = None
@@ -70,16 +71,12 @@ class _Session:
             device = module.device_info()
             self.device_uuid = str(device["uuid"])
             self.device_uuids = (self.device_uuid,)
-            effective_budget = min(budget or int(device["total_memory_bytes"]*.9), int(device["free_memory_bytes"]))
-            prepared_steps = min(execute._progress_chunk_lengths(simulation.num_steps)[0], 256)
-            if budget and not getattr(module,"compiled_coefficient_staging_bytes",0):
+            self.key = (requested, cuda, self.device_uuid)
+            effective_budget = min(cuda.budget or int(device["total_memory_bytes"]*.9), int(device["free_memory_bytes"]))
+            prepared_steps = min(execute._chunk_lengths(simulation.num_steps)[0], 256)
+            if cuda.budget and not getattr(module,"compiled_coefficient_staging_bytes",0):
                 raise _Unsupported("Installed component lacks bounded native coefficient preparation")
-            self.program = _compile(simulation, module, steps=prepared_steps, memory_budget=effective_budget)
-            config = self.program.config
-            self.cuda_options = (
-                config.cuda_flags & CUDA_GRAPH_CACHE,
-                config.cuda_graph_cache_capacity,
-            )
+            self.program = _compile(simulation, module, steps=prepared_steps, memory_budget=effective_budget, cuda=cuda)
             psi_zero = np.zeros((), dtype=np.float32)
             if compact_monitors and getattr(module, "compiled_compact_dft_components", False):
                 self.program = self._pack_monitor_components(self.program)
@@ -139,7 +136,7 @@ class _Session:
             diagnostic_bytes = diagnostic_inputs[3] if diagnostic_inputs is not None else 0
             self.plan = _choose(
                 self.packet.arguments, module, device, steps=simulation.num_steps,
-                requested=requested, budget=budget, temporal_reason=temporal_reason, memory_policy=memory_policy,
+                requested=requested, budget=cuda.budget, temporal_reason=temporal_reason, memory_policy=cuda.memory_policy,
                 extra_payload_bytes=diagnostic_bytes + effects_bytes,
                 recorder_staging_bytes=effects_bytes if recorders and not (tensor or scatters) else 0,
                 scatters=scatters, recorders=recorders, tensor=bool(tensor), attributes=self.packet.attributes,
@@ -401,42 +398,14 @@ class _Session:
     def _execute(
         self, total, *, progress, snapshot=True, progress_callback=None, wall_start=None
     ):
-        from beamz._helpers import _finish_inline_progress, _print_inline_progress
         from beamz.simulation import execute
-        from beamz.simulation.results import RunProgress
 
-        completed = 0
-        elapsed = 0.0
-        state = None
-        chunked = progress or progress_callback is not None
-        alignment = (
-            self.plan.depth * self.plan.macro_slab_count
-            if chunked and self.plan.schedule == "temporal" else 1
+        alignment = self.plan.depth * self.plan.macro_slab_count if self.plan.schedule == "temporal" else 1
+        return execute._run_chunks(
+            self, execute._chunk_lengths(total, progress, progress_callback, alignment=alignment),
+            initial_step=self._completed, progress=progress, snapshot=snapshot,
+            progress_callback=progress_callback, wall_start=wall_start,
         )
-        outer = execute._progress_chunk_lengths(total, alignment=alignment) if chunked else (total,)
-        final_step = self._completed + total
-        callback_start = time.perf_counter() if wall_start is None else wall_start
-        try:
-            for length in outer:
-                state, duration = self._advance(length, snapshot=snapshot and completed + length == total)
-                elapsed += duration
-                completed += length
-                if progress:
-                    _print_inline_progress(completed, total, label="Running simulation")
-                if progress_callback is not None:
-                    clock = self._clock_state() if state is None else state
-                    progress_callback(
-                        RunProgress(
-                            step=int(clock.current_step),
-                            total_steps=final_step,
-                            time=float(clock.t),
-                            elapsed=time.perf_counter() - callback_start,
-                        )
-                    )
-        finally:
-            if progress:
-                _finish_inline_progress()
-        return state, elapsed
 
     def _field_diagnostics(self):
         return _summarize_diagnostics(self.native.field_diagnostics(), self._domain_measure)
@@ -496,7 +465,6 @@ class _Session:
 
     def _run(self, simulation: Any = "", *, progress: bool = False, store_full_materials: bool = False, performance: bool = True, termination=None, wall_start=None, progress_callback=None) -> Any:
         from beamz.simulation import execute
-        from beamz.simulation.results import SimulationResults
 
         with self.lock:
             self._reset_recording_destination()
@@ -522,19 +490,19 @@ class _Session:
             total = self.state_contract.steps
             state, elapsed = self._execute(total, progress=progress,
                 progress_callback=progress_callback, wall_start=wall_start)
-            stats = execute._performance_for(self.program,runtime_s=elapsed,steps=total) if performance else None
-            result = SimulationResults.from_run(simulation,runtime_fields=self.program.grid,
-                monitor_results=execute._decode_monitor_results(simulation,self.program,state,**self._recording_result_options()),completed_steps=total,
-                store_full_materials=store_full_materials,source_launch_powers=execute._compiled_source_launch_powers(self.program,len(simulation.sources)),performance=stats)
+            result = execute._run_results(
+                simulation, self.program, state, steps=total, completed_steps=total,
+                runtime_s=elapsed if performance else None,
+                store_full_materials=store_full_materials, **self._recording_result_options(),
+            )
             object.__setattr__(result,"_cuda_plan",MappingProxyType({**self.plan._report(), **self._observation_report(), "initial_step":self.state_contract.initial_step, "final_step":self.state_contract._stop}))
-            if stats is not None: execute._print_performance(stats)
             return result
 
     def _run_segment(self, simulation, contract, state, *, state_only, progress, store_full_materials, performance, progress_callback=None, wall_start=None):
         import jax
 
         from beamz.simulation import execute
-        from beamz.simulation.results import SimulationResults, SimulationRun
+        from beamz.simulation.results import SimulationRun
 
         self._reset_recording_destination()
         self._temporal_blocks = self._ordinary_tail_steps = 0
@@ -579,17 +547,13 @@ class _Session:
         self._checkpoint_refs = tuple(weakref.ref(value) for value in leaves)
         if state_only:
             return snapshot
-        stats = execute._performance_for(self.program, runtime_s=elapsed, steps=contract.steps) if performance else None
-        result = SimulationResults.from_run(simulation, runtime_fields=self.program.grid,
-            monitor_results=execute._decode_monitor_results(simulation, self.program, snapshot),
-            completed_steps=contract._stop, store_full_materials=store_full_materials,
-            source_launch_powers=execute._compiled_source_launch_powers(self.program, len(simulation.sources)),
-            performance=stats)
+        result = execute._run_results(
+            simulation, self.program, snapshot, steps=contract.steps, completed_steps=contract._stop,
+            runtime_s=elapsed if performance else None, store_full_materials=store_full_materials,
+        )
         object.__setattr__(result, "_cuda_plan", MappingProxyType({**self.plan._report(), **self._observation_report(),
             "state_ownership": contract.ownership, "initial_step": contract.initial_step,
             "final_step": contract._stop, "reused_resident_checkpoint": resident}))
-        if stats is not None:
-            execute._print_performance(stats)
         return SimulationRun(results=result, state=snapshot)
 
     def _close(self) -> None:
@@ -613,41 +577,49 @@ def _clear(simulation: Any = "") -> None:
             _SESSIONS.clear()
 
 
-def _dispatch(simulation: Any = "", *, backend: str = "auto", schedule: str | None = "", progress: bool = False, store_full_materials: bool = False, performance: bool = True, interop_reason: str = "", termination=None, _wall_start=None, segment: _StateContract | None = None, state=None, state_only: bool = False, progress_callback=None) -> tuple[Any, _Plan]:
-    from beamz.simulation import backend as backends
+def _dispatch(simulation: Any = "", *, backend="auto", schedule="auto", sharding=None,
+              termination=None, wall_start=None, segment: _StateContract | None = None,
+              state=None, state_only=False, progress=False, store_full_materials=False,
+              performance=True, progress_callback=None) -> tuple[Any, _Plan | None]:
+    from beamz.simulation.model import AutoTermination
+    from beamz.simulation.sharding import normalize_sharding_config
 
-    wall_start = time.perf_counter() if _wall_start is None else _wall_start
-    if termination is not None:
-        from beamz.simulation.model import AutoTermination
-        if not isinstance(termination, AutoTermination):
-            raise TypeError("termination must be an AutoTermination instance or None.")
-    name = backends.normalize_backend(backend)
-    from beamz.simulation.cuda.mstep.schedule import normalize_schedule_request
-    normalized, _ = normalize_schedule_request(name, schedule or None, 1)
-    budget = int(os.getenv("BEAMZ_CUDA_MEMORY_BUDGET_BYTES","0")) if name != "jax" else 0
-    if budget < 0: raise ValueError("CUDA memory budget must be nonnegative")
-    if interop_reason: _clear(simulation)
-    if name == "jax" or (name == "auto" and os.getenv("JAX_PLATFORMS", "") == "cpu"):
-        return None, _Plan(binding="jax",reason="explicit CPU/JAX policy")
-    # Compile validates this policy after capability admission; auto/JAX scenes
-    # must not fail because of a CUDA-only environment option.
-    memory_policy = os.getenv("BEAMZ_CUDA_MEMORY_POLICY", "auto").strip().lower()
-    if memory_policy == "capacity" and normalized == "mstep":
-        raise backends.CudaBackendUnavailable("Temporal CUDA requires extra workspace; memory policy 'capacity' requires ordinary execution")
-    if interop_reason:
-        return None, _Plan(binding="ffi",reason=interop_reason)
+    if termination is not None and not isinstance(termination, AutoTermination):
+        raise TypeError("termination must be an AutoTermination instance or None.")
+    config = normalize_sharding_config(sharding) if sharding is not None else None
+    if backend == "jax" or (backend == "auto" and os.getenv("JAX_PLATFORMS") == "cpu"):
+        return None, _Plan(binding="jax", reason="explicit CPU/JAX policy")
     if not simulation.is_3d:
-        return None, _Plan(binding="ffi",reason="reduced-dimensional physics uses the CUDA interoperability binding")
-    try: module = backends._load_extension()
-    except (ImportError,OSError): return None, _Plan(binding="ffi",reason="installed component has no coherent native runtime")
-    if not getattr(module,"coherent_backend_version",0):
-        return None, _Plan(binding="ffi",reason="legacy component: preserve its registered CUDA interface")
+        return None, _Plan(binding="ffi", reason="reduced-dimensional physics uses the CUDA interoperability binding")
+    if config and config.enabled and config.backend not in (None, "gpu", "cuda"):
+        return None, _Plan(binding="ffi", reason="non-CUDA sharding requested")
+    try:
+        module = backends._load_extension()
+    except (ImportError, OSError):
+        return None, _Plan(binding="ffi", reason="installed component has no coherent native runtime")
+    if not getattr(module, "coherent_backend_version", 0):
+        return None, _Plan(binding="ffi", reason="legacy component: preserve its registered CUDA interface")
     try:
         backends._require_cuda_abi(module)
     except backends.CudaBackendUnavailable as error:
-        if name == "auto":
+        if backend == "auto":
             return None, _Plan(binding="jax", reason=str(error))
         raise
+    cuda = backends._CudaOptions.from_env()
+    if cuda.requires_ffi:
+        return None, _Plan(binding="ffi", reason="explicit legacy CUDA options")
+    requested = {"streamed": "ordinary", "mstep": "temporal", "auto": "auto"}[schedule]
+    options: dict[str, Any] = dict(progress=progress, store_full_materials=store_full_materials, performance=performance,
+                   progress_callback=progress_callback, wall_start=wall_start if wall_start is not None else time.perf_counter())
+    if config and config.enabled:
+        from beamz.simulation.cuda.runtime.native_sharding import _try_sharded_run
+
+        result, interop = _try_sharded_run(simulation, config, module, cuda, requested=requested, automatic=backend == "auto",
+            segment=segment, state=state, termination=termination, **options)
+        if result is not None:
+            return result, None
+        if interop:
+            return None, _Plan(binding="ffi", reason="sharded execution uses the CUDA interoperability binding")
     if segment is not None:
         if not hasattr(module.NativeSession, "restore_state"):
             return None, _Plan(binding="ffi", reason="installed component lacks native continuation")
@@ -659,71 +631,43 @@ def _dispatch(simulation: Any = "", *, backend: str = "auto", schedule: str | No
                 for value in fields
             ):
                 return None, _Plan(binding="ffi", reason="continuation requires unsharded FP32 Yee state")
-    if backends._has_cuda_legacy_options(native_flags=CUDA_GRAPH_CACHE):
-        _clear(simulation)
-        return None, _Plan(binding="ffi", reason="explicit legacy CUDA options")
-    cuda_options = (
-        backends.cuda_flags_from_env() & CUDA_GRAPH_CACHE,
-        backends.cuda_graph_cache_capacity_from_env(),
-    )
-    try: device = module.device_info()
+    try:
+        uuid = str(module.device_info()["uuid"])
     except RuntimeError as error:
-        if name == "auto": return None, _Plan(binding="jax",reason="native CUDA device unavailable")
+        if backend == "auto": return None, _Plan(binding="jax", reason="native CUDA device unavailable")
         raise backends.CudaBackendUnavailable(str(error)) from error
-    requested = {"streamed":"ordinary", "mstep":"temporal", "auto":"auto"}[normalized]
     with _LOCK:
-        device_lock = _DEVICE_LOCKS.setdefault(str(device["uuid"]), threading.RLock())
+        device_lock = _DEVICE_LOCKS.setdefault(uuid, threading.RLock())
     with device_lock, ExitStack() as ownership:
         with _LOCK:
             session = cast("_Session | None", _SESSIONS.get(simulation))
             if requested == "auto" and segment is not None and segment.steps < 16 and (
-                session is None or session.key != (requested, budget, memory_policy)
-                or session.cuda_options != cuda_options
-                or session.device_uuid != str(device["uuid"])
-                or session._compact_monitors
+                session is None or session.key != (requested, cuda, uuid) or session._compact_monitors
             ):
-                # A short segment can use an already resident plan, but should
-                # never allocate new temporal workspace for an all-ordinary tail.
                 requested = "ordinary"
             if session is not None and (
-                session.key != (requested, budget, memory_policy)
-                or session.cuda_options != cuda_options
-                or session.device_uuid != str(device["uuid"])
+                session.key != (requested, cuda, uuid)
                 or (termination is not None and not session.has_diagnostics)
                 or (segment is not None and session._compact_monitors)
             ):
-                session._close(); del _SESSIONS[simulation]; session = None
+                _clear(simulation)
+                session = None
             if session is None:
-                # Keep one reusable owner per device, retiring previous idle storage
-                # before constructing another scene. Its device lock covers execution.
-                _retire_overlapping(simulation, {str(device["uuid"])})
-                from beamz.simulation.compile import _PROGRAM_CACHE
-                existing = set(_PROGRAM_CACHE)
-                try: session = _Session(simulation,module,requested=requested,budget=budget,memory_policy=memory_policy,
-                    diagnostics=termination is not None, compact_monitors=segment is None)
+                _retire_overlapping(simulation, {uuid})
+                try:
+                    session = _Session(simulation, module, requested=requested, cuda=cuda,
+                        diagnostics=termination is not None, compact_monitors=segment is None)
                 except _Unsupported as error:
                     if requested == "temporal" and segment is None:
                         raise backends.CudaBackendUnavailable(str(error)) from error
-                    return None, _Plan(binding="ffi",reason=str(error))
-                finally:
-                    # The Session owns the lowered program; retire transient unlowered
-                    # coefficient preparation on success as well as rejection.
-                    for key in tuple(_PROGRAM_CACHE):
-                        if key.native_preparation and key not in existing: _PROGRAM_CACHE.pop(key)
+                    return None, _Plan(binding="ffi", reason=str(error))
                 _SESSIONS[simulation] = session
             # Reserve the Session before dropping cache admission ownership, so
             # concurrent explicit clearing cannot close it before _run starts.
             ownership.enter_context(session.lock)
-        if segment is not None:
-            try:
-                result = session._run_segment(simulation, segment, state, state_only=state_only,
-                    progress=progress, store_full_materials=store_full_materials, performance=performance,
-                    progress_callback=progress_callback, wall_start=wall_start)
-            except _Unsupported as error:
-                return None, _Plan(binding="ffi", reason=str(error))
-            return result, session.plan
-        return session._run(
-            simulation, progress=progress, store_full_materials=store_full_materials,
-            performance=performance, termination=termination, wall_start=wall_start,
-            progress_callback=progress_callback,
-        ), session.plan
+        if segment is None:
+            return session._run(simulation, termination=termination, **options), session.plan
+        try:
+            return session._run_segment(simulation, segment, state, state_only=state_only, **options), session.plan
+        except _Unsupported as error:
+            return None, _Plan(binding="ffi", reason=str(error))

@@ -7,12 +7,13 @@ import os
 import pathlib
 import platform
 import sys
-from collections import Counter, OrderedDict
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from collections import Counter
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+from functools import lru_cache, partial
 from time import perf_counter
 from types import MappingProxyType
-from typing import Any, cast
+from typing import Any, Literal, cast, overload
 
 import jax
 import jax.numpy as jnp
@@ -37,6 +38,7 @@ from beamz.simulation.model import (
     SimulationState,
     UpdateCoefficients,
     _copy_initial_field,
+    _StateContract,
 )
 from beamz.simulation.preparation_trace import trace_preparation
 
@@ -892,40 +894,35 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
     local_dft = distributed_monitors.supported(program)
     if local_jax_cpml:
         update_kernel = jax_sharding.select_kernel()
-    graph_source_groups = tuple(
-        source_batches[(timing, component)][0]
-        for timing, components in SOURCE_PHASE_COMPONENTS.items()
-        for component in components
-    )
-    source_groups_supported = bool(program.sources) and all(
-        not rest for _group, rest in source_batches.values()
-    )
-    graph_monitors_supported = bool(program.monitors) and all(
-        monitor.recorder_index < 0
-        and not monitor.accumulate_power
-        and not monitor.accumulate_frequency
-        and monitor.dft_enabled
-        and monitor.freq_count > 0
-        and monitor.dft_point_count > 0
-        for monitor in program.monitors
+    cuda_multi_step = (
+        cfg.backend != "jax"
+        and not cfg.sharding.enabled
+        and (program.dispersion is None or program.dispersion.anisotropic is None)
+        and all(not rest for _group, rest in source_batches.values())
     )
     packed_graph_monitors = None
-    if (
-        cfg.backend in {"cuda_streamed", "cuda_mstep"}
-        and not cfg.sharding.enabled
-        and graph_monitors_supported
-        and not bool(jax.config.read("jax_enable_x64"))
-    ):
+    if cuda_multi_step and program.monitors:
         from beamz.simulation.cuda import pack_dft_monitors
 
-        packed_graph_monitors = pack_dft_monitors(program.monitors)
-    cuda_multi_step = (
-        cfg.backend in {"cuda_streamed", "cuda_mstep"}
-        and not cfg.sharding.enabled
-        # Tensor-media corrections run in JAX between per-step CUDA phases.
-        and (program.dispersion is None or program.dispersion.anisotropic is None)
-        and (not program.monitors or packed_graph_monitors is not None)
-        and (not program.sources or source_groups_supported)
+        cuda_multi_step = not jax.config.read("jax_enable_x64") and all(
+            monitor.recorder_index < 0
+            and not monitor.accumulate_power
+            and not monitor.accumulate_frequency
+            and monitor.dft_enabled
+            and monitor.freq_count > 0
+            and monitor.dft_point_count > 0
+            for monitor in program.monitors
+        )
+        if cuda_multi_step:
+            packed_graph_monitors = pack_dft_monitors(program.monitors)
+    graph_source_groups = (
+        tuple(
+            source_batches[(timing, component)][0]
+            for timing, components in SOURCE_PHASE_COMPONENTS.items()
+            for component in components
+        )
+        if cuda_multi_step
+        else ()
     )
     from beamz.simulation.cuda.mstep.schedule import choose_execution_schedule
 
@@ -935,38 +932,10 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
         packed_graph_monitors,
         native_supported=cuda_multi_step,
         donate_state=donate_state,
+        low_memory=step_context.low_memory,
     )
-    if mstep_plan is not None:
-        from beamz.simulation.cuda.mstep.mstep_config import (
-            ALLOWED_FLAGS,
-            variant_summary,
-        )
-        from beamz.simulation.cuda.runtime.capabilities import mstep_allocation_contract
-
-        target, scratch_cells = mstep_allocation_contract(mstep_plan.scratch_cells)
-        schedule_decision["mstep_ffi_target"] = target
-        schedule_decision["allocated_scratch_bytes"] = 6 * scratch_cells * 4
-
-        step_context = replace(
-            step_context,
-            config=replace(
-                cfg,
-                cuda_flags=schedule_decision.get("mstep_cuda_flags", cfg.cuda_flags)
-                & ALLOWED_FLAGS,
-            ),
-        )
-        schedule_decision.update(variant_summary(step_context.config.cuda_flags))
-    elif cfg.backend == "cuda_mstep" or cfg.cuda_schedule == "mstep":
+    if schedule_decision.get("capacity_schedule") and not step_context.low_memory:
         step_context = replace(step_context, low_memory=True)
-    if cfg.backend in {"cuda_streamed", "cuda_mstep"} and mstep_plan is None:
-        from beamz.simulation.memory import cuda_workspace_estimate
-
-        schedule_decision["workspace_bytes"] = cuda_workspace_estimate(
-            program,
-            donate_state=donate_state,
-            low_memory=step_context.low_memory,
-        )
-        schedule_decision["capacity_schedule"] = step_context.low_memory
     native_graph_calls = None
     if (
         cfg.cuda_storage_axes != (0, 1, 2)
@@ -1095,11 +1064,17 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
                     **clock,
                 )
 
-            mstep_call: Callable = invoke_mstep
-            if mstep_plan is not None and cfg.cuda_storage_axes != (0, 1, 2):
-                from beamz.simulation.cuda.storage import wrap_program_call
+            advance_cuda: Callable = partial(
+                run_native_steps, native_calls=native_graph_calls
+            )
+            if mstep_plan is not None:
+                advance_cuda = invoke_mstep
+                if cfg.cuda_storage_axes != (0, 1, 2):
+                    from beamz.simulation.cuda.storage import wrap_program_call
 
-                mstep_call = wrap_program_call(mstep_call, cfg.cuda_storage_axes)
+                    advance_cuda = wrap_program_call(
+                        advance_cuda, cfg.cuda_storage_axes
+                    )
 
             def advance_native_chunk(chunk_state, chunk_steps: int, elapsed_steps):
                 elapsed_steps = jnp.asarray(elapsed_steps, dtype=jnp.int32)
@@ -1111,29 +1086,15 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
                     * (observation_offset + elapsed_steps).astype(jnp.float32),
                     current_step=state.current_step + elapsed_steps,
                 )
-                chunk_out = (
-                    mstep_call(
-                        chunk_state,
-                        step_context,
-                        coeffs,
-                        graph_source_groups,
-                        packed_graph_monitors,
-                        chunk_steps,
-                        observation_origin=observation_origin,
-                        observation_step_offset=observation_offset + elapsed_steps,
-                    )
-                    if mstep_plan is not None
-                    else run_native_steps(
-                        chunk_state,
-                        step_context,
-                        coeffs,
-                        graph_source_groups,
-                        packed_graph_monitors,
-                        chunk_steps,
-                        observation_origin=observation_origin,
-                        observation_step_offset=observation_offset + elapsed_steps,
-                        native_calls=native_graph_calls,
-                    )
+                chunk_out = advance_cuda(
+                    chunk_state,
+                    step_context,
+                    coeffs,
+                    graph_source_groups,
+                    packed_graph_monitors,
+                    chunk_steps,
+                    observation_origin=observation_origin,
+                    observation_step_offset=observation_offset + elapsed_steps,
                 )
                 completed_steps = elapsed_steps + jnp.asarray(
                     chunk_steps, dtype=jnp.int32
@@ -1334,39 +1295,23 @@ class _ExecutionCache:
     # plan equality prevents compilation artifacts from changing semantic identity.
     compiled_scan: Callable[..., ScanResult] | None = None
     compiled_scan_donating: Callable[..., ScanResult] | None = None
-    executable_ready: bool = False
-    executable_donating_ready: bool = False
-    cuda_schedule_decision: dict | None = None
-    cuda_schedule_decision_donating: dict | None = None
+    executables: dict[bool, Any] = field(default_factory=dict)
+
+    def scan(self, donate_state: bool) -> Any:
+        return self.compiled_scan_donating if donate_state else self.compiled_scan
 
 
-_MAX_EXECUTION_CACHES = 8
-_EXECUTION_CACHES: OrderedDict[int, tuple[object, _ExecutionCache]] = OrderedDict()
-
-
-def execution_cache(program) -> _ExecutionCache:
-    """Return bounded private executable state for an immutable plan."""
-    # Key cached work by semantic execution inputs so equivalent states reuse
-    # compilation safely.
-    key = id(program)
-    entry = _EXECUTION_CACHES.get(key)
-    if entry is not None and entry[0] is program:
-        _EXECUTION_CACHES.move_to_end(key)
-        return entry[1]
-    cache = _ExecutionCache()
-    _EXECUTION_CACHES[key] = (program, cache)
-    if len(_EXECUTION_CACHES) > _MAX_EXECUTION_CACHES:
-        _EXECUTION_CACHES.popitem(last=False)
-    return cache
+@lru_cache(maxsize=8)
+def execution_cache(program: CompiledProgram) -> _ExecutionCache:
+    """CompiledProgram has identity equality; both ownership variants share its LRU entry."""
+    return _ExecutionCache()
 
 
 def clear_execution_cache() -> None:
-    # Key cached work by semantic execution inputs so equivalent states reuse
-    # compilation safely.
     from beamz.simulation.cuda.engine._runtime import _clear
 
     _clear()
-    _EXECUTION_CACHES.clear()
+    execution_cache.cache_clear()
 
 
 @trace_preparation("initial_state")
@@ -1511,14 +1456,11 @@ def build_program_scan(program: CompiledProgram, *, donate_state: bool = False):
     """Build and cache the JIT scan only when execution first needs it."""
     cache = execution_cache(program)
     scan = build_scan(program, donate_state=bool(donate_state))
+    cache.executables.pop(donate_state, None)
     if donate_state:
         cache.compiled_scan_donating = scan
-        cache.cuda_schedule_decision_donating = scan.cuda_schedule_decision
-        cache.executable_donating_ready = False
     else:
         cache.compiled_scan = scan
-        cache.cuda_schedule_decision = scan.cuda_schedule_decision
-        cache.executable_ready = False
     return scan
 
 
@@ -1526,10 +1468,7 @@ def program_is_compiled(
     program: CompiledProgram, *, donate_state: bool = False
 ) -> bool:
     """Return whether the requested ownership variant is already cached."""
-    cache = execution_cache(program)
-    return (
-        cache.compiled_scan_donating if donate_state else cache.compiled_scan
-    ) is not None
+    return execution_cache(program).scan(donate_state) is not None
 
 
 def run_program(
@@ -1539,18 +1478,33 @@ def run_program(
     donate_state: bool = False,
 ) -> SimulationState:
     """Place state and coefficients, then execute the program's cached scan."""
-    _cuda_working_set(program, donate_state=donate_state, enforce=True)
-    state = sharding_runtime.prepare_state(
+    scan, arguments = _prepare_execution(program, state, donate_state=donate_state)
+    return scan(*arguments)
+
+
+def _place_state(program, state):
+    return sharding_runtime.prepare_state(
         program,
         state,
         replicated_fields=(*monitor_runtime.MONITOR_FIELDS, "t", "current_step"),
     )
+
+
+def _prepare_execution(program, state, *, donate_state=False, eager=False):
+    """Place inputs once and optionally compile before entering the runtime timer."""
+    _cuda_working_set(program, donate_state=donate_state, enforce=True)
+    state = _place_state(program, state)
     coeffs = sharding_runtime.place_tree(program, program.coefficients)
+    arguments = _execution_arguments(program, state, coeffs)
     cache = execution_cache(program)
-    compiled_scan = (
-        cache.compiled_scan_donating if donate_state else cache.compiled_scan
-    ) or build_program_scan(program, donate_state=donate_state)
-    return compiled_scan(*_execution_arguments(program, state, coeffs))
+    scan = cache.executables.get(donate_state)
+    if scan is None:
+        scan = cache.scan(donate_state) or build_program_scan(
+            program, donate_state=donate_state
+        )
+        if eager:
+            scan = cache.executables[donate_state] = scan.lower(*arguments).compile()
+    return scan, arguments
 
 
 def _execution_arguments(program, state, coeffs):
@@ -1568,80 +1522,30 @@ def cuda_schedule_report(program, *, donate_state=False):
     """Return the frozen schedule decision without executing a timing trial."""
     from copy import deepcopy
 
-    cache = execution_cache(program)
-    decision = (
-        cache.cuda_schedule_decision_donating
-        if donate_state
-        else cache.cuda_schedule_decision
+    scan = execution_cache(program).scan(donate_state) or build_program_scan(
+        program, donate_state=donate_state
     )
-    if decision is None:
-        scan = build_program_scan(program, donate_state=donate_state)
-        decision = scan.cuda_schedule_decision
-    return deepcopy(decision)
+    return deepcopy(scan.cuda_schedule_decision)
 
 
-def _execution_report(
-    program: CompiledProgram | str = "", *, donate_state: bool = False
-) -> Mapping[str, Any]:
-    if isinstance(program, str):
-        raise ValueError("A compiled program is required")
+def _execution_report(program, *, donate_state, reason="", contract=None):
     decision = cuda_schedule_report(program, donate_state=donate_state)
-    return MappingProxyType(
-        {
-            "backend": "jax" if program.config.backend == "jax" else "cuda",
-            "binding": "jax" if program.config.backend == "jax" else "ffi",
-            "schedule": decision.get("selected", "streamed"),
-            "memory_budget_bytes": getattr(
-                program.config, "_cuda_memory_budget_bytes", 0
-            ),
-            "memory_contract": "estimated per-run working set including reserve; allocator reservations excluded",
-            "reason": decision.get("reason", ""),
-        }
-    )
-
-
-def compile_program_execution(
-    program: CompiledProgram,
-    state: SimulationState,
-    *,
-    donate_state: bool = False,
-) -> None:
-    """Compile and cache a program executable without advancing its state."""
-    _cuda_working_set(program, donate_state=donate_state, enforce=True)
-    state = sharding_runtime.prepare_state(
-        program,
-        state,
-        replicated_fields=(*monitor_runtime.MONITOR_FIELDS, "t", "current_step"),
-    )
-    coeffs = sharding_runtime.place_tree(program, program.coefficients)
-    _compiled_program_execution(program, state, coeffs, donate_state=donate_state)
-
-
-def _compiled_program_execution(
-    program: CompiledProgram,
-    state: SimulationState,
-    coeffs,
-    *,
-    donate_state: bool,
-):
-    """Return an executable after compiling it outside the performance timer."""
-    cache = execution_cache(program)
-    ready = cache.executable_donating_ready if donate_state else cache.executable_ready
-    compiled_scan = (
-        cache.compiled_scan_donating if donate_state else cache.compiled_scan
-    ) or build_program_scan(program, donate_state=donate_state)
-    if ready:
-        return compiled_scan
-    compiled = compiled_scan.lower(
-        *_execution_arguments(program, state, coeffs)
-    ).compile()
-    if donate_state:
-        cache.compiled_scan_donating = compiled
-        cache.executable_donating_ready = True
-    else:
-        cache.compiled_scan = compiled
-        cache.executable_ready = True
-    return compiled
+    jax_backend = program.config.backend == "jax"
+    report = {
+        "backend": "jax" if jax_backend else "cuda",
+        "binding": "jax" if jax_backend else "ffi",
+        "schedule": decision.get("selected", "streamed"),
+        "memory_budget_bytes": getattr(program.config, "_cuda_memory_budget_bytes", 0),
+        "memory_contract": "estimated per-run working set including reserve; allocator reservations excluded",
+        "reason": reason or decision.get("reason", ""),
+    }
+    if contract is not None:
+        report.update(
+            state_ownership=contract.ownership,
+            initial_step=contract.initial_step,
+            final_step=contract._stop,
+        )
+    return MappingProxyType(report)
 
 
 def step_program(
@@ -1699,89 +1603,67 @@ def _compiled_source_launch_powers(program, source_count: int):
 
 def runtime_inputs(
     program: CompiledProgram,
-    state: SimulationState,
+    state: SimulationState | None,
     *,
     monitor_steps: int,
 ) -> SimulationState:
-    """Restore continuation buffers required by an already compiled program."""
+    """Initialize a fresh segment or restore its continuation buffers."""
     return initial_program_state(
         program,
-        t=state.t,
-        current_step=state.current_step,
+        t=program.config.t0 if state is None else state.t,
+        current_step=0 if state is None else state.current_step,
         continuation=state,
         monitor_steps=monitor_steps,
     )
 
 
-def execute_step(
-    program: CompiledProgram,
-    state: SimulationState,
-    *,
-    monitor_steps: int,
-    donate_state: bool = False,
-) -> SimulationState:
-    """Advance one explicit state through a one-step program."""
-    return sharding_runtime.crop_state(
-        program,
-        step_program(
-            program,
-            runtime_inputs(program, state, monitor_steps=monitor_steps),
-            donate_state=donate_state,
-        ),
-    )
+class _ProgramStepper:
+    """Keep the scan, placed coefficients and state local to one execution."""
 
+    def __init__(
+        self, programs, state, *, monitor_steps, donate_state, timed, precompile=False
+    ):
+        self.programs = programs
+        self.monitor_steps = monitor_steps
+        self.donate_state = donate_state
+        self.timed = timed
+        self.eager = timed or precompile
+        self.state = state
+        self.program = None
+        first, *tails = programs.values()
+        self._prepare(first)
+        for tail in tails:
+            if precompile and donate_state not in execution_cache(tail).executables:
+                _prepare_execution(
+                    tail, self.state, donate_state=donate_state, eager=True
+                )
 
-def _run_program_state(
-    program: CompiledProgram,
-    state: SimulationState,
-    *,
-    monitor_steps: int,
-    donate_state: bool,
-) -> SimulationState:
-    """Execute a program and return its cropped continuation state."""
-    state = run_program(
-        program,
-        runtime_inputs(program, state, monitor_steps=monitor_steps),
-        donate_state=donate_state,
-    )
-    state.ez.block_until_ready()
-    return sharding_runtime.crop_state(program, state)
+    def _prepare(self, program):
+        state = runtime_inputs(program, self.state, monitor_steps=self.monitor_steps)
+        if program is self.program:
+            self.state = _place_state(program, state)
+        else:
+            self.program = program
+            self.scan, arguments = _prepare_execution(
+                program, state, donate_state=self.donate_state, eager=self.eager
+            )
+            self.state, *self.inputs = arguments
+        self.needs_placement = False
 
-
-def _run_program_state_timed(
-    program: CompiledProgram,
-    state: SimulationState,
-    *,
-    monitor_steps: int,
-    donate_state: bool,
-) -> tuple[SimulationState, float]:
-    """Run a ready executable and measure only its device-complete execution."""
-    _cuda_working_set(program, donate_state=donate_state, enforce=True)
-    state = runtime_inputs(program, state, monitor_steps=monitor_steps)
-    state = sharding_runtime.prepare_state(
-        program,
-        state,
-        replicated_fields=(*monitor_runtime.MONITOR_FIELDS, "t", "current_step"),
-    )
-    coeffs = sharding_runtime.place_tree(program, program.coefficients)
-    executable = _compiled_program_execution(
-        program, state, coeffs, donate_state=donate_state
-    )
-    started = perf_counter()
-    state = executable(*_execution_arguments(program, state, coeffs))
-    state.ez.block_until_ready()
-    runtime_s = max(perf_counter() - started, np.finfo(float).tiny)
-    return sharding_runtime.crop_state(program, state), runtime_s
-
-
-def _performance_for(
-    program: CompiledProgram, *, runtime_s: float, steps: int
-) -> SimulationPerformance:
-    return SimulationPerformance(
-        runtime_s=runtime_s,
-        cells=int(np.prod(program.grid.permittivity.shape)),
-        steps=steps,
-    )
+    def _advance(self, steps, *, snapshot=True):
+        program = self.programs[steps]
+        if self.needs_placement or program is not self.program:
+            self._prepare(program)
+        started = perf_counter() if self.timed else 0.0
+        self.state = self.scan(self.state, *self.inputs)
+        self.state.ez.block_until_ready()
+        elapsed = (
+            max(perf_counter() - started, np.finfo(float).tiny) if self.timed else 0.0
+        )
+        self.needs_placement = program.sharding.layout.enabled
+        if self.needs_placement:
+            self.state = sharding_runtime.crop_state(program, self.state)
+        return self.state, elapsed
 
 
 def _print_performance(performance: SimulationPerformance) -> None:
@@ -1797,18 +1679,12 @@ def compiled_xla_memory_analysis(
     monitor_steps: int,
 ) -> dict:
     """Return backend memory data for the exact placed program and state."""
-    _cuda_working_set(program, enforce=True)
-    state = sharding_runtime.prepare_state(
-        program,
-        runtime_inputs(program, state, monitor_steps=monitor_steps),
-        replicated_fields=(*monitor_runtime.MONITOR_FIELDS, "t", "current_step"),
+    scan, arguments = _prepare_execution(
+        program, runtime_inputs(program, state, monitor_steps=monitor_steps)
     )
-    coeffs = sharding_runtime.place_tree(program, program.coefficients)
-    cache = execution_cache(program)
-    compiled_scan = cache.compiled_scan or build_program_scan(program)
-    compiled = compiled_scan.lower(
-        *_execution_arguments(program, state, coeffs)
-    ).compile()
+    compiled = (
+        scan if hasattr(scan, "memory_analysis") else scan.lower(*arguments).compile()
+    )
     analysis = getattr(compiled, "memory_analysis", lambda: None)()
     if analysis is None:
         return {"available": False}
@@ -1826,106 +1702,222 @@ def compiled_xla_memory_analysis(
     }
 
 
-def run_simulation_program(
+def _run_results(
     simulation,
-    program: CompiledProgram,
-    state: SimulationState,
+    program,
+    state,
     *,
-    progress: bool,
-    store_full_materials: bool,
-    monitor_steps: int,
-    donate_state: bool,
-    performance: bool,
-    report_performance: bool,
-) -> SimulationRun:
-    """Execute one continuation and separate durable results from runtime state."""
-    compiling = progress and not program_is_compiled(program, donate_state=donate_state)
-    if compiling:
-        _print_inline_status("Compiling simulation...")
-    runtime_s = None
-    if performance:
-        state, runtime_s = _run_program_state_timed(
-            program, state, monitor_steps=monitor_steps, donate_state=donate_state
+    steps,
+    runtime_s,
+    completed_steps,
+    store_full_materials,
+    monitor_results=None,
+    termination=None,
+    **decode_options,
+) -> SimulationResults:
+    """Detach observations and report execution-only timing for every backend."""
+    stats = None
+    if runtime_s is not None:
+        stats = SimulationPerformance(
+            runtime_s=runtime_s,
+            cells=int(np.prod(program.grid.permittivity.shape)),
+            steps=steps,
         )
-    else:
-        state = _run_program_state(
-            program, state, monitor_steps=monitor_steps, donate_state=donate_state
+    if monitor_results is None:
+        monitor_results = _decode_monitor_results(
+            simulation, program, state, **decode_options
         )
-    if progress:
-        if compiling:
-            _finish_inline_progress()
-        _print_inline_progress(
-            program.config.num_steps,
-            program.config.num_steps,
-            label="Running simulation",
-        )
-        _finish_inline_progress()
-    stats = (
-        _performance_for(
-            program, runtime_s=runtime_s, steps=int(program.config.num_steps)
-        )
-        if runtime_s is not None
-        else None
-    )
     results = SimulationResults.from_run(
         simulation,
         runtime_fields=program.grid,
-        monitor_results=_decode_monitor_results(simulation, program, state),
-        completed_steps=int(state.current_step),
+        monitor_results=monitor_results,
+        completed_steps=completed_steps,
         store_full_materials=store_full_materials,
         source_launch_powers=_compiled_source_launch_powers(
             program, len(simulation.sources)
         ),
         performance=stats,
     )
-    object.__setattr__(
-        results, "_cuda_plan", _execution_report(program, donate_state=donate_state)
-    )
-    if stats is not None and report_performance:
+    if stats is not None:
         _print_performance(stats)
-    return SimulationRun(results=results, state=state)
+    return (
+        replace(results, termination=termination)
+        if termination is not None
+        else results
+    )
 
 
 _PROGRESS_CHUNK_COUNT = 20
 
 
-def _progress_chunk_lengths(total_steps: int, *, alignment: int = 1) -> tuple[int, ...]:
-    """Split a run into progress updates without splitting schedule blocks."""
+def _chunk_lengths(
+    total_steps: int, progress=True, callback=None, *, alignment: int = 1
+) -> tuple[int, ...]:
+    """Run once unless observers need updates; never split schedule blocks."""
+    if not progress and callback is None:
+        return (total_steps,)
     chunk_steps = max(1, int(np.ceil(total_steps / _PROGRESS_CHUNK_COUNT)))
     chunk_steps = ((chunk_steps + alignment - 1) // alignment) * alignment
     full_chunks, remainder = divmod(total_steps, chunk_steps)
     return (chunk_steps,) * full_chunks + ((remainder,) if remainder else ())
 
 
-def run_simulation_with_progress(
-    simulation,
-    state: SimulationState | None,
+def _run_chunks(
+    stepper,
+    lengths,
     *,
-    num_steps: int,
-    sharding,
-    store_full_materials: bool,
-    monitor_steps: int,
-    donate_state: bool,
-    backend: str,
-    performance: bool,
-    report_performance: bool,
-    schedule: str | None = None,
-    expected_runs: int = 1,
-    show_progress: bool = True,
-    progress_callback: Callable[[RunProgress], None] | None = None,
-    _wall_start: float | None = None,
-) -> SimulationRun:
-    """Run a segment in compiled chunks and report actual completed timesteps."""
-    from beamz.simulation.cuda.mstep.schedule import normalize_expected_runs
+    initial_step,
+    progress,
+    progress_callback,
+    wall_start,
+    snapshot=True,
+):
+    """Advance whole schedule blocks; callbacks only need clocks, not snapshots."""
+    total = sum(lengths)
+    completed = 0
+    elapsed = 0.0
+    state = None
+    if progress_callback is not None and wall_start is None:
+        wall_start = perf_counter()
+    try:
+        for length in lengths:
+            completed += length
+            state, duration = stepper._advance(
+                length, snapshot=snapshot and completed == total
+            )
+            elapsed += duration
+            if progress:
+                _print_inline_progress(completed, total, label="Running simulation")
+            if progress_callback is not None:
+                clock = stepper._clock_state() if state is None else state
+                progress_callback(
+                    RunProgress(
+                        step=int(clock.current_step),
+                        total_steps=initial_step + total,
+                        time=float(clock.t),
+                        elapsed=perf_counter() - wall_start,
+                    )
+                )
+    finally:
+        if progress:
+            _finish_inline_progress()
+    return state, elapsed
 
-    wall_start = perf_counter() if _wall_start is None else _wall_start
 
-    expected_runs = normalize_expected_runs(expected_runs)
-    chunk_lengths = _progress_chunk_lengths(num_steps)
-    # This API already knows how often each executable will run. Account for
-    # that work even when visible progress divides a long run into short calls.
-    chunk_reuse = Counter(chunk_lengths)
-    if show_progress:
+@overload
+def execute_simulation(
+    simulation, mode: Literal["step"], **kwargs
+) -> SimulationState: ...
+
+
+@overload
+def execute_simulation(
+    simulation, mode: Literal["advance"], **kwargs
+) -> SimulationRun: ...
+
+
+@overload
+def execute_simulation(
+    simulation, mode: Literal["run"], **kwargs
+) -> SimulationResults: ...
+
+
+def execute_simulation(
+    simulation,
+    mode: Literal["step", "advance", "run"],
+    *,
+    state=None,
+    num_steps=None,
+    donate_state=False,
+    sharding=None,
+    termination=None,
+    expected_runs=1,
+    **options: Any,
+):
+    """Dispatch once, keeping full runs distinct from checkpoint-producing segments."""
+    from beamz.simulation.backend import normalize_execution_request
+    from beamz.simulation.cuda.engine._runtime import _clear, _dispatch
+
+    wall_start = (
+        perf_counter()
+        if termination is not None or options.get("progress_callback") is not None
+        else None
+    )
+    initial = 0 if state is None else int(state.current_step)
+    if mode == "step" and initial >= simulation.num_steps:
+        return state
+    contract = _StateContract(
+        simulation.num_steps,
+        initial,
+        simulation.num_steps - initial if num_steps is None else int(num_steps),
+        "private" if state is None else "donated" if donate_state else "preserved",
+    )
+    options["backend"], options["schedule"], expected_runs = (
+        normalize_execution_request(
+            options["backend"], options["schedule"], expected_runs
+        )
+    )
+    result, plan = _dispatch(
+        simulation,
+        **options,
+        sharding=sharding,
+        segment=None if mode == "run" else contract,
+        state=state,
+        termination=termination,
+        state_only=mode == "step",
+        wall_start=wall_start,
+    )
+    if result is not None:
+        return result
+    assert plan is not None
+    _clear(simulation)
+    if plan.binding == "jax" and options["schedule"] == "auto":
+        options["backend"] = "jax"
+    if termination is not None:
+        return run_until_terminated(
+            simulation,
+            termination,
+            **options,
+            sharding=sharding,
+            expected_runs=expected_runs,
+            _wall_start=wall_start,
+            dispatch_reason=plan.reason,
+        )
+    return _advance_interop(
+        simulation,
+        contract=contract,
+        state=state,
+        **options,
+        sharding=sharding,
+        expected_runs=expected_runs,
+        donate_state=mode == "run" or bool(donate_state),
+        mode=mode,
+        dispatch_reason=plan.reason,
+        wall_start=wall_start,
+    )
+
+
+def _advance_interop(
+    simulation,
+    *,
+    contract,
+    state=None,
+    progress=False,
+    store_full_materials=False,
+    sharding=None,
+    donate_state=False,
+    backend="auto",
+    schedule=None,
+    expected_runs=1,
+    performance=True,
+    dispatch_reason="",
+    progress_callback=None,
+    wall_start=None,
+    mode="advance",
+):
+    """Run a fixed JAX or CUDA FFI segment, with one scan per distinct length."""
+    lengths = _chunk_lengths(contract.steps, progress, progress_callback)
+    if progress:
         _print_inline_status("Compiling simulation...")
     try:
         programs = {
@@ -1934,87 +1926,60 @@ def run_simulation_with_progress(
                 sharding=sharding,
                 backend=backend,
                 schedule=schedule,
-                expected_runs=expected_runs * chunk_reuse[length],
+                expected_runs=expected_runs * uses,
                 progress=False,
             )
-            for length in set(chunk_lengths)
+            for length, uses in Counter(lengths).items()
         }
-        if state is None:
-            state = SimulationState.initial(
-                programs[chunk_lengths[0]].grid, t=float(simulation.time[0])
+        remaining = contract.total_steps - contract.initial_step
+        if mode == "step":
+            program = programs[1]
+            state = runtime_inputs(program, state, monitor_steps=remaining)
+            return sharding_runtime.crop_state(
+                program, step_program(program, state, donate_state=donate_state)
             )
-        for program in programs.values():
-            compile_program_execution(
-                program,
-                runtime_inputs(program, state, monitor_steps=monitor_steps),
-                donate_state=donate_state,
-            )
+        stepper = _ProgramStepper(
+            programs,
+            state,
+            monitor_steps=remaining,
+            donate_state=donate_state,
+            timed=performance,
+            precompile=progress or progress_callback is not None,
+        )
     finally:
-        if show_progress:
+        if progress:
             _finish_inline_progress()
-
-    completed = 0
-    first_step = int(state.current_step)
-    runtime_s = 0.0
-    program = programs[chunk_lengths[-1]]
-    if show_progress:
-        _print_inline_progress(0, num_steps, label="Running simulation")
-    try:
-        for length in chunk_lengths:
-            program = programs[length]
-            if performance:
-                state, elapsed = _run_program_state_timed(
-                    program,
-                    state,
-                    monitor_steps=monitor_steps,
-                    donate_state=donate_state,
-                )
-                runtime_s += elapsed
-            else:
-                state = _run_program_state(
-                    program,
-                    state,
-                    monitor_steps=monitor_steps,
-                    donate_state=donate_state,
-                )
-            completed += length
-            if show_progress:
-                _print_inline_progress(completed, num_steps, label="Running simulation")
-            if progress_callback is not None:
-                progress_callback(
-                    RunProgress(
-                        step=int(state.current_step),
-                        total_steps=first_step + num_steps,
-                        time=float(state.t),
-                        elapsed=perf_counter() - wall_start,
-                    )
-                )
-    finally:
-        if show_progress:
-            _finish_inline_progress()
-
-    stats = (
-        _performance_for(program, runtime_s=runtime_s, steps=num_steps)
-        if performance
-        else None
+    if progress:
+        _print_inline_progress(0, contract.steps, label="Running simulation")
+    state, elapsed = _run_chunks(
+        stepper,
+        lengths,
+        initial_step=contract.initial_step,
+        progress=progress,
+        progress_callback=progress_callback,
+        wall_start=wall_start,
     )
-    results = SimulationResults.from_run(
+    assert state is not None
+    results = _run_results(
         simulation,
-        runtime_fields=program.grid,
-        monitor_results=_decode_monitor_results(simulation, program, state),
+        stepper.program,
+        state,
+        steps=contract.steps,
+        runtime_s=elapsed if performance else None,
         completed_steps=int(state.current_step),
         store_full_materials=store_full_materials,
-        source_launch_powers=_compiled_source_launch_powers(
-            program, len(simulation.sources)
-        ),
-        performance=stats,
     )
     object.__setattr__(
-        results, "_cuda_plan", _execution_report(program, donate_state=donate_state)
+        results,
+        "_cuda_plan",
+        _execution_report(
+            stepper.program,
+            donate_state=donate_state,
+            reason=dispatch_reason,
+            contract=contract,
+        ),
     )
-    if stats is not None and report_performance:
-        _print_performance(stats)
-    return SimulationRun(results=results, state=state)
+    return results if mode == "run" else SimulationRun(results=results, state=state)
 
 
 def run_until_terminated(
@@ -2030,6 +1995,7 @@ def run_until_terminated(
     expected_runs: int = 1,
     progress_callback: Callable[[RunProgress], None] | None = None,
     _native=None,
+    dispatch_reason="",
     _wall_start: float | None = None,
 ) -> SimulationResults:
     """Run reusable chunks until convergence, failure, or the configured time limit."""
@@ -2101,49 +2067,38 @@ def run_until_terminated(
         _print_inline_progress(0, int(simulation.num_steps), label="Running simulation")
 
     try:
-        while int(state.current_step) < int(simulation.num_steps):
+        stepper = _native
+        if stepper is None:
+            stepper = _ProgramStepper(
+                {chunk_steps: first_program},
+                state,
+                monitor_steps=simulation.num_steps,
+                donate_state=True,
+                timed=performance,
+            )
+        current_step = int(state.current_step)
+        while current_step < simulation.num_steps:
             if (
-                int(state.current_step) > 0
+                current_step > 0
                 and policy.max_wall_time is not None
                 and perf_counter() - wall_start >= policy.max_wall_time
             ):
                 reason = "wall_time_limit"
                 break
-            current_step = int(state.current_step)
-            remaining = int(simulation.num_steps) - current_step
-            steps = min(chunk_steps, remaining)
-            program = (
-                first_program
-                if _native is not None
-                else (
-                    first_program
-                    if steps == chunk_steps
-                    else simulation.compile(
-                        num_steps=steps,
-                        sharding=sharding,
-                        backend=backend,
-                        schedule=schedule,
-                        expected_runs=expected_runs,
-                        progress=False,
-                    )
+            steps = min(chunk_steps, simulation.num_steps - current_step)
+            if _native is None and steps != chunk_steps:
+                program = stepper.programs[steps] = simulation.compile(
+                    num_steps=steps,
+                    sharding=sharding,
+                    backend=backend,
+                    schedule=schedule,
+                    expected_runs=expected_runs,
+                    progress=False,
                 )
-            )
-            if _native is not None:
-                state, elapsed = _native._advance(
-                    steps, snapshot=monitor_session is None
-                )
-                if monitor_session is not None:
-                    state = _native._clock_state()
-                runtime_s += elapsed
-            elif performance:
-                state, elapsed = _run_program_state_timed(
-                    program, state, monitor_steps=remaining, donate_state=True
-                )
-                runtime_s += elapsed
-            else:
-                state = _run_program_state(
-                    program, state, monitor_steps=remaining, donate_state=True
-                )
+            state, elapsed = stepper._advance(steps, snapshot=monitor_session is None)
+            if monitor_session is not None:
+                state = monitor_session._clock_state()
+            runtime_s += elapsed
             current_step = int(state.current_step)
             if progress:
                 if compiling:
@@ -2274,32 +2229,23 @@ def run_until_terminated(
         monitor_results = _complete_converged_dft_weights(
             monitor_results, simulation, first_program
         )
-    results = SimulationResults.from_run(
+    results = _run_results(
         simulation,
-        runtime_fields=program.grid,
-        monitor_results=monitor_results,
-        completed_steps=int(state.current_step)
-        if reason == "wall_time_limit"
-        else None,
+        program,
+        state,
+        steps=report.steps,
+        runtime_s=runtime_s if performance else None,
+        completed_steps=report.steps if reason == "wall_time_limit" else None,
         store_full_materials=store_full_materials,
-        source_launch_powers=_compiled_source_launch_powers(
-            program, len(simulation.sources)
-        ),
+        monitor_results=monitor_results,
+        termination=report,
     )
-    stats = (
-        _performance_for(
-            first_program, runtime_s=runtime_s, steps=int(state.current_step)
-        )
-        if performance
-        else None
-    )
-    results = replace(results, termination=report, performance=stats)
     if _native is None:
         object.__setattr__(
-            results, "_cuda_plan", _execution_report(program, donate_state=True)
+            results,
+            "_cuda_plan",
+            _execution_report(program, donate_state=True, reason=dispatch_reason),
         )
-    if stats is not None:
-        _print_performance(stats)
     return results
 
 

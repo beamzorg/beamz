@@ -636,11 +636,11 @@ def prepare_state(program, state, *, replicated_fields):
         }
     )
     placed = place_tree(program, state)
+    if not program.sharding.layout.enabled:
+        return placed
     from beamz.simulation import jax_sharding
 
-    if program.sharding.layout.enabled and (
-        program.config.backend == "cuda_streamed" or jax_sharding.supported(program)
-    ):
+    if program.config.backend == "cuda_streamed" or jax_sharding.supported(program):
         # Public scan inputs replicate normal slabs; the scan distributes their
         # recurrence entries internally. Transverse slabs follow field ownership.
         updates = {}

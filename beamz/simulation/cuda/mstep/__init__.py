@@ -47,6 +47,17 @@ class MstepPlan(MstepGeometry):
     first_cells: np.ndarray
     edge_cells: np.ndarray
     scratch_cells: int
+    _allocation: tuple[str, int] | None = None
+
+    @property
+    def allocation(self):
+        from beamz.simulation.cuda.runtime.capabilities import mstep_allocation_contract
+
+        return self._allocation or mstep_allocation_contract(self.scratch_cells)
+
+    @property
+    def nbytes(self):
+        return sum(array.nbytes for array in _plan_arrays(self))
 
     def summary(self):
         return {
@@ -57,16 +68,7 @@ class MstepPlan(MstepGeometry):
             "first_step_cells": self.first_cells.size,
             "edge_cells": self.edge_cells.size,
             "scratch_bytes": 6 * self.scratch_cells * 4,
-            "plan_bytes": sum(
-                a.nbytes
-                for a in (
-                    self.bounds,
-                    self.core_masks,
-                    self.slots,
-                    self.first_cells,
-                    self.edge_cells,
-                )
-            ),
+            "plan_bytes": self.nbytes,
         }
 
 
@@ -122,49 +124,48 @@ def build_mstep_geometry(field_shapes, cpml, groups):
     )
 
 
-def build_mstep_plan(field_shapes, cpml, groups, monitor_indices=None):
+def _index_token(values):
+    indices = np.ascontiguousarray(values)
+    return indices.shape, indices.dtype.str, hashlib.sha256(indices.data).digest()
+
+
+def build_mstep_plan(
+    field_shapes, cpml, groups, monitor_indices=None, *, _geometry=None
+):
     """Reuse dependency plans when only execution settings or values change."""
-    digest = hashlib.sha256()
-    structure = (
+    key = (
         tuple(field_shapes),
         tuple(
             (t.axis, t.component, t.slab.low, t.slab.high)
             for t in (*cpml.h_terms, *cpml.e_terms)
         ),
         tuple(
-            None if g is None else (g.coeffs.shape, np.asarray(g.starts).shape)
-            for g in groups
+            None if group is None else (group.coeffs.shape, _index_token(group.starts))
+            for group in groups
         ),
+        None if monitor_indices is None else _index_token(monitor_indices),
     )
-    digest.update(repr(structure).encode())
-    for group in groups:
-        if group is not None:
-            digest.update(np.ascontiguousarray(group.starts, dtype=np.int64).tobytes())
-    if monitor_indices is not None:
-        indices = np.ascontiguousarray(monitor_indices)
-        digest.update(repr((indices.shape, indices.dtype.str)).encode())
-        digest.update(indices.tobytes())
-    key = digest.digest()
     with _PLAN_LOCK:
         if key in _PLAN_CACHE:
             _PLAN_CACHE.move_to_end(key)
             return _PLAN_CACHE[key]
-    plan = _build_mstep_plan(field_shapes, cpml, groups, monitor_indices)
+    geometry = _geometry or build_mstep_geometry(field_shapes, cpml, groups)
+    plan = _build_mstep_plan(field_shapes, geometry, monitor_indices)
     for array in _plan_arrays(plan):
         array.setflags(write=False)
     with _PLAN_LOCK:
-        if plan.summary()["plan_bytes"] <= _PLAN_CACHE_BYTES:
+        if plan.nbytes <= _PLAN_CACHE_BYTES:
             _PLAN_CACHE[key] = plan
             while (
                 len(_PLAN_CACHE) > 2
-                or sum(p.summary()["plan_bytes"] for p in _PLAN_CACHE.values())
+                or sum(entry.nbytes for entry in _PLAN_CACHE.values())
                 > _PLAN_CACHE_BYTES
             ):
                 _PLAN_CACHE.popitem(last=False)
     return plan
 
 
-def _build_mstep_plan(field_shapes, cpml, groups, monitor_indices=None):
+def _build_mstep_plan(field_shapes, geometry, monitor_indices):
     """Build static dependency queues without allocating a volume-sized mask.
 
     Every second-step edge cell needs first-step E at its positive neighbours;
@@ -174,7 +175,6 @@ def _build_mstep_plan(field_shapes, cpml, groups, monitor_indices=None):
     Source intersections exclude an entire column quadrant and its two-cell
     halo, so the tiled kernel never needs to inject a source.
     """
-    geometry = build_mstep_geometry(field_shapes, cpml, groups)
     shape = geometry.shape
     nz, ny, nx = shape
     zb, zt = map(int, geometry.bounds)
@@ -289,9 +289,7 @@ def run_mstep(
     arguments, values, aliases = rt._graph_io(state, ctx, coeffs)
     state_count = len(values)
     final = tuple(jnp.empty_like(f) for f in fields)
-    from beamz.simulation.cuda.runtime.capabilities import mstep_allocation_contract
-
-    target, scratch_cells = mstep_allocation_contract(plan.scratch_cells)
+    target, scratch_cells = plan.allocation
     scratch = tuple(jnp.zeros((scratch_cells,), jnp.float32) for _ in fields)
     for value in (*final, *scratch):
         aliases[len(arguments)] = len(values)

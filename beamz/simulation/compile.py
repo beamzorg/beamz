@@ -7,7 +7,6 @@ from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
-from dataclasses import field as dataclass_field
 from dataclasses import fields as dataclass_fields
 from types import MappingProxyType, SimpleNamespace
 from typing import Any, Literal, cast
@@ -26,14 +25,9 @@ from beamz._region_array import (
     uniform_value,
 )
 from beamz.design.discretization import MaterialGrid
-from beamz.devices._boundary_compile import (
-    CPML_3D_E_DERIVATIVES,
-    CPML_3D_H_DERIVATIVES,
-    BoundaryData,
-    lower_boundaries,
-)
+from beamz.devices._boundary_compile import BoundaryData, lower_boundaries
 from beamz.devices._immutable import immutable_snapshot
-from beamz.devices.boundaries import Periodic, bloch_storage_phases, bloch_wavevector
+from beamz.devices.boundaries import bloch_storage_phases, bloch_wavevector
 from beamz.devices.monitors.compiler import compile_monitor_specs
 from beamz.devices.sources.compiler import compile_source_specs
 from beamz.lattice import (
@@ -41,6 +35,7 @@ from beamz.lattice import (
     component_shapes,
     sample_voxel_grid_at_component_2d,
     sample_voxel_grid_at_e_component_3d_centered,
+    yee_curl_terms,
 )
 from beamz.simulation.model import (
     BoundaryPlan,
@@ -48,11 +43,12 @@ from beamz.simulation.model import (
     CompiledProgram,
     CpmlPlan,
     DerivativeMetricPlan,
+    DomainSpec,
     MetallicPlan,
     RunConfig,
+    RunSpec,
     ShardingConfig,
     ShardingPlan,
-    ShardingToken,
     SimulationRequest,
     UpdateCoefficients,
 )
@@ -64,7 +60,7 @@ from beamz.simulation.region_materials import (
     mapped_material,
 )
 
-from .memory import cuda_memory_policy_from_env
+from .backend import _FIELD_PADDING, _CudaOptions, _resolve_run
 from .observe import MONITOR_FIELDS, empty_monitor_values
 from .sharding import (
     build_sharding_plan,
@@ -74,101 +70,42 @@ from .sharding import (
     sharding_cache_token,
 )
 
-# Cache identity contains only values that affect generated code or static storage;
-# runtime field values stay excluded so one executable can serve many states.
 
-
-@dataclass(frozen=True, slots=True)
-class CompiledProgramKey:
-    # Group these values because their positional and shape relationships form one
-    # invariant.
-    num_steps: int
-    total_steps: int
-    t0: float
-    dt: float
-    is_3d: bool
-    plane_2d: str
-    polarization_2d: str
-    loop_kind: str
-    source_single_slab_dense: bool
-    backend: str
-    cuda_flags: int
-    cuda_graph_cache_capacity: int
-    cuda_storage_axes: tuple[int, int, int]
-    sharding: ShardingToken
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CompiledProgramKey(RunSpec):
+    domain: DomainSpec
     materials: MaterialGrid
     sources: tuple[HashToken, ...]
     monitors: tuple[HashToken, ...]
     boundaries: tuple[HashToken, ...]
     cuda_tuning_policy: tuple = ()
-    cuda_memory_policy: str = "auto"
-    cuda_schedule: str = "streamed"
-    cuda_expected_runs: int = 1
-    native_preparation: bool = False
-    _cuda_memory_budget_bytes: int = dataclass_field(default=0, kw_only=True)
 
     @classmethod
-    def from_request(cls, request: SimulationRequest) -> CompiledProgramKey:
-        # MaterialGrid owns immutable arrays and compares content only on collisions.
+    def from_request(cls, request: SimulationRequest, tuning=()) -> CompiledProgramKey:
         return cls(
-            request.run.num_steps,
-            request.run.total_steps,
-            request.run.t0,
-            request.run.dt,
-            request.domain.is_3d,
-            request.domain.plane_2d,
-            request.domain.polarization_2d,
-            request.run.loop_kind,
-            request.run.source_single_slab_dense,
-            request.run.backend,
-            request.run.cuda_flags,
-            request.run.cuda_graph_cache_capacity,
-            request.run.cuda_storage_axes,
-            request.run.sharding,
-            request.materials,
-            tuple(cache_token(source) for source in request.sources),
-            tuple(cache_token(monitor) for monitor in request.monitors),
-            tuple(cache_token(boundary) for boundary in request.boundaries),
-            cuda_memory_policy=request.run.cuda_memory_policy,
-            cuda_schedule=request.run.cuda_schedule,
-            cuda_expected_runs=request.run.cuda_expected_runs,
-            native_preparation=request._native_preparation,
-            _cuda_memory_budget_bytes=request.run._cuda_memory_budget_bytes,
+            **{
+                field.name: getattr(request.run, field.name)
+                for field in dataclass_fields(RunSpec)
+            },
+            domain=request.domain,
+            materials=request.materials,
+            sources=tuple(map(cache_token, request.sources)),
+            monitors=tuple(map(cache_token, request.monitors)),
+            boundaries=tuple(map(cache_token, request.boundaries)),
+            cuda_tuning_policy=tuning,
         )
 
 
 def _preparation_key(key: CompiledProgramKey):
-    # Horizon and observation/source plans do not change constitutive arrays.
-    # CUDA schedules share constitutive arrays. Kernel/workspace choices must
-    # not create extra material banks when trying several launch configurations.
-    from ._cuda_abi import (
-        CUDA_FIELD_PAD32,
-        CUDA_FIELD_PAD64,
-        CUDA_FIELD_PAD_Y8,
-    )
-
-    cuda_backend = key.backend in {"cuda_streamed", "cuda_mstep"}
-
-    return replace(
-        key,
-        num_steps=0,
-        total_steps=0,
-        t0=0,
-        sources=(),
-        monitors=(),
-        cuda_tuning_policy=(),
-        cuda_schedule="streamed",
-        cuda_expected_runs=1,
-        backend="cuda_streamed" if cuda_backend else key.backend,
-        cuda_flags=key.cuda_flags
-        & (CUDA_FIELD_PAD32 | CUDA_FIELD_PAD64 | CUDA_FIELD_PAD_Y8)
-        if cuda_backend
-        else key.cuda_flags,
-        cuda_memory_policy="auto",
-        _cuda_memory_budget_bytes=0,
-        cuda_graph_cache_capacity=0,
-        # Storage permutations are applied by the runtime to these canonical arrays.
-        cuda_storage_axes=(0, 1, 2) if cuda_backend else key.cuda_storage_axes,
+    """Horizon, observation plans and CUDA schedules share constitutive storage."""
+    return (
+        key.domain,
+        key.materials,
+        key.boundaries,
+        key.dt,
+        key.sharding,
+        key.backend != "jax",
+        key.cuda_flags & _FIELD_PADDING,
     )
 
 
@@ -379,66 +316,28 @@ def _compile_cpml_plan(
 ) -> CpmlPlan:
     """Compile every active derivative into the same packed coefficient record."""
     data = getattr(fields, "pml_data", None)
-    enabled = bool(getattr(fields, "has_cpml", False) and data)
-    if not enabled:
-        return CpmlPlan(False, frozenset(metallic_edges), (), ())
-    assert data is not None
+    if data and not is_3d:
+        data = data.get(f"{polarization_2d}_xy_cpml")
+    edges = frozenset(metallic_edges)
+    if not getattr(fields, "has_cpml", False) or not data:
+        return CpmlPlan(False, edges, (), ())
 
-    def term(prefix, component, axis, sign, shape):
-        if data is None:
-            raise RuntimeError("CPML profiles disappeared during compilation.")
-        return ops.compile_cpml_term(
-            component=component,
-            axis=axis,
-            sign=sign,
-            sigma=data[f"{prefix}_sigma"],
-            kappa=data[f"{prefix}_kappa"],
-            alpha=data[f"{prefix}_alpha"],
-            dt=dt,
-            full_shape=tuple(int(value) for value in shape),
+    def terms_for(phase: Literal["H", "E"]):
+        return tuple(
+            ops.compile_cpml_term(
+                component=term.target,
+                axis=term.axis,
+                sign=term.sign,
+                sigma=data[f"{term.profile}_sigma"],
+                kappa=data[f"{term.profile}_kappa"],
+                alpha=data[f"{term.profile}_alpha"],
+                dt=dt,
+                full_shape=getattr(fields, term.target).shape,
+            )
+            for term in yee_curl_terms(phase, is_3d, polarization_2d)
         )
 
-    if is_3d:
-        axis_index = {"z": 0, "y": 1, "x": 2}
-
-        def terms_for(specs):
-            return tuple(
-                term(
-                    f"cpml3d_{spec.name}",
-                    spec.target_component,
-                    axis_index[spec.derivative_axis],
-                    1.0 if index % 2 == 0 else -1.0,
-                    getattr(fields, spec.target_component).shape,
-                )
-                for index, spec in enumerate(specs)
-            )
-
-        h_terms = terms_for(CPML_3D_H_DERIVATIVES)
-        e_terms = terms_for(CPML_3D_E_DERIVATIVES)
-    else:
-        profiles = data.get(f"{polarization_2d}_xy_cpml")
-        if profiles is None:
-            return CpmlPlan(False, frozenset(metallic_edges), (), ())
-        data = profiles
-        if polarization_2d == "tm":
-            h_terms = (
-                term("Hx_y", "Hx", 0, 1.0, fields.Hx.shape),
-                term("Hy_x", "Hy", 1, -1.0, fields.Hy.shape),
-            )
-            e_terms = (
-                term("Ez_x", "Ez", 1, 1.0, fields.Ez.shape),
-                term("Ez_y", "Ez", 0, -1.0, fields.Ez.shape),
-            )
-        else:
-            h_terms = (
-                term("Hz_x", "Hz", 1, 1.0, fields.Hz.shape),
-                term("Hz_y", "Hz", 0, -1.0, fields.Hz.shape),
-            )
-            e_terms = (
-                term("Ex_y", "Ex", 0, 1.0, fields.Ex.shape),
-                term("Ey_x", "Ey", 1, -1.0, fields.Ey.shape),
-            )
-    return CpmlPlan(True, frozenset(metallic_edges), h_terms, e_terms)
+    return CpmlPlan(True, edges, terms_for("H"), terms_for("E"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -527,18 +426,6 @@ def _prepare_compilation(
         grid=logical_fields.geometry,
         host=request._native_preparation,
     )
-    loop_aliases = {
-        "fori": "fori_loop",
-        "fori_loop": "fori_loop",
-        "fori-loop": "fori_loop",
-        "scan": "scan",
-    }
-    try:
-        loop_kind = loop_aliases[str(request.run.loop_kind).strip().lower()]
-    except KeyError as exc:
-        raise ValueError(
-            "Invalid compiled loop kind. Use one of: scan, fori_loop."
-        ) from exc
     config = RunConfig(
         resolution=resolution,
         dt=dt,
@@ -548,7 +435,7 @@ def _prepare_compilation(
         t0=float(request.run.t0),
         metric_kind=request.materials.metric_kind,
         polarization_2d=request.domain.polarization_2d,
-        loop_kind=loop_kind,
+        loop_kind=_loop_kind(request.run.loop_kind),
         source_single_slab_dense=bool(request.run.source_single_slab_dense),
         backend=str(request.run.backend),
         sharding=effective_sharding,
@@ -1363,6 +1250,15 @@ def compile_simulation(request: SimulationRequest) -> CompiledProgram:
     return program
 
 
+def _loop_kind(value):
+    value = str(value).strip().lower()
+    if value in {"fori", "fori_loop", "fori-loop"}:
+        return "fori_loop"
+    if value != "scan":
+        raise ValueError("Invalid BEAMZ_COMPILED_LOOP_KIND (use: scan, fori_loop).")
+    return value
+
+
 @trace_preparation("public_compile")
 def compile_program(
     simulation,
@@ -1377,240 +1273,50 @@ def compile_program(
     compile_factory=None,
     backend_resolver=None,
     native_preparation: bool = False,
+    native_options: _CudaOptions | None = None,
 ) -> CompiledProgram:
     """Compile or reuse the immutable program for one execution horizon."""
     steps = int(simulation.num_steps if num_steps is None else num_steps)
     if steps <= 0:
         raise ValueError("num_steps must be > 0")
 
-    # Environment switches are compilation inputs, so normalize them before building
-    # the request and its semantic cache key.
-    loop_env = os.getenv("BEAMZ_COMPILED_LOOP_KIND", "scan").strip().lower()
-    if loop_env in {"fori", "fori_loop", "fori-loop"}:
-        loop_kind = "fori_loop"
-    elif loop_env == "scan":
-        loop_kind = "scan"
-    else:
-        raise ValueError("Invalid BEAMZ_COMPILED_LOOP_KIND (use: scan, fori_loop).")
-    dense = os.getenv("BEAMZ_SOURCE_SINGLE_SLAB_DENSE", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
-    from .backend import (
-        CudaBackendUnavailable,
-        _cuda_legacy_schedule_options,
-        cuda_flags_from_env,
-        cuda_graph_cache_capacity_from_env,
-        cuda_storage_axes_from_env,
-        normalize_backend,
-        resolve_backend,
-    )
-    from .sharding import _jax_devices_for_config
-
-    requested_backend = normalize_backend(backend)
-    from .cuda.mstep.schedule import normalize_schedule_request
-
-    requested_schedule, expected_runs = normalize_schedule_request(
-        requested_backend,
-        schedule,
-        expected_runs,
-    )
-    sharding_token = sharding_cache_token(sharding)
-    metric_kind = simulation.grid.metric_kind_for(
-        ("x", "y", "z") if simulation.is_3d else ("x", "y")
-    )
-    material_grid = simulation._material_grid(progress=progress)
-    if material_grid.uses_full_permittivity and metric_kind != "isotropic_uniform":
-        if sharding_token[0] or requested_backend not in {
-            "auto",
-            "jax",
-            "cuda",
-            "cuda_streamed",
-        }:
-            raise ValueError(
-                "Rectilinear full-tensor updates require single-device JAX or streamed CUDA."
-            )
-        if requested_backend not in {"auto", "jax"} and any(
-            isinstance(boundary, Periodic) for boundary in simulation.boundaries
-        ):
-            raise ValueError(
-                "Rectilinear full-tensor updates with periodic/Bloch seams "
-                "require backend='jax'."
-            )
-    tensor_media = bool(
-        material_grid.tensor_dispersion or material_grid.requires_magnetic_tensor_update
-    )
-    has_dispersion = bool(material_grid.dispersion) or tensor_media
-    if has_dispersion and sharding_token[0]:
-        raise ValueError(
-            "Dispersive media currently support single-device execution only."
-        )
-    if material_grid.dispersion and requested_backend not in {"auto", "jax"}:
-        raise CudaBackendUnavailable(
-            "Dispersive media require backend='jax' (including JAX GPU)."
-        )
-    # Tensor media run their corrections between streamed CUDA phases; the
-    # fused multi-step schedules cannot host them.
-    if tensor_media and (
-        requested_backend not in {"auto", "jax", "cuda", "cuda_streamed"}
-        or requested_schedule == "mstep"
-    ):
-        raise CudaBackendUnavailable(
-            "Tensor permeability and tensor-pole media require backend='jax' or "
-            "backend='cuda_streamed'."
-        )
-    cuda_grid_supported = simulation.is_3d
-    multi_device = sharding_token[0] and sharding_token[2] != 1
-    cuda_material_supported = not material_grid.uses_full_permittivity or (
-        requested_backend in {"cuda", "cuda_streamed"}
-    )
-    # Explicit streamed requests opt into the phase-by-phase sharded path.
-    # Auto remains on the established JAX path pending CUDA hardware validation.
-    cuda_sharding_supported = not multi_device or (
-        requested_backend in {"cuda", "cuda_streamed"}
-    )
-    cuda_periodic_supported = not any(
-        isinstance(boundary, Periodic) for boundary in simulation.boundaries
-    )
-    if requested_backend not in {"auto", "jax"} and not cuda_grid_supported:
-        requirement = "a 3D simulation"
-        raise CudaBackendUnavailable(
-            f"CUDA execution currently requires {requirement}; this simulation "
-            f"requires {metric_kind!r} metrics. Use backend='jax'."
-        )
-    if requested_backend not in {"auto", "jax"} and not cuda_material_supported:
-        raise CudaBackendUnavailable(
-            "Full-tensor permittivity requires backend='jax' or "
-            "backend='cuda_streamed'; the CUDA mstep schedule is not supported."
-        )
-    if requested_backend not in {"auto", "jax"} and not cuda_sharding_supported:
-        raise CudaBackendUnavailable(
-            "CUDA multi-device sharding requires backend='cuda_streamed'; "
-            "use backend='jax' for other sharded configurations."
-        )
-    if requested_backend not in {"auto", "jax"} and not cuda_periodic_supported:
-        raise CudaBackendUnavailable(
-            "CUDA execution does not yet support periodic boundaries; "
-            "use backend='jax'."
-        )
-    cuda_problem_supported = (
-        cuda_grid_supported
-        and cuda_material_supported
-        and cuda_sharding_supported
-        and cuda_periodic_supported
-        and not has_dispersion
-    )
-    resolved_backend = (
-        "jax"
-        if requested_backend == "auto" and not cuda_problem_supported
-        else (backend_resolver or resolve_backend)(
-            "cuda_mstep" if requested_schedule == "mstep" else requested_backend
-        )
-    )
-    if requested_schedule == "mstep" and (
-        not cuda_problem_supported or multi_device or metric_kind != "isotropic_uniform"
-    ):
-        raise CudaBackendUnavailable(
-            "cuda_mstep requires an unsharded isotropic uniform 3D grid"
-        )
-    cuda_flags = cuda_flags_from_env() if resolved_backend != "jax" else 0
-    if requested_schedule == "mstep":
-        from .cuda.mstep.mstep_config import ALLOWED_FLAGS
-
-        cuda_flags &= ALLOWED_FLAGS
-    cuda_storage_axes = (
-        cuda_storage_axes_from_env(
-            # Automatic sharding can resolve to a single-device execution plan.
-            sharded=bool(_jax_devices_for_config(normalize_sharding_config(sharding)))
-        )
-        if resolved_backend != "jax"
-        else (0, 1, 2)
-    )
-    if native_preparation:
-        cuda_storage_axes = (0, 1, 2)
-    if cuda_storage_axes != (0, 1, 2) and resolved_backend not in {
-        "cuda_streamed",
-        "cuda_mstep",
-    }:
-        raise ValueError("CUDA storage-axis permutations require a CUDA schedule")
-    cuda_graph_cache_capacity = (
-        cuda_graph_cache_capacity_from_env() if resolved_backend != "jax" else 0
-    )
-    if (
-        (material_grid.uses_full_permittivity or tensor_media)
-        and resolved_backend == "cuda_streamed"
-        and not multi_device
-    ):
-        from . import _cuda_abi as abi
-
-        if cuda_storage_axes != (0, 1, 2) or cuda_flags & (
-            abi.CUDA_FIELD_PAD32 | abi.CUDA_FIELD_PAD64 | abi.CUDA_FIELD_PAD_Y8
-        ):
-            raise ValueError(
-                "Full-tensor streamed CUDA requires canonical, unpadded field storage."
-            )
     request = simulation.to_request(
         num_steps=steps,
-        loop_kind=loop_kind,
-        source_single_slab_dense=dense,
-        backend=resolved_backend,
-        sharding=sharding_token,
+        loop_kind=_loop_kind(os.getenv("BEAMZ_COMPILED_LOOP_KIND", "scan")),
+        source_single_slab_dense=os.getenv("BEAMZ_SOURCE_SINGLE_SLAB_DENSE", "")
+        .strip()
+        .lower()
+        in {"1", "true", "yes", "on"},
+        backend=backend,
+        schedule=schedule,
+        expected_runs=expected_runs,
+        sharding=sharding_cache_token(sharding),
         compiler_sharding=sharding,
         progress=progress,
     )
-    cuda_budget = (
-        int(os.getenv("BEAMZ_CUDA_MEMORY_BUDGET_BYTES", "0"))
-        if resolved_backend != "jax"
-        else 0
-    )
-    if cuda_budget < 0:
-        raise ValueError("CUDA memory budget must be nonnegative")
-    request = replace(
-        request,
-        _native_preparation=native_preparation,
-        run=replace(
-            request.run,
-            _cuda_memory_budget_bytes=cuda_budget,
-            cuda_schedule=requested_schedule,
-            cuda_expected_runs=expected_runs,
-            cuda_flags=cuda_flags,
-            cuda_graph_cache_capacity=cuda_graph_cache_capacity,
-            cuda_storage_axes=cuda_storage_axes,
-            cuda_memory_policy=(
-                cuda_memory_policy_from_env() if resolved_backend != "jax" else "auto"
-            ),
-        ),
-    )
-    signature = CompiledProgramKey.from_request(request)
-    tuning_policy = None
-    if resolved_backend != "jax" and not native_preparation:
+    run, overrides = _resolve_run(request, backend_resolver, native_options)
+    request = replace(request, run=run, _native_preparation=native_preparation)
+    setup_context_factory = setup_context_factory or _resolved_setup_device_context
+    compile_factory = compile_factory or compile_simulation
+    if native_preparation:
+        with setup_context_factory("cpu"):
+            return compile_factory(request)
+
+    tuning = None
+    if run.backend != "jax" and native_options is None:
         from .cuda.mstep.tuning import tuning_policy_from_env
 
         policy = tuning_policy_from_env()
-        if (
-            resolved_backend == "cuda_streamed"
-            and requested_schedule != "mstep"
-            and policy[0] == "calibrate"
-        ):
-            tuning_policy = policy
-        signature = replace(
-            signature,
-            cuda_tuning_policy=(
-                tuning_policy
-                if tuning_policy is not None
-                else _cuda_legacy_schedule_options()
-            ),
-        )
+        if run.backend == "cuda_streamed" and policy[0] == "calibrate":
+            tuning = policy
+    signature = CompiledProgramKey.from_request(request, tuning or overrides)
     if cached := _PROGRAM_CACHE.get(signature):
         _PROGRAM_CACHE.move_to_end(signature)
         return cached
 
-    setup_context_factory = setup_context_factory or _resolved_setup_device_context
-    compile_factory = compile_factory or compile_simulation
+    cuda_budget = run._cuda_memory_budget_bytes
     with setup_context_factory(
-        "cpu" if cuda_budget else simulation.setup_device_resolved
+        "cpu" if cuda_budget or native_options else simulation.setup_device_resolved
     ):
         reusable = None
         if compile_factory is compile_simulation:
@@ -1637,11 +1343,11 @@ def compile_program(
                     monitors=setup.monitor_specs,
                 )
 
-    if tuning_policy is not None:
+    if tuning is not None:
         from .cuda.mstep.tuning import select_program
 
-        program = select_program(program, signature, tuning_policy)
-    if cuda_budget and not native_preparation:
+        program = select_program(program, signature, tuning)
+    if cuda_budget:
         from .memory import _cuda_working_set
 
         _cuda_working_set(program, donate_state=True, enforce=True)

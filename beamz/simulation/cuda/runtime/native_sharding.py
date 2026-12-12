@@ -7,14 +7,13 @@ import weakref
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from math import prod
-from os import getenv
 from time import perf_counter
 from types import MappingProxyType
 from typing import Any, cast
 
 import numpy as np
 
-from beamz.simulation._cuda_abi import CUDA_GRAPH_CACHE
+from beamz.simulation.backend import CudaBackendUnavailable, _CudaOptions
 from beamz.simulation.cuda.engine._capabilities import _Unsupported, _validate
 from beamz.simulation.cuda.engine._contracts import _CPML, _DFT, _FIELDS, _YEE
 from beamz.simulation.cuda.engine._plan import (
@@ -23,7 +22,7 @@ from beamz.simulation.cuda.engine._plan import (
     _rolling_band,
 )
 from beamz.simulation.model import CompiledProgram, SimulationState
-from beamz.simulation.sharding import _select_sharding_axis, normalize_sharding_config
+from beamz.simulation.sharding import _select_sharding_axis
 
 _FIELD_ORDER = (*_FIELDS[3:], *_FIELDS[:3])
 
@@ -877,6 +876,14 @@ class _ShardStepper:
         self.completed += steps
         return self._snapshot(include_recorders=False) if snapshot else None, elapsed
 
+    def _clock_state(self):
+        ordinal, owner, _, _ = self.shards[0]
+        with _on_device(self.module, ordinal):
+            clock = owner.clocks()
+        return self.initial._replace(
+            current_step=clock["current_step"], t=np.float32(clock["time"])
+        )
+
     def _recording_result_options(self):
         return {"owned_recordings": True}
 
@@ -1016,34 +1023,27 @@ def _prepare_shards(
     devices,
     axis,
     adaptive,
-    budget,
+    cuda,
     resources,
     temporal=(),
     reference=(),
     minimum_band=0,
     checkpoint=False,
 ):
-    import jax
-
     from beamz.simulation import execute
-    from beamz.simulation.compile import _PROGRAM_CACHE, compile_program
+    from beamz.simulation.compile import compile_program
     from beamz.simulation.cuda.engine._prepare import (
         _coefficient_table,
         _source_scatter,
     )
 
-    cached_programs = set(_PROGRAM_CACHE)
     program = compile_program(
         simulation,
         num_steps=min(256, simulation.num_steps),
         backend="cuda_streamed",
         native_preparation=True,
-        backend_resolver=lambda _: "cuda_streamed",
-        setup_context_factory=lambda _: jax.default_device(jax.devices("cpu")[0]),
+        native_options=cuda,
     )
-    for key, value in tuple(_PROGRAM_CACHE.items()):
-        if key.native_preparation and key not in cached_programs and value is program:
-            del _PROGRAM_CACHE[key]
     _validate(program, native_effects=bool(temporal))
     context = execute.build_step_context(program, low_memory=True)
     _validate(program, context, native_effects=bool(temporal))
@@ -1220,7 +1220,7 @@ def _prepare_shards(
             available = remaining.setdefault(
                 ordinal,
                 min(
-                    budget or int(info["total_memory_bytes"] * 0.9),
+                    cuda.budget or int(info["total_memory_bytes"] * 0.9),
                     info["free_memory_bytes"],
                 )
                 - reserve,
@@ -1416,6 +1416,7 @@ def _run_shards(
     wall_start=None,
     temporal=(),
     minimum_band=0,
+    cuda=None,
     segment=None,
     state=None,
     progress_callback=None,
@@ -1423,8 +1424,6 @@ def _run_shards(
     """Execute spatial partitions on their assigned CUDA devices."""
     import jax
 
-    from beamz._helpers import _finish_inline_progress, _print_inline_progress
-    from beamz.simulation import backend as backends
     from beamz.simulation import execute
     from beamz.simulation.cuda.engine._runtime import (
         _DEVICE_LOCKS,
@@ -1433,7 +1432,7 @@ def _run_shards(
         _clear,
         _retire_overlapping,
     )
-    from beamz.simulation.results import RunProgress, SimulationResults, SimulationRun
+    from beamz.simulation.results import SimulationRun
 
     callback_start = perf_counter() if wall_start is None else wall_start
     checkpoint = segment is not None
@@ -1447,30 +1446,22 @@ def _run_shards(
     with ExitStack() as stack, jax.default_device(jax.devices("cpu")[0]):
         for lock in locks:
             stack.enter_context(lock)
-        budget = int(getenv("BEAMZ_CUDA_MEMORY_BUDGET_BYTES", "0"))
-        if budget < 0:
-            raise ValueError("CUDA memory budget must be nonnegative")
-        graph_options = (
-            backends.cuda_flags_from_env() & CUDA_GRAPH_CACHE,
-            backends.cuda_graph_cache_capacity_from_env(),
-        )
+        cuda = cuda or _CudaOptions.from_env()
         key = (
             "sharded",
-            checkpoint,
+            cuda,
+            tuple(uuids),
             tuple(devices),
             axis,
-            budget,
-            termination is not None,
             temporal,
             minimum_band,
-            graph_options,
+            checkpoint,
+            termination is not None,
         )
         with _LOCK:
             _retire_overlapping(simulation, set(uuids))
             stepper = cast("_ShardStepper | None", _SESSIONS.get(simulation))
-            if stepper is not None and (
-                stepper.key != key or stepper.device_uuids != tuple(uuids)
-            ):
+            if stepper is not None and stepper.key != key:
                 _clear(simulation)
                 stepper = None
             reused = stepper is not None
@@ -1482,7 +1473,7 @@ def _run_shards(
                         devices,
                         axis,
                         termination is not None,
-                        budget,
+                        cuda,
                     )
                     parts = None
                     if (
@@ -1565,67 +1556,30 @@ def _run_shards(
                 if progress_callback is not None and stepper.temporal
                 else 1
             )
-            batches = (
-                execute._progress_chunk_lengths(steps_requested, alignment=alignment)
-                if progress or progress_callback is not None
-                else (steps_requested,)
-            )
-            elapsed = 0.0
-            initial_step = stepper.completed
-            final_step = initial_step + steps_requested
-            try:
-                for steps in batches:
-                    _, duration = stepper._advance(steps, snapshot=False)
-                    elapsed += duration
-                    if progress:
-                        _print_inline_progress(
-                            stepper.completed - initial_step,
-                            steps_requested,
-                            label="Running simulation",
-                        )
-                    if progress_callback is not None:
-                        ordinal, owner, _, _ = stepper.shards[0]
-                        with _on_device(module, ordinal):
-                            clock = owner.clocks()
-                        progress_callback(
-                            RunProgress(
-                                step=int(clock["current_step"]),
-                                total_steps=final_step,
-                                time=float(np.float32(clock["time"])),
-                                elapsed=perf_counter() - callback_start,
-                            )
-                        )
-            finally:
-                if progress:
-                    _finish_inline_progress()
-            stats = (
-                execute._performance_for(
-                    program, runtime_s=elapsed, steps=steps_requested
-                )
-                if performance
-                else None
+            _, elapsed = execute._run_chunks(
+                stepper,
+                execute._chunk_lengths(
+                    steps_requested, progress, progress_callback, alignment=alignment
+                ),
+                initial_step=stepper.completed,
+                progress=progress,
+                snapshot=False,
+                progress_callback=progress_callback,
+                wall_start=callback_start,
             )
             snapshot = stepper._snapshot()
             if checkpoint:
                 snapshot = stepper.checkpoint(snapshot)
-            result = SimulationResults.from_run(
+            result = execute._run_results(
                 simulation,
-                runtime_fields=program.grid,
-                monitor_results=execute._decode_monitor_results(
-                    simulation,
-                    program,
-                    snapshot,
-                    owned_recordings=True,
-                ),
+                program,
+                snapshot,
+                steps=steps_requested,
                 completed_steps=stepper.completed,
+                runtime_s=elapsed if performance else None,
                 store_full_materials=store_full_materials,
-                source_launch_powers=execute._compiled_source_launch_powers(
-                    program, len(simulation.sources)
-                ),
-                performance=stats,
+                owned_recordings=True,
             )
-            if stats is not None:
-                execute._print_performance(stats)
         object.__setattr__(
             result,
             "_cuda_plan",
@@ -1768,48 +1722,21 @@ def _split_underfilled_frontier(shape, axis, count, depth, device, tile):
 
 def _try_sharded_run(
     simulation,
-    sharding,
+    config,
+    module,
+    cuda,
     *,
-    backend,
-    schedule,
+    requested,
+    automatic,
     termination,
-    wall_start,
-    progress,
-    store_full_materials,
-    performance,
-    segment=None,
-    state=None,
-    progress_callback=None,
+    segment,
+    state,
+    **options,
 ):
-    """Admit physical multi-GPU runs while preserving explicit legacy policies."""
-    from beamz.simulation import backend as backends
-    from beamz.simulation.cuda.mstep.schedule import normalize_schedule_request
-
-    config = normalize_sharding_config(sharding)
-    name = backends.normalize_backend(backend)
-    if not config.enabled or config.backend not in (None, "gpu", "cuda"):
-        return None, config.enabled
-    if (
-        name == "jax"
-        or (name == "auto" and getenv("JAX_PLATFORMS") == "cpu")
-        or not simulation.is_3d
-    ):
-        return None, True
-    try:
-        module = backends._load_extension()
-    except (ImportError, OSError, RuntimeError):
-        return None, config.num_devices != 1
-    if not hasattr(module, "_device_count"):
-        return None, config.num_devices != 1
-    try:
-        backends._require_cuda_abi(module)
-    except backends.CudaBackendUnavailable:
-        if name == "auto":
-            return None, True
-        raise
+    """Place an admitted native workload, or defer to a single owner or FFI."""
     try:
         device_count = module._device_count()
-    except RuntimeError:
+    except (AttributeError, RuntimeError):
         return None, config.num_devices != 1
     count = device_count if config.num_devices is None else int(config.num_devices)
     if count < 1 or (count == 1 and device_count == 0):
@@ -1817,14 +1744,6 @@ def _try_sharded_run(
     if count > device_count:
         raise ValueError(
             f"Requested {count} sharding devices, but only {device_count} CUDA devices are available"
-        )
-    normalized, _ = normalize_schedule_request(name, schedule, 1)
-    if backends._has_cuda_legacy_options(native_flags=CUDA_GRAPH_CACHE):
-        return None, count > 1
-    capacity = getenv("BEAMZ_CUDA_MEMORY_POLICY", "auto").strip().lower() == "capacity"
-    if capacity and normalized == "mstep":
-        raise backends.CudaBackendUnavailable(
-            "Temporal CUDA requires extra workspace; memory policy 'capacity' requires ordinary execution"
         )
     shape = simulation.grid.shape_zyx
     ordinary_axis = _native_shard_axis(config.axis, shape, count)
@@ -1834,8 +1753,8 @@ def _try_sharded_run(
     temporal = ()
     device = {}
     if (
-        normalized != "streamed"
-        and not capacity
+        requested != "ordinary"
+        and cuda.memory_policy != "capacity"
         and hasattr(module, "_has_direct_exchange")
         and hasattr(getattr(module, "NativeSession", None), "_run_temporal_partitions")
     ):
@@ -1846,7 +1765,7 @@ def _try_sharded_run(
             count,
             simulation.num_steps,
             device,
-            automatic=normalized == "auto",
+            automatic=requested == "auto",
             tile=getattr(module, "compiled_owned_zyx", ()),
             guard=_halo_guard(module),
         )
@@ -1862,15 +1781,7 @@ def _try_sharded_run(
             )
             temporal = window, depth, slots
     devices = tuple(range(count))
-    options: dict[str, Any] = dict(
-        progress=progress,
-        store_full_materials=store_full_materials,
-        performance=performance,
-        termination=termination,
-        wall_start=wall_start,
-    )
-    if progress_callback is not None:
-        options["progress_callback"] = progress_callback
+    options.update(cuda=cuda, termination=termination)
     if temporal:
         window, depth, slots = temporal
         per_gpu = _minimum_temporal_slabs(
@@ -1900,7 +1811,7 @@ def _try_sharded_run(
                     temporal=choice,
                     minimum_band=(
                         64
-                        if normalized == "auto"
+                        if requested == "auto"
                         and device.get("name") == "NVIDIA A100-SXM4-80GB"
                         else 0
                     ),
@@ -1910,19 +1821,19 @@ def _try_sharded_run(
                 ), False
             except _Unsupported:
                 break
-            except backends.CudaBackendUnavailable:
-                if name != "auto" or normalized != "auto":
+            except CudaBackendUnavailable:
+                if not automatic or requested != "auto":
                     raise
                 return None, True
             except MemoryError:
-                if placement == minimum and (per_gpu > 1 or normalized == "mstep"):
+                if placement == minimum and (per_gpu > 1 or requested == "temporal"):
                     raise
     if count == 1:
         return None, False
-    if normalized == "mstep" or segment is not None:
+    if requested == "temporal" or segment is not None:
         return None, True
     try:
         result = _run_shards(simulation, module, devices, ordinary_axis, **options)
-    except (backends.CudaBackendUnavailable, _Unsupported):
+    except (CudaBackendUnavailable, _Unsupported):
         return None, True
     return result, False

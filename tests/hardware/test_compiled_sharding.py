@@ -201,6 +201,15 @@ for name in ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz"):
     assert got.shape == ref.shape, (name, got.shape, ref.shape)
     np.testing.assert_allclose(got, ref, atol=2e-6, rtol=2e-6)
 
+recording = sharded.updated_copy(monitors=(FieldRecorder(("Ex",), 1, name="volume"),))
+fixed = recording.advance(state=sharded_state, sharding=cfg, backend="jax")
+events = []
+chunked = recording.advance(
+    state=sharded_state, sharding=cfg, backend="jax", progress_callback=events.append
+)
+assert [event.step for event in events] == [1, 2, 3]
+np.testing.assert_array_equal(chunked.state.recorded_fields[0], fixed.state.recorded_fields[0])
+
 # Flattened monitor indices must use padded strides on transverse shard axes.
 for axis, component in (("x", "Ex"), ("y", "Ey")):
     reference = make_sim(component)

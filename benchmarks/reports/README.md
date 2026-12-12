@@ -20,6 +20,8 @@ The benchmark tools remain in `scripts/`; automated contracts remain in
   smoothing helps on four 3D structures, with limitations.
 - [Uniform CPML constants on RTX 3090](CPML_CONSTANTS_RTX3090.md): 18 comparisons
   against main; runtime, memory and exact numerical parity.
+- [RTX 3090 native CUDA schedule](RTX3090_SCHEDULE.md): first-solve crossover,
+  warm solves and independent validation of temporal blocking.
 
 Small CSV summaries are versioned beside the reports. Raw telemetry, generated
 plots, executed notebooks, and detailed comparison exports belong under the
