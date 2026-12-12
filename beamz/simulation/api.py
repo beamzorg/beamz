@@ -1442,7 +1442,7 @@ class Simulation:
         )
 
     def differentiable(
-        self, *, num_steps=None, backend="auto", checkpoint_interval=None
+        self, *, num_steps=None, backend="auto", checkpoint_interval=None, sharding=None
     ):
         """Build a reusable solver for ``jax.grad`` and inverse design.
 
@@ -1463,6 +1463,9 @@ class Simulation:
         checkpoint_interval : int or None, optional
             Steps per retained checkpoint. None balances boundary and replay
             storage for CUDA and selects sqrt(T) for JAX. Zero disables chunking.
+        sharding : ShardingConfig or compatible value, optional
+            Single-host spatial partitioning for FP32, lossless scalar 3D grids.
+            Place spatial inputs with ``solver.prepare_permittivity`` before AD.
 
         Returns
         -------
@@ -1479,6 +1482,7 @@ class Simulation:
             self,
             num_steps=num_steps,
             backend=backend,
+            sharding=sharding,
             backend_resolver=_resolve_differentiable_backend,
             setup_context_factory=_resolved_setup_device_context,
             compile_factory=compile_simulation,

@@ -187,6 +187,7 @@ def load_result(
     shape,
     schedule=None,
     legacy_fingerprint=None,
+    prepare_parameters=None,
 ):
     """Restore against a known design and optimizer; never deserialize code."""
     with np.load(path, allow_pickle=False) as saved:
@@ -227,9 +228,14 @@ def load_result(
             )
         ) or not np.isfinite(grads).all():
             raise ValueError("Invalid checkpoint gradient shape or values.")
+        parameters = (
+            prepare_parameters(params[-1])
+            if prepare_parameters is not None
+            else jax.numpy.asarray(params[-1], dtype=jax.numpy.float32)
+        )
         state = load_optimizer_state(
             saved,
-            optimizer.init(jax.numpy.asarray(params[-1], dtype=jax.numpy.float32)),
+            optimizer.init(parameters),
             count=meta["leaf_count"],
             prefix="opt_",
         )
