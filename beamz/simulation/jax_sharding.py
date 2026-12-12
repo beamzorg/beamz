@@ -9,10 +9,10 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
+from beamz.lattice import CURL_TERMS
 from beamz.simulation.distributed import exchange_halos
 
 _AXIS = "fdtd"
-_CURL = (((2, 1), (1, 0)), ((0, 0), (2, 2)), ((1, 2), (0, 1)))
 _EDGES = (("front", "back"), ("bottom", "top"), ("left", "right"))
 
 
@@ -99,7 +99,7 @@ def _phase(state, ctx, coeffs, *, phase):
                         constrained = constrained | (coordinate == physical[d] - 1)
             curl = jnp.zeros_like(target)
             for which, (source_component, derivative_axis) in enumerate(
-                _CURL[component]
+                CURL_TERMS[component]
             ):
                 source = halos[source_component]
                 # One-cell zero pads make both stagger directions static slices.

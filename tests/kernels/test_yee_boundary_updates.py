@@ -155,6 +155,27 @@ def test_periodic_constraint_identifies_duplicate_yee_nodes():
     np.testing.assert_allclose(np.asarray(ez[:, 0]), np.asarray(ez[:, -1]))
 
 
+def test_cpml_restart_memory_follows_the_original_signed_derivative_order():
+    shape = (8, 9)
+    ones = np.ones(shape, dtype=np.float32)
+    for polarization, expected in (
+        ("tm", (("Hx", 0, 1), ("Hy", 1, -1), ("Ez", 1, 1), ("Ez", 0, -1))),
+        ("te", (("Hz", 1, 1), ("Hz", 0, -1), ("Ex", 0, 1), ("Ey", 1, -1))),
+    ):
+        sim = bz.Simulation(
+            material_grid=MaterialGrid(
+                ones, 0.0, ones, 0.1 * bz.um, shape, polarization=polarization
+            ),
+            polarization=polarization,
+            boundaries=[PML(thickness=0.2 * bz.um, formulation="cpml")],
+            run_time=1e-14,
+        )
+        plan = sim.compile(backend="jax").boundary.cpml
+        terms = (*plan.h_terms, *plan.e_terms)
+        actual = tuple((term.component, term.axis, term.sign) for term in terms)
+        assert actual == expected
+
+
 def test_mixed_periodic_xy_and_cpml_z_compile_on_small_3d_grid():
     shape = (8, 6, 6)
     ones = np.ones(shape, dtype=np.float32)
@@ -173,6 +194,11 @@ def test_mixed_periodic_xy_and_cpml_z_compile_on_small_3d_grid():
     assert program.boundary.periodic_axes == {1, 2}
     assert program.boundary.cpml.enabled
     assert not program.boundary.cpml.metallic_edges
+    plan = program.boundary.cpml
+    for phase, terms in (("H", plan.h_terms), ("E", plan.e_terms)):
+        assert [term.component for term in terms] == [phase + axis for axis in "xxyyzz"]
+        assert [term.axis for term in terms] == [1, 0, 0, 2, 2, 1]
+        assert [term.sign for term in terms] == [1, -1] * 3
 
     state = sim.initial_state()
     state = state._replace(ez=state.ez.at[:, :, 0].set(1.0).at[:, :, -1].set(3.0))

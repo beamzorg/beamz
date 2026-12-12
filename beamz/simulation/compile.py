@@ -25,12 +25,7 @@ from beamz._region_array import (
     uniform_value,
 )
 from beamz.design.discretization import MaterialGrid
-from beamz.devices._boundary_compile import (
-    CPML_3D_E_DERIVATIVES,
-    CPML_3D_H_DERIVATIVES,
-    BoundaryData,
-    lower_boundaries,
-)
+from beamz.devices._boundary_compile import BoundaryData, lower_boundaries
 from beamz.devices._immutable import immutable_snapshot
 from beamz.devices.boundaries import bloch_storage_phases, bloch_wavevector
 from beamz.devices.monitors.compiler import compile_monitor_specs
@@ -40,6 +35,7 @@ from beamz.lattice import (
     component_shapes,
     sample_voxel_grid_at_component_2d,
     sample_voxel_grid_at_e_component_3d_centered,
+    yee_curl_terms,
 )
 from beamz.simulation.model import (
     BoundaryPlan,
@@ -320,66 +316,28 @@ def _compile_cpml_plan(
 ) -> CpmlPlan:
     """Compile every active derivative into the same packed coefficient record."""
     data = getattr(fields, "pml_data", None)
-    enabled = bool(getattr(fields, "has_cpml", False) and data)
-    if not enabled:
-        return CpmlPlan(False, frozenset(metallic_edges), (), ())
-    assert data is not None
+    if data and not is_3d:
+        data = data.get(f"{polarization_2d}_xy_cpml")
+    edges = frozenset(metallic_edges)
+    if not getattr(fields, "has_cpml", False) or not data:
+        return CpmlPlan(False, edges, (), ())
 
-    def term(prefix, component, axis, sign, shape):
-        if data is None:
-            raise RuntimeError("CPML profiles disappeared during compilation.")
-        return ops.compile_cpml_term(
-            component=component,
-            axis=axis,
-            sign=sign,
-            sigma=data[f"{prefix}_sigma"],
-            kappa=data[f"{prefix}_kappa"],
-            alpha=data[f"{prefix}_alpha"],
-            dt=dt,
-            full_shape=tuple(int(value) for value in shape),
+    def terms_for(phase: Literal["H", "E"]):
+        return tuple(
+            ops.compile_cpml_term(
+                component=term.target,
+                axis=term.axis,
+                sign=term.sign,
+                sigma=data[f"{term.profile}_sigma"],
+                kappa=data[f"{term.profile}_kappa"],
+                alpha=data[f"{term.profile}_alpha"],
+                dt=dt,
+                full_shape=getattr(fields, term.target).shape,
+            )
+            for term in yee_curl_terms(phase, is_3d, polarization_2d)
         )
 
-    if is_3d:
-        axis_index = {"z": 0, "y": 1, "x": 2}
-
-        def terms_for(specs):
-            return tuple(
-                term(
-                    f"cpml3d_{spec.name}",
-                    spec.target_component,
-                    axis_index[spec.derivative_axis],
-                    1.0 if index % 2 == 0 else -1.0,
-                    getattr(fields, spec.target_component).shape,
-                )
-                for index, spec in enumerate(specs)
-            )
-
-        h_terms = terms_for(CPML_3D_H_DERIVATIVES)
-        e_terms = terms_for(CPML_3D_E_DERIVATIVES)
-    else:
-        profiles = data.get(f"{polarization_2d}_xy_cpml")
-        if profiles is None:
-            return CpmlPlan(False, frozenset(metallic_edges), (), ())
-        data = profiles
-        if polarization_2d == "tm":
-            h_terms = (
-                term("Hx_y", "Hx", 0, 1.0, fields.Hx.shape),
-                term("Hy_x", "Hy", 1, -1.0, fields.Hy.shape),
-            )
-            e_terms = (
-                term("Ez_x", "Ez", 1, 1.0, fields.Ez.shape),
-                term("Ez_y", "Ez", 0, -1.0, fields.Ez.shape),
-            )
-        else:
-            h_terms = (
-                term("Hz_x", "Hz", 1, 1.0, fields.Hz.shape),
-                term("Hz_y", "Hz", 0, -1.0, fields.Hz.shape),
-            )
-            e_terms = (
-                term("Ex_y", "Ex", 0, 1.0, fields.Ex.shape),
-                term("Ey_x", "Ey", 1, -1.0, fields.Ey.shape),
-            )
-    return CpmlPlan(True, frozenset(metallic_edges), h_terms, e_terms)
+    return CpmlPlan(True, edges, terms_for("H"), terms_for("E"))
 
 
 @dataclass(frozen=True, slots=True)
