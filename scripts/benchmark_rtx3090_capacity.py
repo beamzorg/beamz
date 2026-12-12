@@ -24,7 +24,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-try:
+if not __package__:
+    import rtx3090_benchmark as benchmark
     from rtx3090_capacity import (
         BARE_WORKLOAD,
         MODAL_WORKLOAD,
@@ -33,8 +34,9 @@ try:
         CapacitySweep,
         write_capacity_artifacts,
     )
-except ModuleNotFoundError:
-    from scripts.rtx3090_capacity import (
+else:
+    from . import rtx3090_benchmark as benchmark
+    from .rtx3090_capacity import (
         BARE_WORKLOAD,
         MODAL_WORKLOAD,
         CapacityFailure,
@@ -71,60 +73,6 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def _git(root: Path, *args: str) -> str:
-    return subprocess.run(
-        ("git", *args),
-        cwd=root,
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-
-
-def _revision(root: Path) -> str:
-    commit = _git(root, "rev-parse", "HEAD")
-    return commit + ("-dirty" if _git(root, "status", "--porcelain") else "")
-
-
-def _parse_mib(value: str) -> int:
-    return int(float(value.strip())) * 2**20
-
-
-def _gpu_metadata() -> dict[str, Any]:
-    query = subprocess.run(
-        (
-            "nvidia-smi",
-            "--query-gpu=name,driver_version,memory.total,memory.used",
-            "--format=csv,noheader,nounits",
-        ),
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-    name, driver, total_mib, used_mib = (
-        part.strip() for part in query.splitlines()[0].split(",")
-    )
-    smi = subprocess.run(
-        ("nvidia-smi",), check=True, capture_output=True, text=True
-    ).stdout
-    cuda_version = next(
-        (
-            line.split(marker, 1)[1].split()[0]
-            for line in smi.splitlines()
-            for marker in ("CUDA Version:", "CUDA UMD Version:")
-            if marker in line
-        ),
-        None,
-    )
-    return {
-        "device": name,
-        "driver_version": driver,
-        "cuda_version": cuda_version,
-        "total_memory_bytes": _parse_mib(total_mib),
-        "used_memory_bytes": _parse_mib(used_mib),
-    }
-
-
 def _process_gpu_memory_bytes() -> int:
     try:
         output = subprocess.run(
@@ -143,30 +91,16 @@ def _process_gpu_memory_bytes() -> int:
         fields = tuple(field.strip() for field in line.split(","))
         if len(fields) == 2 and fields[0] == str(os.getpid()):
             try:
-                return _parse_mib(fields[1])
+                return benchmark.mib_to_bytes(fields[1])
             except ValueError:
                 return 0
     return 0
 
 
 def _child_environment(root: Path, allocator_fraction: float) -> dict[str, str]:
-    """Build a child environment that always imports the revision being timed.
-
-    A benchmark child executes this script from ``scripts/``.  Python therefore
-    does not automatically put the repository root before an installed BeamZ
-    package.  Make the source root explicit, just as the comparison benchmark
-    does, so an editable installation or another checkout cannot silently
-    replace the candidate under measurement.
-    """
-    environment = os.environ.copy()
-    source_paths = [str(root)]
-    if previous_path := environment.get("PYTHONPATH"):
-        source_paths.append(previous_path)
-    environment["PYTHONPATH"] = os.pathsep.join(source_paths)
+    environment = benchmark.child_environment(root)
     environment["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
     environment["XLA_PYTHON_CLIENT_MEM_FRACTION"] = str(allocator_fraction)
-    environment["BEAMZ_DISABLE_JAX_PERSISTENT_CACHE"] = "1"
-    environment.pop("JAX_COMPILATION_CACHE_DIR", None)
     return environment
 
 
@@ -272,6 +206,18 @@ def _checkpoint_path(output_dir: Path) -> Path:
     return output_dir / ".capacity-checkpoint.json"
 
 
+def _protocol(args: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "schema_version": 2,
+        "resolutions_nm": list(args.resolutions_nm),
+        "timesteps": args.timesteps,
+        "samples": args.samples,
+        "warmups": args.warmups,
+        "allocator_fraction": args.allocator_fraction,
+        "skip_bare": args.skip_bare,
+    }
+
+
 def _write_checkpoint(
     args: argparse.Namespace,
     measurements: list[CapacityMeasurement],
@@ -279,15 +225,7 @@ def _write_checkpoint(
 ) -> None:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     payload = {
-        "protocol": {
-            "schema_version": 2,
-            "resolutions_nm": list(args.resolutions_nm),
-            "timesteps": args.timesteps,
-            "samples": args.samples,
-            "warmups": args.warmups,
-            "allocator_fraction": args.allocator_fraction,
-            "skip_bare": args.skip_bare,
-        },
+        "protocol": _protocol(args),
         "measurements": [asdict(item) for item in measurements],
         "failures": [asdict(item) for item in failures],
     }
@@ -301,16 +239,7 @@ def _load_checkpoint(
     if not args.resume or not path.is_file():
         return [], []
     payload = json.loads(path.read_text())
-    expected = {
-        "schema_version": 2,
-        "resolutions_nm": list(args.resolutions_nm),
-        "timesteps": args.timesteps,
-        "samples": args.samples,
-        "warmups": args.warmups,
-        "allocator_fraction": args.allocator_fraction,
-        "skip_bare": args.skip_bare,
-    }
-    if payload.get("protocol") != expected:
+    if payload.get("protocol") != _protocol(args):
         raise RuntimeError(
             f"checkpoint protocol differs from this run: {path}. "
             "Use --no-resume or restore the original arguments."
@@ -530,7 +459,7 @@ def _run_child_benchmark(args: argparse.Namespace) -> None:
 
 def run_sweep(args: argparse.Namespace) -> tuple[CapacitySweep, dict[str, Path]]:
     root = Path(__file__).resolve().parents[1]
-    metadata = _gpu_metadata()
+    metadata = benchmark.gpu_metadata(memory=True)
     device = str(metadata["device"])
     if not args.allow_other_gpu and "RTX 3090" not in device.upper():
         raise RuntimeError(
@@ -710,7 +639,7 @@ def run_sweep(args: argparse.Namespace) -> tuple[CapacitySweep, dict[str, Path]]
         detail = failures[-1].detail if failures else "no child attempts completed"
         raise RuntimeError(f"capacity sweep produced no measurements:\n{detail}")
     sweep = CapacitySweep(
-        beamz_revision=_revision(root),
+        beamz_revision=benchmark.revision(root),
         device=device,
         driver_version=(
             None

@@ -44,25 +44,25 @@ configuration. Values are useful-cell GCUPS from median elapsed time.
 
 | Current build configuration | GCUPS |
 | --- | ---: |
-| Default, unpadded, one step | [8.69](rtx3090-2026-09-18-layouts-v2/none/volume_128_256_512.json) |
-| Row pitch rounded to 32 | [8.57](rtx3090-2026-09-18-layouts-v2/pad32/volume_128_256_512.json) |
-| CPML tile 32×8 | [8.68](rtx3090-2026-09-18-layouts-v2/shell32x8/volume_128_256_512.json) |
-| CPML tile 32×4 | [8.63](rtx3090-2026-09-18-layouts-v2/shell32x4/volume_128_256_512.json) |
-| Row pitch 32 and CPML tile 32×8 | [8.47](rtx3090-2026-09-18-layouts-v2/pad32_shell32x8/volume_128_256_512.json) |
-| Two-timestep prototype | [4.70](rtx3090-2026-09-18-layouts-v2/pair/volume_128_256_512.json) |
-| Two-timestep prototype, CPML tile 32×8 | [4.67](rtx3090-2026-09-18-layouts-v2/pair_shell32x8/volume_128_256_512.json) |
+| Default, unpadded, one step | [8.69](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-layouts-v2/none/volume_128_256_512.json) |
+| Row pitch rounded to 32 | [8.57](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-layouts-v2/pad32/volume_128_256_512.json) |
+| CPML tile 32×8 | [8.68](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-layouts-v2/shell32x8/volume_128_256_512.json) |
+| CPML tile 32×4 | [8.63](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-layouts-v2/shell32x4/volume_128_256_512.json) |
+| Row pitch 32 and CPML tile 32×8 | [8.47](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-layouts-v2/pad32_shell32x8/volume_128_256_512.json) |
+| Two-timestep prototype | [4.70](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-layouts-v2/pair/volume_128_256_512.json) |
+| Two-timestep prototype, CPML tile 32×8 | [4.67](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-layouts-v2/pair_shell32x8/volume_128_256_512.json) |
 
 An initial implementation sweep also tried row pitches 64, 32×8 and 64×8, and
 the two alternative interior tiles. None beat its unpadded control. That build
 used conditional pitch helpers and an out-of-line device function in the
 two-step kernel, so its records are retained separately in
-[the initial sweep](rtx3090-2026-09-18-layouts/). Removing the device call's
+[the initial sweep](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-layouts). Removing the device call's
 stack use improved the prototype from 3.46 to 4.70 GCUPS, without closing the
 gap to one-step execution.
 
 The current two-step prototype also measured
-[4.85 GCUPS on 71×479×503](rtx3090-2026-09-18-layout-shapes/pair/irregular_71_479_503.json)
-and [4.63 GCUPS over 1,024 steps](rtx3090-2026-09-18-layout-shapes/pair/long.json).
+[4.85 GCUPS on 71×479×503](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-layout-shapes/pair/irregular_71_479_503.json)
+and [4.63 GCUPS over 1,024 steps](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-layout-shapes/pair/long.json).
 Longer graph execution does not remove its deficit.
 
 ## Shape dependence
@@ -81,7 +81,7 @@ samples after four warmups, and the same physical problem across variants.
 | 71×479×503, mode | 8.22 | 8.18 | 8.05 | 8.17 |
 | 128×256×512, full-field | 8.35 | 8.26 | 8.11 | 8.24 |
 
-[Raw shape records, manifests, and telemetry](rtx3090-2026-09-18-layout-shapes/).
+[Raw shape records, manifests, and telemetry](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-layout-shapes).
 The current default was 0.5–2.8% below the frozen baseline in this sequence.
 Fresh-process repeats reversed that ranking on two cases, so a uniform default
 regression is not established. The baseline reference ranged from 8.81 in the
@@ -98,7 +98,7 @@ frozen baseline, with seven samples per case:
 | 256×1024×64, mode | 6.95 | 6.77 | 7.10 |
 | 1024×256×64, full-field | 5.36 | 5.32 | 5.52 |
 
-[Raw repeat records](rtx3090-2026-09-18-layout-repeats/). The CPML tile improves
+[Raw repeat records](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-layout-repeats). The CPML tile improves
 the two short-x cases by 5.3% and 4.9% against the current default. On the first
 of these shapes, the earlier comparison was 7.16 versus 6.80. The full-field
 control improves by 3.9%, but remains far from 9 GCUPS. This supports an explicit
@@ -141,7 +141,7 @@ is made here.
 
 ## Validation and measurement limits
 
-The [combined CSV](rtx3090-2026-09-18-layout-validation/summary.csv) contains
+The [combined CSV](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-layout-validation/summary.csv) contains
 51 fresh-process benchmark records across six distinct physical domain shapes,
 including the initial and refined implementations. Every GCUPS result was
 recomputed from its raw sample median, and the CPML, material, precision,
@@ -179,7 +179,7 @@ shared-memory interior kernels, not a claim of exhaustive pipeline race
 verification. **32 unit/ABI checks**, generated-binding consistency, lint, and
 whitespace checks also passed.
 
-[Validation logs and compiler resource report](rtx3090-2026-09-18-layout-validation/).
+[Validation logs and compiler resource report](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-layout-validation).
 The final extension SHA-256 is
 `4633145baad805971297529c4e4a06a6edffd5039c2ad8f6fe1aad1a96ab5d54`;
 the frozen baseline is

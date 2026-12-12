@@ -69,17 +69,17 @@ These sanitizer fixtures do not certify the whole Python stack.
 Raw timings, complete-state hashes, binary/source fingerprints, candidate
 patches against the retained source and test/sanitizer logs are in:
 
-- [whole-y study](rtx3090-2026-09-18-cpml-full-y/)
-- [half-y study](rtx3090-2026-09-18-cpml-half-y/)
-- [three-plane H ring](rtx3090-2026-09-18-cpml-half-y-ring/)
-- [longer z sweeps](rtx3090-2026-09-18-cpml-half-y-long-z/)
+- [whole-y study](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cpml-full-y)
+- [half-y study](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cpml-half-y)
+- [three-plane H ring](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cpml-half-y-ring)
+- [longer z sweeps](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cpml-half-y-long-z)
 
 No power setting was changed and nothing was pushed. The subsequent edge/corner trial passed 70 seeded checks and native memory/race
 checking, but produced no reliable throughput gain. Its matched means were:
 ordinary 8.356, previous merged tile 7.568, enlarged edges 7.465, enlarged edges
 with row padding32 7.395, and with row padding64 7.224 GCUPS. All ten large-run
 states matched exactly. These edge and padding choices are not retained.
-[Edge/padding evidence](rtx3090-2026-09-18-cpml-oriented-edges/) includes patches,
+[Edge/padding evidence](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cpml-oriented-edges) includes patches,
 raw samples and validation logs. The completed general repeated-y study below uses the retained edges.
 
 
@@ -106,7 +106,7 @@ alignment and row padding did not improve the merged kernel. Every one of the
 21 variant/case final states matched its reference bitwise. The generalized
 candidate passed 64 seeded tests, 32 padded-layout tests and native memory/race
 checks with zero reported errors/hazards.
-[Raw general-domain results](rtx3090-2026-09-18-cpml-general-y-aligned/).
+[Raw general-domain results](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cpml-general-y-aligned).
 
 A trace of the merged half-y ring attributed 64.4% of device-kernel time to the
 merged interior/y-face kernel and 12.8% to yz edges; compact monitors were about

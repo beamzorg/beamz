@@ -73,7 +73,7 @@ sources stayed unchanged throughout the comparison.
 
 Peak sampled temperature: **69°C**. Minimum free VRAM: **14.59 GiB**. Power limit: **370 W**, unchanged. GPU utilization reached **100%**. Existing desktop/T3 processes were left running. Nothing was pushed.
 
-[Raw timings, numerical validation, telemetry and source provenance](rtx3090-2026-09-18-random-final/).
+[Raw timings, numerical validation, telemetry and source provenance](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-random-final).
 [Machine-readable aggregate](rtx3090-2026-09-18-random-final/analysis.json).
 Reproduce with `scripts/benchmark_cuda_random_comparison.py`, passing an isolated
 main checkout, a fresh output directory and a fresh reference-state directory.

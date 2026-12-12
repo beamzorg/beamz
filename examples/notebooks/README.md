@@ -1,8 +1,11 @@
 # Metasurface notebooks
 
 These two independently implemented Beamz notebooks follow the linked Tidy3D
-examples' physical setups, experiment order, and plot layouts. Saved notebook
-outputs contain actual Beamz FDTD results. The adjacent `_metasurface_utils.py`
+examples' physical setups, experiment order, and plot layouts. To see the
+original Beamz FDTD plots without running the simulations, open the archived
+[Huygens notebook](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/examples/notebooks/huygens_surface.ipynb)
+or [absorber notebook](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/examples/notebooks/dielectric_metasurface_absorber.ipynb).
+The adjacent `_metasurface_utils.py`
 provides geometry plotting and monitor-acquisition helpers; retain it when
 copying a notebook.
 
@@ -28,23 +31,21 @@ uv sync --extra dev
 # Optional NVIDIA GPU support, using the CUDA version supported by your machine:
 uv pip install 'jax[cuda12]==0.9.0'  # Match this repository's locked JAX version.
 uv run python -m ipykernel install --user --name beamz-notebooks --display-name Beamz
-uv run python -m jupyter nbconvert --to notebook --execute --inplace \
+uv run python -m jupyter nbconvert --to notebook --execute --output-dir examples/results \
   --ExecutePreprocessor.kernel_name=beamz-notebooks \
-  --ExecutePreprocessor.timeout=-1 examples/notebooks/huygens_surface.ipynb
-uv run python -m jupyter nbconvert --to notebook --execute --inplace \
-  --ExecutePreprocessor.kernel_name=beamz-notebooks \
-  --ExecutePreprocessor.timeout=-1 examples/notebooks/dielectric_metasurface_absorber.ipynb
+  --ExecutePreprocessor.timeout=-1 examples/notebooks/huygens_surface.ipynb \
+  examples/notebooks/dielectric_metasurface_absorber.ipynb
 ```
 
 All runs explicitly select the single-device JAX backend, including on a GPU.
-The final cells write portable numerical spectra to `examples/results/*.npz`.
-Those files are outputs, not an execution cache; rerunning recomputes the
-simulations. Saved plots can be inspected without any execution.
+Executed notebooks and numerical spectra (`*.npz`) go to the ignored
+`examples/results/` directory. Rerunning recomputes the simulations. Keep
+outputs and execution counts out of the source notebooks.
 
-Both saved notebooks executed on an NVIDIA RTX 3090 (24 GB) with Python 3.11.15
+Both archived notebooks executed on an NVIDIA RTX 3090 (24 GB) with Python 3.11.15
 and JAX 0.10.2. The 93 focused solver regression tests passed separately in the
 repository's CPU JAX 0.9.0 environment. Execution and validation details are in
-`examples/results/metasurface_notebooks_validation.json`.
+[the archived validation record](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/examples/results/metasurface_notebooks_validation.json).
 
 ## Differences from the source notebooks
 

@@ -26,6 +26,12 @@ jobs:
         run: uv sync --python 3.11 --extra lint --extra gds
       - name: Validate citation metadata
         run: uv tool run --python 3.11 --from cffconvert==2.0.0 cffconvert --validate
+      - name: Keep example notebooks source-only
+        run: |
+          for notebook in examples/notebooks/*.ipynb; do
+            jq -e 'all(.cells[]; (.outputs // []) == [] and .execution_count == null)' "$notebook" \
+              || { echo "Clear outputs and execution counts in $notebook"; exit 1; }
+          done
       - name: Verify Python, Rust, and citation version metadata
         run: >-
           uv run --no-active --python 3.11 python -c

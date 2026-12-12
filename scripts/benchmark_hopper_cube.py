@@ -50,7 +50,7 @@ def main():
 
     from beamz.simulation.cuda import runtime
     from beamz.simulation.execute import build_scan, initial_program_state
-    from scripts.benchmark_cuda_realistic import build_simulation
+    from scripts.cuda_workload import build_simulation
 
     device = jax.devices()[0]
     assert len(jax.devices()) == 1 and a.expected_device in device.device_kind

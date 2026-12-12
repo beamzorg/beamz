@@ -1,5 +1,7 @@
 # CUDA cyclic storage: identical physics, faster narrow domains
 
+The reproduction commands use the [archived storage benchmark](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/scripts/benchmark_cuda_storage.py).
+
 Follow-up: eligible large RTX3090 CPML12 runs now use [automatic geometry-based layout prediction](cuda-layout-prediction-2026-09-18.md), without calibration. The opt-in controls and measurements below document the original storage study.
 
 An opt-in cyclic storage permutation recovers most of the narrow-domain gap.
@@ -131,6 +133,6 @@ remain faster; the complete pair remains opt-in.
 Reproduce integrated comparisons with
 `scripts/benchmark_cuda_storage.py --shape 1024 256 64 --output result.json`;
 add `--study fusion` for the ablation. Raw samples, state digests, native hashes
-and telemetry are in the [six-case study](rtx3090-2026-09-18-cyclic-storage/),
-[integrated repeat](rtx3090-2026-09-18-cyclic-storage-integrated/), and
-[fusion/padding ablation](rtx3090-2026-09-18-cyclic-storage-fusion/).
+and telemetry are in the [six-case study](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cyclic-storage),
+[integrated repeat](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cyclic-storage-integrated), and
+[fusion/padding ablation](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cyclic-storage-fusion).

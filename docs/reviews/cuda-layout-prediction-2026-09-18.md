@@ -80,7 +80,7 @@ print(predict_layout((1024, 256, 64)))
 
 ## Retrospective check against saved timings
 
-The [replay artifact](cuda-layout-prediction-replay-2026-09-18.json) covers 13
+The [replay artifact](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/cuda-layout-prediction-replay-2026-09-18.json) covers 13
 existing profiles and **five distinct domain shapes**, including widths 63/64/65,
 wide and irregular controls, binary/smooth material, developed fields and a
 1,025-step request profiled over one native chunk. Repeated profiles are not

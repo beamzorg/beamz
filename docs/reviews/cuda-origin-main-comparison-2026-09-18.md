@@ -31,7 +31,7 @@ Branch versus main is not bitwise identical. The existing hardware-test toleranc
 
 The GPU power limit remained 370 W; peak observed temperature was 69 C and minimum free GPU memory was 19008 MiB. GPU processes ran sequentially with a 2-GiB headroom and 85-C stop guard. No solver changes, pushes or default changes were made for this comparison.
 
-[Raw samples, full-state validation, input fingerprints, compiler flags, telemetry and archived benchmark/source files](rtx3090-2026-09-18-origin-main-comparison/). `analysis.json` records all process medians and every tolerance failure. An initial diagnostic run stopped at the first tolerance failure; its log is retained and its timing is excluded from the table. The completed runs record failures rather than silently relaxing tolerances.
+[Raw samples, full-state validation, input fingerprints, compiler flags, telemetry and archived benchmark/source files](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-origin-main-comparison). `analysis.json` records all process medians and every tolerance failure. An initial diagnostic run stopped at the first tolerance failure; its log is retained and its timing is excluded from the table. The completed runs record failures rather than silently relaxing tolerances.
 
 No >=9-GCUPS guarantee, arbitrary-domain guarantee, or speedup outside these three workloads is established.
 

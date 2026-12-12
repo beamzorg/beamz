@@ -2,8 +2,9 @@
 
 These are historical measurements, not tests or performance guarantees. Each
 report records its workload, code revision, hardware, limitations, and commands.
-The benchmark tools remain in `scripts/`; automated contracts remain in
-`tests/performance/`.
+Maintained runners live in `scripts/` and automated contracts in `tests/performance/`.
+For retired experiments, use the [archived scripts](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/scripts)
+with the revisions and settings recorded in each report.
 
 - [Streamed CUDA and JAX scaling](H100_SCALING.md): final PR #287 results,
   limitations, reproduction commands, and the archived experiment evidence.

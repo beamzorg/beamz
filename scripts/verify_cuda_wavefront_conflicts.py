@@ -1,6 +1,6 @@
 """Exhaustively check physical read/write conflicts between unordered DAG tasks.
 
-Writes the fixed-fixture results to docs/reviews/rtx3090-wavefront-conflict-oracle.json.
+Writes the fixed-fixture results to benchmarks/results/rtx3090-wavefront-conflict-oracle.json.
 This checks task footprints, not device memory ordering or numerical arithmetic.
 """
 
@@ -89,7 +89,9 @@ for tile, depth, unit in [
         )
     )
 print(results)
-Path("docs/reviews/rtx3090-wavefront-conflict-oracle.json").write_text(
+output = Path("benchmarks/results/rtx3090-wavefront-conflict-oracle.json")
+output.parent.mkdir(parents=True, exist_ok=True)
+output.write_text(
     json.dumps(
         dict(
             note="Conservative combined H/E read/write footprint check for all incomparable DAG task pairs. No CUDA memory-order proof.",

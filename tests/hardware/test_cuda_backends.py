@@ -33,7 +33,7 @@ def test_streamed_padded_fields_preserve_logical_state(
     """Odd extents, 12-cell CPML, source/DFT and odd/even continuation parity."""
     from argparse import Namespace
 
-    from scripts.benchmark_cuda_realistic import build_simulation
+    from scripts.cuda_workload import build_simulation
 
     monkeypatch.setenv("BEAMZ_CUDA_FIELD_PADDING", padding)
     monkeypatch.setenv("BEAMZ_CUDA_TEMPORAL_STEPS", "1")
@@ -92,7 +92,7 @@ def test_streamed_temporal_pair_full_state_and_continuation(
     from argparse import Namespace
 
     from beamz.simulation.cuda import runtime
-    from scripts.benchmark_cuda_realistic import build_simulation
+    from scripts.cuda_workload import build_simulation
 
     monkeypatch.setenv("BEAMZ_CUDA_FIELD_PADDING", padding)
     monkeypatch.setenv("BEAMZ_CUDA_TEMPORAL_STEPS", "2")
@@ -169,7 +169,7 @@ def test_streamed_temporal_pair_io_variants(io, pair_tile, monkeypatch):
     from argparse import Namespace
 
     from beamz.simulation.cuda import runtime
-    from scripts.benchmark_cuda_realistic import build_simulation
+    from scripts.cuda_workload import build_simulation
 
     monkeypatch.setenv("BEAMZ_CUDA_FIELD_PADDING", "32x8")
     monkeypatch.setenv("BEAMZ_CUDA_TEMPORAL_STEPS", "2")
@@ -228,7 +228,7 @@ def test_cpml_shell_tiles_rotated_sources(
     """Odd tails, all source normals, shell intersections and continuation."""
     from argparse import Namespace
 
-    from scripts.benchmark_cuda_realistic import build_simulation
+    from scripts.cuda_workload import build_simulation
 
     monkeypatch.setenv("BEAMZ_CUDA_FIELD_PADDING", "none")
     monkeypatch.setenv("BEAMZ_CUDA_TEMPORAL_STEPS", temporal_steps)
@@ -660,7 +660,7 @@ def test_streamed_cuda_realistic_sources_and_cpml_match_jax(
     """Exercise dense/scalar/codebook CPML, batched H/E sources and large DFTs."""
     from argparse import Namespace
 
-    from scripts.benchmark_cuda_realistic import build_simulation
+    from scripts.cuda_workload import build_simulation
 
     monkeypatch.setenv("BEAMZ_CUDA_CPML_CORE_FUSION", fusion)
     simulation = build_simulation(
@@ -909,7 +909,7 @@ def test_temporal_pair_dft_windows_and_intervals(
     from argparse import Namespace
 
     from beamz.simulation import _cuda_abi as abi
-    from scripts.benchmark_cuda_realistic import build_simulation
+    from scripts.cuda_workload import build_simulation
 
     monkeypatch.setenv("BEAMZ_CUDA_TEMPORAL_STEPS", "2")
     monkeypatch.setenv("BEAMZ_CUDA_PAIR_TILE", pair_tile)
@@ -1011,7 +1011,7 @@ def test_temporally_blocked_cpml_seeded_state(
     """Frozen-psi halos, staggered edges, bank parity and continued runs."""
     from argparse import Namespace
 
-    from scripts.benchmark_cuda_realistic import build_simulation
+    from scripts.cuda_workload import build_simulation
 
     spatial = cpml_tile.startswith("spatial")
     depth = "1" if cpml_tile == "spatial_single" else "2"
@@ -1099,7 +1099,7 @@ def test_narrow_cpml_queue_matches_fused_state(
     """Short contiguous interiors and partial thread rows retain exact ownership."""
     from argparse import Namespace
 
-    from scripts.benchmark_cuda_realistic import build_simulation
+    from scripts.cuda_workload import build_simulation
 
     monkeypatch.setenv("BEAMZ_CUDA_FIELD_PADDING", "none")
     monkeypatch.setenv("BEAMZ_CUDA_TEMPORAL_STEPS", "1")

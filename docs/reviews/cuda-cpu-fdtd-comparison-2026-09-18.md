@@ -49,7 +49,7 @@ Actual implementation references, rather than the stale “design only” banner
   including multiple blocks and repeated parity reuse. These tests were read,
   not rerun; they are not proof of our GPU scheduler.
 
-The geometry model in `scripts/analyze_cuda_wavefront_geometry.py` checks 630
+The [archived geometry model](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/scripts/analyze_cuda_wavefront_geometry.py) checks 630
 one-dimensional clipped-window configurations, including non-multiple extents.
 At every staircase local time, the shifted block windows cover each active cell
 exactly once. Cartesian products inherit that coverage. This establishes the

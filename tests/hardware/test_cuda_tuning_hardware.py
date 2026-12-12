@@ -10,7 +10,7 @@ import pytest
 from beamz.simulation import execute
 from beamz.simulation.backend import cuda_backend_status
 from beamz.simulation.cuda import tuning
-from scripts.benchmark_cuda_realistic import build_simulation
+from scripts.cuda_workload import build_simulation
 
 STATUS = cuda_backend_status()
 pytestmark = pytest.mark.skipif(

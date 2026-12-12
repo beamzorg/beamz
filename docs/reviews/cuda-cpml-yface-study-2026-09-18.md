@@ -66,8 +66,8 @@ hazards for both candidate tiles across material and auxiliary-storage formats.
 These sanitizer cases exercise native kernels, not the entire Python stack.
 
 Raw samples, full-state hashes, native binary/source fingerprints and telemetry:
-[initial tile options](rtx3090-2026-09-18-cpml-yface-options/),
-[shape/material controls](rtx3090-2026-09-18-cpml-yface-controls/).
+[initial tile options](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cpml-yface-options),
+[shape/material controls](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cpml-yface-controls).
 Private experiment scripts and detailed logs remain under `.cache/perf/`:
 `run-cpml-yface-options.py`, `run-cpml-yface-controls.py`,
 `cpml-yface-regcap-smoke.log`, `cpml-yface-memcheck.log`,
@@ -80,7 +80,7 @@ should not be hidden by the aggregate. A final kernel trace records y-face time
 at 35.1% of total kernel time, with 52 registers, 32,448 dynamic shared bytes,
 and 75% launch-resource occupancy (three blocks), versus the uncapped tile's
 50% (two blocks). Remaining interior and yz-edge shares are 33.2% and 11.4%.
-[Retained-build evidence](rtx3090-2026-09-18-cpml-yface-retained/) includes that
+[Retained-build evidence](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cpml-yface-retained) includes that
 repeat, profile summary, test and sanitizer logs.
 Only SM86 has been rebuilt and tested in this follow-up; no new multiarchitecture
 release validation is claimed. Nothing was pushed.

@@ -23,7 +23,7 @@ pytestmark = pytest.mark.skipif(
 def _simulation(
     material="binary", boundary="all", shape=(37, 65, 97), steps=33, source="gaussian"
 ):
-    from scripts.benchmark_cuda_realistic import build_simulation
+    from scripts.cuda_workload import build_simulation
 
     sim = build_simulation(
         SimpleNamespace(

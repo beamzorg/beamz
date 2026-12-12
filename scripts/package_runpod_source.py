@@ -30,35 +30,28 @@ def main():
     output = args.output.resolve()
     if output.exists():
         raise FileExistsError(output)
-    names = set(git("ls-files", "-z").decode().strip("\0").split("\0"))
-    untracked = (
-        git("ls-files", "--others", "--exclude-standard", "-z").decode().split("\0")
+    source = ("beamz", "cuda", "scripts", "tests", "docker", "rust")
+    inputs = (
+        *source,
+        "examples",
+        "Cargo.toml",
+        "Cargo.lock",
+        "pyproject.toml",
+        "uv.lock",
+        "pytest.ini",
+        "README.md",
+        "LICENSE",
+        "release_version.py",
+        ".gitignore",
+        "docs/reviews/cuda-random-final-comparison-2026-09-18.md",
+        "docs/reviews/rtx3090-2026-09-18-*/*.json",
     )
-    for name in untracked:
-        path = Path(name)
-        if (
-            path.parts
-            and path.parts[0] in {"beamz", "cuda", "scripts", "tests", "docker"}
-            and path.suffix
-            in {
-                ".py",
-                ".sh",
-                ".md",
-                ".toml",
-                ".json",
-                ".cu",
-                ".cuh",
-                ".h",
-                ".cc",
-                ".cpp",
-            }
-        ):
-            names.add(name)
+    names = set(git("ls-files", "-z", "--", *inputs).decode().split("\0"))
+    extra = git("ls-files", "-z", "--others", "--exclude-standard", "--", *source)
+    native = {".cu", ".cuh", ".h", ".cc", ".cpp", ".inc", ".rs"}
+    extensions = native | {".py", ".sh", ".md", ".toml", ".json"}
     names.update(
-        {
-            "docs/reviews/cuda-random-final-comparison-2026-09-18.md",
-            "docs/reviews/rtx3090-2026-09-18-random-final/analysis.json",
-        }
+        name for name in extra.decode().split("\0") if Path(name).suffix in extensions
     )
     files = [ROOT / name for name in sorted(names) if name]
     files = [
@@ -68,7 +61,7 @@ def main():
         base_commit=git("rev-parse", "HEAD").decode().strip(),
         description="Uncommitted working source; independent snapshot Git history; no local binaries",
         files={
-            str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()
+            p.relative_to(ROOT).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
             for p in files
         },
     )

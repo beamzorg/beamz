@@ -86,7 +86,7 @@ nine timed samples per process and 256 steps. Each large case has FP32
 12-cell CPML, binary lossless material, a mode source and two three-frequency
 compact mode monitors. Final complete-state hashes are compared across binaries.
 Raw measurements and binary fingerprints are in
-[the narrow-core experiment directory](rtx3090-2026-09-18-cpml-narrow-core/).
+[the narrow-core experiment directory](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/docs/reviews/rtx3090-2026-09-18-cpml-narrow-core).
 
 Results below are the mean of the two fresh-process GCUPS medians for each
 binary, not a pooled confidence interval:

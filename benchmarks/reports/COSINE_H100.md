@@ -1,5 +1,7 @@
 # Cosine-crossing H100 capacity benchmark
 
+The [historical plotting script](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/scripts/plot_cosine_h100.py) is archived separately from the benchmark runner.
+
 Run `scripts/benchmark_cosine_h100.py` from the repository root with GPU JAX and
 the native BeamZ rasterizer/CUDA component installed. This is an exploratory
 hardware experiment that deliberately attempts GPU allocation failures, not CI.
