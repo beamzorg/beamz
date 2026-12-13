@@ -26,6 +26,22 @@ _SUPPORTS = {
 }
 
 
+def _check_names(values: Mapping, allowed: Any, label: str) -> None:
+    unknown = values.keys() - allowed
+    if unknown:
+        raise ValueError(f"Unknown {label}: {', '.join(sorted(unknown))}.")
+
+
+def _valid_fraction(
+    values: np.ndarray, shape: tuple | None, limit: float = 1.0
+) -> bool:
+    return (
+        values.shape == shape
+        and np.isfinite(values).all()
+        and not np.any((values < 0) | (values > limit))
+    )
+
+
 def _tensor_diagonal(values) -> np.ndarray:
     tensor = np.asarray(values)
     if tensor.shape[0] == 1:
@@ -219,10 +235,10 @@ class MaterialGrid:
 
     def __post_init__(self, _owned_raster_arrays: bool) -> None:
         resolution = float(self.resolution)
-        if not np.isfinite(resolution) or resolution <= 0.0:
+        if not 0 < resolution < np.inf:
             raise ValueError("MaterialGrid resolution must be finite and positive.")
         object.__setattr__(self, "resolution", resolution)
-        shape = tuple(int(v) for v in self.shape)
+        shape = tuple(map(int, self.shape))
         if len(shape) not in (2, 3) or any(value <= 0 for value in shape):
             raise ValueError(
                 "MaterialGrid shape must contain two or three positive counts."
@@ -240,9 +256,7 @@ class MaterialGrid:
             actual = values.shape
             if name == "permeability":
                 _validate_permeability(values)
-            if actual == ():
-                continue
-            if actual != shape:
+            if actual and actual != shape:
                 raise ValueError(f"{name} has shape {actual}, expected {shape}.")
         for name in ("yee_materials", "tensors", "yee_tensors", "magnetic_tensors"):
             values = {
@@ -264,7 +278,7 @@ class MaterialGrid:
         if smoothing not in {"volume", "farjadpour_diagonal", "farjadpour_full"}:
             raise ValueError("Unknown material-grid smoothing mode.")
         object.__setattr__(self, "smoothing", smoothing)
-        origin = tuple(float(value) for value in self.origin)
+        origin = tuple(map(float, self.origin))
         if len(origin) != 3 or not np.all(np.isfinite(origin)):
             raise ValueError("MaterialGrid origin must contain three finite values.")
         grid = self.grid
@@ -288,11 +302,9 @@ class MaterialGrid:
             # differencing may differ from it by a few floating-point ulps.
             realized_resolution = resolution
         object.__setattr__(self, "resolution", realized_resolution)
-        unknown_yee = self.yee_materials.keys() - lattice._MATERIAL_SUPPORTS.keys()
-        if unknown_yee:
-            raise ValueError(
-                f"Unknown Yee material fields: {', '.join(sorted(unknown_yee))}."
-            )
+        _check_names(
+            self.yee_materials, lattice._MATERIAL_SUPPORTS, "Yee material fields"
+        )
         for name, values in self.yee_materials.items():
             support = lattice._MATERIAL_SUPPORTS[name]
             if support.cell == "permeability":
@@ -302,20 +314,16 @@ class MaterialGrid:
             if actual != expected:
                 raise ValueError(f"{name} has shape {actual}, expected {expected}.")
         if self.metric_kind != "isotropic_uniform":
-            required = set()
-            for cell_name in ("permittivity", "conductivity", "permeability"):
-                values = np.asarray(getattr(self, cell_name))
-                if (
-                    values.ndim
-                    and values.size > 1
-                    and not _allclose_bounded(values, values.flat[0], rtol=0, atol=0)
-                ):
-                    required.update(
-                        k
-                        for k, s in _SUPPORTS[polarization].items()
-                        if s.cell == cell_name
-                    )
-            missing = required - set(self.yee_materials)
+            varying = {
+                name
+                for name in ("permittivity", "conductivity", "permeability")
+                if (values := np.asarray(getattr(self, name))).size > 1
+                and not _allclose_bounded(values, values.flat[0], rtol=0, atol=0)
+            }
+            supports = _SUPPORTS[polarization]
+            missing = {
+                key for key, s in supports.items() if s.cell in varying
+            } - self.yee_materials.keys()
             if missing:
                 raise ValueError(
                     "Heterogeneous rectilinear MaterialGrid values require direct "
@@ -323,11 +331,7 @@ class MaterialGrid:
                     f"{', '.join(sorted(missing))}. Construct the grid with "
                     "MaterialGrid.from_raster_result() or provide yee_materials."
                 )
-        unknown_tensors = set(self.tensors) - {"epsilon", "mu", "conductivity"}
-        if unknown_tensors:
-            raise ValueError(
-                f"Unknown cell tensors: {', '.join(sorted(unknown_tensors))}."
-            )
+        _check_names(self.tensors, {"epsilon", "mu", "conductivity"}, "cell tensors")
         for name, values in self.tensors.items():
             actual = np.asarray(values).shape
             if actual[:1] not in ((1,), (3,), (6,)) or actual[1:] != shape:
@@ -362,11 +366,7 @@ class MaterialGrid:
                 if s.cell == cell
             }
             expected_shapes[extra] = shape
-            unknown = tensors.keys() - expected_shapes.keys()
-            if unknown:
-                raise ValueError(
-                    f"Unknown {label} tensors: {', '.join(sorted(unknown))}."
-                )
+            _check_names(tensors, expected_shapes, f"{label} tensors")
             if cell == "permeability" and "mu_cell" not in tensors:
                 raise ValueError(
                     "Magnetic tensors require the cell-centered mu_cell tensor."
@@ -400,11 +400,7 @@ class MaterialGrid:
                     "Tensor dispersion entries require dispersive AnisotropicMedium values."
                 )
             fraction = np.asarray(fraction, dtype=np.float64)
-            if (
-                fraction.shape != tuple(self.shape)
-                or not np.isfinite(fraction).all()
-                or np.any((fraction < 0) | (fraction > 1 + 1e-6))
-            ):
+            if not _valid_fraction(fraction, self.shape, 1 + 1e-6):
                 raise ValueError(
                     "Tensor dispersion fractions must be finite cell fractions in [0,1]."
                 )
@@ -423,12 +419,8 @@ class MaterialGrid:
             weights = {}
             for name, value in supports.items():
                 value = np.asarray(value)
-                if (
-                    name not in {"Ex", "Ey", "Ez"}
-                    or value.shape != shapes[name]
-                    or not np.isfinite(value).all()
-                    or np.any((value < 0) | (value > 1))
-                ):
+                expected = shapes[name] if name in {"Ex", "Ey", "Ez"} else None
+                if not _valid_fraction(value, expected):
                     raise ValueError(
                         "Dispersive weights must be finite Yee-support fractions in [0,1]."
                     )
@@ -620,27 +612,18 @@ class MaterialGrid:
     def requires_magnetic_tensor_update(self) -> bool:
         """Return whether the diagonal Yee coefficients cannot handle the update."""
         for medium, _ in self.tensor_dispersion:
-            permeability = medium.permeability_matrix
-            if np.any(permeability != permeability.T) or np.any(
-                medium.magnetic_conductivity_matrix
+            mu = medium.permeability_matrix
+            if np.any(mu != mu.T) or np.any(medium.magnetic_conductivity_matrix):
+                return True
+            # Magnetic CCPR maps the vacuum H increment through static permeability.
+            if self.magnetic_tensors and any(
+                getattr(p, "has_edot", False) for p in medium.magnetic_poles
             ):
                 return True
-        return self.uses_magnetic_tensors and (
-            # Magnetic CCPR uses the tensor plan to map the vacuum H increment
-            # through the static permeability before applying the pole correction.
-            any(
-                getattr(pole, "has_edot", False)
-                for medium, _ in self.tensor_dispersion
-                for pole in medium.magnetic_poles
-            )
-            or not (self.magnetic_tensors.keys() - {"mu_cell"})
-            <= self.yee_materials.keys()
-            or any(
-                not _allclose_bounded(
-                    _tensor_off_diagonal(values), 0.0, rtol=0, atol=1e-10
-                )
-                for values in self.magnetic_tensors.values()
-            )
+        missing = self.magnetic_tensors.keys() - {"mu_cell"} - self.yee_materials.keys()
+        return bool(missing) or any(
+            not _allclose_bounded(_tensor_off_diagonal(v), 0.0, rtol=0, atol=1e-10)
+            for v in self.magnetic_tensors.values()
         )
 
     def canonical_spec(self):
@@ -654,18 +637,17 @@ class MaterialGrid:
             return NotImplemented
         if self is other:
             return True
-        if (self.shape, self.smoothing, self.polarization) != (
-            other.shape,
-            other.smoothing,
-            other.polarization,
-        ):
+        if self._identity_metadata() != other._identity_metadata():
             return False
         return self.canonical_spec() == other.canonical_spec()
 
     def __hash__(self):
         # Equal snapshots necessarily share these metadata. Hash collisions compare
         # content lazily; ordinary reuse of the same snapshot never scans arrays.
-        return hash((self.shape, self.smoothing, self.polarization))
+        return hash(self._identity_metadata())
+
+    def _identity_metadata(self) -> tuple:
+        return self.shape, self.smoothing, self.polarization
 
 
 def build_material_grid(
