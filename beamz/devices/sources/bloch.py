@@ -11,12 +11,11 @@ def lower_bloch_plane_wave(source, ctx):
     """Lower a full-aperture sheet on the physical Yee grid."""
     # Import plan records lazily to keep the singledispatch compiler acyclic.
     from .compiler import (
-        _TRANSVERSE_AXES,
+        _BEAM_BASIS,
         CompiledInjectionPlan,
         TemporalWaveform,
         _injection_entry,
         _parse_direction,
-        _unit_vector,
         _validate_plane_wave_background,
     )
     from .time import sample_source_waveforms
@@ -40,6 +39,7 @@ def lower_bloch_plane_wave(source, ctx):
             "Oblique PlaneWaveSource requires a narrowband quadrature pulse (fwidth <= 0.1 * freq0)."
         )
     normal_axis, sign = _parse_direction(source.direction)
+    normal, t1, t2 = _BEAM_BASIS[normal_axis]
     normal_id = "xyz".index(normal_axis)
     array_axis = 2 - normal_id
     transverse = [i for i in range(3) if i != normal_id]
@@ -67,7 +67,6 @@ def lower_bloch_plane_wave(source, ctx):
         wavevector = wavevector.copy()
         wavevector[normal_id] = sign * np.sqrt(magnitude**2 - tangential**2)
         khat = wavevector / magnitude
-        normal = np.eye(3)[normal_id]
         s = np.cross(normal, khat)
         s /= np.linalg.norm(s)
         p = np.cross(s, khat)
@@ -78,11 +77,8 @@ def lower_bloch_plane_wave(source, ctx):
         currents_h = sign * np.cross(normal, ehat)
         cosine = abs(khat[normal_id])
     else:
-        t1, t2 = _TRANSVERSE_AXES[normal_axis]
-        currents_e = np.cos(source.pol_angle) * _unit_vector(t1) + np.sin(
-            source.pol_angle
-        ) * _unit_vector(t2)
-        currents_h = np.cross(sign * _unit_vector(normal_axis), currents_e)
+        currents_e = np.cos(source.pol_angle) * t1 + np.sin(source.pol_angle) * t2
+        currents_h = np.cross(sign * normal, currents_e)
         cosine = 1.0
     edges = np.asarray(grid.axis_edges("xyz"[normal_id]))
     k = int(np.argmin(abs(edges - source.center[normal_id])))

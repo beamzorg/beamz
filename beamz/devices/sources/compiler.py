@@ -12,12 +12,13 @@ import numpy as np
 
 from beamz.const import EPS_0, LIGHT_SPEED, MU_0
 from beamz.design.grid import RectilinearGrid
+from beamz.devices._placement import _aperture_slice
 from beamz.lattice import (
+    _FIELD_COMPONENTS,
     canonical_component_2d,
     component_axis_offsets_3d,
-    component_coordinates_rectilinear,
     component_material_at,
-    component_shape_3d,
+    plane_axes_3d,
     public_component_2d,
 )
 
@@ -684,16 +685,12 @@ def _source_requires_rectilinear_operator(ctx: SourceLoweringContext) -> bool:
 
 
 _AXES: tuple[FieldAxis3D, FieldAxis3D, FieldAxis3D] = ("x", "y", "z")
-_INDEX_AXES = _AXES[::-1]
-_AXIS_TO_VECTOR = dict(zip(_AXES, np.eye(3), strict=True))
+_BEAM_BASIS = {a: np.roll(np.eye(3), -i, axis=0) for i, a in enumerate(_AXES)}
 _TRANSVERSE_AXES: dict[FieldAxis3D, tuple[FieldAxis3D, FieldAxis3D]] = {
     "x": ("y", "z"),
     "y": ("z", "x"),
     "z": ("x", "y"),
 }
-
-
-_FIELD_COMPONENTS = ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
 
 
 def gaussian_beam_wavelength(source) -> float:
@@ -713,6 +710,9 @@ def gaussian_beam_waist_radius(source) -> float:
     values = np.asarray(source.size, dtype=np.float64).reshape(-1)
     if values.size == 0:
         raise ValueError("GaussianBeamSource size must not be empty.")
+    # A 3D plane has a zero normal extent. Only its transverse spans set the waist.
+    if values.size == 3 and np.count_nonzero(values) == 2:
+        values = values[values != 0]
     return 0.25 * float(np.min(values))
 
 
@@ -743,10 +743,6 @@ def _parse_direction(direction: str) -> tuple[FieldAxis3D, float]:
     if direction not in get_args(Direction3D):
         raise ValueError(f"Unsupported Gaussian beam direction {direction!r}.")
     return cast(FieldAxis3D, direction[1]), (1.0 if direction[0] == "+" else -1.0)
-
-
-def _unit_vector(axis: FieldAxis3D) -> np.ndarray:
-    return _AXIS_TO_VECTOR[axis].copy()
 
 
 def _normalize(vector: np.ndarray, *, name: str) -> np.ndarray:
@@ -823,9 +819,8 @@ class GaussianBeamProfile:
         return float(2.0 * np.pi * float(self.background_index) / self.wavelength)
 
     def propagation_unit_vector(self) -> np.ndarray:
-        axis = self.axis
-        normal = self.direction_sign * _unit_vector(axis)
-        t1, t2 = map(_unit_vector, _TRANSVERSE_AXES[axis])
+        normal, t1, t2 = _BEAM_BASIS[self.axis]
+        normal = self.direction_sign * normal
         theta = float(self.angle_theta)
         phi = float(self.angle_phi)
         return _normalize(
@@ -838,8 +833,7 @@ class GaussianBeamProfile:
         return self.medium_wavenumber * self.propagation_unit_vector()
 
     def electric_unit_vector(self) -> np.ndarray:
-        axis = self.axis
-        t1, t2 = map(_unit_vector, _TRANSVERSE_AXES[axis])
+        _, t1, t2 = _BEAM_BASIS[self.axis]
         seed = np.cos(float(self.pol_angle)) * t1 + np.sin(float(self.pol_angle)) * t2
         k_hat = self.propagation_unit_vector()
         projected = seed - float(np.dot(seed, k_hat)) * k_hat
@@ -886,52 +880,45 @@ class GaussianBeamProfile:
             resolution, aperture, grid=grid, k_normal_abs=abs(float(k_hat[normal]))
         )
 
+        # Every Yee component uses one of two sample locations per axis.
+        row, _ = plane_axes_3d(axis)
+        samples = {}
+        for a, count in zip(_AXES[::-1], grid_shape, strict=True):
+            for offset in (0.0, 0.5):
+                last = count - int(offset != 0)
+                coordinates = None
+                if grid is not None:
+                    coordinates = grid.centers(a) if offset else grid.axis_edges(a)
+                if a == axis:
+                    if coordinates is None:
+                        nearest = round(center[a] / resolution - offset)
+                        index = max(0, min(nearest, last))
+                        points = (index + offset) * resolution
+                    else:
+                        index = int(np.argmin(abs(coordinates - center[a])))
+                        points = coordinates[index]
+                else:
+                    index = aperture[a]
+                    if self.waist_radius == np.inf and index.stop == count:
+                        index = slice(index.start, last + 1)
+                    points = (
+                        (np.arange(index.start, index.stop, dtype=float) + offset)
+                        * resolution
+                        if coordinates is None
+                        else coordinates[index]
+                    )
+                    points = points[:, None] if a == row else points[None, :]
+                samples[a, offset] = index, np.asarray(points) - center[a]
+
         components, indices = {}, {}
         for component in _FIELD_COMPONENTS:
             offsets = component_axis_offsets_3d(component)
-            shape = component_shape_3d(component, grid_shape)
-            physical = (
-                component_coordinates_rectilinear(component, grid)
-                if grid is not None
-                else {}
-            )
-            # Snap the normal once. Transverse slices have already been clipped
-            # to the material grid and can only grow by one exterior node.
-            plane = (
-                round(center[axis] / resolution - offsets[axis])
-                if grid is None
-                else int(np.argmin(np.abs(physical[axis] - center[axis])))
-            )
-            plane = max(0, min(plane, shape[2 - normal] - 1))
-            index: dict[FieldAxis3D, int | slice] = {axis: plane}
-            coords: dict[FieldAxis3D, np.ndarray] = {
-                axis: np.asarray(
-                    physical[axis][plane]
-                    if grid is not None
-                    else (plane + offsets[axis]) * resolution
-                )
-            }
-            for d, a in enumerate(_INDEX_AXES):
-                if a == axis:
-                    continue
-                span = aperture[a]
-                if self.waist_radius == np.inf and span.stop == grid_shape[d]:
-                    span = slice(span.start, shape[d])
-                index[a] = span
-                samples = (
-                    physical[a][span]
-                    if grid is not None
-                    else (
-                        np.arange(span.start, span.stop, dtype=np.float64) + offsets[a]
-                    )
-                    * resolution
-                )
-                coords[a] = samples[:, None] if len(coords) == 1 else samples[None, :]
-            values = envelope([coords[a] - center[a] for a in _AXES])
+            x, y, z = (samples[a, offsets[a]] for a in _AXES)
+            indices[component] = (z[0], y[0], x[0])
+            values = envelope([x[1], y[1], z[1]])
             vector = electric if component[0] == "E" else magnetic
             values *= amplitude * float(vector["xyz".index(component[1])])
             components[component] = values
-            indices[component] = (index["z"], index["y"], index["x"])
 
         return FieldProfile3D(
             components,
@@ -967,24 +954,18 @@ class GaussianBeamProfile:
         *,
         grid: RectilinearGrid | None = None,
     ) -> dict[FieldAxis3D, slice]:
-        center_xyz = self._center_xyz()
-        extents = self._transverse_extents()
-        out: dict[FieldAxis3D, slice] = {}
-        dims = {"z": grid_shape[0], "y": grid_shape[1], "x": grid_shape[2]}
-        for axis_name, extent in zip(_TRANSVERSE_AXES[self.axis], extents, strict=True):
-            center = float(center_xyz[axis_name])
-            lower, upper = center - 0.5 * extent, center + 0.5 * extent
-            if grid is None:
-                start = int(np.floor(lower / resolution))
-                stop = int(np.ceil(upper / resolution))
-            else:
-                edges = grid.axis_edges(axis_name)
-                start = int(np.searchsorted(edges, lower, side="right")) - 1
-                stop = int(np.searchsorted(edges, upper))
-            start = max(0, min(start, int(dims[axis_name]) - 1))
-            stop = max(start + 1, min(stop, int(dims[axis_name])))
-            out[axis_name] = slice(start, stop)
-        return out
+        center = self._center_xyz()
+        axes = _TRANSVERSE_AXES[self.axis]
+        return {
+            a: _aperture_slice(
+                center[a],
+                span,
+                grid_shape["zyx".index(a)],
+                resolution,
+                None if grid is None else grid.axis_edges(a),
+            )
+            for a, span in zip(axes, self._transverse_extents(), strict=True)
+        }
 
     def _envelope(
         self, k: np.ndarray, electric: np.ndarray, transverse: np.ndarray

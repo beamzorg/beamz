@@ -145,6 +145,22 @@ class SnappedRegion:
         )
 
 
+def _aperture_slice(
+    center: float, extent: float, count: int, step: float, edges: np.ndarray | None
+) -> slice:
+    """Clip a source aperture to the intersected cells, retaining at least one."""
+    if extent <= 0 or not np.isfinite(extent):
+        return slice(None)
+    lo, hi = center - 0.5 * extent, center + 0.5 * extent
+    if edges is None:
+        start, stop = math.floor(lo / step), math.ceil(hi / step)
+    else:
+        start = int(np.searchsorted(edges, lo, side="right")) - 1
+        stop = int(np.searchsorted(edges, hi))
+    start = max(0, min(start, count - 1))
+    return slice(start, max(start + 1, min(stop, count)))
+
+
 def snap_cell_center(coord: float, step: float, count: int) -> tuple[int, float]:
     if count <= 0:
         return 0, 0.0

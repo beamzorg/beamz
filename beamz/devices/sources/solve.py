@@ -7,6 +7,7 @@ from typing import Any, Literal, cast
 import numpy as np
 
 from beamz._region_array import any_nonzero
+from beamz.devices._placement import _aperture_slice
 from beamz.devices.modes import line
 from beamz.devices.modes.plane import SignedAxis, _local_diagonal_materials, solve_modes
 from beamz.devices.modes.specs import ModeData, ModeSpec
@@ -126,23 +127,14 @@ def mode_plane_context(*, simulation, plane) -> ModePlaneContext:
         i = "xyz".index(name)
         span = float(plane.size[i])
         values = None if geometry is None else np.asarray(geometry.axis_edges(name))
-        if span <= 0 or not np.isfinite(span):
-            crops.append(slice(None))
-            if values is not None:
-                edges.append(values)
-            continue
-        lo, hi = center[i] - span * 0.5, center[i] + span * 0.5
-        if values is None:
-            start = int(np.floor(lo / float(simulation.resolution)))
-            stop = int(np.ceil(hi / float(simulation.resolution)))
-        else:
-            start = int(np.searchsorted(values, lo, side="right")) - 1
-            stop = int(np.searchsorted(values, hi))
-        start = int(np.clip(start, 0, count - 1))
-        stop = int(np.clip(stop, start + 1, count))
-        crops.append(slice(start, stop))
+        crop = _aperture_slice(
+            center[i], span, count, float(simulation.resolution), values
+        )
+        crops.append(crop)
         if values is not None:
-            edges.append(values[start : stop + 1])
+            edges.append(
+                values if crop.stop is None else values[crop.start : crop.stop + 1]
+            )
 
     epsilon, mu = _local_diagonal_materials(
         getattr(grid, "tensors", {}), axis_index, grid_index, (), shape=eps.shape
