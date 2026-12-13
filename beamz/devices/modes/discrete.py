@@ -60,6 +60,17 @@ _AXIS_INDEX: dict[AxisName, Literal[0, 1, 2]] = {"x": 0, "y": 1, "z": 2}
 _AXIS_NAMES: tuple[AxisName, AxisName, AxisName] = ("x", "y", "z")
 
 
+_TENSOR_ENTRIES = ("xx", "yy", "zz", "xy", "xz", "yz")
+_COMPONENT_MEDIA = ("component_permittivity", "component_permeability")
+_PACKED_MEDIA = ("yee_tensors", "magnetic_tensors")
+_PLANE_MEDIA = (
+    "diagonal_permittivity",
+    "diagonal_permeability",
+    "offdiagonal_permittivity",
+    "offdiagonal_permeability",
+)
+
+
 class _ModeCandidate(TypedDict):
     neff: complex
     fields: dict[str, np.ndarray]
@@ -142,7 +153,7 @@ class ModePlaneSpec:
             object.__setattr__(self, name, direction)
 
         transverse_axes = tuple(str(value).lower() for value in self.transverse_axes)
-        expected_axes = tuple(value for value in _AXIS_NAMES if value != axis)
+        expected_axes = _solver_axes_for_axis(self.axis)
         if set(transverse_axes) != set(expected_axes) or len(transverse_axes) != 2:
             raise ValueError(
                 f"transverse_axes must be a permutation of {expected_axes!r}"
@@ -168,16 +179,7 @@ class ModePlaneSpec:
                     "scalar_permittivity shape must match the grid's transverse cells"
                 )
 
-        for name in (
-            "component_permittivity",
-            "component_permeability",
-            "diagonal_permittivity",
-            "diagonal_permeability",
-            "yee_tensors",
-            "offdiagonal_permittivity",
-            "magnetic_tensors",
-            "offdiagonal_permeability",
-        ):
+        for name in _COMPONENT_MEDIA + _PACKED_MEDIA + _PLANE_MEDIA:
             value = getattr(self, name)
             if name.startswith("diagonal_"):
                 unknown = set(value) - {"xx", "yy", "zz"}
@@ -472,6 +474,7 @@ def _resolve_mode_basis(
     # Rotate both tensor indices into the local (tangent, tangent, normal)
     # frame. A diagonal medium uses native staggered material samples instead.
     axes = dict(zip("xyz", (*solver_axes, spec.axis), strict=True))
+    transpose = tuple(spec.transverse_axes.index(a) for a in solver_axes)
     coupled = bool(spec.offdiagonal_permittivity or spec.offdiagonal_permeability)
     tensors = {}
     for prefix, kind, material in (
@@ -486,7 +489,7 @@ def _resolve_mode_basis(
             fallback = diagonal.get("xx", fallback)
         if not coupled and kind == "H":
             fallback = np.ones_like(spec.scalar_permittivity)
-        for pair in ("xx", "yy", "zz", "xy", "xz", "yz"):
+        for pair in _TENSOR_ENTRIES:
             first, second = axes[pair[0]], axes[pair[1]]
             if first == second:
                 value = diagonal.get(first * 2, fallback)
@@ -496,11 +499,9 @@ def _resolve_mode_basis(
                     )
             else:
                 value = cross.get("".join(sorted(first + second)))
-            tensors[prefix + pair] = tensors[prefix + pair[::-1]] = (
-                None
-                if value is None
-                else _transpose_between_axes(value, spec.transverse_axes, solver_axes)
-            )
+            if value is not None:
+                value = np.asarray(value, dtype=np.complex128).transpose(transpose)
+            tensors[prefix + pair] = tensors[prefix + pair[::-1]] = value
 
     # A dense substrate spectrum can exhaust the initial pool. Expand the
     # search only for heterogeneous cross sections with a confinement target.
@@ -815,110 +816,79 @@ def _solve_mode_in_x_frame(
     Staggered component indices and their material arrays rotate together.
     """
     # Each entry gives the old axis represented by a new (x, y, z) axis.
-    old_axes = ("y", "x", "z") if spec.axis == "y" else ("z", "x", "y")
-    inverse: dict[str, str] = dict(zip(old_axes, ("x", "y", "z"), strict=True))
-    old_for_new: dict[str, str] = dict(zip(("x", "y", "z"), old_axes, strict=True))
-    storage_order = tuple({"z": 0, "y": 1, "x": 2}[a] for a in old_axes[::-1])
+    axes = "yxz" if spec.axis == "y" else "zxy"
+    to_x, restore = str.maketrans(axes, "xyz"), str.maketrans("xyz", axes)
+    order = tuple("zyx".index(a) for a in reversed(axes))
+    pairs = {p: "".join(sorted(p.translate(restore))) for p in _TENSOR_ENTRIES}
+    packed = [_TENSOR_ENTRIES.index(p) for p in pairs.values()]
+    spatial = (0, *(i + 1 for i in order))
 
-    def rotate_materials(materials):
-        return {
-            prefix + new: (
-                np.asarray(materials[prefix + old]).transpose(storage_order)
-                if np.asarray(materials[prefix + old]).ndim == 3
-                else materials[prefix + old]
-            )
-            for prefix in ("E", "H")
-            for new, old in old_for_new.items()
-            if prefix + old in materials
+    # Component arrays rotate in space. Packed tensors also permute both
+    # constitutive indices. Plane data already uses the given transverse order.
+    materials = {}
+    for key in _COMPONENT_MEDIA:
+        source = getattr(spec, key)
+        target = {}
+        for name in _COMPONENTS:
+            original = name.translate(restore)
+            if original in source:
+                v = source[original]
+                target[name] = np.asarray(v).transpose(order) if np.ndim(v) == 3 else v
+        materials[key] = target
+    for key in _PACKED_MEDIA:
+        materials[key] = {
+            name.translate(to_x): np.asarray(v)[packed].transpose(spatial)
+            for name, v in getattr(spec, key).items()
         }
+    for key in _PLANE_MEDIA:
+        source = getattr(spec, key)
+        materials[key] = {p: source[q] for p, q in pairs.items() if q in source}
 
-    tensor_components = ("xx", "yy", "zz", "xy", "xz", "yz")
-    old_components = [
-        "".join(sorted(old_for_new[a] for a in pair)) for pair in tensor_components
-    ]
-    component_order = [tensor_components.index(pair) for pair in old_components]
-
-    def rotate_tensors(materials: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
-        order = (0, *(i + 1 for i in storage_order))
-        return {
-            (
-                name
-                if name in {"eps_node", "mu_cell"}
-                else name[:-1] + inverse[name[-1]]
-            ): np.asarray(values)[component_order].transpose(order)
-            for name, values in materials.items()
-        }
-
-    def rotate_pairs(materials: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
-        return {
-            new: materials[old]
-            for new, old in zip(tensor_components, old_components, strict=True)
-            if old in materials
-        }
-
-    canonical_grid = None
-    if spec.grid is not None:
-        canonical_grid = RectilinearGrid(
-            *(spec.grid.axis_edges(old) for old in old_axes)
-        )
+    direction = spec.direction[0] + "x"
+    grid = spec.grid
+    if grid is not None:
+        grid = RectilinearGrid(*(grid.axis_edges("xyz".index(a)) for a in axes))
     canonical = replace(
         spec,
         axis="x",
-        direction=spec.direction[0] + "x",
-        solver_direction=spec.direction[0] + "x",
-        transverse_axes=tuple(inverse[a] for a in spec.transverse_axes),
-        grid_shape=tuple(spec.grid_shape[i] for i in storage_order),
-        center=tuple(spec.center[{"x": 0, "y": 1, "z": 2}[a]] for a in old_axes),
-        component_permittivity=rotate_materials(spec.component_permittivity),
-        component_permeability=rotate_materials(spec.component_permeability),
-        diagonal_permittivity=rotate_pairs(spec.diagonal_permittivity),
-        diagonal_permeability=rotate_pairs(spec.diagonal_permeability),
-        yee_tensors=rotate_tensors(spec.yee_tensors),
-        offdiagonal_permittivity=rotate_pairs(spec.offdiagonal_permittivity),
-        magnetic_tensors=rotate_tensors(spec.magnetic_tensors),
-        offdiagonal_permeability=rotate_pairs(spec.offdiagonal_permeability),
-        grid=canonical_grid,
+        direction=direction,
+        solver_direction=direction,
+        transverse_axes=tuple(a.translate(to_x) for a in spec.transverse_axes),
+        grid_shape=tuple(spec.grid_shape[i] for i in order),
+        center=tuple(spec.center["xyz".index(a)] for a in axes),
+        grid=grid,
+        **materials,
     )
     mode = _solve_beamz_mode(
         canonical, candidate_cache=candidate_cache, basis_cache=basis_cache
     )
-    determinant = -1 if spec.axis == "y" else 1
-    phase_component = (
-        mode.phase_reference_component[0]
-        + old_for_new[mode.phase_reference_component[1]]
-    )
-    # Restore the documented dominant-H-positive gauge after reflection.
-    gauge = determinant
 
-    def restore_profiles(profiles):
+    # In the dominant-H-positive gauge the reflection changes only the E sign.
+    def profiles(values: dict) -> dict:
         return {
-            name[0] + old_for_new[name[1]]: (
-                gauge * (determinant if name.startswith("H") else 1) * values
-            )
-            for name, values in profiles.items()
+            name.translate(restore): (-1 if spec.axis == "y" and name[0] == "E" else 1)
+            * v
+            for name, v in values.items()
         }
 
-    inverse_storage = np.argsort(storage_order)
+    storage = np.argsort(order)
     indices = {
-        name[0] + old_for_new[name[1]]: tuple(index[i] for i in inverse_storage)
-        for name, index in mode.component_indices.items()
+        k.translate(restore): tuple(idx[i] for i in storage)
+        for k, idx in mode.component_indices.items()
     }
+    weights = {k.translate(restore): v for k, v in mode.integration_weights.items()}
     diagnostics = dict(mode.diagnostics)
+    symmetry = cast(tuple[str, ...], diagnostics["force_symmetry_axes"])
+    skipped = cast(Mapping[str, str], diagnostics["force_symmetry_skipped"])
     diagnostics.update(
         normal_axis=spec.axis,
         transverse_axes=spec.transverse_axes,
         solver_axes=_solver_axes_for_axis(spec.axis),
         solver_direction=spec.direction,
         canonical_axis_rotation=True,
-        force_symmetry_axes=tuple(
-            old_for_new[a]
-            for a in cast(tuple[str, ...], diagnostics["force_symmetry_axes"])
-        ),
+        force_symmetry_axes=tuple(a.translate(restore) for a in symmetry),
         force_symmetry_skipped={
-            old_for_new[a]: reason
-            for a, reason in cast(
-                Mapping[str, str], diagnostics["force_symmetry_skipped"]
-            ).items()
+            a.translate(restore): reason for a, reason in skipped.items()
         },
     )
     return replace(
@@ -926,14 +896,11 @@ def _solve_mode_in_x_frame(
         axis=spec.axis,
         direction=spec.direction,
         transverse_axes=spec.transverse_axes,
-        phase_reference_component=phase_component,
-        profiles=restore_profiles(mode.profiles),
-        backward_profiles=restore_profiles(mode.backward_profiles),
+        phase_reference_component=mode.phase_reference_component.translate(restore),
+        profiles=profiles(mode.profiles),
+        backward_profiles=profiles(mode.backward_profiles),
         component_indices=indices,
-        integration_weights={
-            name[0] + old_for_new[name[1]]: values
-            for name, values in mode.integration_weights.items()
-        },
+        integration_weights=weights,
         diagnostics=diagnostics,
     )
 
@@ -1081,14 +1048,11 @@ def _build_profiles(
     dict[str, np.ndarray], dict[str, ComponentIndex], dict[str, np.ndarray], float
 ]:
     # The crop, injection indices and flux quadrature share the same Yee support.
-    column, row = _solver_axes_for_axis(spec.axis)
+    axes = _solver_axes_for_axis(spec.axis)
+    column, row = axes
     bounds, measures = {}, {}
     pad = max(0, spec.aperture_pad_cells)
-    spans: tuple[tuple[AxisName, float], ...] = (
-        (column, spec.width),
-        (row, spec.height),
-    )
-    for axis, extent in spans:
+    for axis, extent in zip(axes, (spec.width, spec.height), strict=True):
         edges = _axis_edges(spec, axis)
         widths = np.diff(edges)
         measures[axis, 0.5] = widths
@@ -1136,17 +1100,6 @@ def _build_profiles(
     return profiles, indices, weights, power
 
 
-def _transpose_between_axes(
-    values: np.ndarray,
-    src_axes: tuple[AxisName, AxisName],
-    dst_axes: tuple[AxisName, AxisName],
-) -> np.ndarray:
-    return np.transpose(
-        np.asarray(values, dtype=np.complex128),
-        [src_axes.index(axis) for axis in dst_axes],
-    )
-
-
 def _solver_axes_for_axis(axis: AxisName) -> tuple[AxisName, AxisName]:
     return cast(
         tuple[AxisName, AxisName],
@@ -1155,7 +1108,7 @@ def _solver_axes_for_axis(axis: AxisName) -> tuple[AxisName, AxisName]:
 
 
 def _axis_edges(spec: ModePlaneSpec, axis: AxisName) -> np.ndarray:
-    count = spec.grid_shape[{"z": 0, "y": 1, "x": 2}[axis]]
+    count = spec.grid_shape["zyx".index(axis)]
     if spec.grid is None:
         return np.arange(count + 1, dtype=float) * float(spec.resolution)
     return np.asarray(spec.grid.axis_edges(axis), dtype=float)
