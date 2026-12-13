@@ -5,142 +5,108 @@
 //! permits exact clipping plus one ownership query per slab, including painter
 //! order, without assuming that separate mesh regions are disjoint.
 
+use crate::geometry::{InterfaceAssessment, PlanarPatch, cross, dot3 as dot, sub};
 use crate::{Aabb, Scene, Vec3};
 
-/// Certify one normal using only patches crossing the evidence support.
-/// This query never changes the planes used for material-volume integration.
-pub(crate) fn interface_normal(
+/// Only integration needs distinct planes. The normal-only query can stop
+/// at the first junction and uses its own inset evidence support.
+pub(crate) fn classify(
     scene: &Scene,
     support: &Aabb,
     candidates: &[usize],
-) -> Option<crate::geometry::InterfaceAssessment> {
-    let mut normal = None;
+    mut planes: Option<&mut Vec<PlanarPatch>>,
+) -> Option<InterfaceAssessment> {
+    let mut assessment = InterfaceAssessment::Missing;
     for &index in candidates {
         for patch in scene.objects[index].geometry.planar_patches(support)? {
             let other = unit(patch.normal)?;
-            let first = *normal.get_or_insert(other);
-            if length(cross(first, other)) > 256.0 * f64::EPSILON {
-                return Some(crate::geometry::InterfaceAssessment::MultipleOrientations);
+            match assessment {
+                InterfaceAssessment::Missing => assessment = InterfaceAssessment::Laminar(other),
+                InterfaceAssessment::Laminar(first)
+                    if length(cross(first, other)) > 256.0 * f64::EPSILON =>
+                {
+                    assessment = InterfaceAssessment::MultipleOrientations;
+                    if planes.is_none() {
+                        return Some(assessment);
+                    }
+                }
+                _ => {}
+            }
+            if let Some(ref mut patches) = planes {
+                // Use robust orientation, never a distance tolerance that can erase thin layers.
+                if !patches
+                    .iter()
+                    .any(|existing| existing.coplanar_with(&patch))
+                {
+                    patches.push(patch);
+                }
+                if patches.len() > 12
+                    && matches!(assessment, InterfaceAssessment::MultipleOrientations)
+                {
+                    return None;
+                }
             }
         }
     }
-    Some(match normal {
-        Some(normal) => crate::geometry::InterfaceAssessment::Laminar(normal),
-        None => crate::geometry::InterfaceAssessment::Missing,
-    })
+    Some(assessment)
 }
 
 pub(crate) fn integrate(
     scene: &Scene,
     support: &Aabb,
     candidates: &[usize],
-) -> Option<(Vec<f64>, Vec3, u64)> {
-    let mut patches: Vec<crate::geometry::PlanarPatch> = Vec::new();
-    let mut normal = None;
-    for &index in candidates {
-        for patch in scene.objects[index].geometry.planar_patches(support)? {
-            let other = unit(patch.normal)?;
-            let first = *normal.get_or_insert(other);
-            if length(cross(first, other)) > 256.0 * f64::EPSILON {
-                return None;
-            }
-            if !patches
+) -> Option<(Vec<f64>, u64)> {
+    let mut patches = Vec::new();
+    if let InterfaceAssessment::Laminar(normal) =
+        classify(scene, support, candidates, Some(&mut patches))?
+    {
+        let size = support.extents();
+        let projection = |i: usize| normal[i] * size[i];
+        let lower: f64 = (0..3).map(|i| projection(i).min(0.0)).sum();
+        let upper: f64 = (0..3).map(|i| projection(i).max(0.0)).sum();
+        let mut cuts = vec![lower, upper];
+        cuts.extend(
+            patches
                 .iter()
-                .any(|existing| existing.coplanar_with(&patch))
-            {
-                patches.push(patch);
-            }
-        }
-    }
-    let normal = normal?;
-    let size = sub(support.max, support.min);
-    let lower: f64 = (0..3)
-        .map(|axis| (normal[axis] * size[axis]).min(0.0))
-        .sum();
-    let upper: f64 = (0..3)
-        .map(|axis| (normal[axis] * size[axis]).max(0.0))
-        .sum();
-    let mut cuts = vec![lower, upper];
-    cuts.extend(
-        patches
-            .iter()
-            .map(|patch| dot(normal, sub(patch.point, support.min)))
-            .filter(|offset| *offset > lower && *offset < upper),
-    );
-    cuts.sort_by(f64::total_cmp);
-    // Every distinct cut can bound a real layer, even below a relative
-    // tolerance. Redundant near-coplanar cuts are harmless extra partitions.
-    cuts.dedup_by(|a, b| *a == *b);
+                .map(|patch| dot(normal, sub(patch.point, support.min)))
+                .filter(|offset| *offset > lower && *offset < upper),
+        );
+        cuts.sort_by(f64::total_cmp);
+        // Every distinct cut can bound a real layer, even below a relative
+        // tolerance. Redundant near-coplanar cuts are harmless extra partitions.
+        cuts.dedup_by(|a, b| *a == *b);
 
-    let mut fractions = vec![0.0; scene.materials.len()];
-    let mut tests = 0;
-    for pair in cuts.windows(2) {
-        let mut faces = box_faces(size);
-        faces = clip(faces, normal, pair[1]);
-        faces = clip(faces, normal.map(|value| -value), -pair[0]);
-        let Some((volume, center)) = measure(&faces) else {
-            continue;
-        };
-        if volume <= 0.0 {
-            continue;
+        let slabs = cuts.windows(2).filter_map(|pair| {
+            let faces = clip(box_faces(size), normal, pair[1]);
+            let slab = clip(faces, normal.map(|v| -v), -pair[0]);
+            measure(&slab).filter(|(volume, _)| *volume > 0.0)
+        });
+        if let Some(result) = mixture(scene, support, candidates, slabs) {
+            return Some(result);
         }
-        let point = std::array::from_fn(|axis| support.min[axis] + center[axis]);
-        let owner = candidates
-            .iter()
-            .map(|index| &scene.objects[*index])
-            .filter(|object| object.geometry.contains_half_open(point))
-            .max_by_key(|object| (object.priority, object.id))
-            .map_or(scene.background_material, |object| object.material_id);
-        fractions[owner] += volume / support.volume();
-        tests += candidates.len() as u64;
     }
-    let total: f64 = fractions.iter().sum();
-    if !total.is_finite() || (total - 1.0).abs() > 1e-10 {
-        return None;
-    }
-    for fraction in &mut fractions {
-        *fraction /= total;
-    }
-    Some((fractions, normal, tests))
+    integrate_partition(scene, support, candidates, &patches)
 }
 
-/// Exact volumes at planar junctions. Extending finite patches to whole planes
-/// only over-partitions the support; ownership is constant in every open piece.
-/// Bound arrangement complexity so curved or dense meshes retain adaptive work.
-pub(crate) fn integrate_partition(
+/// Extending finite patches to whole planes only over-partitions the support.
+/// Bound arrangement complexity so dense meshes retain adaptive integration.
+fn integrate_partition(
     scene: &Scene,
     support: &Aabb,
     candidates: &[usize],
+    patches: &[PlanarPatch],
 ) -> Option<(Vec<f64>, u64)> {
-    let size = sub(support.max, support.min);
-    let mut planes: Vec<(Vec3, f64)> = Vec::new();
-    let mut patches: Vec<crate::geometry::PlanarPatch> = Vec::new();
-    for &index in candidates {
-        for patch in scene.objects[index].geometry.planar_patches(support)? {
-            let mut normal = unit(patch.normal)?;
-            let dominant = (0..3).max_by(|a, b| normal[*a].abs().total_cmp(&normal[*b].abs()))?;
-            if normal[dominant] < 0.0 {
-                normal = normal.map(|v| -v);
-            }
-            let offset = dot(normal, sub(patch.point, support.min));
-            // The robust orientation predicate recognizes truly coplanar
-            // triangles even when their rounded equations differ. No distance
-            // tolerance is used, so distinct thin interfaces stay separate.
-            if patches
-                .iter()
-                .any(|existing| existing.coplanar_with(&patch))
-            {
-                continue;
-            }
-            patches.push(patch);
-            planes.push((normal, offset));
-            if planes.len() > 12 {
-                return None;
-            }
-        }
+    if patches.len() > 12 {
+        return None;
     }
-    let mut pieces = vec![box_faces(size)];
-    for (normal, offset) in planes {
+    let mut pieces = vec![box_faces(support.extents())];
+    for patch in patches {
+        let mut normal = unit(patch.normal)?;
+        let dominant = (0..3).max_by(|a, b| normal[*a].abs().total_cmp(&normal[*b].abs()))?;
+        if normal[dominant] < 0.0 {
+            normal = normal.map(|v| -v);
+        }
+        let offset = dot(normal, sub(patch.point, support.min));
         let mut next = Vec::new();
         for piece in pieces {
             // A plane touching a face must not duplicate the whole piece.
@@ -163,19 +129,25 @@ pub(crate) fn integrate_partition(
         }
         pieces = next;
     }
+    mixture(
+        scene,
+        support,
+        candidates,
+        pieces.iter().filter_map(|piece| measure(piece)),
+    )
+}
+
+fn mixture(
+    scene: &Scene,
+    support: &Aabb,
+    candidates: &[usize],
+    regions: impl Iterator<Item = (f64, Vec3)>,
+) -> Option<(Vec<f64>, u64)> {
     let mut fractions = vec![0.0; scene.materials.len()];
     let mut tests = 0;
-    for piece in pieces {
-        let Some((volume, center)) = measure(&piece) else {
-            continue;
-        };
+    for (volume, center) in regions {
         let point = std::array::from_fn(|axis| support.min[axis] + center[axis]);
-        let owner = candidates
-            .iter()
-            .map(|index| &scene.objects[*index])
-            .filter(|object| object.geometry.contains_half_open(point))
-            .max_by_key(|object| (object.priority, object.id))
-            .map_or(scene.background_material, |object| object.material_id);
+        let owner = scene.owner_among(candidates.iter().copied(), point);
         fractions[owner] += volume / support.volume();
         tests += candidates.len() as u64;
     }
@@ -190,24 +162,18 @@ pub(crate) fn integrate_partition(
 }
 
 fn box_faces(size: Vec3) -> Vec<Vec<Vec3>> {
-    let [x, y, z] = size;
-    let vertices = [
-        [0.0, 0.0, 0.0],
-        [x, 0.0, 0.0],
-        [x, y, 0.0],
-        [0.0, y, 0.0],
-        [0.0, 0.0, z],
-        [x, 0.0, z],
-        [x, y, z],
-        [0.0, y, z],
-    ];
+    let vertices = Aabb {
+        min: [0.0; 3],
+        max: size,
+    }
+    .corners();
     [
-        [0, 1, 2, 3],
-        [4, 5, 6, 7],
+        [0, 1, 3, 2],
+        [4, 5, 7, 6],
         [0, 1, 5, 4],
-        [1, 2, 6, 5],
-        [2, 3, 7, 6],
-        [3, 0, 4, 7],
+        [1, 3, 7, 5],
+        [3, 2, 6, 7],
+        [2, 0, 4, 6],
     ]
     .iter()
     .map(|face| face.iter().map(|index| vertices[*index]).collect())
@@ -298,19 +264,6 @@ fn mean(points: impl Iterator<Item = Vec3>) -> Vec3 {
     sum.map(|value| value / count as f64)
 }
 
-fn sub(a: Vec3, b: Vec3) -> Vec3 {
-    std::array::from_fn(|axis| a[axis] - b[axis])
-}
-fn dot(a: Vec3, b: Vec3) -> f64 {
-    (0..3).map(|axis| a[axis] * b[axis]).sum()
-}
-fn cross(a: Vec3, b: Vec3) -> Vec3 {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
 fn length(value: Vec3) -> f64 {
     dot(value, value).sqrt()
 }
@@ -387,8 +340,11 @@ mod tests {
         )
         .unwrap();
         let support = Aabb::new([0.0; 3], [1.0; 3]).unwrap();
-        assert!(integrate(&scene, &support, &[0, 1]).is_none());
-        let (fractions, _) = integrate_partition(&scene, &support, &[0, 1]).unwrap();
+        assert_eq!(
+            classify(&scene, &support, &[0, 1], None),
+            Some(InterfaceAssessment::MultipleOrientations)
+        );
+        let (fractions, _) = integrate(&scene, &support, &[0, 1]).unwrap();
         assert!((fractions[1] - 0.16).abs() < 1e-12);
         assert!((fractions[0] - 0.84).abs() < 1e-12);
     }
@@ -411,7 +367,13 @@ mod tests {
         )
         .unwrap();
         let support = Aabb::new([0.0; 3], [1.0; 3]).unwrap();
-        assert!(integrate_partition(&scene, &support, &(0..12).collect::<Vec<_>>()).is_some());
-        assert!(integrate_partition(&scene, &support, &(0..13).collect::<Vec<_>>()).is_none());
+        let candidates = (0..13).collect::<Vec<_>>();
+        let mut planes = Vec::new();
+        classify(&scene, &support, &candidates, Some(&mut planes)).unwrap();
+        assert_eq!(planes.len(), 13);
+        assert!(integrate_partition(&scene, &support, &candidates[..12], &planes[..12]).is_some());
+        assert!(integrate_partition(&scene, &support, &candidates, &planes).is_none());
+        // Simple parallel slabs stay exact even beyond the junction budget.
+        assert!(integrate(&scene, &support, &candidates).is_some());
     }
 }

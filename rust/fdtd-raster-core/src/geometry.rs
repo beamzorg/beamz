@@ -1087,7 +1087,7 @@ impl Geometry {
         match self {
             Self::Box { bounds } => add_box_evidence(&mut evidence, bounds, volume),
             Self::Sphere { center, radius } => {
-                evidence.add(from_fn(|i| point[i] - center[i]), 1.0);
+                evidence.add(sub(point, *center), 1.0);
                 let half_diagonal = 0.5 * squared_distance(volume.max, volume.min).sqrt();
                 if half_diagonal / radius > 0.15 {
                     evidence.mark_ambiguous();
@@ -1297,6 +1297,18 @@ fn maximum_squared_distance<const N: usize>(point: [f64; N], bounds: &Aabb) -> f
                 .powi(2)
         })
         .sum()
+}
+
+pub(crate) fn sub(a: Vec3, b: Vec3) -> Vec3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+pub(crate) fn cross(a: Vec3, b: Vec3) -> Vec3 {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
 }
 
 pub(crate) fn dot3(left: Vec3, right: Vec3) -> f64 {

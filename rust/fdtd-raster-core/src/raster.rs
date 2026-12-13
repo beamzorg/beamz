@@ -8,7 +8,7 @@ mod planes;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::geometry::InterfaceAssessment;
+use crate::geometry::{InterfaceAssessment, cross};
 use crate::grid::SupportSpec;
 use crate::ownership::ResolvedExtrusions;
 use crate::{Aabb, Grid, Material, Result, Scene, SymmetricTensor};
@@ -1289,7 +1289,7 @@ fn staircase_mixture(
     }
     // Always check the actual point, even when adaptive volume integration
     // misses a very small metal feature containing that Yee sample.
-    let owner = owner_at(scene, candidates, point);
+    let owner = scene.owner_among(candidates.iter().copied(), point);
     let touches_metal = options.staircase_materials.iter().any(|&id| {
         owner == id
             || mixture.uniform_owner == Some(id)
@@ -1370,7 +1370,7 @@ fn integrate_mixture(
         .iter()
         .any(|index| scene.objects[*index].geometry.surface_may_intersect(volume));
     if !surfaces {
-        let owner = owner_at(scene, candidates, volume.center());
+        let owner = scene.owner_among(candidates.iter().copied(), volume.center());
         return uniform_mixture(owner, SamplePath::Uniform, candidate_tests);
     }
     if let Some(resolved) = resolved {
@@ -1421,12 +1421,7 @@ fn integrate_mixture(
     } else {
         None
     };
-    let exact = single
-        .or_else(|| {
-            crate::laminar::integrate(scene, volume, candidates)
-                .map(|(fractions, _, tests)| (fractions, tests))
-        })
-        .or_else(|| crate::laminar::integrate_partition(scene, volume, candidates));
+    let exact = single.or_else(|| crate::laminar::integrate(scene, volume, candidates));
     let (fractions, path, error, candidate_tests) = if let Some((fractions, tests)) = exact {
         (fractions, SamplePath::Exact, 0.0, candidate_tests + tests)
     } else {
@@ -1500,7 +1495,7 @@ fn classify_interface(
         }
     }
     if candidates.len() != 1 {
-        return match crate::laminar::interface_normal(scene, &evidence_volume, candidates) {
+        return match crate::laminar::classify(scene, &evidence_volume, candidates, None) {
             Some(InterfaceAssessment::Laminar(normal)) => InterfaceClass::Laminar(normal),
             Some(_) => InterfaceClass::Ambiguous(FallbackReason::MultipleOrientations),
             None => InterfaceClass::Ambiguous(FallbackReason::MultipleObjects),
@@ -1546,7 +1541,7 @@ impl AdaptiveIntegral<'_> {
         let size = volume.volume();
         let mut owner = |point| {
             self.candidate_tests += intersecting.len() as u64;
-            owner_at(scene, &intersecting, point)
+            scene.owner_among(intersecting.iter().copied(), point)
         };
         let center = owner(volume.center());
         if !intersecting
@@ -1624,15 +1619,6 @@ fn center_error(fine: &[f64], center: usize, size: f64) -> f64 {
             (coarse - v).abs()
         })
         .sum::<f64>()
-}
-
-fn owner_at(scene: &Scene, candidates: &[usize], point: [f64; 3]) -> usize {
-    candidates
-        .iter()
-        .map(|index| &scene.objects[*index])
-        .filter(|object| object.geometry.contains_half_open(point))
-        .max_by_key(|object| (object.priority, object.id))
-        .map_or(scene.background_material, |object| object.material_id)
 }
 
 fn effective_material(
@@ -1748,14 +1734,6 @@ fn interface_basis(normal: [f64; 3]) -> [[f64; 3]; 3] {
 fn normalize(value: [f64; 3]) -> [f64; 3] {
     let length = value.iter().map(|entry| entry * entry).sum::<f64>().sqrt();
     value.map(|entry| entry / length)
-}
-
-fn cross(lhs: [f64; 3], rhs: [f64; 3]) -> [f64; 3] {
-    [
-        lhs[1] * rhs[2] - lhs[2] * rhs[1],
-        lhs[2] * rhs[0] - lhs[0] * rhs[2],
-        lhs[0] * rhs[1] - lhs[1] * rhs[0],
-    ]
 }
 
 fn rotate_to_local(value: [[f64; 3]; 3], basis: [[f64; 3]; 3]) -> [[f64; 3]; 3] {

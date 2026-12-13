@@ -8,7 +8,7 @@ use parry3d_f64::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::geometry::{InterfaceEvidence, PlanarPatch, dot3 as dot};
+use crate::geometry::{InterfaceEvidence, PlanarPatch, cross, dot3 as dot, sub};
 use crate::{Aabb, RasterError, Result, Vec3};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -805,18 +805,6 @@ fn ray_triangle_distance(
     }
     let distance = dot(edge2, q) * inv;
     (distance > minimum_distance).then_some(distance)
-}
-
-fn sub(a: Vec3, b: Vec3) -> Vec3 {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn cross(a: Vec3, b: Vec3) -> Vec3 {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
 }
 
 fn normalize(value: Vec3) -> Vec3 {

@@ -203,8 +203,17 @@ impl Scene {
     }
 
     pub fn owner_at(&self, point: Vec3) -> usize {
-        self.objects
-            .iter()
+        self.owner_among(0..self.objects.len(), point)
+    }
+
+    pub(crate) fn owner_among(
+        &self,
+        candidates: impl IntoIterator<Item = usize>,
+        point: Vec3,
+    ) -> usize {
+        candidates
+            .into_iter()
+            .map(|i| &self.objects[i])
             .filter(|object| object.geometry.contains_half_open(point))
             .max_by_key(|object| (object.priority, object.id))
             .map_or(self.background_material, |object| object.material_id)
