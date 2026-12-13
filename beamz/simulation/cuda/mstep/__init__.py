@@ -74,15 +74,12 @@ class MstepPlan(MstepGeometry):
 
 def build_mstep_geometry(field_shapes, cpml, groups):
     """Prove column eligibility before allocating any intermediate queues."""
-    shape = tuple(max(s[a] for s in field_shapes) for a in range(3))
+    shape = tuple(map(max, zip(*field_shapes, strict=True)))
     nz, ny, nx = shape
     if int(np.prod(shape)) >= np.iinfo(np.int32).max:
         raise CudaBackendUnavailable("cuda_mstep cell indices exceed int32")
-    nq_y = (ny + QUAD_Y - 1) // QUAD_Y
-    nq_x = (nx + QUAD_X - 1) // QUAD_X
-    # Include padding quadrants so each tile always has four mask bits.
-    nq_y += nq_y % 2
-    nq_x += nq_x % 2
+    # Include both quadrants of each tile, including the final partial tile.
+    nq_y, nq_x = 2 * ((ny + TILE_Y - 1) // TILE_Y), 2 * ((nx + TILE_X - 1) // TILE_X)
     low = np.ones(3, dtype=int)
     high = np.asarray(shape) - 3
     for term in (*cpml.h_terms, *cpml.e_terms):
@@ -94,23 +91,23 @@ def build_mstep_geometry(field_shapes, cpml, groups):
                 high[axis], field_shapes[c][axis] - int(term.slab.high) - 1
             )
     zb, zt = int(low[0] + 2), int(high[0])
-    qy = np.arange(nq_y)[:, None] * QUAD_Y
-    qx = np.arange(nq_x)[None, :] * QUAD_X
-    core = (qy - 2 >= low[1]) & (qy + QUAD_Y + 1 <= high[1])
-    core = core & (qx - 2 >= low[2]) & (qx + QUAD_X + 1 <= high[2])
-    if zt - zb < 4:
-        core[:] = False
-    for group in groups:
-        if group is None:
-            continue
-        extent = np.asarray(group.coeffs.shape[1:])
-        for start in np.asarray(group.starts):
-            end = start + extent
-            if np.any(end <= 0) or np.any(start >= shape):
+    # A two-cell halo must fit inside the uniform region and avoid all sources.
+    step = np.asarray((QUAD_Y, QUAD_X))
+    start = (low[1:] + 2 + step - 1) // step
+    stop = (high[1:] - 1) // step
+    core = np.zeros((nq_y, nq_x), bool)
+    if zt - zb >= 4 and np.all(stop > start):
+        core[start[0] : stop[0], start[1] : stop[1]] = True
+        for group in groups:
+            if group is None:
                 continue
-            intersects = (qy - 2 < end[1]) & (qy + QUAD_Y + 2 > start[1])
-            intersects = intersects & (qx - 2 < end[2]) & (qx + QUAD_X + 2 > start[2])
-            core[intersects] = False
+            starts = np.asarray(group.starts, dtype=np.int64).reshape(-1, 3)
+            ends = starts + group.coeffs.shape[1:]
+            active = ((ends > 0) & (starts < shape)).all(axis=1)
+            lower = np.maximum(0, (starts[active, 1:] - 2) // step)
+            upper = (ends[active, 1:] + 2 + step - 1) // step
+            for (y, x), (yy, xx) in zip(lower, upper, strict=True):
+                core[y:yy, x:xx] = False
     masks = sum(
         core[dy::2, dx::2].astype(np.int32) << (2 * dy + dx)
         for dy in range(2)
@@ -175,6 +172,8 @@ def _build_mstep_plan(field_shapes, geometry, monitor_indices):
     Source intersections exclude an entire column quadrant and its two-cell
     halo, so the tiled kernel never needs to inject a source.
     """
+    from scipy.ndimage import maximum_filter
+
     shape = geometry.shape
     nz, ny, nx = shape
     zb, zt = map(int, geometry.bounds)
@@ -185,52 +184,46 @@ def _build_mstep_plan(field_shapes, geometry, monitor_indices):
         for dx in range(2):
             core[dy::2, dx::2] = (masks & (1 << (2 * dy + dx))) != 0
     edge_xy = ~np.repeat(np.repeat(core, QUAD_Y, axis=0), QUAD_X, axis=1)[:ny, :nx]
-    padded = np.pad(edge_xy, 1, constant_values=True)
-    first_xy = np.logical_or.reduce(
-        [padded[dy : dy + ny, dx : dx + nx] for dy in range(3) for dx in range(3)]
-    )
+    first_xy = maximum_filter(edge_xy, size=3, mode="constant", cval=1)
+    # DFT gathers use E,H order. Map each sample and its three negative
+    # neighbours into the common volume before grouping them by plane.
     requests = []
     if monitor_indices is not None:
-        # DFT plans use E,H order; native field banks use H,E order.
         for c, dims in enumerate((*field_shapes[3:], *field_shapes[:3])):
-            indices = np.asarray(monitor_indices)[:, c].reshape(-1)
+            indices = np.asarray(monitor_indices)[:, c].ravel()
             indices = np.unique(indices[(indices >= 0) & (indices < np.prod(dims))])
-            zz, rest = np.divmod(indices, dims[1] * dims[2])
-            yy, xx = np.divmod(rest, dims[2])
-            for dz, dy, dx in ((0, 0, 0), (-1, 0, 0), (0, -1, 0), (0, 0, -1)):
-                z, y, x = zz + dz, yy + dy, xx + dx
-                valid = (z >= 0) & (z < nz) & (y >= 0) & (y < ny) & (x >= 0) & (x < nx)
-                requests.append((z[valid] * ny + y[valid]) * nx + x[valid])
-    watched = {}
-    if requests:
-        # Collapse repeated frequencies, components and neighbours in bulk.
-        # Large monitor planes otherwise spend most preparation time inserting
-        # individual Python integers into per-plane lists.
-        rows = np.unique(np.concatenate(requests))
-        z, xy = np.divmod(rows, ny * nx)
-        planes, starts = np.unique(z, return_index=True)
-        for plane, start, end in zip(
-            planes, starts, (*starts[1:], rows.size), strict=True
-        ):
-            watched[int(plane)] = xy[start:end]
+            coords = np.unravel_index(indices, dims)
+            rows = np.ravel_multi_index(coords, shape).astype(np.int32)
+            requests.append(rows)
+            for position, stride in zip(coords, (ny * nx, nx, 1), strict=True):
+                requests.append(rows[position > 0] - stride)
+    watched = np.unique(np.concatenate(requests)) if requests else np.empty(0, np.int32)
+    watched = watched[np.logical_not(first_xy.ravel()[watched % (ny * nx)])]
+    cuts = watched.searchsorted(np.arange(nz + 1) * ny * nx)
     slots = np.full((nz, nq_y, nq_x), -1, dtype=np.int32)
     first, edge = [], []
     all_xy = np.arange(ny * nx, dtype=np.int32)
     edge_rows = np.flatnonzero(edge_xy).astype(np.int32)
+
+    def queue(rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        y, x = np.divmod(rows, nx)
+        return rows, np.unique(y // QUAD_Y * nq_x + x // QUAD_X)
+
+    # Only planes with interior monitor requests need a custom queue.
+    full = queue(all_xy)
+    shell = queue(np.flatnonzero(first_xy).astype(np.int32))
     slot_count = 0
     for z in range(nz):
-        is_core_z = zb <= z < zt
-        edge.append((edge_rows if is_core_z else all_xy) + z * ny * nx)
-        mask = first_xy.copy() if zb + 1 <= z < zt - 1 else np.ones((ny, nx), bool)
-        if z in watched:
-            mask.reshape(-1)[watched[z]] = True
-        rows = np.flatnonzero(mask).astype(np.int32)
-        first.append(rows + z * ny * nx)
-        yy, xx = np.divmod(rows, nx)
-        occupied = np.unique((yy // QUAD_Y) * nq_x + xx // QUAD_X)
-        slots[z].reshape(-1)[occupied] = np.arange(
-            slot_count, slot_count + occupied.size
-        )
+        offset = z * ny * nx
+        edge.append((edge_rows if zb <= z < zt else all_xy) + offset)
+        rows, occupied = full
+        if zb + 1 <= z < zt - 1:
+            rows, occupied = shell
+            if cuts[z] != cuts[z + 1]:
+                extra = watched[cuts[z] : cuts[z + 1]] - offset
+                rows, occupied = queue(np.union1d(rows, extra))
+        first.append(rows + offset)
+        slots[z].ravel()[occupied] = np.arange(slot_count, slot_count + occupied.size)
         slot_count += occupied.size
     # Missing intermediate cells map to one initialized spare quadrant. Values
     # from it may feed discarded edge calculations, never an owned result.
