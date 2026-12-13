@@ -32,8 +32,9 @@ def smoothed_heaviside(value, beta, eta):
     beta_is_inf = jnp.isinf(beta)
     finite_beta = jnp.where(beta_is_inf, 1.0, jnp.maximum(beta, 1e-6))
 
-    num = jnp.tanh(finite_beta * eta) + jnp.tanh(finite_beta * (value - eta))
-    den = jnp.tanh(finite_beta * eta) + jnp.tanh(finite_beta * (1.0 - eta))
+    baseline = jnp.tanh(finite_beta * eta)
+    num = baseline + jnp.tanh(finite_beta * (value - eta))
+    den = baseline + jnp.tanh(finite_beta * (1.0 - eta))
     projected = num / den
 
     hard_threshold = jnp.where(value > eta, 1.0, 0.0)
@@ -65,50 +66,26 @@ def _subpixel_smoothed_projection_jit(value, beta, eta, ssp_smoothing_radius: fl
     grad_norm_squared = grad_y**2 + grad_x**2
     nonzero_norm = jnp.abs(grad_norm_squared) > 1e-12
 
-    grad_norm = jnp.sqrt(jnp.where(nonzero_norm, grad_norm_squared, 1.0))
-    grad_norm_eff = jnp.where(nonzero_norm, grad_norm, 1.0)
+    norm = jnp.sqrt(jnp.where(nonzero_norm, grad_norm_squared, 1.0))
+    distance = (eta - value) / norm
+    smooth = nonzero_norm & (jnp.abs(distance) < ssp_smoothing_radius)
+    x = cast(jax.Array, jnp.where(smooth, distance / ssp_smoothing_radius, 0.0))
 
-    distance = (eta - value) / grad_norm_eff
-    needs_smoothing = nonzero_norm & (jnp.abs(distance) < ssp_smoothing_radius)
-
-    relative_distance = cast(
-        jax.Array,
-        jnp.where(needs_smoothing, distance / ssp_smoothing_radius, 0.0),
+    # Keep both polynomials separate. Factoring common terms changes the
+    # reduction order in the density gradient.
+    fill = jnp.where(smooth, 0.5 - 15 / 16 * x + 5 / 8 * x**3 - 3 / 16 * x**5, 1.0)
+    complement = jnp.where(
+        smooth, 0.5 + 15 / 16 * x - 5 / 8 * x**3 + 3 / 16 * x**5, 1.0
     )
-    fill_fraction = jnp.where(
-        needs_smoothing,
-        (
-            0.5
-            - 15.0 / 16.0 * relative_distance
-            + 5.0 / 8.0 * relative_distance**3
-            - 3.0 / 16.0 * relative_distance**5
-        ),
-        1.0,
-    )
-    fill_fraction_neg = jnp.where(
-        needs_smoothing,
-        (
-            0.5
-            + 15.0 / 16.0 * relative_distance
-            - 5.0 / 8.0 * relative_distance**3
-            + 3.0 / 16.0 * relative_distance**5
-        ),
-        1.0,
-    )
-
-    lower = value - ssp_smoothing_radius * grad_norm_eff * fill_fraction
-    upper = value + ssp_smoothing_radius * grad_norm_eff * fill_fraction_neg
+    lower = value - ssp_smoothing_radius * norm * fill
+    upper = value + ssp_smoothing_radius * norm * complement
 
     lower_projected = smoothed_heaviside(lower, beta, eta)
     upper_projected = smoothed_heaviside(upper, beta, eta)
 
-    smoothed = (1.0 - fill_fraction) * lower_projected + (
-        fill_fraction * upper_projected
-    )
-    result = jnp.where(needs_smoothing, smoothed, projected)
-
-    is_binary_input = jnp.all((value == 0.0) | (value == 1.0))
-    return jnp.where(is_binary_input, projected, result)
+    smoothed = (1.0 - fill) * lower_projected + fill * upper_projected
+    binary = jnp.all((value == 0.0) | (value == 1.0))
+    return jnp.where(smooth & ~binary, smoothed, projected)
 
 
 def project_density(
