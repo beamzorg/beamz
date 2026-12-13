@@ -4,7 +4,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <limits>
 #include <utility>
 
 #include "abi_layout.h"
@@ -32,27 +31,9 @@ bool ScheduleFlagEnabled(const BeamzProgramLaunch& program, int32_t flag) {
   return (program.schedule_flags & flag) != 0;
 }
 
-bool FitsIntOffsets(const BeamzBuffer& value) {
-  if (value.rank < 0 || value.rank > 4) return false;
-  int64_t elements = 1;
-  for (int axis = 0; axis < value.rank; ++axis) {
-    if (value.dims[axis] < 0 ||
-        value.dims[axis] > std::numeric_limits<int>::max()) {
-      return false;
-    }
-    if (value.dims[axis] != 0 &&
-        elements > std::numeric_limits<int>::max() / value.dims[axis]) {
-      return false;
-    }
-    elements *= value.dims[axis];
-    if (elements > std::numeric_limits<int>::max()) return false;
-  }
-  return true;
-}
-
 bool ValidBuffer(const BeamzBuffer& buffer, BeamzElementType type, int rank, bool empty = false) {
   return buffer.element_type == type && buffer.rank == rank && (empty || buffer.data) &&
-         FitsIntOffsets(buffer);
+         BeamzCheckedElements(buffer) >= 0;
 }
 
 bool ValidSourceGroups(const BeamzSourceGroupLaunch* groups, int count) {
@@ -71,19 +52,6 @@ bool ValidSourceGroups(const BeamzSourceGroupLaunch* groups, int count) {
         shape[0] != group.waveforms.dims[0] || shape[0] != group.starts.dims[0] ||
         group.starts.dims[1] != 3 || group.waveforms.dims[1] < 1 ||
         shape[1] < 1 || shape[2] < 1 || shape[3] < 1) return false;
-  }
-  return true;
-}
-
-bool HasPackedLosslessMaterial(const BeamzLaunch& launch) {
-  if (launch.phase != 1) return false;
-  for (int component = 0; component < 3; ++component) {
-    if (launch.inputs[6 + component].rank != 1 ||
-        (launch.inputs[9 + component].rank != 1 &&
-         launch.inputs[9 + component].rank != 2) ||
-        launch.inputs[9 + component].element_type != kBeamzS32) {
-      return false;
-    }
   }
   return true;
 }
@@ -126,7 +94,8 @@ cudaError_t ValidateSchedulePlan(const BeamzProgramLaunch& program) {
   if (program.h_ab.nterms == kCpmlTermCount) flags |= kNativeScheduleCpml;
   if (temporal) flags |= kNativeScheduleTemporal;
   if (UniformCpml(program)) flags |= kNativeScheduleUniformCpml;
-  if (HasPackedLosslessMaterial(program.e_ab) && (!temporal || HasPackedLosslessMaterial(program.e_ba)))
+  if (program.e_ab.phase == 1 && BeamzHasPackedTables(program.e_ab) &&
+      (!temporal || (program.e_ba.phase == 1 && BeamzHasPackedTables(program.e_ba))))
     flags |= kNativeSchedulePackedMaterial;
   if (program.source_group_count) flags |= kNativeScheduleSources;
   if (program.monitors) flags |= kNativeScheduleMonitors;
@@ -207,7 +176,7 @@ cudaError_t ValidateProgram(const BeamzProgramLaunch& program) {
           c < 3 ? program.h_ab.inputs[c] : program.e_ab.inputs[c - 3];
       const auto& scratch = program.pair_fields[c];
       if (scratch.rank != 3 || scratch.element_type != kBeamzF32 ||
-          !scratch.data || !FitsIntOffsets(scratch) ||
+          !scratch.data || BeamzCheckedElements(scratch) < 0 ||
           scratch.data == reference.data)
         return cudaErrorInvalidValue;
       for (int axis = 0; axis < 3; ++axis)
@@ -750,7 +719,7 @@ int BeamzLaunchMstep(void *raw_stream, const BeamzMstepLaunch &launch) {
     if (final.rank != 3 || final.element_type != kBeamzF32 || !final.data ||
         scratch.rank != 1 || scratch.element_type != kBeamzF32 ||
         !scratch.data || scratch.dims[0] < 128 || scratch.dims[0] % 128 ||
-        !FitsIntOffsets(final) || !FitsIntOffsets(scratch) ||
+        BeamzCheckedElements(final) < 0 || BeamzCheckedElements(scratch) < 0 ||
         final.data == reference.data || scratch.data == reference.data ||
         scratch.data == final.data)
       return cudaErrorInvalidValue;
@@ -770,7 +739,7 @@ int BeamzLaunchMstep(void *raw_stream, const BeamzMstepLaunch &launch) {
   const BeamzBuffer buffers[] = {launch.bounds, launch.core_masks, launch.slots,
                                  launch.first_cells, launch.edge_cells};
   for (const auto &b : buffers)
-    if (b.element_type != kBeamzS32 || !b.data || !FitsIntOffsets(b))
+    if (b.element_type != kBeamzS32 || !b.data || BeamzCheckedElements(b) < 0)
       return cudaErrorInvalidValue;
   const int qy = ((extent[1] + 15) / 16) * 2, qx = ((extent[2] + 31) / 32) * 2;
   if (launch.bounds.rank != 1 || launch.bounds.dims[0] != 2 ||

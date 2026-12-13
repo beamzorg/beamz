@@ -7,6 +7,19 @@
 
 int main() {
   using namespace beamz::cuda::sharded;
+  // A zero length cannot mask overflow of an earlier prefix or an invalid axis.
+  BeamzBuffer shape{nullptr, 3, kBeamzF32, {INT_MAX, 2, 0}};
+  assert(BeamzCheckedElements(shape) == -1 && !ValidBuffer(shape));
+  shape.dims[1] = 1;
+  assert(BeamzCheckedElements(shape) == 0 && ValidBuffer(shape));
+  shape.dims[2] = 1;
+  assert(BeamzCheckedElements(shape) == INT_MAX && !ValidBuffer(shape));
+  shape.dims[0] = 0;
+  shape.dims[2] = int64_t(INT_MAX) + 1;
+  assert(!ValidBuffer(shape));
+  shape.rank = 5;
+  assert(BeamzCheckedElements(shape) == -1);
+
   // Sources, device snapshots and direct halos must see the same compact row
   // layout. Each coordinate maps to one physical float, including row tails.
   std::vector<float> packed(3 * 4 * 67, -1);

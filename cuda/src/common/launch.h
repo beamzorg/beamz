@@ -25,6 +25,21 @@ struct BeamzBuffer {
   int32_t compact_nx = 0;
 };
 
+// Every prefix product must fit the kernels' 32-bit offsets. Each factor
+// and the previous product fit in int32, so the int64 product cannot overflow.
+// An empty extent is legal and distinct from an invalid descriptor (-1).
+inline int64_t BeamzCheckedElements(const BeamzBuffer &value) {
+  if (value.rank < 0 || value.rank > 4) return -1;
+  int64_t elements = 1;
+  for (int axis = 0; axis < value.rank; ++axis) {
+    const auto size = value.dims[axis];
+    if (size < 0 || size > INT32_MAX) return -1;
+    elements *= size;
+    if (elements > INT32_MAX) return -1;
+  }
+  return elements;
+}
+
 #ifdef __CUDACC__
 #define BEAMZ_HD __host__ __device__ __forceinline__
 #else

@@ -2,7 +2,6 @@
 #define BEAMZ_CUDA_SHARDED_CELL_H_
 
 #include <cstdint>
-#include <limits>
 
 #include "launch.h"
 #include "sharded_numeric.h"
@@ -193,14 +192,8 @@ BEAMZ_CELL void UpdateCell(const BeamzLaunch& l, int z, int y, int x) {
 }
 
 inline bool ValidBuffer(const BeamzBuffer& a) {
-  if (a.rank < 0 || a.rank > 3) return false;
-  int64_t count = 1;
-  for (int i = 0; i < a.rank; ++i) {
-    if (a.dims[i] < 0 || a.dims[i] > std::numeric_limits<int>::max()) return false;
-    count *= a.dims[i];
-    if (count > std::numeric_limits<int>::max()) return false;
-  }
-  return count == 0 || a.data != nullptr;
+  const int64_t count = BeamzCheckedElements(a);
+  return a.rank <= 3 && count >= 0 && (count == 0 || a.data != nullptr);
 }
 
 inline bool Validate(const BeamzLaunch& l) {

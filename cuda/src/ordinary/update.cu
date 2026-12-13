@@ -65,24 +65,6 @@ FusedYeePhase MakeFusedYeePhase(const BeamzLaunch& launch) {
   return phase;
 }
 
-bool FitsIntOffsets(const BeamzBuffer& value) {
-  if (value.rank < 0 || value.rank > 4) return false;
-  int64_t elements = 1;
-  for (int axis = 0; axis < value.rank; ++axis) {
-    if (value.dims[axis] < 0 ||
-        value.dims[axis] > std::numeric_limits<int>::max()) {
-      return false;
-    }
-    if (value.dims[axis] != 0 &&
-        elements > std::numeric_limits<int>::max() / value.dims[axis]) {
-      return false;
-    }
-    elements *= value.dims[axis];
-    if (elements > std::numeric_limits<int>::max()) return false;
-  }
-  return true;
-}
-
 bool HasType(const BeamzBuffer& value, BeamzElementType type) {
   return value.element_type == type;
 }
@@ -126,12 +108,6 @@ bool IsCompatibleCurlInput(const BeamzBuffer& output,
     if (expected <= 0 || source.dims[dimension] != expected) return false;
   }
   return true;
-}
-
-int64_t Elements(const BeamzBuffer& value) {
-  int64_t elements = 1;
-  for (int axis = 0; axis < value.rank; ++axis) elements *= value.dims[axis];
-  return elements;
 }
 
 int RequiredMetricExtent(const BeamzLaunch &launch, int axis) {
@@ -189,10 +165,10 @@ cudaError_t ValidatePhase(const BeamzLaunch& launch) {
   const int input_count = launch.nterms == 0 ? 12 : 13 + 4 * launch.nterms;
   const int output_count = 3 + launch.nterms;
   for (int index = 0; index < input_count; ++index) {
-    if (!FitsIntOffsets(launch.inputs[index])) return cudaErrorInvalidValue;
+    if (BeamzCheckedElements(launch.inputs[index]) < 0) return cudaErrorInvalidValue;
   }
   for (int index = 0; index < output_count; ++index) {
-    if (!FitsIntOffsets(launch.outputs[index])) return cudaErrorInvalidValue;
+    if (BeamzCheckedElements(launch.outputs[index]) < 0) return cudaErrorInvalidValue;
   }
   for (int component = 0; component < 6; ++component) {
     if (!HasType(launch.inputs[component], kBeamzF32) ||
@@ -210,7 +186,7 @@ cudaError_t ValidatePhase(const BeamzLaunch& launch) {
   if (launch.tensor) {
     const auto& t = *launch.tensor;
     if (launch.phase != 1 || t.cross.rank != 4 || t.cross.dims[3] != 3 ||
-        !HasType(t.cross, kBeamzF32) || !t.cross.data || !FitsIntOffsets(t.cross) ||
+        !HasType(t.cross, kBeamzF32) || !t.cross.data || BeamzCheckedElements(t.cross) < 0 ||
         t.origin.rank != 1 || t.origin.dims[0] != 3 ||
         !HasType(t.origin, kBeamzS32) || !t.origin.data)
       return cudaErrorInvalidValue;
@@ -223,7 +199,7 @@ cudaError_t ValidatePhase(const BeamzLaunch& launch) {
     }
     for (int c = 0; c < 3; ++c) {
       if (!HasType(t.curls[c], kBeamzF32) || !IsPositive3D(t.curls[c]) ||
-          !FitsIntOffsets(t.curls[c])) return cudaErrorInvalidValue;
+          BeamzCheckedElements(t.curls[c]) < 0) return cudaErrorInvalidValue;
       for (int axis = 0; axis < 3; ++axis)
         if (t.curls[c].dims[axis] != t.cross.dims[axis] - (axis == 2 - c))
           return cudaErrorInvalidValue;
@@ -258,9 +234,9 @@ cudaError_t ValidatePhase(const BeamzLaunch& launch) {
         packed_material && HasType(decay, kBeamzF32) && decay.rank == 1 &&
         decay.data != nullptr && source.data != nullptr && decay.dims[0] > 0 &&
         ((source.rank == 1 &&
-          Elements(source) >= (Elements(launch.outputs[component]) + 3) / 4) ||
+          BeamzCheckedElements(source) >= (BeamzCheckedElements(launch.outputs[component]) + 3) / 4) ||
          (source.rank == 2 && source.dims[0] == 1 &&
-          source.dims[1] == (Elements(launch.outputs[component]) + 31) / 32));
+          source.dims[1] == (BeamzCheckedElements(launch.outputs[component]) + 31) / 32));
     if (!ordinary_material && !packed_component) return cudaErrorInvalidValue;
   }
   if (launch.nterms != 0) {
@@ -307,7 +283,7 @@ cudaError_t ValidatePhase(const BeamzLaunch& launch) {
   }
   for (int axis = 0; axis < 3; ++axis) {
     const BeamzBuffer& metric = launch.metrics[axis];
-    if (!FitsIntOffsets(metric) || !HasType(metric, kBeamzF32) ||
+    if (BeamzCheckedElements(metric) < 0 || !HasType(metric, kBeamzF32) ||
         (launch.metric_kind == 1 &&
          (metric.rank != 0 || metric.data == nullptr)) ||
         (launch.metric_kind == 2 &&
@@ -1187,15 +1163,7 @@ __global__ __launch_bounds__(Tile::X* Tile::Y, 6) void FusedCpmlCore(
 template <int MetricKind, bool HasMetallicEdges, bool UniformCpml>
 void LaunchFusedUpdate(cudaStream_t stream, const BeamzLaunch& launch,
                        dim3 blocks, dim3 threads) {
-  const bool packed_lossless_material =
-      launch.phase == 1 && launch.inputs[6].rank == 1 &&
-      launch.inputs[7].rank == 1 && launch.inputs[8].rank == 1 &&
-      (launch.inputs[9].rank == 1 || launch.inputs[9].rank == 2) &&
-      (launch.inputs[10].rank == 1 || launch.inputs[10].rank == 2) &&
-      (launch.inputs[11].rank == 1 || launch.inputs[11].rank == 2) &&
-      launch.inputs[9].element_type == kBeamzS32 &&
-      launch.inputs[10].element_type == kBeamzS32 &&
-      launch.inputs[11].element_type == kBeamzS32;
+  const bool packed_lossless_material = launch.phase == 1 && BeamzHasPackedTables(launch);
   if (launch.phase == 0 && launch.nterms == 0) {
     UpdateFusedComponents<0, false, MetricKind, HasMetallicEdges, UniformCpml>
         <<<blocks, threads, 0, stream>>>(launch);
@@ -1340,17 +1308,6 @@ cudaError_t BeamzEnqueuePhase(void* raw_stream, const BeamzLaunch& launch) {
   return static_cast<cudaError_t>(BeamzLaunchStreamed(raw_stream, launch));
 }
 
-bool HasPackedLosslessMaterial(const BeamzLaunch& launch) {
-  return launch.inputs[6].rank == 1 && launch.inputs[7].rank == 1 &&
-         launch.inputs[8].rank == 1 &&
-         (launch.inputs[9].rank == 1 || launch.inputs[9].rank == 2) &&
-         (launch.inputs[10].rank == 1 || launch.inputs[10].rank == 2) &&
-         (launch.inputs[11].rank == 1 || launch.inputs[11].rank == 2) &&
-         launch.inputs[9].element_type == kBeamzS32 &&
-         launch.inputs[10].element_type == kBeamzS32 &&
-         launch.inputs[11].element_type == kBeamzS32;
-}
-
 template <int Phase, bool PackedLosslessMaterial, int TileX, int TileY>
 void LaunchCpmlQueueTile(cudaStream_t stream,
                                     const BeamzLaunch &launch,
@@ -1421,7 +1378,7 @@ cudaError_t LaunchCombinedCpmlQueuePhase(cudaStream_t stream,
   const CpmlGeometry geometry = MakeCpmlGeometry(launch);
   if (launch.phase == 0) {
     LaunchCombinedCpmlQueueForPhase<0, false>(stream, launch, geometry, shell_only);
-  } else if (HasPackedLosslessMaterial(launch)) {
+  } else if (BeamzHasPackedTables(launch)) {
     LaunchCombinedCpmlQueueForPhase<1, true>(stream, launch, geometry, shell_only);
   } else {
     LaunchCombinedCpmlQueueForPhase<1, false>(stream, launch, geometry, shell_only);
@@ -1505,7 +1462,7 @@ cudaError_t EnqueueCpmlCoreTile(cudaStream_t stream, const BeamzLaunch& h,
   const dim3 blocks((geometry.high_x - geometry.low + Tile::X - 1) / Tile::X,
                     (geometry.high_y - geometry.low + Tile::Y - 1) / Tile::Y,
                     (geometry.high_z - geometry.low + Tile::Z - 1) / Tile::Z);
-  if (HasPackedLosslessMaterial(e)) {
+  if (BeamzHasPackedTables(e)) {
     FusedCpmlCore<true, Tile, Band>
         <<<blocks, dim3(Tile::X, Tile::Y), Tile::SharedBytes, stream>>>(
             MakeFusedYeePhase(h), MakeFusedYeePhase(e), sources, geometry.low,
@@ -1572,7 +1529,7 @@ cudaError_t EnqueueCpmlPairCoreTile(cudaStream_t stream, const BeamzLaunch &h,
   const dim3 blocks((geometry.high_x - geometry.low - 4 + X - 1) / X,
                     (geometry.high_y - geometry.low - 4 + Y - 1) / Y,
                     (geometry.high_z - geometry.low - 4 + Z - 1) / Z);
-  if (HasPackedLosslessMaterial(e))
+  if (BeamzHasPackedTables(e))
     TemporalPairCore<true, X, Y, Z>
         <<<blocks, 256, PairStage<X, Y, 3>::offset * sizeof(float), stream>>>(
             MakeFusedYeePhase(h), MakeFusedYeePhase(e), final, hs, es,
@@ -1619,7 +1576,7 @@ cudaError_t BeamzEnqueueCpmlPairBand(cudaStream_t stream, const BeamzLaunch &h,
   sources.step = step;
   for (int c = 0; c < 3; ++c)
     sources.groups[c] = groups[3 + c];
-  if (HasPackedLosslessMaterial(e))
+  if (BeamzHasPackedTables(e))
     TemporalPairBand<true><<<(count + 255) / 256, 256, 0, stream>>>(
         MakeFusedYeePhase(h), MakeFusedYeePhase(e), sources, g.low, g.high_z,
         g.high_y, g.high_x);
@@ -1696,7 +1653,7 @@ cudaError_t BeamzEnqueueTemporalCpml(cudaStream_t stream, const BeamzLaunch &h,
     const BeamzLaunch &e, const BeamzBuffer *final_fields,
     const BeamzSourceGroupLaunch *groups, int step, BeamzBuffer publication, int tile) {
 #define LAUNCH_TILE(T) \
-  if (HasPackedLosslessMaterial(e)) \
+  if (BeamzHasPackedTables(e)) \
     return LaunchTemporalCpmlMasks<true,T>(stream,h,e,final_fields,groups,step,publication); \
   return LaunchTemporalCpmlMasks<false,T>(stream,h,e,final_fields,groups,step,publication);
   switch(tile) {
@@ -1713,7 +1670,7 @@ cudaError_t BeamzEnqueueSpatialCpml(cudaStream_t stream, const BeamzLaunch &h,
     const BeamzLaunch &e, const BeamzSourceGroupLaunch *groups, int step) {
   BeamzBuffer final[6];
   for(int c=0;c<3;++c){final[c]=h.outputs[c];final[3+c]=e.outputs[c];}
-  if (HasPackedLosslessMaterial(e))
+  if (BeamzHasPackedTables(e))
     return LaunchTemporalCpmlMasks<true,2,1>(stream,h,e,final,groups,step,{});
   return LaunchTemporalCpmlMasks<false,2,1>(stream,h,e,final,groups,step,{});
 }
@@ -1863,7 +1820,7 @@ bool BeamzMstepCanPublish(const BeamzLaunch &h, const BeamzLaunch &e) {
 #if BEAMZ_CUDA_MSTEP_REGISTER_CORE
   return false;
 #else
-  if (!HasPackedLosslessMaterial(e)) return false;
+  if (!BeamzHasPackedTables(e)) return false;
   for (int c = 0; c < 6; ++c)
     if (h.inputs[6 + c].rank != 0) return false;
   return true;
@@ -1886,8 +1843,9 @@ cudaError_t BeamzEnqueueMstepEdgeAndPublish(
     cudaStream_t stream, const BeamzLaunch &phase, const BeamzBuffer &cells,
     const BeamzBuffer *publication_fields, const BeamzBuffer &slots,
     const BeamzBuffer &masks, const BeamzBuffer &bounds, int ny, int nx) {
-  return LaunchMstepFullEdge<true>(stream, phase, cells, ny, nx,
-      MakeMstepPublicationView(publication_fields, slots, masks, bounds));
+  return MstepEdgeQueue<MstepEdgeMode::Publish>{
+      stream, phase, cells, ny, nx,
+      MakeMstepPublicationView(publication_fields, slots, masks, bounds)}.Enqueue();
 }
 #endif
 
@@ -1895,58 +1853,12 @@ cudaError_t BeamzEnqueueMstepEdgeAndPublish(
 cudaError_t BeamzEnqueueMstepEdgeFull(
     cudaStream_t stream, const BeamzLaunch &phase, const BeamzBuffer &cells,
     int ny, int nx) {
-  return LaunchMstepFullEdge<false>(stream, phase, cells, ny, nx, {});
+  return MstepEdgeQueue<MstepEdgeMode::Full>{stream, phase, cells, ny, nx}.Enqueue();
 }
 #endif
 
 cudaError_t BeamzEnqueueMstepEdge(cudaStream_t stream,
                                   const BeamzLaunch &launch,
                                   const BeamzBuffer &cells, int ny, int nx) {
-  if (!cells.dims[0])
-    return cudaSuccess;
-  const int blocks = (cells.dims[0] + 255) / 256;
-  if (launch.uniform_cpml_thickness > 0) {
-    // Reuse the existing symmetric-slab specialization instead of fetching
-    // per-term CPML metadata for every compact edge cell.
-#if BEAMZ_CUDA_MSTEP_EDGE_SPECIALIZE
-    if (launch.phase == 0)
-      LaunchMstepUniformEdge<0, false>(stream, launch, cells, ny, nx, blocks);
-    else if (launch.inputs[9].element_type == kBeamzS32)
-      LaunchMstepUniformEdge<1, true>(stream, launch, cells, ny, nx, blocks);
-    else
-      LaunchMstepUniformEdge<1, false>(stream, launch, cells, ny, nx, blocks);
-#else
-    if (launch.phase == 0)
-      MstepEdgePhase<0, true, false, true>
-          <<<blocks, 256, 0, stream>>>(launch, cells, ny, nx, MakeMstepIndexDecode(ny, nx));
-    else if (launch.inputs[9].element_type == kBeamzS32)
-      MstepEdgePhase<1, true, true, true>
-          <<<blocks, 256, 0, stream>>>(launch, cells, ny, nx, MakeMstepIndexDecode(ny, nx));
-    else
-      MstepEdgePhase<1, true, false, true>
-          <<<blocks, 256, 0, stream>>>(launch, cells, ny, nx, MakeMstepIndexDecode(ny, nx));
-#endif
-  } else if (launch.phase == 0) {
-    if (launch.nterms)
-      MstepEdgePhase<0, true, false>
-          <<<blocks, 256, 0, stream>>>(launch, cells, ny, nx, MakeMstepIndexDecode(ny, nx));
-    else
-      MstepEdgePhase<0, false, false>
-          <<<blocks, 256, 0, stream>>>(launch, cells, ny, nx, MakeMstepIndexDecode(ny, nx));
-  } else if (launch.inputs[9].element_type == kBeamzS32) {
-    if (launch.nterms)
-      MstepEdgePhase<1, true, true>
-          <<<blocks, 256, 0, stream>>>(launch, cells, ny, nx, MakeMstepIndexDecode(ny, nx));
-    else
-      MstepEdgePhase<1, false, true>
-          <<<blocks, 256, 0, stream>>>(launch, cells, ny, nx, MakeMstepIndexDecode(ny, nx));
-  } else {
-    if (launch.nterms)
-      MstepEdgePhase<1, true, false>
-          <<<blocks, 256, 0, stream>>>(launch, cells, ny, nx, MakeMstepIndexDecode(ny, nx));
-    else
-      MstepEdgePhase<1, false, false>
-          <<<blocks, 256, 0, stream>>>(launch, cells, ny, nx, MakeMstepIndexDecode(ny, nx));
-  }
-  return cudaGetLastError();
+  return MstepEdgeQueue<MstepEdgeMode::Compact>{stream, launch, cells, ny, nx}.Enqueue();
 }

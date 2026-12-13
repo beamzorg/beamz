@@ -5,6 +5,17 @@
 
 #include "launch.h"
 
+// Rank-one tables and either dense or block-packed signed codes.
+inline bool BeamzHasPackedTables(const BeamzLaunch &launch) {
+  for (int c = 0; c < 3; ++c) {
+    const auto &codes = launch.inputs[9 + c];
+    if (launch.inputs[6 + c].rank != 1 || codes.element_type != kBeamzS32 ||
+        (codes.rank != 1 && codes.rank != 2)) return false;
+  }
+  return true;
+}
+
+
 cudaError_t BeamzEnqueueElectricCurl(cudaStream_t stream, const BeamzLaunch& launch,
                                    const BeamzBuffer* curls, const BeamzBuffer* old_e,
                                    bool last_step);
