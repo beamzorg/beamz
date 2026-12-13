@@ -55,7 +55,6 @@ def test_padding_counts_actual_cells_and_clips_at_boundaries(
         grid=grid,
     )
     plane = _local_mode_plane_spec(
-        np.ones((40, 40)),
         axis=axis,
         grid_shape=(40, 40, 40),
         center=center,
@@ -72,12 +71,12 @@ def test_padding_counts_actual_cells_and_clips_at_boundaries(
         interval = region.axis_interval(name)
         start, stop = max(0, interval.start - pad), min(40, interval.stop + pad)
         position = "zyx".index(name)
-        assert plane["origin_zyx"][position] == start
-        assert plane["grid_shape"][position] == stop - start
+        assert plane.origin_zyx[position] == start
+        assert plane.grid_shape[position] == stop - start
         np.testing.assert_allclose(
-            plane["grid"].axis_edges(name), edges[start : stop + 1] - edges[start]
+            plane.grid.axis_edges(name), edges[start : stop + 1] - edges[start]
         )
-        assert plane["axis_origins"][name] == edges[start]
+        assert plane.axis_origins[name] == edges[start]
 
 
 def test_no_taper_preserves_nondecaying_fields_at_aperture_edges():

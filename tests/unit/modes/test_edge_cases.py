@@ -405,7 +405,6 @@ def test_plane_helpers_cover_axes_interval_growth_and_snapping_fallback():
             raise RuntimeError("no snapped interval")
 
     local = plane_module._local_mode_plane_spec(
-        np.ones((5, 5)),
         axis="x",
         grid_shape=(5, 5, 5),
         center=(2.5, 2.5, 2.5),
@@ -416,7 +415,8 @@ def test_plane_helpers_cover_axes_interval_growth_and_snapping_fallback():
         resolution=1.0,
         snapped_region=BrokenRegion(),
     )
-    assert local["scalar_permittivity"].ndim == 2
+    assert np.ones((5, 5))[local.crop_slices].ndim == 2
+    assert local.grid_shape == (4, 4, 3)
 
 
 def _flat_tensor(nx=2, ny=2):
