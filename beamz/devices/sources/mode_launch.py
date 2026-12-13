@@ -147,95 +147,6 @@ def _normalize_2d_launch_pair(
     return (h, e) if scale == 1 else (h * scale, e * scale)
 
 
-def _plane_index(axis, normal_index, support):
-    return (support, normal_index) if axis == "x" else (normal_index, support)
-
-
-def _line_launch(
-    source: ModeSource,
-    context,
-    mode: tuple,
-    normal_cells: int,
-    transverse_edges: np.ndarray,
-    polarization: str,
-    resolution: float,
-    dt: float | None,
-    grid: RectilinearGrid | None,
-) -> Mode2DLaunchPlan:
-    """Sample only the two tangential fields on their injection support."""
-    neff, electric, magnetic = mode
-    axis, transverse = source.axis, context.transverse_axis
-    tm = polarization == "tm"
-    e_axis, h_axis = ("z", transverse) if tm else (transverse, "z")
-    flux_sign = -1.0 if (axis == "x") == tm else 1.0
-    dir_sign = 1.0 if source.direction == "+" else -1.0
-    centers = 0.5 * (context.edges[:-1] + context.edges[1:])
-    targets = (
-        transverse_edges if tm else 0.5 * (transverse_edges[:-1] + transverse_edges[1:])
-    )
-
-    def sample(values: np.ndarray, component: str) -> np.ndarray:
-        return np.interp(targets, centers, values["xyz".index(component)])
-
-    h_raw = sample(magnetic, h_axis)
-    rotation = np.exp(-1j * np.angle(h_raw[np.argmax(np.abs(h_raw))]))
-    h_profile = h_raw * rotation
-    e_profile = sample(electric, e_axis) * rotation
-    if tm:
-        z_target = np.sqrt(MU_0 / EPS_0) / max(np.real(neff), 1e-6)
-        if context.mu is not None:
-            transverse_mu = sample(context.mu, h_axis)
-            # A TM mode has E = (omega mu0 mu_t / beta) H_t pointwise, so its
-            # H-weighted impedance carries the transverse permeability.
-            weight = np.abs(h_profile) ** 2
-            z_target *= float(
-                np.sum(transverse_mu * weight)
-                / max(float(np.sum(weight)), np.finfo(float).tiny)
-            )
-        # Both profiles were interpolated to the same transverse points.
-        conjugate = np.conj(h_profile)
-        norm = np.sum(h_profile * conjugate)
-        if abs(norm) > 1e-12:
-            impedance = abs(np.sum(e_profile * conjugate) / norm)
-            if 1e-12 < impedance < np.inf:
-                e_profile *= float(abs(z_target)) / float(impedance)
-
-    # The legacy line-mode adapter does not use the same physical flux sign for
-    # both axes. Orient the pair by its Poynting flux, rather than that adapter.
-    if flux_sign * dir_sign * np.real(np.vdot(h_profile, e_profile)) < 0:
-        e_profile = -e_profile
-    interval = context.snapped.axis_interval(transverse)
-    cells = interval.as_slice()
-    support = slice(cells.start, min(cells.stop + tm, targets.size))
-    center_idx = context.snapped.plane_index
-    measure, normal_spacing = resolution, None
-    if grid is not None:
-        normal_spacing = float(grid.cell_widths(cast(Axis, axis))[center_idx])
-        measure = np.asarray(grid.cell_widths(transverse))[cells]
-        if tm:
-            measure = 0.5 * (np.pad(measure, (1, 0)) + np.pad(measure, (0, 1)))
-    h_crop, e_crop = _normalize_2d_launch_pair(
-        h_profile[support], e_profile[support], measure, flux_sign, source.power
-    )
-    # The snapped source plane is an H cell centre. Place E on the immediately
-    # adjacent node on the launched side. H updates first using E(t); E then
-    # needs H(t + dt/2) half a cell behind it. Include both phases in its drive.
-    h_index = min(normal_cells - 2, center_idx)
-    e_index = h_index + 1 if dir_sign > 0 else h_index
-    omega = 2 * np.pi * source.frequency
-    spacing = float(normal_spacing or resolution)
-    k = _numeric_wave_number(omega, dt, spacing, neff)
-    electric_phase = np.exp(0.5j * (omega * (dt or 0.0) + k * spacing))
-    sign = dir_sign * flux_sign
-    h_plane = _plane_index(axis, h_index, support)
-    e_plane = _plane_index(axis, e_index, support)
-    entries = (
-        ModePlanEntry("H" + h_axis, "h", h_plane, sign * e_crop),
-        ModePlanEntry("E" + e_axis, "e", e_plane, sign * h_crop * electric_phase),
-    )
-    return Mode2DLaunchPlan(entries, normal_spacing)
-
-
 def snap_source_plane(
     center: tuple[float, ...],
     spans: tuple[float, ...],
@@ -311,7 +222,7 @@ def _plan_2d_mode_source(
         snapped=snapped,
         permeability=line.cell_permeability(getattr(fields, "material_grid", None)),
     )
-    neffs, electric, magnetic = line.solve_mode_line(
+    neffs, e_modes, h_modes = line.solve_mode_line(
         context,
         spec=source.mode_spec,
         frequency=source.frequency,
@@ -327,18 +238,81 @@ def _plan_2d_mode_source(
         if grid is not None
         else np.arange(transverse_cells + 1) * resolution
     )
-    selected = neffs[i], electric[i], magnetic[i]
-    return _line_launch(
-        source,
-        context,
-        selected,
-        normal_cells,
-        edges,
-        polarization,
-        resolution,
-        dt,
-        metric_grid,
+    # Sample only the two tangential fields on their injection support.
+    neff, electric, magnetic = neffs[i], e_modes[i], h_modes[i]
+    transverse = context.transverse_axis
+    tm = polarization == "tm"
+    e_axis, h_axis = ("z", transverse) if tm else (transverse, "z")
+    flux_sign = -1.0 if (axis == "x") == tm else 1.0
+    dir_sign = 1.0 if source.direction == "+" else -1.0
+    centers = 0.5 * (context.edges[:-1] + context.edges[1:])
+    targets = edges if tm else 0.5 * (edges[:-1] + edges[1:])
+
+    def sample(values: np.ndarray, component: str) -> np.ndarray:
+        return np.interp(targets, centers, values["xyz".index(component)])
+
+    h_raw = sample(magnetic, h_axis)
+    rotation = np.exp(-1j * np.angle(h_raw[np.argmax(np.abs(h_raw))]))
+    h_profile = h_raw * rotation
+    e_profile = sample(electric, e_axis) * rotation
+    if tm:
+        z_target = np.sqrt(MU_0 / EPS_0) / max(np.real(neff), 1e-6)
+        if context.mu is not None:
+            transverse_mu = sample(context.mu, h_axis)
+            # A TM mode has E = (omega mu0 mu_t / beta) H_t pointwise, so its
+            # H-weighted impedance carries the transverse permeability.
+            weight = np.abs(h_profile) ** 2
+            z_target *= float(
+                np.sum(transverse_mu * weight)
+                / max(float(np.sum(weight)), np.finfo(float).tiny)
+            )
+        # Both profiles were interpolated to the same transverse points.
+        conjugate = np.conj(h_profile)
+        norm = np.sum(h_profile * conjugate)
+        if abs(norm) > 1e-12:
+            impedance = abs(np.sum(e_profile * conjugate) / norm)
+            if 1e-12 < impedance < np.inf:
+                e_profile *= float(abs(z_target)) / float(impedance)
+
+    # The legacy line-mode adapter does not use the same physical flux sign for
+    # both axes. Orient the pair by its Poynting flux, rather than that adapter.
+    if flux_sign * dir_sign * np.real(np.vdot(h_profile, e_profile)) < 0:
+        e_profile = -e_profile
+    interval = snapped.axis_interval(transverse)
+    assert interval is not None
+    cells = interval.as_slice()
+    support = slice(cells.start, min(cells.stop + tm, targets.size))
+    center_idx = snapped.plane_index
+    measure, normal_spacing = resolution, None
+    if metric_grid is not None:
+        normal_spacing = float(metric_grid.cell_widths(cast(Axis, axis))[center_idx])
+        measure = np.asarray(metric_grid.cell_widths(transverse))[cells]
+        if tm:
+            measure = 0.5 * (np.pad(measure, (1, 0)) + np.pad(measure, (0, 1)))
+    h_crop, e_crop = _normalize_2d_launch_pair(
+        h_profile[support], e_profile[support], measure, flux_sign, source.power
     )
+    # The snapped source plane is an H cell centre. Place E on the immediately
+    # adjacent node on the launched side. H updates first using E(t); E then
+    # needs H(t + dt/2) half a cell behind it. Include both phases in its drive.
+    h_index = min(normal_cells - 2, center_idx)
+    e_index = h_index + 1 if dir_sign > 0 else h_index
+    omega = 2 * np.pi * source.frequency
+    spacing = float(normal_spacing or resolution)
+    k = _numeric_wave_number(omega, dt, spacing, neff)
+    electric_phase = np.exp(0.5j * (omega * (dt or 0.0) + k * spacing))
+    sign = dir_sign * flux_sign
+
+    def plane(index: int) -> tuple:
+        return (support, index) if axis == "x" else (index, support)
+
+    entries = (
+        ModePlanEntry("H" + h_axis, "h", plane(h_index), sign * e_crop),
+        ModePlanEntry(
+            "E" + e_axis, "e", plane(e_index), sign * h_crop * electric_phase
+        ),
+    )
+    return Mode2DLaunchPlan(entries, normal_spacing)
 
 
 def source_plane_solver(
