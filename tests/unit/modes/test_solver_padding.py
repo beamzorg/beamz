@@ -102,7 +102,7 @@ def test_no_taper_preserves_nondecaying_fields_at_aperture_edges():
         offset_index=0,
         aperture_pad_cells=0,
     )
-    profiles, _, _ = _build_profiles(fields, request)
+    profiles, _, _, _ = _build_profiles(fields, request)
     for values in profiles.values():
         assert np.all(np.abs(values) > 0), (
             "Preparation must not taper nonzero edge fields"

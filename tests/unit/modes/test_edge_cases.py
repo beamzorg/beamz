@@ -111,7 +111,12 @@ def test_discrete_mode_solver_receives_exact_rectilinear_transverse_edges(monkey
     monkeypatch.setattr(
         discrete_module,
         "_build_profiles",
-        lambda *_args: (profiles, indices, {"initial_power": 1.0}),
+        lambda *_args: (
+            profiles,
+            indices,
+            {k: np.ones(v.shape) for k, v in profiles.items()},
+            1.0,
+        ),
     )
 
     discrete_module.solve_beamz_mode(
@@ -277,7 +282,9 @@ def test_negative_y_profile_build_flips_electric_components():
         name: np.ones((5, 5), dtype=np.complex128)
         for name in discrete_module._COMPONENTS
     }
-    profiles, _indices, _extra = discrete_module._build_profiles(fields, spec)
+    profiles, _indices, weights, _ = discrete_module._build_profiles(fields, spec)
+    for name, values in profiles.items():
+        assert weights[name].shape == values.shape
     assert all(
         np.all(values >= 0.0)
         for name, values in profiles.items()
@@ -313,7 +320,12 @@ def test_refinement_failure_preserves_seed_mode(monkeypatch, raises):
     monkeypatch.setattr(
         discrete_module,
         "_build_profiles",
-        lambda *_args: (profiles, indices, {"initial_power": 1.0}),
+        lambda *_args: (
+            profiles,
+            indices,
+            {k: np.ones(v.shape) for k, v in profiles.items()},
+            1.0,
+        ),
     )
     if raises:
 

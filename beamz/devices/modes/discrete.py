@@ -111,10 +111,8 @@ class ModePlaneSpec:
     min_aperture_fraction: float | None = None
 
     def __post_init__(self) -> None:
-        if self.min_aperture_fraction is not None and (
-            not np.isfinite(self.min_aperture_fraction)
-            or not 0 <= self.min_aperture_fraction <= 1
-        ):
+        fraction = self.min_aperture_fraction
+        if fraction is not None and not 0 <= fraction <= 1:
             raise ValueError(
                 "min_aperture_fraction must be between zero and one or None"
             )
@@ -201,7 +199,7 @@ class ModePlaneSpec:
             if name == "dt" and self.dt is None:
                 continue
             value = float(getattr(self, name))
-            if value <= 0.0 or not np.isfinite(value):
+            if not 0 < value < np.inf:
                 suffix = " when provided" if name == "dt" else ""
                 raise ValueError(f"{name} must be finite and positive{suffix}")
             object.__setattr__(self, name, value)
@@ -626,7 +624,11 @@ def _prepare_discrete_mode(
         spec, basis
     )
     solver_axes = _solver_axes_for_axis(spec.axis)
-    profiles, indices, extra = _build_profiles(aligned, spec)
+    profiles, indices, integration_weights, initial_power = _build_profiles(
+        aligned, spec
+    )
+    sign = _direction_sign(spec.direction)
+    neff = complex(selected["neff"])
 
     phase_ref_coord = _axis_coordinate(
         phase_component,
@@ -641,26 +643,24 @@ def _prepare_discrete_mode(
         if spec.grid is not None
         else spec.resolution
     )
-    k_num = _numeric_wave_number(omega, spec.dt, normal_spacing, selected["neff"])
+    k_num = _numeric_wave_number(omega, spec.dt, normal_spacing, neff)
     boundary_neff = _boundary_refractive_index(spec.scalar_permittivity)
-    yee_refinement_eligible = (
+    eligible = (
         spec.axis == "x"
         and bool(spec.component_permittivity)
-        and float(np.real(selected["neff"])) > boundary_neff
+        and neff.real > boundary_neff
     )
-    yee_refinement_requested = bool(spec.yee_refinement)
-    yee_refinement_attempted = yee_refinement_requested and yee_refinement_eligible
-    yee_refinement_accepted = False
-    yee_refinement_rejection_reason = ""
+    requested = bool(spec.yee_refinement)
+    attempted = requested and eligible
+    accepted = False
+    rejection_reason = ""
     yee_validation: dict[str, Any] = {}
     yee_residual = yee_frequency_ratio = yee_initial_frequency_ratio = np.nan
-    if yee_refinement_requested and not yee_refinement_eligible:
-        yee_refinement_rejection_reason = (
-            "mode is not eligible for x-normal guided-mode refinement"
-        )
+    if requested and not eligible:
+        rejection_reason = "mode is not eligible for x-normal guided-mode refinement"
     tensor_diagnostics = {}
     if spec.yee_tensors:
-        if float(np.real(selected["neff"])) <= boundary_neff:
+        if neff.real <= boundary_neff:
             raise ValueError(
                 "Full-tensor ports currently require a confined guided mode; homogeneous/radiation ports are unsupported"
             )
@@ -674,32 +674,26 @@ def _prepare_discrete_mode(
             dt=spec.dt,
             spacing=normal_spacing,
             beta=k_num,
-            direction_sign=_direction_sign(spec.direction),
+            direction_sign=sign,
             grid=spec.grid
             if spec.grid is not None and spec.grid.metric_kind != "isotropic_uniform"
             else None,
             magnetic_tensors=spec.magnetic_tensors or None,
         )
-        selected = _ModeCandidate(
-            neff=complex(k_num * 299792458.0 / omega), fields=selected["fields"]
-        )
-        yee_refinement_attempted = False
-    if yee_refinement_attempted:
+        neff = complex(k_num * 299792458.0 / omega)
+        attempted = False
+    if attempted:
         inputs: dict[str, Any] = dict(
             component_permittivity=spec.component_permittivity,
             component_permeability=spec.component_permeability,
             omega=omega,
             dt=spec.dt,
             resolution=normal_spacing,
-            direction_sign=_direction_sign(spec.direction),
+            direction_sign=sign,
             transverse_metrics=None
             if spec.grid is None
             else transverse_grid_metrics(indices, spec.grid)[0],
         )
-        profiles = {
-            name: np.asarray(value, dtype=np.complex128).copy()
-            for name, value in profiles.items()
-        }
         k_num = float(k_num)
         try:
             (
@@ -709,39 +703,32 @@ def _prepare_discrete_mode(
                 candidate_k_num,
                 yee_initial_frequency_ratio,
             ) = refine_x_mode_at_fixed_beta(profiles, indices, k_num=k_num, **inputs)
-            yee_refinement_accepted, yee_validation = validate_x_mode_refinement(
+            accepted, yee_validation = validate_x_mode_refinement(
                 profiles,
                 candidate,
                 indices,
                 k_num=candidate_k_num,
                 **inputs,
-                integration_weights=_profile_integration_weights(
-                    spec, candidate, indices
-                ),
+                integration_weights=integration_weights,
             )
-            yee_refinement_rejection_reason = str(
-                yee_validation.get("rejection_reason", "")
-            )
-            if yee_refinement_accepted:
+            rejection_reason = str(yee_validation.get("rejection_reason", ""))
+            if accepted:
                 profiles, k_num = candidate, float(candidate_k_num)
         except Exception as exc:
-            yee_refinement_rejection_reason = f"{type(exc).__name__}: {exc}"
-    integration_weights = _profile_integration_weights(spec, profiles, indices)
+            rejection_reason = f"{type(exc).__name__}: {exc}"
     profiles, power_scale, signed_power = _normalize_profiles_by_phase_referenced_flux(
         profiles,
         indices,
         axis=spec.axis,
         d_area=integration_weights,
-        direction_sign=_direction_sign(spec.direction),
+        direction_sign=sign,
         omega=omega,
         k_num=k_num,
         ref_coord=phase_ref_coord,
         resolution=spec.resolution,
         grid=spec.grid,
     )
-    profiles = _runtime_oriented_profiles(
-        profiles, spec.axis, _direction_sign(spec.direction)
-    )
+    profiles = _runtime_oriented_profiles(profiles, spec.axis, sign)
     if signed_power < 0.0:
         profiles = _backward_mode_from_forward(profiles)
         signed_power = -signed_power
@@ -766,7 +753,7 @@ def _prepare_discrete_mode(
         "transverse_axes": spec.transverse_axes,
         "solver_axes": solver_axes,
         "solver_direction": spec.solver_direction,
-        "selected_neff": complex(selected["neff"]),
+        "selected_neff": neff,
         "min_aperture_fraction": spec.min_aperture_fraction,
         "phase_reference": "dominant_h_real_positive",
         "time_convention": (
@@ -775,22 +762,22 @@ def _prepare_discrete_mode(
             else "exp(-i omega t); E at integer steps, H at half steps"
         ),
         "aperture_window_alpha": spec.aperture_window_alpha,
-        "yee_refinement": yee_refinement_accepted,
-        "yee_refinement_requested": yee_refinement_requested,
-        "yee_refinement_eligible": yee_refinement_eligible,
-        "yee_refinement_attempted": yee_refinement_attempted,
-        "yee_refinement_accepted": yee_refinement_accepted,
-        "yee_refinement_rejection_reason": yee_refinement_rejection_reason,
+        "yee_refinement": accepted,
+        "yee_refinement_requested": requested,
+        "yee_refinement_eligible": eligible,
+        "yee_refinement_attempted": attempted,
+        "yee_refinement_accepted": accepted,
+        "yee_refinement_rejection_reason": rejection_reason,
         "yee_refinement_validation": yee_validation,
         "boundary_neff": float(boundary_neff),
         "yee_residual": float(yee_residual),
         "yee_frequency_ratio": float(yee_frequency_ratio),
         "yee_initial_frequency_ratio": float(yee_initial_frequency_ratio),
-        "power_before_phase_reference": float(extra.get("initial_power", np.nan)),
+        "power_before_phase_reference": float(initial_power),
         "power_after_phase_reference": float(signed_power),
     }
     return DiscreteMode(
-        neff=complex(selected["neff"]),
+        neff=neff,
         profiles=profiles,
         backward_profiles=backward_profiles,
         component_indices=indices,
@@ -1090,27 +1077,38 @@ def _launch_plane(spec: ModePlaneSpec, component: str) -> int:
 def _build_profiles(
     fields: dict[str, np.ndarray],
     spec: ModePlaneSpec,
-) -> tuple[dict[str, np.ndarray], dict[str, ComponentIndex], dict[str, float]]:
-    """Use the same support for the cropped aperture and its injection indices."""
+) -> tuple[
+    dict[str, np.ndarray], dict[str, ComponentIndex], dict[str, np.ndarray], float
+]:
+    # The crop, injection indices and flux quadrature share the same Yee support.
     column, row = _solver_axes_for_axis(spec.axis)
-    bounds = {}
+    bounds, measures = {}, {}
+    pad = max(0, spec.aperture_pad_cells)
     spans: tuple[tuple[AxisName, float], ...] = (
         (column, spec.width),
         (row, spec.height),
     )
     for axis, extent in spans:
-        bounds[axis] = _padded_bounds(
-            spec.center[_AXIS_INDEX[axis]],
-            extent,
-            spec.resolution,
-            spec.grid_shape["zyx".index(axis)],
-            spec.aperture_pad_cells,
-            edges=_axis_edges(spec, axis),
+        edges = _axis_edges(spec, axis)
+        widths = np.diff(edges)
+        measures[axis, 0.5] = widths
+        measures[axis, 0.0] = (
+            0.5 * np.r_[widths[0], widths[:-1] + widths[1:], widths[-1]]
         )
+        center = spec.center[_AXIS_INDEX[axis]]
+        start = max(
+            0, int(np.searchsorted(edges, center - extent / 2, "right")) - 1 - pad
+        )
+        stop = min(widths.size, int(np.searchsorted(edges, center + extent / 2)) + pad)
+        if stop - start < 2:
+            nearest = int(np.argmin(np.abs(0.5 * (edges[:-1] + edges[1:]) - center)))
+            start = max(0, nearest - 1)
+            stop = min(widths.size, start + 2)
+        bounds[axis] = start, stop
 
     sign = _direction_sign(spec.direction)
     indices: dict[str, ComponentIndex] = {}
-    profiles = {}
+    profiles, weights = {}, {}
     for name in _COMPONENTS:
         values = launch_samples(fields[name], name, spec)
         offsets = component_axis_offsets_3d(name)
@@ -1120,6 +1118,10 @@ def _build_profiles(
             if offsets[axis] == 0.5 and stop - start > 1:
                 stop -= 1
             slices.append(slice(start, min(stop, size)))
+        weights[name] = np.outer(
+            measures[row, offsets[row]][slices[0]],
+            measures[column, offsets[column]][slices[1]],
+        )
         cropped = values[tuple(slices)]
         window = _tukey2d(cropped.shape, alpha=spec.aperture_window_alpha)
         profiles[name] = sign * cropped * window
@@ -1130,13 +1132,8 @@ def _build_profiles(
         index.insert("zyx".index(spec.axis), _launch_plane(spec, name))
         indices[name] = index[0], index[1], index[2]
 
-    initial_power = _normalize_profiles(
-        profiles,
-        axis=spec.axis,
-        measure=_profile_integration_weights(spec, profiles, indices),
-        direction_sign=sign,
-    )
-    return profiles, indices, {"initial_power": initial_power}
+    power = _normalize_profiles(profiles, spec.axis, weights, sign)
+    return profiles, indices, weights, power
 
 
 def _transpose_between_axes(
@@ -1162,81 +1159,6 @@ def _axis_edges(spec: ModePlaneSpec, axis: AxisName) -> np.ndarray:
     if spec.grid is None:
         return np.arange(count + 1, dtype=float) * float(spec.resolution)
     return np.asarray(spec.grid.axis_edges(axis), dtype=float)
-
-
-def _padded_bounds(
-    center_value: float,
-    extent: float,
-    resolution: float,
-    limit: int,
-    pad_cells: int,
-    *,
-    edges: np.ndarray | None = None,
-) -> tuple[int, int]:
-    if edges is not None:
-        edge_array = np.asarray(edges, dtype=float)
-        lower = float(center_value) - 0.5 * float(extent)
-        upper = float(center_value) + 0.5 * float(extent)
-        start = int(np.searchsorted(edge_array, lower, side="right") - 1)
-        stop = int(np.searchsorted(edge_array, upper, side="left"))
-        start = max(0, start - max(0, int(pad_cells)))
-        stop = min(int(limit), stop + max(0, int(pad_cells)))
-        if stop - start < 2:
-            center_idx = int(
-                np.argmin(
-                    np.abs(0.5 * (edge_array[:-1] + edge_array[1:]) - center_value)
-                )
-            )
-            start = max(0, center_idx - 1)
-            stop = min(int(limit), start + 2)
-        return start, stop
-    padded = float(extent) + 2.0 * max(0, int(pad_cells)) * float(resolution)
-    center_idx = round(float(center_value) / float(resolution))
-    half = max(1, round(0.5 * padded / float(resolution)))
-    return max(0, center_idx - half), min(int(limit), center_idx + half)
-
-
-def _component_axis_measure(
-    spec: ModePlaneSpec,
-    component: str,
-    axis: AxisName,
-    selector: slice | int,
-) -> np.ndarray:
-    widths = np.diff(_axis_edges(spec, axis))
-    if component_axis_offsets_3d(component)[axis] == 0.5:
-        values = widths
-    else:
-        values = np.empty(widths.size + 1, dtype=float)
-        values[0], values[-1] = 0.5 * widths[0], 0.5 * widths[-1]
-        if widths.size > 1:
-            values[1:-1] = 0.5 * (widths[:-1] + widths[1:])
-    if isinstance(selector, slice):
-        return np.asarray(values[selector], dtype=float)
-    return np.asarray([values[int(selector)]], dtype=float)
-
-
-def _profile_integration_weights(
-    spec: ModePlaneSpec,
-    profiles: Mapping[str, np.ndarray],
-    indices: Mapping[str, ComponentIndex],
-) -> dict[str, np.ndarray]:
-    """Return component-staggered transverse area weights for modal flux."""
-    weights = {}
-    col_axis, row_axis = _solver_axes_for_axis(spec.axis)
-    axis_pos = {"z": 0, "y": 1, "x": 2}
-    for component in _COMPONENTS:
-        if component not in profiles or component not in indices:
-            continue
-        index = indices[component]
-        row = _component_axis_measure(
-            spec, component, row_axis, index[axis_pos[row_axis]]
-        )
-        col = _component_axis_measure(
-            spec, component, col_axis, index[axis_pos[col_axis]]
-        )
-        shape = np.atleast_2d(np.asarray(profiles[component])).shape
-        weights[component] = row[: shape[0], None] * col[None, : shape[1]]
-    return weights
 
 
 def _tukey2d(shape: tuple[int, int], alpha: float) -> np.ndarray:
@@ -1269,22 +1191,15 @@ def _normalize_profiles_by_phase_referenced_flux(
     resolution: float,
     grid=None,
 ) -> tuple[dict[str, np.ndarray], float, float]:
-    referenced = _phase_reference_profiles(
-        profiles,
-        indices,
-        axis=axis,
-        omega=omega,
-        k_num=k_num,
-        ref_coord=ref_coord,
-        resolution=resolution,
-        grid=grid,
-    )
-    flux = _modal_power(
-        referenced,
-        axis=axis,
-        measure=d_area,
-        direction_sign=direction_sign,
-    )
+    referenced = {}
+    for component, value in profiles.items():
+        axis_idx = _axis_index(indices.get(component), axis)
+        coord = _axis_coordinate(component, axis_idx, axis, resolution, grid)
+        delay = _phase_delay(omega, k_num, coord - ref_coord)
+        referenced[component] = np.asarray(value, dtype=np.complex128) * np.exp(
+            -1j * omega * delay
+        )
+    flux = _modal_power(referenced, axis, d_area, direction_sign)
     if (not np.isfinite(flux)) or abs(flux) <= np.finfo(float).tiny:
         return profiles, 1.0, float(flux)
     scale = float(np.sqrt(1.0 / abs(flux)))
@@ -1298,28 +1213,6 @@ def _normalize_profiles_by_phase_referenced_flux(
     )
 
 
-def _phase_reference_profiles(
-    profiles: dict[str, np.ndarray],
-    indices: dict[str, ComponentIndex],
-    *,
-    axis: AxisName,
-    omega: float,
-    k_num: float,
-    ref_coord: float,
-    resolution: float,
-    grid=None,
-) -> dict[str, np.ndarray]:
-    out = {}
-    for component, value in profiles.items():
-        axis_idx = _axis_index(indices.get(component), axis)
-        coord = _axis_coordinate(component, axis_idx, axis, resolution, grid)
-        delay = _phase_delay(omega, k_num, coord - ref_coord)
-        out[component] = np.asarray(value, dtype=np.complex128) * np.exp(
-            -1j * omega * delay
-        )
-    return out
-
-
 def _runtime_oriented_profiles(
     profiles: dict[str, np.ndarray],
     axis: AxisName,
@@ -1328,14 +1221,9 @@ def _runtime_oriented_profiles(
     out = {
         key: np.asarray(value, dtype=np.complex128) for key, value in profiles.items()
     }
-    if axis != "y":
-        return out
-    if direction_sign > 0.0:
-        out["Ex"] = -out["Ex"]
-        out["Hz"] = -out["Hz"]
-    else:
-        out["Ez"] = -out["Ez"]
-        out["Hx"] = -out["Hx"]
+    if axis == "y":
+        for name in ("Ex", "Hz") if direction_sign > 0 else ("Ez", "Hx"):
+            out[name] = -out[name]
     return out
 
 
