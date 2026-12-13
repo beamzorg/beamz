@@ -69,6 +69,8 @@ def compile_dispersion(
 ):
     regions = []
     alpha = {}
+    cell_shape = grid.material_grid.shape
+    shape = (-1,) + (1,) * len(cell_shape)
     for medium, supports in grid.material_grid.dispersion:
         poles = np.asarray(medium.poles, dtype=complex)
         scaled = dt * poles[:, 0]
@@ -80,13 +82,12 @@ def compile_dispersion(
             a = np.concatenate((a, a.conj()))
             b = np.concatenate((b, b.conj()))
         # Coefficients depend on the material, not the staggered component.
-        shape = (-1,) + (1,) * len(grid.material_grid.shape)
         a_device = jnp.asarray(a.reshape(shape), dtype=jnp.complex64)
         b_device = jnp.asarray(b.reshape(shape), dtype=jnp.complex64)
         for component, weight in supports.items():
             if periodic_axes:
                 weight = periodic_support_average(
-                    weight, grid.material_grid.shape, periodic_axes, grid.geometry
+                    weight, cell_shape, periodic_axes, grid.geometry
                 )
             else:
                 weight = np.asarray(weight)
@@ -95,15 +96,17 @@ def compile_dispersion(
                 continue
             slices = tuple(slice(*bounds) for bounds in active_bounds(active))
             cropped = np.asarray(weight[slices], dtype=np.float32)
-            region = PolarizationRegion(
-                component.lower(),
-                slices,
-                a_device,
-                b_device,
-                jnp.asarray(cropped),
-                (len(a), *cropped.shape),
+            weights = jnp.asarray(cropped)
+            regions.append(
+                PolarizationRegion(
+                    component.lower(),
+                    slices,
+                    a_device,
+                    b_device,
+                    weights,
+                    (len(a), *weights.shape),
+                )
             )
-            regions.append(region)
             if component not in alpha:
                 alpha[component] = np.zeros(weight.shape, dtype=np.float64)
             alpha[component][slices] += response * cropped
@@ -195,53 +198,44 @@ def update_anisotropic_electric(old, state, plan, native=False):
 
 
 def update_dispersion(old, state, plan):
-    if not plan.regions and not plan.interfaces:
+    if not plan.scalar_state_count:
         return state
     histories = {
         name: jnp.zeros_like(getattr(state, name)) for name, *_ in plan.coefficients
     }
-    bulk_states = state.polarization[: len(plan.regions)]
-    interface_states = state.polarization[len(plan.regions) :]
-    for region, q in zip(plan.regions, bulk_states, strict=True):
+    # Polarization is ordered as bulk poles, interface poles, then tensor states.
+    # Only the first two segments participate in this constitutive update.
+    bulk_end, scalar_end = len(plan.regions), plan.scalar_state_count
+    poles = list(state.polarization)
+    for region, q in zip(plan.regions, poles[:bulk_end], strict=True):
         total = jnp.sum((region.a - 1) * q, axis=0)
         change = total if plan.complex_fields else 2 * jnp.real(total)
-        histories[region.component] = (
-            histories[region.component].at[region.slices].add(change)
-        )
+        name = region.component
+        histories[name] = histories[name].at[region.slices].add(change)
     contexts = []
+    interface_states = poles[bulk_end:scalar_end]
     for interface, q in zip(plan.interfaces, interface_states, strict=True):
+        name = interface.component
         history, context = interface_history(
-            interface,
-            q,
-            getattr(old, interface.component),
-            complex_fields=plan.complex_fields,
+            interface, q, getattr(old, name), complex_fields=plan.complex_fields
         )
         contexts.append(context)
-        value = histories[interface.component]
-        histories[interface.component] = (
+        value = histories[name]
+        histories[name] = (
             value.reshape(-1).at[interface.indices].add(history).reshape(value.shape)
         )
-    fields = {}
-    for name, ratio, inverse, response in plan.coefficients:
-        fields[name] = ratio * getattr(state, name) - inverse * (
-            histories[name] + response * getattr(old, name)
+
+    fields = {
+        name: ratio * getattr(state, name)
+        - inverse * (histories[name] + response * getattr(old, name))
+        for name, ratio, inverse, response in plan.coefficients
+    }
+    for i, region in enumerate(plan.regions):
+        name, part = region.component, region.slices
+        drive = getattr(old, name)[part] + fields[name][part]
+        poles[i] = region.a * poles[i] + region.b * region.weights * drive
+    for i, interface in enumerate(plan.interfaces):
+        poles[bulk_end + i] = advance_interface(
+            interface, interface_states[i], contexts[i], fields[interface.component]
         )
-    polarization = tuple(
-        region.a * q
-        + region.b
-        * region.weights
-        * (
-            getattr(old, region.component)[region.slices]
-            + fields[region.component][region.slices]
-        )
-        for region, q in zip(plan.regions, bulk_states, strict=True)
-    )
-    polarization += tuple(
-        advance_interface(interface, q, context, fields[interface.component])
-        for interface, q, context in zip(
-            plan.interfaces, interface_states, contexts, strict=True
-        )
-    )
-    # Tensor-pole states (if any) follow the scalar states and advance elsewhere.
-    polarization += tuple(state.polarization[plan.scalar_state_count :])
-    return state._replace(**fields, polarization=polarization)
+    return state._replace(**fields, polarization=tuple(poles))

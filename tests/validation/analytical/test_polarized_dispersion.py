@@ -270,3 +270,46 @@ def test_source_rejects_pure_normal_interface_when_bulk_weight_is_zero():
     )
     with pytest.raises(ValueError, match="nondispersive"):
         sim.compile(backend="jax")
+
+
+@pytest.mark.parametrize("smoothing", ["volume", "farjadpour_diagonal"])
+def test_bulk_interface_and_tensor_poles_keep_distinct_continuation_states(smoothing):
+    from beamz.design.raster import Box, Grid, Object, RasterOptions, Scene
+
+    tensor = bz.AnisotropicMedium(
+        2.0, electric_poles=[bz.TensorPole.lorentz(3.0, resonance=6e15, damping=3e14)]
+    )
+    scene = Scene(
+        materials=(bz.Material(1), tensor, material("lorentz")),
+        objects=(
+            Object(Box((0, 0, 0), (0.16e-6, 0.4e-6, 0.1e-6)), 1),
+            Object(Box((0.33e-6, 0, 0), (0.5e-6, 0.4e-6, 0.1e-6)), 2),
+        ),
+    )
+    sim = bz.Simulation(
+        scene=scene,
+        raster_grid=Grid.uniform((0, 0, 0), (0.5e-6, 0.4e-6, 0.1e-6), (10, 8, 1)),
+        raster_options=RasterOptions(smoothing=smoothing),
+        polarization="te",
+        time=np.arange(4) * 1e-17,
+    )
+    plan = sim.compile(backend="jax").dispersion
+    assert bool(plan.interfaces) == (smoothing == "farjadpour_diagonal")
+    state = sim.initial_state()
+    state = state._replace(ex=jnp.ones_like(state.ex))
+    first = sim.step(state, backend="jax")
+    split = plan.scalar_state_count
+    assert any(np.any(q) for q in first.polarization[:split])
+    assert any(np.any(q) for q in first.polarization[split:])
+    scalar_update = update_dispersion(first, first, plan)
+    for old, new in zip(
+        first.polarization[split:], scalar_update.polarization[split:], strict=True
+    ):
+        np.testing.assert_array_equal(old, new)
+    full = sim.advance(state=state, num_steps=4, backend="jax", performance=False).state
+    resumed = sim.advance(
+        state=first, num_steps=3, backend="jax", performance=False
+    ).state
+    for a, b in zip(full.polarization, resumed.polarization, strict=True):
+        np.testing.assert_allclose(a, b, rtol=1e-6, atol=1e-7)
+    np.testing.assert_allclose(full.ex, resumed.ex, rtol=1e-6, atol=1e-7)
