@@ -227,7 +227,7 @@ def _phase_with_vjp(arguments, result_values, attributes):
 
 def _dft_phase_steps(packed_monitors, steps):
     # Limit the three workspaces to 3 MiB in total and fit CUDA grid.z.
-    monitors, frequencies = packed_monitors[2].shape
+    monitors, frequencies = packed_monitors[abi.MONITOR_FREQUENCIES_INPUT].shape
     return steps if steps <= 65535 and steps * monitors * frequencies <= 262144 else 1
 
 
@@ -295,7 +295,7 @@ def reverse_material_step(
                 observation_step_offset,
             )
         )
-        monitors, frequencies = packed_monitors[2].shape
+        monitors, frequencies = packed_monitors[abi.MONITOR_FREQUENCIES_INPUT].shape
         steps = (
             _dft_phase_steps(packed_monitors, iteration.size) if batch_dft_phases else 1
         )
@@ -586,13 +586,13 @@ def _replace_temporal_cpml_outputs(
 ):
     field_start = 0 if nsteps % 2 == 0 else _FIELD_COUNT
     if temporal_steps == 2 and nsteps % 4 == 2:
-        field_start = 2 * _FIELD_COUNT + 4 * _CPML_TERM_COUNT
-    psi_start = 2 * _FIELD_COUNT
-    psi_swaps = (
-        nsteps // 2 + nsteps % 2 if cpml_pair and temporal_steps == 2 else nsteps
+        field_start = abi.TEMPORAL_E_PSI_WORKSPACE_OFFSET + _CPML_TERM_COUNT
+    swaps = (nsteps + 1) // 2 if cpml_pair and temporal_steps == 2 else nsteps
+    psi_start = (
+        abi.TEMPORAL_H_PSI_WORKSPACE_OFFSET
+        if swaps % 2
+        else abi.TEMPORAL_H_PSI_OUTPUT_OFFSET
     )
-    if psi_swaps % 2:
-        psi_start += 2 * _CPML_TERM_COUNT
     fields = tuple(
         value[tuple(slice(0, n) for n in original.shape)]
         for value, original in zip(
@@ -1017,7 +1017,7 @@ def _pair_publication_mask(state, packed_monitors):
     nz, ny, nx = (max(field.shape[a] for field in fields) for a in range(3))
     mask = jnp.zeros((nz, (ny + 7) // 8, (nx + 15) // 16), dtype=jnp.int32)
     for component, field in enumerate(fields):
-        indices = packed_monitors[0][:, component].reshape(-1)
+        indices = packed_monitors[abi.MONITOR_INDICES_INPUT][:, component].reshape(-1)
         z = indices // (field.shape[1] * field.shape[2])
         y = (indices // field.shape[2]) % field.shape[1]
         x = indices % field.shape[2]
@@ -1125,7 +1125,11 @@ def run_program_steps(
         kind = "monitor"
     else:
         kind = "source" if groups is not None else "steps"
-    count = 0 if packed_monitors is None else int(packed_monitors[2].shape[0])
+    count = (
+        0
+        if packed_monitors is None
+        else int(packed_monitors[abi.MONITOR_FREQUENCIES_INPUT].shape[0])
+    )
     plan = _native_schedule_plan(
         state,
         ctx,
@@ -1163,7 +1167,7 @@ def run_program_steps(
             phase_steps=phase_steps,
         )
         if plan.temporal_steps == 2 and packed_monitors is not None:
-            points = int(packed_monitors[0].shape[2])
+            points = int(packed_monitors[abi.MONITOR_INDICES_INPUT].shape[2])
             extra = (jnp.empty((count, 6, points, 2), jnp.float32),)
             launch.arguments.append(_pair_publication_mask(state, packed_monitors))
     target = (

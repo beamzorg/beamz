@@ -24,6 +24,9 @@ class _Layout:
     deferred: frozenset[int] = frozenset()
     zeroable: frozenset[int] = frozenset()
 
+    def source_slots(self, offset: int) -> range:
+        return range(self.source + offset, self.monitor, abi.SOURCE_GROUP_BUFFER_COUNT)
+
     def unpack_state(self, leaves):
         """Decode the physical banks followed by the three DFT accumulators."""
         if len(leaves) != len(self.outputs):
@@ -47,7 +50,8 @@ def _layout(cpml: bool = True) -> _Layout:
         **{f"e_{kind}_{axis}":electric+k*3+i for k,kind in enumerate(("decay","source")) for i,axis in enumerate("xyz")},
         **{f"{p}_metric_{axis}":o+i for p,o in zip(("h","e"),metrics,strict=True) for i,axis in enumerate("zyx")},
         **{f"source_{p}_{axis}_coefficients":source+(k*3+i)*abi.SOURCE_GROUP_BUFFER_COUNT for k,p in enumerate(_PHASES) for i,axis in enumerate("xyz")},
-        **{n:monitor+abi.MONITOR_DFT_RE_INPUT+i for i,n in enumerate(_DFT)},
+        **dict(zip(_DFT, (monitor + abi.MONITOR_DFT_RE_INPUT, monitor + abi.MONITOR_DFT_IM_INPUT,
+                         monitor + abi.MONITOR_DFT_WEIGHT_INPUT), strict=True)),
         **{n:monitor+i for n,i in (("monitor_frequencies",abi.MONITOR_FREQUENCIES_INPUT),("time",abi.MONITOR_TIME_INPUT),("current_step",abi.MONITOR_CURRENT_STEP_INPUT),("elapsed_steps",abi.MONITOR_ELAPSED_STEPS_INPUT))},
         "e_term_metadata":electric+abi.FIELD_COUNT, "workspace_hx":graph, "workspace_psi_0":graph+abi.FIELD_COUNT}
     deferred = frozenset((*range(graph,source), *range(monitor+abi.MONITOR_INPUT_COUNT,count)))

@@ -23,15 +23,10 @@ from beamz.lattice import (
     sample_voxel_grid_at_component_2d,
     sample_voxel_grid_at_component_3d,
 )
+from beamz.simulation import _cuda_abi as abi
 from beamz.simulation import jax_sharding, kernels, sharding
-from beamz.simulation._cuda_abi import (
-    CUDA_CPML_PAIR,
-    CUDA_FIELD_PAD32,
-    CUDA_FIELD_PAD64,
-    CUDA_FIELD_PAD_Y8,
-    CUDA_TEMPORAL_PAIR,
-)
 from beamz.simulation.backend import (
+    _FIELD_PADDING,
     cuda_storage_axes_from_env,
     resolve_backend,
 )
@@ -141,8 +136,7 @@ def _build_differentiable_scan(program: CompiledProgram, checkpoint_interval):
         raise ValueError("CUDA autodiff requires BEAMZ_CUDA_STORAGE_AXES=012")
     # Adjoint layouts use logical Yee supports without forward-only padding or pairing.
     if cuda:
-        pad = CUDA_FIELD_PAD32 | CUDA_FIELD_PAD64 | CUDA_FIELD_PAD_Y8
-        forward_only = pad | CUDA_TEMPORAL_PAIR | CUDA_CPML_PAIR
+        forward_only = _FIELD_PADDING | abi.CUDA_TEMPORAL_PAIR | abi.CUDA_CPML_PAIR
         cfg = replace(cfg, cuda_flags=cfg.cuda_flags & ~forward_only)
     context = _step_context(program, cfg, differentiable=True)
     update_kernel = (

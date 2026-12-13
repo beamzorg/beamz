@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 
 from beamz.devices.monitors.compiler import pack_monitor_layout
+from beamz.simulation import _cuda_abi as abi
 from beamz.simulation import backend as backends
 
 from ._capabilities import _Unsupported
@@ -174,7 +175,7 @@ class _Session:
                     temporal_reason = "temporal execution requires symmetric CPML12 without PEC"
                 elif min(min(self.packet._buffer(name).shape) for name in _FIELDS) <= 24:
                     temporal_reason = "temporal execution requires a positive interior beyond CPML12"
-            groups = tuple(self.packet.arguments[i].shape[0] for i in range(layout.source,layout.monitor,3))
+            groups = tuple(self.packet.arguments[i].shape[0] for i in layout.source_slots(abi.SOURCE_GROUP_COEFFICIENTS_INPUT))
             coincident = int(self.packet.attributes["coincident_source_group_mask"])
             temporal_sources = getattr(module, "compiled_temporal_sources", False)
             if not temporal_sources and any(count>1 and not (coincident>>i)&1 for i,count in enumerate(groups)):
@@ -446,7 +447,8 @@ class _Session:
 
     def _observation_report(self):
         layout = self.packet._layout
-        gathers = self.packet.arguments[layout.monitor:layout.monitor + 2]
+        gathers = tuple(self.packet.arguments[layout.monitor + i]
+                        for i in (abi.MONITOR_INDICES_INPUT, abi.MONITOR_WEIGHTS_INPUT))
         return {
             "temporal_blocks": self._temporal_blocks,
             "ordinary_tail_steps": self._ordinary_tail_steps,
@@ -455,7 +457,7 @@ class _Session:
             "dft_gather_bytes": sum(value.nbytes for value in gathers),
             "dft_gather_layout": "ragged" if len(gathers[0].shape) == 2 else "rectangular",
             "source_waveform_bytes": sum(
-                self.packet.arguments[i].nbytes for i in range(layout.source + 1, layout.monitor, 3)
+                self.packet.arguments[i].nbytes for i in layout.source_slots(abi.SOURCE_GROUP_WAVEFORMS_INPUT)
             ),
         }
 
