@@ -11,15 +11,12 @@ from jax.scipy.special import logsumexp
 
 from beamz.analysis.data import analysis_data
 from beamz.analysis.modal_projection import geometry
-from beamz.analysis.mode_projection import (
-    _build_port_projection,
-    _modal_coefficient_rows_3d,
-)
-from beamz.analysis.sparameters import _wave_selectors
+from beamz.analysis.mode_projection import _build_port_projection, _monitor_ports
 from beamz.devices.monitors import ModeMonitor
-from beamz.devices.ports import Port
 from beamz.lattice import _FIELD_COMPONENTS
 from beamz.simulation.observe import normalization_from_result
+
+from .modes import _coupled_rows
 
 
 class ModalObjective:
@@ -231,19 +228,14 @@ class ModePower(ModalObjective):
             selected.append(int(matches[0]))
         if not selected:
             raise ValueError("ModePower requires at least one recorded frequency.")
-        mode = monitor.mode_spec
-        if not program.config.is_3d and not mode.polarization:
-            mode = replace(mode, polarization=program.config.polarization_2d)
-
-        def port(index: int) -> Port:
-            return Port(
-                center=monitor.center,
-                size=monitor.size,
-                name=f"{self.monitor}_mode_{index}",
-                mode_spec=replace(mode, mode_index=index),
-                direction="+",
+        # Reuse the port family for every direction and selected frequency.
+        port_key = ("ports", self.monitor)
+        if port_key not in cache:
+            pol = None if program.config.is_3d else program.config.polarization_2d
+            cache[port_key] = _monitor_ports(
+                monitor, self.monitor, monitor.mode_spec, pol
             )
-
+        ports = cache[port_key]
         monitor_index = list(results.monitors).index(self.monitor)
         spec = next(
             item for item in program.monitors if item.monitor_index == monitor_index
@@ -270,35 +262,18 @@ class ModePower(ModalObjective):
         # Share physical mode bases across objectives, directions, and modes.
         # This cache belongs to one fixed simulation; it never follows updates.
         mode_cache = cache.setdefault(("mode_projections", self.monitor), {})
-        target = port(self.mode_index)
         lane = int(self.direction == "-")
-        if program.config.is_3d:
-            branch = _wave_selectors(target, is_3d=True)[lane]
-            lane = 2 * self.mode_index + (branch == "minus")
         for frequency in np.asarray(data.frequencies)[selected]:
             freq = float(frequency)
             if program.config.is_3d:
-                group_key = ("coupled_rows", self.monitor, freq)
-                if group_key not in cache:
-                    projections = [
-                        _build_port_projection(data, port(i), monitor, freq, mode_cache)
-                        for i in range(mode.num_modes)
-                    ]
-                    cache[group_key] = (
-                        projections,
-                        _modal_coefficient_rows_3d(projections),
-                    )
-                projections, coefficients = cache[group_key]
+                projections, coefficients = _coupled_rows(
+                    data, ports, freq, spec.dft_point_count, mode_cache
+                )
                 projection = projections[self.mode_index]
-                row = coefficients[lane]
-                # ModeMonitor samples are already on the analysis plane.
-                if row.size != len(projection["components"]) * spec.dft_point_count:
-                    raise ValueError(
-                        "3D modal projection and monitor sampling shapes differ."
-                    )
+                row = coefficients[self.mode_index, lane]
             else:
                 projection = _build_port_projection(
-                    data, target, monitor, freq, mode_cache
+                    data, ports[self.mode_index], monitor, freq, mode_cache
                 )
                 pinv = projection["pinv"][lane]
                 row = pinv * projection.get("projection_weights", 1.0)

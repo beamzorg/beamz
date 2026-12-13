@@ -329,29 +329,17 @@ def mode_data(results, name):
         If no monitor result exists under ``name``.
     """
     from beamz.analysis import sparameters as _sp
-    from beamz.devices.ports import Port
+    from beamz.analysis.mode_projection import _monitor_ports
 
     data = analysis_data(results, name)
     monitor = data.monitor_geometry
     if not isinstance(monitor, ModeMonitor):
         raise TypeError(f"Monitor {name!r} is not a mode monitor.")
     freqs = data.frequencies
-    spec = monitor.mode_spec
-    if not data.is_3d and not spec.polarization:
-        spec = replace(spec, polarization=data.coordinates.polarization_2d)
-    num_modes = int(spec.num_modes or 1)
     monitor_name = str(monitor.name or name)
-    ports = [
-        Port(
-            center=monitor.center,
-            size=monitor.size,
-            name=f"{monitor_name}_m{idx}",
-            monitor_name=monitor_name,
-            direction="+",
-            mode_spec=replace(spec, mode_index=idx),
-        )
-        for idx in range(num_modes)
-    ]
+    pol = None if data.is_3d else data.coordinates.polarization_2d
+    ports = _monitor_ports(monitor, monitor_name, monitor.mode_spec, pol)
+    num_modes = len(ports)
     waves = _sp._extract_port_waves_dft(
         {monitor_name: data}, ports=ports, frequencies=freqs
     )

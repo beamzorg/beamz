@@ -1,26 +1,50 @@
 """Fixed modal projections for objectives built from differentiable DFT fields."""
 
-from dataclasses import replace
+from typing import Any
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
-from beamz.analysis.data import analysis_data
-from beamz.analysis.modal_projection.geometry import (
-    _monitor_component_plane_coords_3d,
-)
+from beamz.analysis.data import AnalysisData, analysis_data
 from beamz.analysis.mode_projection import (
     _build_port_projection,
-    _mode_basis,
-    _overlap_matrix,
-    _overlap_rows,
-    _solve_overlap,
+    _modal_coefficient_rows_3d,
+    _monitor_ports,
 )
+from beamz.analysis.sparameters import _wave_selectors
 from beamz.devices.modes.specs import ModeSpec
 from beamz.devices.monitors.monitors import ModeMonitor
 from beamz.devices.ports import Port
 from beamz.lattice import _FIELD_COMPONENTS
+
+
+def _coupled_rows(
+    data: AnalysisData,
+    ports: tuple[Port, ...],
+    frequency: float,
+    points: int,
+    cache: dict,
+) -> tuple[list[dict[str, Any]], np.ndarray]:
+    """Freeze a joint projection in (mode, physical direction, sample) order.
+
+    ModeMonitor already gathers all four tangential fields at common analysis
+    coordinates. Its adjoint needs the overlap rows directly on those samples.
+    """
+    key = ("coupled_rows", ports[0].monitor_name, frequency)
+    if key not in cache:
+        projections = [
+            _build_port_projection(data, p, data.monitor_geometry, frequency, cache)
+            for p in ports
+        ]
+        rows = _modal_coefficient_rows_3d(projections)
+        if rows.shape[1] != len(projections[0]["components"]) * points:
+            raise ValueError("3D modal projection and monitor sampling shapes differ.")
+        rows = rows.reshape(len(ports), 2, -1)
+        if _wave_selectors(ports[0], is_3d=True)[0] == "minus":
+            rows = rows[:, ::-1]
+        cache[key] = projections, rows
+    return cache[key]
 
 
 def build_mode_projector(results, monitor):
@@ -43,65 +67,24 @@ def build_mode_projector(results, monitor):
     geometry = data.monitor_geometry
     if not data.is_3d or not isinstance(geometry, ModeMonitor):
         raise ValueError("A fixed modal projector requires a 3D ModeMonitor")
-    count = int(geometry.mode_spec.num_modes or 1)
-    components = _FIELD_COMPONENTS
     points = data.field("Ex").shape[-1]
-    matrices = []
-    cache = {}
     mode = ModeSpec(
-        num_modes=count,
+        num_modes=geometry.mode_spec.num_modes or 1,
         polarization=geometry.mode_spec.polarization or "te",
         target_neff=geometry.mode_spec.target_neff,
     )
-    ports = [
-        Port(
-            center=geometry.center,
-            size=geometry.size,
-            name=f"{monitor}_m{i}",
-            monitor_name=monitor,
-            direction="+",
-            mode_spec=replace(mode, mode_index=i),
+    ports = _monitor_ports(geometry, monitor, mode)
+    nf, count = len(data.frequencies), len(ports)
+    matrices = np.zeros((nf, 2, count, 6, points), dtype=np.complex128)
+    for i, frequency in enumerate(data.frequencies):
+        projections, rows = _coupled_rows(data, ports, float(frequency), points, {})
+        names = projections[0]["components"]
+        indices = [_FIELD_COMPONENTS.index(c) for c in names]
+        matrices[i][:, :, indices] = rows.transpose(1, 0, 2).reshape(
+            2, count, len(names), points
         )
-        for i in range(count)
-    ]
-    for frequency in data.frequencies:
-        projections = [
-            _build_port_projection(data, p, geometry, float(frequency), cache)
-            for p in ports
-        ]
-        projection = projections[0]
-        axis = projection["axis"]
-        measure = projection["integration_weights"]
-        basis = _mode_basis(projections, projection["components"])
-        overlap = _overlap_matrix(basis, axis, measure).T
-        rows = _overlap_rows(basis, axis, measure)
-        rhs_weights = np.zeros((len(basis), 6, points), dtype=np.complex128)
-        dst0, dst1 = projection["analysis_coords0"], projection["analysis_coords1"]
-        plane_shape = (len(dst0), len(dst1))
-        for name in projection["components"]:
-            src0, src1 = _monitor_component_plane_coords_3d(data, geometry, name, axis)
-            if len(src0) * len(src1) != points:
-                raise ValueError("Mode projector and DFT sampling geometry disagree")
-            # Adjoint of the separable interpolation used by ordinary analysis.
-            interp0 = np.array(
-                [np.interp(dst0, src0, row) for row in np.eye(len(src0))]
-            )
-            interp1 = np.array(
-                [np.interp(dst1, src1, row) for row in np.eye(len(src1))]
-            )
-            for index, row in enumerate(rows[name]):
-                target = interp0 @ row.reshape(plane_shape) @ interp1.T
-                rhs_weights[index, components.index(name)] = target.reshape(-1)
-        weights = _solve_overlap(
-            overlap, rhs_weights.reshape(len(basis), -1), float(np.linalg.cond(overlap))
-        )
-        weights = weights.reshape(count, 2, 6, points)
-        # The discrete x/y basis stores its +axis branch second.
-        if axis in {"x", "y"}:
-            weights = weights[:, ::-1]
-        matrices.append(weights.transpose(1, 0, 2, 3))
-    weights = jnp.asarray(np.stack(matrices))
-    expected = (6, len(data.frequencies), points)
+    weights = jnp.asarray(matrices)
+    expected = (6, nf, points)
 
     @jax.jit
     def project(fields):

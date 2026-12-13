@@ -24,8 +24,29 @@ from beamz.devices.modes.fields import (
     _normalize_profiles,
 )
 from beamz.devices.modes.plane import solve_mode_plane_3d, solve_modes
+from beamz.devices.modes.specs import ModeSpec
 from beamz.devices.monitors.monitors import ModeMonitor
+from beamz.devices.ports import Port
 from beamz.lattice import yee_plane_area_weights
+
+
+def _monitor_ports(
+    monitor: ModeMonitor, name: str, mode: ModeSpec, polarization_2d: str | None = None
+) -> tuple[Port, ...]:
+    """One positive-axis analysis port per recorded mode, in solver order."""
+    if polarization_2d and not mode.polarization:
+        mode = replace(mode, polarization=polarization_2d)
+    return tuple(
+        Port(
+            center=monitor.center,
+            size=monitor.size,
+            name=f"{name}_m{i}",
+            monitor_name=name,
+            direction="+",
+            mode_spec=replace(mode, mode_index=i),
+        )
+        for i in range(mode.num_modes)
+    )
 
 
 def _material_region(sim: AnalysisData):
