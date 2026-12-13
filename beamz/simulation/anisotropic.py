@@ -1040,7 +1040,7 @@ def tensor_pole_weights(fraction, drive, box: YeeBox):
     return diagonal, cross
 
 
-def _compile_tensor_region(poles, fraction, box, dt, inverse):
+def _compile_tensor_region(poles, fraction, box, dt, inverse, *, dtype=jnp.float32):
     weights = np.stack([np.asarray(p.weight) for p in poles])  # (poles, 6)
     if fraction.ndim == 2 and np.any(weights[:, 4:] != 0.0):
         raise ValueError(
@@ -1053,7 +1053,7 @@ def _compile_tensor_region(poles, fraction, box, dt, inverse):
     # tiny factor first would underflow float32.
     drive = weights * c3[:, None]
     reshape = (-1,) + (1,) * fraction.ndim
-    cropped = jnp.asarray(fraction[box.cell_slices], dtype=jnp.float32)
+    cropped = jnp.asarray(fraction[box.cell_slices], dtype=dtype)
     diagonal, offdiagonal = tensor_pole_weights(cropped, drive, box)
     return TensorPolarizationRegion(
         box,

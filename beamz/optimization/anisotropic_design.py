@@ -210,14 +210,13 @@ class AnisotropicDesignBinding:
             indices = unclaimed.pop(cache_token(medium.cache_spec()), None)
             entries.append(_MediumEntry(medium, fraction * outside, indices))
         for indices in unclaimed.values():
-            zero = np.zeros(self.material_grid.shape)
+            zero = np.broadcast_to(0.0, self.mask.shape)
             entries.append(_MediumEntry(self.materials[indices[0]], zero, indices))
         return tuple(entries)
 
-    def _fraction(self, entry: _MediumEntry, rho):
+    def _fraction(self, entry: _MediumEntry, weights: list):
         if entry.indices is None:
             return entry.base_fraction
-        weights = material_weights(rho, len(self.materials))
         weight = sum(weights[i] for i in entry.indices)
         return entry.base_fraction + self.mask * weight
 
@@ -281,14 +280,11 @@ class AnisotropicDesignBinding:
         yee_tensors = dict(grid.yee_tensors)
         if full:
             yee_tensors.update({lattice._TENSOR[c]: v for c, v in supports.items()})
-        fractions = [
-            (entry.medium, np.asarray(self._fraction(entry, rho)))
-            for entry in self.entries
-        ]
+        weights = material_weights(rho, len(self.materials)) if self.entries else []
         tensor_dispersion = tuple(
-            (medium, np.clip(fraction, 0.0, 1.0))
-            for medium, fraction in fractions
-            if np.any(fraction > 1e-7)
+            (entry.medium, fraction.clip(0.0, 1.0))
+            for entry in self.entries
+            if np.any((fraction := np.asarray(self._fraction(entry, weights))) > 1e-7)
         )
         return replace(
             grid,
@@ -331,72 +327,62 @@ class AnisotropicDesignBinding:
 
     def plan(self, program, rho, supports):
         """Anisotropic plan with design-dependent electric pole regions."""
-        from beamz.simulation.anisotropic import _pole_coefficients, tensor_pole_weights
+        return self._bound_plan(
+            program, rho, supports, self.coefficients(program, supports)
+        )
+
+    def _bound_plan(self, program, rho, supports, coefficients):
+        """Reuse the inverse already bound to the electric step in every pole box."""
+        from beamz.simulation.anisotropic import InverseOperator, _compile_tensor_region
 
         base = program.dispersion.anisotropic
-        if base is None:
-            return None
-        full = bool(program.coefficients.e_inverse_offdiagonal.size)
-        dt = float(program.config.dt)
-        owners = self._electric_region_owners(program)
+        if base is None or not base.electric_regions:
+            return base
+        cross = coefficients.e_inverse_offdiagonal
+        weights = material_weights(rho, len(self.materials))
         regions = []
-        for region, entry in zip(base.electric_regions, owners, strict=True):
-            if entry is None or entry.indices is None:
+        for region, entry in self._electric_regions(program):
+            if entry is None:
                 regions.append(region)
                 continue
             box = region.box
-            poles = [
-                p for p in entry.medium.electric_poles if isinstance(p, TensorPole)
-            ]
-            _c1, _c2, c3 = _pole_coefficients(poles, dt)
-            drive = np.stack([np.asarray(p.weight) for p in poles]) * c3[:, None]
-            fraction = jnp.asarray(self._fraction(entry, rho))[box.cell_slices]
-            diagonal, offdiagonal = tensor_pole_weights(fraction, drive, box)
+            diagonal = tuple(
+                getattr(coefficients, "e_inverse_diagonal_" + c[-1])[part]
+                if cross.size
+                else 1.0 / supports[c][(lattice._axis_index(c), *part)]
+                for c, part, _ in box._sites
+            )
+            offdiagonal = (
+                cross[box.shared_slices]
+                if cross.size and region.inverse.offdiagonal is not None
+                else None
+            )
             regions.append(
-                replace(
-                    region,
-                    diagonal=diagonal,
-                    offdiagonal=offdiagonal,
-                    inverse=self._inverse(box, supports, full, region.inverse),
+                _compile_tensor_region(
+                    entry.medium.electric_poles,
+                    self._fraction(entry, weights),
+                    box,
+                    float(program.config.dt),
+                    InverseOperator(diagonal, offdiagonal),
+                    dtype=None,
                 )
             )
         return replace(base, electric_regions=tuple(regions))
 
-    def _inverse(self, box, supports, full, previous):
-        from beamz.simulation.anisotropic import InverseOperator
-
-        diagonal = []
-        for c, part, _ in box._sites:
-            local = supports[c][(slice(None), *part)]
-            i = lattice._axis_index(c)
-            diagonal.append(
-                inverse_permittivity_components(local, xp=jnp)[..., i]
-                if full
-                else 1.0 / local[i]
-            )
-        offdiagonal = None
-        if full and previous.offdiagonal is not None:
-            node = supports["Node"][(slice(None), *box.shared_slices)]
-            offdiagonal = inverse_permittivity_components(node, xp=jnp)[..., 3:]
-        return InverseOperator(tuple(diagonal), offdiagonal)
-
-    def _electric_region_owners(self, program):
-        """Map each compiled electric region to its medium entry (plan order)."""
-        grid_media = program.grid.material_grid.tensor_dispersion
+    def _electric_regions(self, program):
+        """Pair each compiled electric region with its design owner, if any."""
+        designed = {
+            cache_token(e.medium.cache_spec()): e
+            for e in self.entries
+            if e.indices is not None
+        }
         owners = []
-        for medium, fraction in grid_media:
-            if not medium.electric_poles or not np.any(np.asarray(fraction) > 1e-7):
+        for medium, fraction in program.grid.material_grid.tensor_dispersion:
+            poles = medium.electric_poles
+            if not poles or not np.any(np.asarray(fraction) > 1e-7):
                 continue
-            entry = next(
-                (
-                    e
-                    for e in self.entries
-                    if e.medium.cache_spec() == medium.cache_spec()
-                ),
-                None,
-            )
-            if any(isinstance(p, TensorPole) for p in medium.electric_poles):
-                owners.append(entry)
-            if any(isinstance(p, GyrotropicPole) for p in medium.electric_poles):
+            if any(isinstance(p, TensorPole) for p in poles):
+                owners.append(designed.get(cache_token(medium.cache_spec())))
+            if any(isinstance(p, GyrotropicPole) for p in poles):
                 owners.append(None)
-        return owners
+        return zip(program.dispersion.anisotropic.electric_regions, owners, strict=True)

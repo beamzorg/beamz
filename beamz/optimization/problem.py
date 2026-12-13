@@ -205,7 +205,7 @@ class TopologyProblem:
                 rho = self._physical_density(density, beta)
                 supports = self._design.supports(rho)
                 coefficients = self._design.coefficients(program, supports)
-                plan = self._design.plan(program, rho, supports)
+                plan = self._design._bound_plan(program, rho, supports, coefficients)
                 return scan(self._initial, coefficients, None, None, plan)
             eps = self._permittivity(density, beta)
             if self._distributed_solver is None:
@@ -437,21 +437,17 @@ class TopologyProblem:
             )
         mask = np.asarray(mask, dtype=bool)
         # The design media's own regions are rebuilt from the density each run.
-        owners = (
-            design._electric_region_owners(program)
-            if design is not None
-            else [None] * len(plan.electric_regions)
+        fixed = (
+            plan.electric_regions
+            if design is None
+            else (
+                region
+                for region, owner in design._electric_regions(program)
+                if owner is None
+            )
         )
-        boxes = [
-            region.box
-            for region, owner in zip(plan.electric_regions, owners, strict=True)
-            if owner is None or owner.indices is None
-        ]
-        boxes += [region.box for region in plan.magnetic_regions]
-        if plan.magnetic is not None:
-            boxes.append(plan.magnetic.box)
-        for box in boxes:
-            if np.any(mask[box.cell_slices]):
+        for region in (*fixed, *plan.magnetic_regions, plan.magnetic):
+            if region is not None and np.any(mask[region.box.cell_slices]):
                 raise ValueError(
                     "TopologyProblem design regions must not overlap tensor permeability "
                     "or tensor-pole media (including their two-cell coupling halo)."
@@ -573,12 +569,8 @@ class TopologyProblem:
     @property
     def gradient_diagnostics(self):
         """Return spectral decay/solve diagnostics from the last gradient call."""
-        if (
-            self._spectral_adjoint is None
-            or self._spectral_adjoint.last_diagnostics is None
-        ):
-            return None
-        return dict(self._spectral_adjoint.last_diagnostics)
+        diagnostics = getattr(self._spectral_adjoint, "last_diagnostics", None)
+        return None if diagnostics is None else dict(diagnostics)
 
     def spectra(self, density, *, beta=1.0):
         """Return unweighted per-frequency powers for each objective term.
