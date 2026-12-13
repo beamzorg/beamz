@@ -406,27 +406,31 @@ def _capture(module, program, state, steps, *, minimum_recorder_chunk=1):
     return _Packet(buffers, attributes), (tensor, scatters, recorders), effects_bytes, chunk
 
 
+def _lossless_axes(grid: Any) -> frozenset[str]:
+    """Inspect each global electric support once, before partitioning."""
+    from beamz._region_array import any_nonzero
+
+    return frozenset(a for a in "xyz" if not any_nonzero(getattr(grid, "sig_" + a)))
+
+
 def _lower_coefficients(program, module, coefficient_table):
     from dataclasses import replace
 
-    from beamz.design.discretization import _allclose_bounded
     from beamz.simulation.compile import _elide_uniform_grid
 
-    epsilon = []; lossless = True
+    epsilon = []
     for component, axis in zip(("Ex", "Ey", "Ez"), "xyz", strict=True):
         shape = getattr(program.grid, component).shape
         region = getattr(program.grid, "region_" + axis)
         if any(s.indices(n) != (0, n, 1) for s, n in zip(region, shape, strict=True)):
             raise _Unsupported("CUDA coefficient lowering requires complete Yee supports")
-        sigma = getattr(program.grid, "sig_" + axis)
-        lossless &= _allclose_bounded(sigma, 0, rtol=0, atol=0)
         values = getattr(program.grid, "eps_" + axis)
         if values.dtype != np.float32:
             raise _Unsupported(
                 "CUDA coefficient lowering requires explicit FP32 Yee permittivity"
             )
         epsilon.append(values if values.shape == shape else np.broadcast_to(values, shape))
-    if not lossless:
+    if len(_lossless_axes(program.grid)) != 3:
         if not getattr(module,"compiled_general_ordinary",False):
             raise _Unsupported("Installed coefficient lowering requires lossless materials")
         changes = {f"e_{kind}_{axis}": _elide_uniform_grid(getattr(program.coefficients, f"e_{kind}_{axis}")) for kind in ("decay", "source") for axis in "xyz"}

@@ -48,6 +48,30 @@ def _summarize_diagnostics(diagnostics, domain_measure):
     return float(energy) * domain_measure, float(np.max(diagnostics["max_fields"])), bool(np.all(diagnostics["finite"]))
 
 
+def _recording_prefix(specs, histories, state, *, validate: bool = True) -> tuple:
+    """Copy only completed frames and preserve their original physical times."""
+    if state is None or not specs:
+        return ()
+    if validate and len(state.recorded_counts) != len(specs):
+        raise _Unsupported("Continuation requires a compatible recorder history")
+    step = int(state.current_step)
+    prefix = []
+    for spec in specs:
+        rid, interval = spec.recorder_index, int(spec.record_interval)
+        count = step // interval
+        if validate:
+            steps = state.recorded_steps[rid][:count]
+            if count != int(state.recorded_counts[rid]) or not np.array_equal(steps, np.arange(1, count + 1) * interval):
+                raise _Unsupported("Continuation requires a complete recorder prefix")
+        for index in spec.field_buffer_indices:
+            dst, src = histories[index], state.recorded_fields[index]
+            if validate and (src.dtype != dst.dtype or src.shape[1:] != dst.shape[1:] or src.shape[0] < count):
+                raise _Unsupported("Continuation requires matching recorder frame supports")
+            dst[:count] = src[:count]
+        prefix.append(np.array(state.recorded_times[rid][:count], copy=True))
+    return tuple(prefix)
+
+
 def _recording_state(specs, histories, clocks, dt, prefix, *, checkpoint_steps=()):
     """Rebuild each recorder's physical clock, retaining any resumed prefix."""
     step = int(clocks["current_step"])
@@ -289,31 +313,6 @@ class _Session:
                 if sign < 0:
                     np.negative(frame, out=frame)
 
-    def _restore_recordings(self, state):
-        self._recording_prefix = ()
-        if state is None or not self._recorder_specs:
-            return
-        step = int(state.current_step)
-        if len(state.recorded_counts) != len(self._recorder_specs):
-            raise _Unsupported("Continuation requires a compatible recorder history")
-        prefix = []
-        for spec in self._recorder_specs:
-            rid = spec.recorder_index
-            count = int(state.recorded_counts[rid])
-            indices = np.asarray(state.recorded_steps[rid])[:count]
-            times = np.asarray(state.recorded_times[rid])[:count]
-            interval = int(spec.record_interval)
-            if count != step // interval or not np.array_equal(indices, np.arange(1, count + 1) * interval):
-                raise _Unsupported("Continuation requires a complete recorder prefix")
-            for index in spec.field_buffer_indices:
-                dst = self.initial.recorded_fields[index]
-                src = np.asarray(state.recorded_fields[index])
-                if src.dtype != dst.dtype or src.shape[1:] != dst.shape[1:] or src.shape[0] < count:
-                    raise _Unsupported("Continuation requires matching recorder frame supports")
-                np.copyto(dst[:count], src[:count])
-            prefix.append(times.copy())
-        self._recording_prefix = tuple(prefix)
-
     def _reset_recording_destination(self):
         if not getattr(self, "_shared_recordings", False):
             return
@@ -394,7 +393,9 @@ class _Session:
             ):
                 raise _Unsupported(f"Explicit state {name} dtype or shape requires the CUDA interoperability binding")
         leaves = (*_graph_leaves(restored), *(getattr(restored, name) for name in _DFT))
-        self._restore_recordings(restored)
+        self._recording_prefix = _recording_prefix(
+            self._recorder_specs, self.initial.recorded_fields, restored
+        )
         self.native.restore_state(tuple(np.ascontiguousarray(value) for value in leaves),
                                   float(observation_origin), step, observation_step)
         self._completed = step
@@ -469,7 +470,7 @@ class _Session:
             self._completed = 0
             self._on_grid = True
             self._checkpoint_refs = ()
-            self._restore_recordings(None)
+            self._recording_prefix = ()
             template, resident = self.initial, False
         else:
             template, resident = self._resume(simulation, state, segment)
