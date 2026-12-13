@@ -49,7 +49,7 @@ analysis of exactly this scheme (:mod:`beamz.simulation.pole_stability`).
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 
 import jax
 import jax.numpy as jnp
@@ -65,13 +65,11 @@ from beamz.simulation.anisotropic import (
     TensorPolarizationRegion,
     _active_components,
     _axis_index,
-    _cell_bounds,
-    _collocate,
     _crop,
     _crop_inverse,
     _crop_or_fill,
     _make_box,
-    _material_seams,
+    _pole_fractions,
     _register_fields,
     _scatter,
     _use_native,
@@ -112,10 +110,7 @@ class CCPRPolarizationRegion(TensorPolarizationRegion):
         return super().advance(fields, flat[: 2 * count], explicit)
 
 
-_register_fields(
-    CCPRPolarizationRegion,
-    tuple(f.name for f in fields(CCPRPolarizationRegion)),
-)
+_register_fields(CCPRPolarizationRegion)
 
 
 # ---------------------------------------------------------------------------
@@ -137,61 +132,47 @@ def _edot_tensors(fraction, drive, box):
     terms is that operator; the remaining entries are the medium's tensor at
     the same point, which the pointwise inverse needs.
     """
-    coupled = bool(np.any(drive[:, 3:] != 0.0)) and len(box.components) > 1
-    unit = np.array([[1.0, 1.0, 1.0] + [float(coupled)] * 3])
-    sites, cross = tensor_pole_weights(fraction, unit, box)
-    if cross is not None:
-        shared = cross[0, ..., 0]
-    elif box.family == "H":
-        shared = fraction
-    else:
-        shared = _collocate(
-            fraction, "Cell", "Node", box.shared_shape, box.widths, _material_seams(box)
-        )
+    sites, shared, _ = _pole_fractions(fraction, drive, box)
     total = drive.sum(axis=0)
 
     def spread(weight):
         weight = np.asarray(weight, dtype=np.float64)
         return total.reshape((6,) + (1,) * weight.ndim) * weight[None]
 
-    return tuple(spread(site[0]) for site in sites), spread(shared)
+    return tuple(map(spread, sites)), spread(shared)
 
 
 def _static_sites(grid, box, dt) -> tuple:
     """``eps_inf + beta`` (or ``mu_inf + beta``) at each box site, float64."""
+    electric = box.family == "E"
+    losses = (electric_losses if electric else magnetic_losses)(
+        grid, box.components, dt
+    )
     out = []
-    if box.family == "E":
-        losses = electric_losses(grid, box.components, dt)
-        for component, part, shape in zip(
-            box.components, box.slices, box.shapes, strict=True
-        ):
-            eps = _crop_or_fill(
-                getattr(grid, "eps_" + component[-1].lower()), part, shape
+    for c, part, shape in box._sites:
+        axis = c[-1].lower()
+        if electric:
+            base = _crop_or_fill(getattr(grid, "eps_" + axis), part, shape)
+        else:
+            tensor = grid.material_grid.magnetic_tensors.get("mu_h" + axis)
+            base = (
+                1.0 if tensor is None else expand_packed(tensor)[_axis_index(c)][part]
             )
-            out.append(eps + _crop_or_fill(losses[component], part, shape))
-        return tuple(out)
-    tensors = grid.material_grid.magnetic_tensors
-    losses = magnetic_losses(grid, box.components, dt)
-    for component, part, shape in zip(
-        box.components, box.slices, box.shapes, strict=True
-    ):
-        name = "mu_h" + component[-1].lower()
-        mu = (
-            expand_packed(tensors[name])[_axis_index(component)][part]
-            if name in tensors
-            else np.ones(shape)
-        )
-        out.append(mu + _crop_or_fill(losses[component], part, shape))
+        out.append(base + _crop_or_fill(losses[c], part, shape))
     return tuple(out)
 
 
-def _require_positive_definite(tensors, what: str) -> None:
+def _require_positive_definite(tensors, what: str, *, diagonal: bool = False) -> None:
     """Reject packed ``(6, ...)`` tensors with a nonpositive eigenvalue."""
     from beamz.design.anisotropic import packed_to_matrix
 
     for tensor in tensors:
-        matrix = packed_to_matrix(np.moveaxis(np.asarray(tensor), 0, -1))
-        if np.linalg.eigvalsh(matrix.reshape(-1, 3, 3))[:, 0].min() <= 0.0:
+        if diagonal:
+            minimum = np.min(tensor)
+        else:
+            matrix = packed_to_matrix(np.moveaxis(np.asarray(tensor), 0, -1))
+            minimum = np.linalg.eigvalsh(matrix)[..., 0].min()
+        if minimum <= 0.0:
             raise ValueError(
                 f"The implicit CCPR update divides by {what} + sum_p dt/(2 + "
                 "gamma_p dt) B_p, which is not positive definite here; the "
@@ -201,23 +182,16 @@ def _require_positive_definite(tensors, what: str) -> None:
 
 def _diagonal_kernel_inverse(static, sites, node, box) -> InverseOperator:
     """``Inv(S + K)`` on the box for a diagonal kernel with statics ``S``."""
-    seams = _material_seams(box)
     what = "eps_inf" if box.family == "E" else "mu_inf"
     axes = [_axis_index(c) for c in box.components]
     if len(axes) == 1 or not np.any(np.asarray(node)[3:] != 0.0):
         diagonal = [s + k[a] for s, k, a in zip(static, sites, axes, strict=True)]
-        _require_positive_definite(
-            [np.stack([d, d, d, *(np.zeros_like(d),) * 3]) for d in diagonal], what
-        )
+        _require_positive_definite(diagonal, what, diagonal=True)
         return InverseOperator(
             tuple(jnp.asarray(1.0 / d, dtype=jnp.float32) for d in diagonal), None
         )
 
-    def collocate(value, source, target, shape):
-        return np.asarray(
-            _collocate(jnp.asarray(value), source, target, shape, box.widths, seams),
-            dtype=np.float64,
-        )
+    collocate = box._material_at
 
     def packed(diagonals, shape):
         out = np.zeros((6, *shape))
@@ -282,9 +256,7 @@ def electric_kernel_tensors(grid, dt, periodic, base=None):
     }
     components = _active_components("E", grid)
     for poles, fraction in media:
-        box = _make_box(
-            "E", components, _cell_bounds(fraction > 1e-7, periodic), grid, periodic
-        )
+        box = _make_box("E", fraction > 1e-7, grid, periodic)
         cropped = jnp.asarray(fraction[box.cell_slices], dtype=jnp.float32)
         sites, node = _edot_tensors(cropped, _edot_drive(poles, dt), box)
         for component, part, value in zip(components, box.slices, sites, strict=True):
