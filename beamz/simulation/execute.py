@@ -770,73 +770,86 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
     # Material coefficients remain dynamic inputs across optimization steps.
     cfg = program.config
     step_context = build_step_context(program, donate_state=donate_state)
-    boundary = step_context.boundary
     dt_scalar = step_context.dt_scalar
-    source_batches = step_context.source_batches
-
-    update_kernel = update_runtime.select_update_kernel(step_context)
     from beamz.simulation import distributed_monitors, jax_sharding
 
-    local_jax_cpml = jax_sharding.supported(program)
-    local_cpml = local_jax_cpml or (
-        cfg.backend == "cuda_streamed" and program.sharding.layout.enabled
+    sharded = jax_sharding.supported(program)
+    layout = partial(
+        _scan_layout,
+        program=program,
+        dft=distributed_monitors.supported(program),
+        cpml=sharded
+        or (cfg.backend == "cuda_streamed" and program.sharding.layout.enabled),
     )
-    local_dft = distributed_monitors.supported(program)
-    if local_jax_cpml:
-        update_kernel = jax_sharding.select_kernel()
-    cuda_multi_step = (
+    update_kernel = (
+        jax_sharding.select_kernel()
+        if sharded
+        else update_runtime.select_update_kernel(step_context)
+    )
+    batches = step_context.source_batches.values()
+    native = (
         cfg.backend != "jax"
         and not cfg.sharding.enabled
         and (program.dispersion is None or program.dispersion.anisotropic is None)
-        and all(not rest for _group, rest in source_batches.values())
+        and all(not rest for _, rest in batches)
+        and (
+            not program.monitors
+            or (
+                not jax.config.read("jax_enable_x64")
+                and all(map(vector_dft_only, program.monitors))
+            )
+        )
     )
-    packed_graph_monitors = None
-    if cuda_multi_step and program.monitors:
+    monitors = None
+    if native and program.monitors:
         from beamz.simulation.cuda import pack_dft_monitors
 
-        cuda_multi_step = not jax.config.read("jax_enable_x64") and all(
-            map(vector_dft_only, program.monitors)
-        )
-        if cuda_multi_step:
-            packed_graph_monitors = pack_dft_monitors(program.monitors)
-    graph_source_groups = (
-        tuple(group for group, _ in source_batches.values()) if cuda_multi_step else ()
-    )
+        monitors = pack_dft_monitors(program.monitors)
+    groups = tuple(group for group, _ in batches) if native else ()
     from beamz.simulation.cuda.mstep.schedule import choose_execution_schedule
 
     mstep_plan, schedule_decision = choose_execution_schedule(
         program,
-        graph_source_groups,
-        packed_graph_monitors,
-        native_supported=cuda_multi_step,
+        groups,
+        monitors,
+        native_supported=native,
         donate_state=donate_state,
         low_memory=step_context.low_memory,
     )
     if schedule_decision.get("capacity_schedule") and not step_context.low_memory:
         step_context = replace(step_context, low_memory=True)
-    native_graph_calls = None
-    if (
-        cfg.cuda_storage_axes != (0, 1, 2)
-        and not cfg.sharding.enabled
-        and not step_context.low_memory
+    axes = cfg.cuda_storage_axes
+    rotate = axes != (0, 1, 2)
+    rotate_graph = rotate and not cfg.sharding.enabled and not step_context.low_memory
+    if rotate_graph and not (
+        native and cfg.is_3d and cfg.metric_kind == "isotropic_uniform"
     ):
-        if not (
-            cuda_multi_step and cfg.is_3d and cfg.metric_kind == "isotropic_uniform"
-        ):
-            raise ValueError(
-                "CUDA storage-axis permutations require a 3D uniform-grid "
-                "native graph with supported slab sources and DFT monitors"
-            )
-        from beamz.simulation.cuda import (
-            run_program_steps,
-            run_source_group_steps,
-            run_steps,
+        raise ValueError(
+            "CUDA storage-axis permutations require a 3D uniform-grid "
+            "native graph with supported slab sources and DFT monitors"
         )
-        from beamz.simulation.cuda.storage import wrap_native_calls
+    # Bind graph dispatch and any rotation once. Only plan buffers are dynamic.
+    if native:
+        from .cuda import run_program_steps, run_source_group_steps, run_steps
+        from .cuda.mstep import run_mstep
+        from .cuda.runtime import run_native_steps
+        from .cuda.storage import wrap_native_calls, wrap_program_call
 
-        native_graph_calls = wrap_native_calls(
-            run_steps, run_program_steps, run_source_group_steps, cfg.cuda_storage_axes
-        )
+        if mstep_plan is not None:
+
+            def temporal(s, ctx, coefficients, sources, dft, n, **clock):
+                return run_mstep(
+                    s, ctx, coefficients, sources, dft, mstep_plan, n, **clock
+                )
+
+            advance_cuda = wrap_program_call(temporal, axes) if rotate else temporal
+        else:
+            calls = None
+            if rotate_graph:
+                calls = wrap_native_calls(
+                    run_steps, run_program_steps, run_source_group_steps, axes
+                )
+            advance_cuda = partial(run_native_steps, native_calls=calls)
 
     def run_scan(
         state: SimulationState,
@@ -847,21 +860,20 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
     ):
         # Optimization may supply traced tensors and pole coefficients. Replace
         # only those leaves and keep the original static support descriptions.
+        changes = {}
+        if anisotropic_plan is not None:
+            changes["anisotropic"] = anisotropic_plan
+        if dispersion_coefficients is not None:
+            pairs = zip(
+                program.dispersion.coefficients, dispersion_coefficients, strict=True
+            )
+            changes["coefficients"] = tuple(
+                (record[0], *values) for record, values in pairs
+            )
         runtime_program = program
-        if anisotropic_plan is not None or dispersion_coefficients is not None:
-            dispersion = program.dispersion
-            changes = {}
-            if anisotropic_plan is not None:
-                changes["anisotropic"] = anisotropic_plan
-            if dispersion_coefficients is not None:
-                pairs = zip(
-                    dispersion.coefficients, dispersion_coefficients, strict=True
-                )
-                changes["coefficients"] = tuple(
-                    (record[0], *values) for record, values in pairs
-                )
+        if changes:
             runtime_program = replace(
-                program, dispersion=replace(dispersion, **changes)
+                program, dispersion=replace(program.dispersion, **changes)
             )
         # Normal continuations keep one absolute integer clock. Explicit states
         # may intentionally supply a different time origin; preserve that API
@@ -874,13 +886,13 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
         on_grid = jnp.abs(state.t - grid_time) <= clock_tolerance
         observation_origin = cast(jax.Array, jnp.where(on_grid, t0, state.t))
         observation_offset = cast(jax.Array, jnp.where(on_grid, state.current_step, 0))
-        state = _scan_layout(state, program, cpml=local_cpml, dft=local_dft)
+        state = layout(state)
         # Compute differentiable material scales once per invocation. Expressing
         # the lossy update as an increment avoids a field-sized division each step.
         if (
             cfg.backend == "jax"
             and cfg.is_3d
-            and boundary.cpml.enabled
+            and step_context.boundary.cpml.enabled
             and cfg.metric_kind == "isotropic_uniform"
             and not coeffs.e_inverse_offdiagonal.size
         ):
@@ -888,25 +900,19 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
 
             dt_mu, dt_eps = dt_scalar / MU_0, dt_scalar / EPS_0
             scales = {}
-            for component in "xyz":
-                sigma_h = getattr(coeffs, f"h_sigma_m_{component}")
-                sigma_e = getattr(coeffs, f"e_conductivity_{component}")
-                epsilon = getattr(coeffs, f"e_permittivity_{component}")
-                existing_h = getattr(coeffs, f"h_source_{component}")
-                scales[f"h_source_{component}"] = (
-                    existing_h
-                    if existing_h.size
-                    else dt_mu / (1 + 0.5 * dt_mu * sigma_h)
+            for axis in "xyz":
+                h = getattr(coeffs, f"h_source_{axis}")
+                if not h.size:
+                    loss = getattr(coeffs, f"h_sigma_m_{axis}")
+                    scales[f"h_source_{axis}"] = dt_mu / (1 + 0.5 * dt_mu * loss)
+                sigma = getattr(coeffs, f"e_conductivity_{axis}")
+                epsilon = getattr(coeffs, f"e_permittivity_{axis}")
+                compact = isinstance(epsilon, MaterialBlocks) and sigma.ndim == 0
+                values = epsilon.values if compact else material_values(epsilon)
+                scale = dt_eps / (values + 0.5 * dt_eps * sigma)
+                scales[f"e_source_{axis}"] = (
+                    replace(epsilon, values=scale) if compact else scale
                 )
-                if isinstance(epsilon, MaterialBlocks) and sigma_e.ndim == 0:
-                    scales[f"e_source_{component}"] = replace(
-                        epsilon,
-                        values=dt_eps / (epsilon.values + 0.5 * dt_eps * sigma_e),
-                    )
-                else:
-                    scales[f"e_source_{component}"] = dt_eps / (
-                        material_values(epsilon) + 0.5 * dt_eps * sigma_e
-                    )
             coeffs = coeffs._replace(**scales)
 
         def clock(elapsed):
@@ -924,35 +930,8 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
                 observation_time=clock(step_index + 1),
             ), None
 
-        if cuda_multi_step:
-            from beamz.simulation.cuda.mstep import run_mstep
-            from beamz.simulation.cuda.runtime import run_native_steps
-
-            advance_cuda: Callable = partial(
-                run_native_steps, native_calls=native_graph_calls
-            )
-            if mstep_plan is not None:
-
-                def advance_mstep(s, ctx, coefficients, groups, monitors, n, **timing):
-                    return run_mstep(
-                        s,
-                        ctx,
-                        coefficients,
-                        groups,
-                        monitors,
-                        mstep_plan,
-                        n,
-                        plan_buffers=mstep_buffers,
-                        **timing,
-                    )
-
-                advance_cuda = advance_mstep
-                if cfg.cuda_storage_axes != (0, 1, 2):
-                    from beamz.simulation.cuda.storage import wrap_program_call
-
-                    advance_cuda = wrap_program_call(
-                        advance_cuda, cfg.cuda_storage_axes
-                    )
+        if native:
+            buffers = {} if mstep_plan is None else {"plan_buffers": mstep_buffers}
 
             def advance(chunk_state, count: int, start):
                 start = jnp.asarray(start, dtype=jnp.int32)
@@ -963,11 +942,12 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
                     chunk_state,
                     step_context,
                     coeffs,
-                    graph_source_groups,
-                    packed_graph_monitors,
+                    groups,
+                    monitors,
                     count,
                     observation_origin=observation_origin,
                     observation_step_offset=observation_offset + start,
+                    **buffers,
                 )
                 end = start + jnp.int32(count)
                 return out._replace(t=clock(end), current_step=state.current_step + end)
@@ -985,29 +965,18 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
                     scan_out = advance(scan_out, tail, full * limit)
         else:
             scan_out = _scan_steps(step, state, cfg, checkpoint_interval)
-        return _scan_layout(
-            scan_out, program, cpml=local_cpml, dft=local_dft, assemble=True
-        )
+        return layout(scan_out, assemble=True)
 
-    # Buffer donation is an explicit ownership transfer. The default executable
-    # preserves its input state; callers may opt into the lower-memory variant when
-    # they no longer need that continuation value.
-    donate_argnums = (0,) if donate_state else ()
-    # JAX and the plan adapters expose a dynamic callable/lowering interface.
-    scan: Any
+    # Donation transfers ownership. Older JAX versions lack per-executable
+    # options and must not change process-wide flags to emulate them.
+    options = {}
     if "compiler_options" in inspect.signature(jax.jit).parameters:
-        scan = _BoundedCompileScan(
-            run_scan,
-            jax.jit(
-                run_scan,
-                donate_argnums=donate_argnums,
-                compiler_options=scan_compiler_options(program),
-            ),
-        )
-    # Older supported JAX releases lack per-executable options. Preserve their
-    # existing behavior without changing process-wide XLA_FLAGS after startup.
-    else:
-        scan = jax.jit(run_scan, donate_argnums=donate_argnums)
+        options["compiler_options"] = scan_compiler_options(program)
+    scan: Any = jax.jit(
+        run_scan, donate_argnums=(0,) if donate_state else (), **options
+    )
+    if options:
+        scan = _BoundedCompileScan(run_scan, scan)
     if mstep_plan is not None:
         from beamz.simulation.cuda.mstep import bind_plan_buffers
 
