@@ -632,7 +632,7 @@ def test_solver_helpers_validate_inputs_and_preserve_model_instances():
     with pytest.raises(ValueError, match="finite and positive"):
         solver_module._resolve_freqs(freqs=[np.nan], wavelength=None)
     with pytest.raises(ValueError, match="normal_axis"):
-        solver_module._local_fields_to_global({}, normal_axis=3)
+        Grid((0, 1), (0, 1), normal_axis=3)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="normal_axis"):
         solver_module._field_data_arrays(
             {},

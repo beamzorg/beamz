@@ -44,13 +44,7 @@ class PmlSpec:
         return cls(num_cells=num_cells)
 
     def as_dict(self):
-        return {
-            "num_cells": self.num_cells,
-            "sigma_max": self.sigma_max,
-            "kappa_min": self.kappa_min,
-            "kappa_max": self.kappa_max,
-            "order": self.order,
-        }
+        return {"num_cells": self.num_cells, **self.profile_dict()}
 
     def profile_dict(self):
         return {
@@ -159,23 +153,12 @@ class Materials:
         eps = _tensor(
             "eps",
             grid.shape,
-            (
-                eps_xx,
-                eps_xx if eps_yy is None else eps_yy,
-                eps_xx if eps_zz is None else eps_zz,
-            ),
-            (eps_xy, eps_xz, eps_yx, eps_yz, eps_zx, eps_zy),
+            (eps_xx, eps_yy, eps_zz, eps_xy, eps_xz, eps_yx, eps_yz, eps_zx, eps_zy),
         )
-        ones = np.ones(grid.shape, dtype=np.complex128)
         mu = _tensor(
             "mu",
             grid.shape,
-            (
-                ones if mu_xx is None else mu_xx,
-                ones if mu_yy is None else mu_yy,
-                ones if mu_zz is None else mu_zz,
-            ),
-            (mu_xy, mu_xz, mu_yx, mu_yz, mu_zx, mu_zy),
+            (mu_xx, mu_yy, mu_zz, mu_xy, mu_xz, mu_yx, mu_yz, mu_zx, mu_zy),
         )
         return cls(grid, eps, mu)
 
@@ -198,20 +181,16 @@ class Materials:
         return self.mu_tensor.reshape(3, 3, -1)
 
 
-def _tensor(label, shape, diagonal, off_diagonal):
+def _tensor(label: str, shape: tuple[int, int], components: tuple) -> np.ndarray:
     tensor = np.zeros((3, 3, *shape), dtype=np.complex128)
-    for axis, values in enumerate(diagonal):
-        array = np.asarray(values, dtype=np.complex128)
-        if array.shape != shape:
-            raise ValueError(f"{label}_{'xyz'[axis] * 2} must have shape {shape}")
-        tensor[axis, axis] = array
-    for (row, col), suffix, values in zip(
-        ((0, 1), (0, 2), (1, 0), (1, 2), (2, 0), (2, 1)),
-        ("xy", "xz", "yx", "yz", "zx", "zy"),
-        off_diagonal,
-        strict=True,
+    for suffix, values in zip(
+        ("xx", "yy", "zz", "xy", "xz", "yx", "yz", "zx", "zy"), components, strict=True
     ):
-        if values is None:
+        row, col = map("xyz".index, suffix)
+        if values is None and not (label == "eps" and suffix == "xx"):
+            if row == col:
+                # Missing epsilon diagonals inherit xx. Mu defaults to vacuum.
+                tensor[row, col] = tensor[0, 0] if label == "eps" else 1.0
             continue
         array = np.asarray(values, dtype=np.complex128)
         if array.shape != shape:
