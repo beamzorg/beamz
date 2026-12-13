@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 import numpy as np
 
@@ -47,10 +47,11 @@ def _require_cell_mode_materials(material_grid, *, operation: str, port=None) ->
     )
 
 
-def _simulation_grid_view(simulation):
+def _simulation_grid_view(simulation: Any, materials: Any = None) -> Any:
     fields = getattr(simulation, "fields", None)
     if fields is None or not hasattr(fields, "permittivity"):
-        materials = simulation._material_grid()
+        if materials is None:
+            materials = simulation._material_grid()
         _require_cell_mode_materials(materials, operation="ModeSource.solve_modes()")
         return materials
     materials = getattr(fields, "material_grid", None)
@@ -214,7 +215,7 @@ def solve_mode_plane(
     if (materials is not None and len(materials.shape) == 2) or (
         fields is not None and np.ndim(fields.permittivity) == 2
     ):
-        grid_view = _simulation_grid_view(simulation)
+        grid_view = _simulation_grid_view(simulation, materials)
         axis, center, _ = plane_axis_and_spans(plane)
         center = tuple(c + o for c, o in zip(center, offset, strict=True))
         geometry = getattr(grid_view, "grid", None)
@@ -233,11 +234,13 @@ def solve_mode_plane(
             spec=spec,
             resolution=simulation.resolution,
             grid=geometry,
-            permeability=cell_permeability(
-                getattr(fields, "material_grid", None) or grid_view
-            ),
+            permeability=cell_permeability(materials or grid_view),
         )
         signed = _resolve_solver_direction(axis, direction)
+        graded = (
+            geometry is not None
+            and geometry.metric_kind_for(("x", "y")) != "isotropic_uniform"
+        )
         solved = [
             solve_mode_line(
                 context,
@@ -247,11 +250,10 @@ def solve_mode_plane(
                 direction=signed,
                 polarization=polarization,
                 solver=solve_modes,
-                diagnostics=diagnostics[i],
-                use_grid_edges=geometry is not None
-                and geometry.metric_kind_for(("x", "y")) != "isotropic_uniform",
+                diagnostics=info,
+                use_grid_edges=graded,
             )
-            for i, f in enumerate(frequencies)
+            for f, info in zip(frequencies, diagnostics, strict=True)
         ]
         profile, full = context.eps, None
         axes, crop = (context.transverse_axis,), (context.crop,)

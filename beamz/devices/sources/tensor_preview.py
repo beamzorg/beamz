@@ -7,14 +7,11 @@ from types import SimpleNamespace
 import numpy as np
 
 from beamz._region_array import any_nonzero
-from beamz.design.material_views import (
-    mode_port_folding,
-    static_material_grid,
-)
-from beamz.devices.modes.discrete import _SolverMode
+from beamz.design.material_views import mode_port_folding, static_material_grid
+from beamz.devices.modes.discrete import DiscreteMode, _SolverMode
 from beamz.devices.modes.plane import TENSOR_MODE_NORMAL_HALO, mode_plane_normal_bounds
 from beamz.devices.modes.specs import ModeData
-from beamz.lattice import component_axis_offsets_3d
+from beamz.lattice import _FIELD_COMPONENTS, component_axis_offsets_3d, plane_axes_3d
 
 
 def solve_tensor_mode_plane(
@@ -46,7 +43,7 @@ def solve_tensor_mode_plane(
         # Match compilation's solver-local frame for imported, translated grids.
         grid = materials.grid.translated(tuple(-v for v in materials.grid.origin))
     signed = _resolve_solver_direction(axis, direction)
-    transverse = tuple(a for a in ("z", "y", "x") if a != axis)
+    transverse = plane_axes_3d(axis)
     snapped = snap_source_plane(
         center, spans, signed, grid.shape_zyx, simulation.resolution, grid
     )
@@ -71,27 +68,58 @@ def solve_tensor_mode_plane(
     port = SimpleNamespace(
         center=center, size=plane.size, mode_spec=spec, direction=signed[0]
     )
+    # The display also covers dispersive materials outside the solve aperture.
+    index = snapped.plane_index - material_origin[normal_dim]
+    plane_slice = (slice(None),) * normal_dim + (index,)
+    eps = np.asarray(materials.permittivity)
+    background = eps[plane_slice]
+    corrections = []
     if materials.tensor_dispersion:
         from beamz.simulation.anisotropic import validate_mode_ports
 
         validate_mode_ports(materials, [port], [])
+        base = materials.tensors.get("epsilon", eps[None])
+        background = base[(slice(3), *plane_slice)].mean(axis=0, dtype=float)
+        for medium, fraction in materials.tensor_dispersion:
+            weight = fraction[plane_slice]
+            active = weight > 0
+            if medium.electric_poles and np.any(active):
+                corrections.append((medium, active, weight[active]))
+
+    def collocated(mode: _SolverMode | DiscreteMode) -> np.ndarray:
+        if isinstance(mode, _SolverMode):
+            return np.stack([mode.fields[name] for name in _FIELD_COMPONENTS])
+        profiles = unit_launch_profiles(mode)
+        for name in _FIELD_COMPONENTS:
+            offsets = component_axis_offsets_3d(name)
+            for dimension, a in enumerate(transverse):
+                if offsets[a] == 0:
+                    nodes = np.moveaxis(profiles[name], dimension, 0)
+                    profiles[name] = np.moveaxis(
+                        0.5 * (nodes[:-1] + nodes[1:]), 0, dimension
+                    )
+        return np.stack([profiles[name] for name in _FIELD_COMPONENTS])
+
+    solver_only = field_representation == "solver"
     folding = mode_port_folding(materials, port)
-    solved = []
-    eps_planes = []
-    contracts = []
-    for frequency in frequencies:
-        view = (
-            static_material_grid(materials, frequency, folding=folding)
-            if folding is not None
-            else materials
-        )
+    frequencies = np.asarray(frequencies)
+    # Static planes share their immutable backing across frequencies.
+    eps = np.broadcast_to(background, (len(frequencies), *background.shape))
+    if corrections:
+        eps = eps.copy()
+    neffs, fields, diagnostics = [], [], []
+    crop: tuple[slice, ...] = ()
+    for frequency, profile in zip(frequencies, eps, strict=True):
+        view = materials
+        if folding is not None:
+            view = static_material_grid(materials, frequency, folding=folding)
         solve_plane = source_plane_solver(
             view,
             spec=spec,
             snapped=snapped,
             direction=signed,
             grid=grid,
-            solver_only=field_representation == "solver",
+            solver_only=solver_only,
             basis_cache={},
             frequency=frequency,
             resolution=simulation.resolution,
@@ -103,92 +131,60 @@ def solve_tensor_mode_plane(
             height=spans[1],
             num_modes=spec.num_modes,
         )
-        solved.append(
-            [solve_plane(mode_index=index) for index in range(spec.num_modes)]
-        )
-        index = snapped.plane_index - material_origin[normal_dim]
-        profile = np.moveaxis(materials.permittivity, normal_dim, 0)[index].copy()
-        if materials.tensor_dispersion:
-            # The displayed plane also includes dispersive cells outside the solve.
-            base = materials.tensors.get(
-                "epsilon", np.asarray(materials.permittivity)[None]
-            )
-            profile = np.moveaxis(base[:3], normal_dim + 1, 0)[index].mean(
-                axis=0, dtype=float
-            )
-            for medium, fraction in materials.tensor_dispersion:
-                weight = np.moveaxis(fraction, normal_dim, 0)[index]
-                active = weight > 0
-                if medium.electric_poles and np.any(active):
-                    with np.errstate(divide="ignore", invalid="ignore"):
-                        chi = (
-                            medium.permittivity_tensor(frequency)
-                            - medium.permittivity_matrix
-                        )
-                    profile[active] += weight[active] * np.trace(chi).real / 3
-        eps_planes.append(profile)
-        contracts.append(
-            "solver_preview"
-            if field_representation == "solver"
-            else "discrete_tensor_preview"
-            if view.uses_full_permittivity
-            else "discrete_preview"
-        )
-        del solve_plane, view  # Release folded volume arrays before the next frequency.
+        modes = [solve_plane(mode_index=i) for i in range(spec.num_modes)]
+        if not fields:
+            if isinstance(modes[0], _SolverMode):
+                limits = []
+                for name, edges in zip(transverse, modes[0].grid_edges, strict=True):
+                    axis_edges = grid.axis_edges(name)
+                    lo, hi = (
+                        int(np.argmin(abs(axis_edges - v)))
+                        for v in (edges[0], edges[-1])
+                    )
+                    limits.append(slice(lo, hi))
+                crop = tuple(limits)
+            else:
+                index = modes[0].component_indices["E" + axis]
+                crop = tuple(
+                    slice(s.start, s.stop - 1) for s in index if isinstance(s, slice)
+                )
+        neffs.append([mode.neff for mode in modes])
+        fields.append([collocated(mode) for mode in modes])
+        contract = "solver_preview"
+        if not solver_only:
+            kind = "discrete_tensor" if view.uses_full_permittivity else "discrete"
+            contract = kind + "_preview"
+        info = tuple(mode.diagnostics for mode in modes)
+        diagnostics.append({**info[0], "contract": contract, "modes": info})
+        # Release the per-frequency basis and folded volume.
+        del modes, solve_plane, view
 
-    def collocated(mode):
-        if isinstance(mode, _SolverMode):
-            return np.stack([mode.fields[prefix + a] for prefix in "EH" for a in "xyz"])
-        profiles = unit_launch_profiles(mode)
-        fields = []
-        for component in ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz"):
-            values = profiles[component]
-            for dimension, a in enumerate(transverse):
-                if component_axis_offsets_3d(component)[a] == 0:
-                    edges = np.moveaxis(values, dimension, 0)
-                    values = np.moveaxis(0.5 * (edges[:-1] + edges[1:]), 0, dimension)
-            fields.append(values)
-        return np.stack(fields)
-
-    first = solved[0][0]
-    if isinstance(first, _SolverMode):
-        crop = tuple(
-            slice(
-                int(np.argmin(abs(grid.axis_edges(a) - edges[0]))),
-                int(np.argmin(abs(grid.axis_edges(a) - edges[-1]))),
-            )
-            for a, edges in zip(transverse, first.grid_edges, strict=True)
-        )
-    else:
-        index = first.component_indices["E" + axis]
-        crop = tuple(slice(s.start, s.stop - 1) for s in index if isinstance(s, slice))
+        for medium, active, weight in corrections:
+            with np.errstate(divide="ignore", invalid="ignore"):
+                chi = medium.permittivity_tensor(frequency) - medium.permittivity_matrix
+            profile[active] += weight * np.trace(chi).real / 3
+    if not fields:
+        raise IndexError("No mode frequencies to preview")
     edges = tuple(
         np.asarray(grid.axis_edges(a))[s.start : s.stop + 1] - offset["xyz".index(a)]
         for a, s in zip(transverse, crop, strict=True)
     )
 
-    fields = np.array([[collocated(m) for m in modes] for modes in solved])
+    samples = np.asarray(fields)
     return ModeData(
-        frequencies=np.asarray(frequencies),
-        neffs=np.array([[m.neff for m in modes] for modes in solved]),
-        e_fields=fields[:, :, :3],
-        h_fields=fields[:, :, 3:],
-        eps_profiles=np.array([profile[crop] for profile in eps_planes]),
-        eps_profile_fulls=np.array(eps_planes),
+        frequencies=frequencies,
+        neffs=np.asarray(neffs),
+        e_fields=samples[:, :, :3],
+        h_fields=samples[:, :, 3:],
+        eps_profiles=eps[(slice(None), *crop)],
+        eps_profile_fulls=eps,
         resolution=simulation.resolution,
-        solver_direction=str(first.diagnostics.get("solver_direction", signed)),
+        solver_direction=str(diagnostics[0].get("solver_direction", signed)),
         axis=axis,
         center=tuple(plane.center),
         plane=plane,
         crop_slices=crop,
         grid_edges=edges,
         transverse_axes=transverse,
-        diagnostics=tuple(
-            {
-                **modes[0].diagnostics,
-                "contract": contract,
-                "modes": tuple(m.diagnostics for m in modes),
-            }
-            for modes, contract in zip(solved, contracts, strict=True)
-        ),
+        diagnostics=tuple(diagnostics),
     )

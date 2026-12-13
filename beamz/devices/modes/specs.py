@@ -101,10 +101,8 @@ class ModeSpec:
         object.__setattr__(
             self, "solver_padding_cells", tuple(int(value) for value in values)
         )
-        if self.min_aperture_fraction is not None and (
-            not np.isfinite(self.min_aperture_fraction)
-            or not 0 <= self.min_aperture_fraction <= 1
-        ):
+        fraction = self.min_aperture_fraction
+        if fraction is not None and not 0 <= fraction <= 1:
             raise ValueError(
                 "min_aperture_fraction must be between zero and one or None"
             )
@@ -224,11 +222,10 @@ class ModeData:
             object.__setattr__(
                 self, name, readonly_array(getattr(self, name), dtype=np.complex128)
             )
-        object.__setattr__(self, "eps_profiles", readonly_array(self.eps_profiles))
-        if self.eps_profile_fulls is not None:
-            object.__setattr__(
-                self, "eps_profile_fulls", readonly_array(self.eps_profile_fulls)
-            )
+        for name in ("eps_profiles", "eps_profile_fulls"):
+            values = getattr(self, name)
+            if name == "eps_profiles" or values is not None:
+                object.__setattr__(self, name, readonly_array(values))
         if self.grid_edges is not None:
             edges = tuple(
                 readonly_array(values, dtype=float) for values in self.grid_edges
@@ -267,20 +264,21 @@ class ModeData:
             raise ValueError("ModeData contains no frequencies.")
         if f is None:
             return 0
-        return int(
-            np.argmin(np.abs(np.asarray(self.frequencies, dtype=float) - float(f)))
-        )
+        return int(np.argmin(np.abs(self.frequencies - float(f))))
 
     def selected_mode(self, *, f=None, mode_index=0):
         """Return arrays for the nearest frequency and selected mode index."""
-        f_idx = self._frequency_index(f)
-        m_idx = int(mode_index)
-        neff = np.asarray(self.neffs)[f_idx, m_idx]
-        e_field = np.asarray(self.e_fields)[f_idx, m_idx]
-        h_field = np.asarray(self.h_fields)[f_idx, m_idx]
-        eps_full = (
-            np.asarray(self.eps_profile_fulls)[f_idx]
-            if self.eps_profile_fulls is not None
-            else np.asarray(self.eps_profiles)[f_idx]
+        i, j = self._frequency_index(f), int(mode_index)
+        profiles = (
+            self.eps_profiles
+            if self.eps_profile_fulls is None
+            else self.eps_profile_fulls
         )
-        return f_idx, m_idx, neff, e_field, h_field, eps_full
+        return (
+            i,
+            j,
+            self.neffs[i, j],
+            self.e_fields[i, j],
+            self.h_fields[i, j],
+            profiles[i],
+        )

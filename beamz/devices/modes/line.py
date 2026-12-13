@@ -63,8 +63,9 @@ def prepare_mode_line(
     if permittivity.ndim != 2 or axis not in {"x", "y"}:
         raise ValueError("2D mode ports require an x- or y-normal line in an xy grid")
     shape = permittivity.shape if full_shape is None else full_shape
-    transverse = "y" if axis == "x" else "x"
-    width = size[1 if axis == "x" else 0]
+    normal_dim, transverse_dim = (1, 0) if axis == "x" else (0, 1)
+    transverse = "xy"[normal_dim]
+    width = size[normal_dim]
     if snapped is None:
         kwargs: dict[str, Any] = dict(
             center=center,
@@ -85,7 +86,6 @@ def prepare_mode_line(
     interval = snapped.axis_interval(transverse)
     if interval is None:
         raise ValueError("A 2D mode port requires a transverse aperture")
-    normal_dim, transverse_dim = (1, 0) if axis == "x" else (0, 1)
     normal = int(snapped.plane_index) - int(origin[normal_dim])
     pad = (spec.solver_padding_cells or (0, 0))[0]
     lo, hi = solve_interval(interval.start, interval.stop, shape[transverse_dim], pad)
@@ -97,7 +97,8 @@ def prepare_mode_line(
         raise ValueError(
             "Stored modal materials do not contain the requested solve bounds"
         )
-    profile = permittivity[:, normal] if axis == "x" else permittivity[normal, :]
+    span = slice(local_lo, local_hi)
+    selection = (span, normal) if axis == "x" else (normal, span)
     edges = (
         np.asarray(grid.axis_edges(transverse))
         if grid is not None
@@ -108,8 +109,7 @@ def prepare_mode_line(
         tensor = np.asarray(permeability)
         if tensor.shape[1:] != permittivity.shape or tensor.shape[0] not in (1, 3, 6):
             raise ValueError("2D port permeability must be a packed cell tensor")
-        line = tensor[:, :, normal] if axis == "x" else tensor[:, normal, :]
-        line = line[:, local_lo:local_hi]
+        line = tensor[(slice(None), *selection)]
         if tensor.shape[0] == 6 and np.any(np.abs(line[3:]) > 1e-10):
             raise ValueError(
                 "2D mode ports cannot yet reproduce off-diagonal permeability; "
@@ -117,7 +117,7 @@ def prepare_mode_line(
             )
         mu = np.asarray(np.broadcast_to(line[:3], (3, line.shape[1])), dtype=float)
     return ModeLineContext(
-        np.asarray(profile[local_lo:local_hi]),
+        permittivity[selection],
         slice(lo, hi),
         slice(int(interval.start) - lo, int(interval.stop) - lo),
         edges[lo : hi + 1],
@@ -145,11 +145,13 @@ def solve_mode_line(
     minimum = spec.min_aperture_fraction
     limit = max(count, min(64, max(1, 2 * context.eps.size - 3)))
     weights = np.diff(context.edges)
+    tangential = [1, 2] if direction[-1] == "x" else [0, 2]
     permeability: dict[str, np.ndarray] = (
         {}
         if context.mu is None
         else dict(zip(("mu_xx", "mu_yy", "mu_zz"), context.mu, strict=True))
     )
+    qualifying = requested
     while True:
         neffs, electric, magnetic, _ = solver(
             eps=context.eps,
@@ -165,26 +167,21 @@ def solve_mode_line(
             **permeability,
         )
         electric, magnetic = np.asarray(electric), np.asarray(magnetic)
-        # Both tangential E components contribute to confinement; this is an
-        # intensity diagnostic, not modal power or electromagnetic energy.
-        tangential = [1, 2] if direction[-1] == "x" else [0, 2]
-        intensity = np.sum(abs(electric[:, tangential]) ** 2, axis=1)
-        fractions = np.sum(
-            intensity[:, context.aperture] * weights[context.aperture], axis=1
-        ) / np.maximum(np.sum(intensity * weights, axis=1), np.finfo(float).tiny)
-        first = np.sum(abs(electric[:, tangential[0]]) ** 2, axis=1)
-        second = np.sum(abs(electric[:, tangential[1]]) ** 2, axis=1)
-        matches = (
-            np.ones(len(neffs), dtype=bool)
-            if polarization is None
-            else (first >= second if polarization == "te" else second > first)
+        # Reuse squared tangential E for both polarization and confinement.
+        intensity = np.abs(electric[:, tangential]) ** 2
+        weighted = intensity.sum(axis=1) * weights
+        fractions = weighted[:, context.aperture].sum(axis=1) / np.maximum(
+            weighted.sum(axis=1), np.finfo(float).tiny
         )
-        qualifying = matches if minimum is None else matches & (fractions >= minimum)
-        if (
-            minimum is None
-            or np.count_nonzero(qualifying) >= requested
-            or count >= limit
-        ):
+        if polarization is None:
+            matches = np.ones(len(neffs), dtype=bool)
+        else:
+            first, second = intensity.sum(axis=2).T
+            matches = first >= second if polarization == "te" else second > first
+        if minimum is None:
+            break
+        qualifying = np.count_nonzero(matches & (fractions >= minimum))
+        if qualifying >= requested or count >= limit:
             break
         count = min(2 * count, limit)
     order = sorted(
@@ -201,22 +198,19 @@ def solve_mode_line(
         raise ValueError(
             f"Requested mode_index={spec.mode_index}, but only {len(order)} modes are available"
         )
-    if minimum is not None and np.count_nonzero(qualifying) < requested:
+    if qualifying < requested:
         raise ValueError(
             "No requested mode meets min_aperture_fraction in the candidate pool"
         )
+    order = order[:requested]
     if diagnostics is not None:
         diagnostics.update(
             solve_bounds=(float(context.edges[0]), float(context.edges[-1])),
             solver_padding_cells=spec.solver_padding_cells,
             candidate_count=count,
             target_neff=spec.target_neff,
-            aperture_fractions=tuple(float(fractions[i]) for i in order[:requested]),
+            aperture_fractions=tuple(float(fractions[i]) for i in order),
             field_representation="solver",
             processing_stage="solver_fields_before_yee_conversion",
         )
-    return (
-        np.asarray(neffs)[order[:requested]],
-        electric[order[:requested]],
-        magnetic[order[:requested]],
-    )
+    return np.asarray(neffs)[order], electric[order], magnetic[order]
