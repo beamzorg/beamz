@@ -222,20 +222,8 @@ def compute_parameter_gradient_vjp(
     Supports both morphological and conic filters with hard boundary masking (literature-standard).
     """
 
-    transform = partial(
-        transform_density,
-        mask=mask,
-        beta=beta,
-        eta=eta,
-        radius=radius,
-        filter_type=filter_type,
-        morphology_operation=morphology_operation,
-        morphology_tau=morphology_tau,
-        fixed_structure_mask=fixed_structure_mask,
-        projection_type=projection_type,
-        ssp_smoothing_radius=ssp_smoothing_radius,
-        fixed_solid=fixed_solid,
-        fixed_void=fixed_void,
-    )
-    _, pullback = jax.vjp(transform, density)
+    options = locals().copy()
+    options.pop("density")
+    options.pop("grad_physical")
+    _, pullback = jax.vjp(partial(transform_density, **options), density)
     return pullback(grad_physical)[0]

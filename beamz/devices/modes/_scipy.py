@@ -103,20 +103,15 @@ def _solve_reference(
     eps_tensor: np.ndarray,
     mu_tensor: np.ndarray,
     dlf: tuple[np.ndarray, np.ndarray],
-    dlb: tuple[np.ndarray, np.ndarray],
     *,
     diagonal: bool,
     num_modes: int,
     neff_guess: float,
     direction: str,
     derivative_scale: float,
-    omega: float | None = None,
-    num_pml: tuple[int, int] = (0, 0),
-    pml_profile: dict[str, float | int] | None = None,
-    dmin_pml: tuple[bool, bool] = (True, True),
-    dmin_pmc: tuple[bool, bool] = (False, False),
-    krylov_dim: int = 32,
-    initial_vector: np.ndarray | None = None,
+    krylov_dim: int,
+    initial_vector: np.ndarray | None,
+    **stencil: Any,
 ) -> SparseSolveResult:
     sparse, spla, scipy_linalg = _import_scipy()
     nx, ny = len(dlf[0]), len(dlf[1])
@@ -138,12 +133,7 @@ def _solve_reference(
         mu_tensor=mu_tensor,
         shape=(nx, ny),
         dlf=dlf,
-        dlb=dlb,
-        omega=omega,
-        num_pml=num_pml,
-        pml_profile=pml_profile,
-        dmin_pml=dmin_pml,
-        dmin_pmc=dmin_pmc,
+        **stencil,
         scale=float(derivative_scale),
     )
     # Only the reduced Ex/Ey operator has eigenvalue -n_eff². The tensor
@@ -223,9 +213,7 @@ def _solve_reference(
                 value *= -1.0
         modes.append(_ModeFields(ex, ey, ez, hx, hy, hz))
 
-    areas = np.repeat(np.asarray(dlf[0], dtype=float), ny) * np.tile(
-        np.asarray(dlf[1], dtype=float), nx
-    )
+    areas = np.outer(*[np.asarray(d, float) for d in dlf]).ravel()
     info = {
         "backend": "scipy_arpack_reference",
         "operator_size": int(operator.shape[0]),
