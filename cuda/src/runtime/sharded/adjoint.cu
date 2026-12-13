@@ -3,8 +3,6 @@
 #include <cuda_runtime_api.h>
 
 #include <cstdint>
-#include <initializer_list>
-#include <limits>
 
 #include "kernels.h"
 #include "launch.h"
@@ -25,13 +23,7 @@ __device__ __forceinline__ void WarpAdd(float* address, float gradient) {
   if (lane == __ffs(mask) - 1) atomicAdd(address, gradient);
 }
 
-int64_t Elements(const BeamzBuffer& value) {
-  int64_t count = 1;
-  for (int axis = 0; axis < value.rank; ++axis) count *= value.dims[axis];
-  return count;
-}
-
-__host__ __device__ bool SameShape(const BeamzBuffer& a, const BeamzBuffer& b) {
+bool SameShape(const BeamzBuffer& a, const BeamzBuffer& b) {
   if (a.rank != b.rank) return false;
   for (int axis = 0; axis < a.rank; ++axis) {
     if (a.dims[axis] != b.dims[axis]) return false;
@@ -39,314 +31,10 @@ __host__ __device__ bool SameShape(const BeamzBuffer& a, const BeamzBuffer& b) {
   return true;
 }
 
-__device__ __forceinline__ int Offset(const BeamzBuffer& value, const int* p) {
-  if (value.rank == 0) return 0;
-  int offset = 0;
-  #pragma unroll
-  for (int axis = 0; axis < 3; ++axis) {
-    const int size = static_cast<int>(value.dims[axis]);
-    offset = offset * size + (size == 1 ? 0 : p[axis]);
-  }
-  return offset;
-}
-
-__device__ __forceinline__ float Read(const BeamzBuffer& value, const int* p) {
-  return static_cast<const float*>(value.data)[Offset(value, p)];
-}
-
-__device__ __forceinline__ void Add(const BeamzBuffer& value, const int* p, float gradient) {
-  if (value.rank == 1 && value.dims[0] == 0) return;
-  auto* address = static_cast<float*>(value.data) + Offset(value, p);
-  // Each warp has one y/z coordinate in the 32-wide tile. Profiles broadcast
-  // along x share a destination, so issue one atomic per live warp, not per cell.
-  if (value.rank == 0 || value.dims[2] == 1) WarpAdd(address, gradient);
-  else atomicAdd(address, gradient);
-}
-
-// A coefficient with the whole target shape is owned by this thread. Only
-// broadcast coefficients need a reduction; full material grids need no atomics.
-__device__ __forceinline__ void Accumulate(const BeamzBuffer& gradient, const BeamzBuffer& field,
-                           const int* p, float value) {
-  if (gradient.rank == 1 && gradient.dims[0] == 0) return;
-  if (gradient.rank == 3 && gradient.dims[0] == field.dims[0] &&
-      gradient.dims[1] == field.dims[1] && gradient.dims[2] == field.dims[2]) {
-    static_cast<float*>(gradient.data)[Offset(gradient, p)] = value;
-  } else {
-    Add(gradient, p, value);
-  }
-}
-
-__host__ __device__ __forceinline__ bool Active(const BeamzAdjointLaunch& launch, int input) {
+bool Active(const BeamzAdjointLaunch& launch, int input) {
   return (launch.gradient_mask & (uint64_t{1} << input)) != 0;
 }
 
-template <int Phase, int Component>
-__device__ __forceinline__ bool Masked(const BeamzLaunch& launch, const int* p) {
-  constexpr int normal = 2 - Component;
-  const auto& field = launch.inputs[Component];
-  for (int axis = 0; axis < 3; ++axis) {
-    if ((Phase == 0) != (axis == normal)) continue;
-    if ((p[axis] == 0 && (launch.metallic_edges & (1 << (2 * axis)))) ||
-        (p[axis] == field.dims[axis] - 1 &&
-         (launch.metallic_edges & (1 << (2 * axis + 1))))) return true;
-  }
-  return false;
-}
-
-// Represent the actual forward stencil, including replicated open H boundaries
-// and zero ghost samples at PEC boundaries, before transposing it.
-template <int Phase>
-__device__ __forceinline__ float Difference(const BeamzLaunch& launch, int input, int axis,
-                            const int* p, int* high, int* low,
-                            bool* has_high, bool* has_low, float* scale) {
-  const auto& value = launch.inputs[input];
-  for (int a = 0; a < 3; ++a) high[a] = low[a] = p[a];
-  const int coord = p[axis];
-  *has_high = *has_low = true;
-  if constexpr (Phase == 0) {
-    high[axis]++;
-    if (high[axis] >= value.dims[axis]) *has_high = *has_low = false;
-  } else if (coord == 0) {
-    *has_low = false;
-    *has_high = (launch.metallic_edges & (1 << (2 * axis))) != 0;
-  } else if (coord == value.dims[axis]) {
-    *has_high = false;
-    low[axis]--;
-    *has_low = (launch.metallic_edges & (1 << (2 * axis + 1))) != 0;
-  } else {
-    low[axis]--;
-  }
-  *scale = launch.inv_resolution;
-  if (launch.metric_kind != 0) {
-    const auto& metric = launch.metrics[axis];
-    *scale = static_cast<const float*>(metric.data)[metric.rank == 0 ? 0 : coord];
-  }
-  return (*has_high ? Read(value, high) : 0.0f) -
-         (*has_low ? Read(value, low) : 0.0f);
-}
-
-__device__ __forceinline__ int CotangentBank(const BeamzAdjointLaunch& launch) {
-  return launch.reverse_iteration.data ?
-      (*static_cast<const int32_t*>(launch.reverse_iteration.data) & 1) : 0;
-}
-
-__device__ __forceinline__ float ReadPsiCotangent(const BeamzAdjointLaunch& launch,
-                                                  int term, const int* p) {
-  const auto& value = launch.phase.outputs[3 + term];
-  return static_cast<const float*>(value.data)[
-      Offset(value, p) + CotangentBank(launch) * launch.psi_bank_stride[term]];
-}
-
-// Cotangent of one unscaled difference at a target cell. This needs neither
-// the primal fields nor the old CPML memory. Each source cell gathers its
-// neighboring target contributions, transposing the exact boundary stencil.
-template <int Phase, int Term>
-__device__ __forceinline__ float DifferenceCotangent(const BeamzAdjointLaunch& launch,
-                                                     const int* p) {
-  const auto& phase = launch.phase;
-  constexpr int term = Term;
-  constexpr int component = Term / 2;
-  constexpr int axes[6] = {1, 0, 0, 2, 2, 1};
-  const auto& field = phase.inputs[component];
-  for (int axis = 0; axis < 3; ++axis) {
-    if (p[axis] < 0 || p[axis] >= field.dims[axis]) return 0.0f;
-  }
-  const float sign = ((term & 1) ? -1.0f : 1.0f) *
-                     (Phase == 0 ? -1.0f : 1.0f);
-  const float g = Masked<Phase, component>(phase, p) ? 0.0f :
-                  Read(phase.outputs[component], p);
-  float gd = sign * Read(phase.inputs[9 + component], p) *
-             g;
-  const int axis = axes[term];
-  if (phase.nterms) {
-    const auto* metadata = static_cast<const int32_t*>(phase.inputs[12].data);
-    const int nlow = metadata[5 * term + 2];
-    const int nhigh = metadata[5 * term + 3];
-    const int stop = field.dims[axis];
-    const int packed = p[axis] < nlow ? p[axis] :
-        (p[axis] >= stop - nhigh ? nlow + p[axis] - stop + nhigh : -1);
-    if (packed >= 0) {
-      int q[3] = {p[0], p[1], p[2]};
-      q[axis] = packed;
-      const int base = 13 + 3 * term;
-      const float gp = ReadPsiCotangent(launch, term, q) + gd;
-      gd = Read(phase.inputs[base + 2], q) * gd +
-           Read(phase.inputs[base], q) * gp;
-    }
-  }
-  const float scale = phase.metric_kind == 0 ? phase.inv_resolution :
-      static_cast<const float*>(phase.metrics[axis].data)[
-          phase.metrics[axis].rank == 0 ? 0 : p[axis]];
-  return scale * gd;
-}
-
-template <int Phase, int Term>
-__device__ __forceinline__ float GatherTerm(const BeamzAdjointLaunch& launch,
-                                            const BeamzBuffer& source,
-                                            const int* p) {
-  constexpr int axes[6] = {1, 0, 0, 2, 2, 1};
-  const auto& phase = launch.phase;
-  constexpr int axis = axes[Term];
-  int neighbor[3] = {p[0], p[1], p[2]};
-  float gradient = 0.0f;
-  if constexpr (Phase == 0) {
-    if (p[axis] > 0) {
-      neighbor[axis]--;
-      gradient += DifferenceCotangent<Phase, Term>(launch, neighbor);
-    }
-    if (p[axis] + 1 < source.dims[axis])
-      gradient -= DifferenceCotangent<Phase, Term>(launch, p);
-  } else {
-    if (p[axis] > 0 || (phase.metallic_edges & (1 << (2 * axis))))
-      gradient += DifferenceCotangent<Phase, Term>(launch, p);
-    if (p[axis] + 1 < source.dims[axis] ||
-        (phase.metallic_edges & (1 << (2 * axis + 1)))) {
-      neighbor[axis]++;
-      gradient -= DifferenceCotangent<Phase, Term>(launch, neighbor);
-    }
-  }
-  return gradient;
-}
-
-template <int Phase, int Component>
-__device__ __forceinline__ void GatherSource(const BeamzAdjointLaunch& launch,
-                                             const int* p) {
-  if (!Active(launch, 3 + Component)) return;
-  const auto& phase = launch.phase;
-  const auto& source = phase.inputs[3 + Component];
-  for (int axis = 0; axis < 3; ++axis)
-    if (p[axis] >= static_cast<int>(source.dims[axis])) return;
-  constexpr int first[3] = {2, 1, 0};
-  constexpr int second[3] = {5, 4, 3};
-  float gradient = GatherTerm<Phase, first[Component]>(launch, source, p) +
-                   GatherTerm<Phase, second[Component]>(launch, source, p);
-  if (launch.accumulate_sources) {
-    float base = Read(launch.source_cotangents[Component], p);
-    if constexpr (Phase == 0) {
-      // E's diagonal transpose is added only after the H transpose has read
-      // its magnetic cotangents. PEC constraints mask this diagonal, not the
-      // pre-E fields consumed by the forward H stencil.
-      constexpr int normal = 2 - Component;
-      for (int axis = 0; axis < 3; ++axis) {
-        if (axis == normal) continue;
-        if ((p[axis] == 0 && (phase.metallic_edges & (1 << (2 * axis)))) ||
-            (p[axis] == source.dims[axis] - 1 &&
-             (phase.metallic_edges & (1 << (2 * axis + 1))))) base = 0.0f;
-      }
-      base *= Read(launch.source_decays[Component], p);
-    }
-    gradient += base;
-  }
-  static_cast<float*>(launch.gradients[3 + Component].data)[Offset(source, p)] = gradient;
-}
-
-template <int Phase, int Component, int CoefficientMode>
-__device__ __forceinline__ void ComponentAdjoint(const BeamzAdjointLaunch& launch,
-                                                 const int* p) {
-  constexpr int component = Component;
-  const auto& phase = launch.phase;
-  const auto& field = phase.inputs[component];
-  GatherSource<Phase, Component>(launch, p);
-  for (int axis = 0; axis < 3; ++axis)
-    if (p[axis] >= static_cast<int>(field.dims[axis])) return;
-  const int index = Offset(field, p);
-  const float g = Masked<Phase, component>(phase, p)
-                      ? 0.0f : Read(phase.outputs[component], p);
-  const float sign = Phase == 0 ? -1.0f : 1.0f;
-  const float source = Read(phase.inputs[9 + component], p);
-  const float gcurl = sign * source * g;
-  if (Active(launch, component))
-    static_cast<float*>(launch.gradients[component].data)[index] =
-        Read(phase.inputs[6 + component], p) * g;
-  if (CoefficientMode == 2 && Active(launch, 6 + component))
-    Accumulate(launch.gradients[6 + component], field, p, Read(field, p) * g);
-
-  constexpr int sources[6] = {2, 1, 0, 2, 1, 0};
-  constexpr int axes[6] = {1, 0, 0, 2, 2, 1};
-  float curl = 0.0f;
-  #pragma unroll
-  for (int which = 0; which < 2; ++which) {
-    const int term = 2 * component + which;
-    const int axis = axes[term];
-    const int input = 3 + sources[term];
-    const float curl_sign = which == 0 ? 1.0f : -1.0f;
-    int high[3], low[3];
-    bool has_high, has_low;
-    float scale;
-    const bool material_gradient = CoefficientMode == 1 ||
-        (CoefficientMode == 2 && Active(launch, 9 + component));
-    const bool metric_gradient =
-        CoefficientMode == 2 && phase.metric_kind != 0 &&
-        Active(launch, 13 + 4 * phase.nterms + axis);
-    const int base = 13 + 3 * term;
-    const bool derivative_needed = material_gradient || metric_gradient ||
-        (CoefficientMode == 2 && phase.nterms &&
-         (Active(launch, base) || Active(launch, base + 2)));
-    const float raw = derivative_needed ?
-        Difference<Phase>(phase, input, axis, p, high, low, &has_high, &has_low, &scale) : 0.0f;
-    if (!derivative_needed) scale = 0.0f;
-    const float derivative = raw * scale;
-    float gd = curl_sign * gcurl;
-    float corrected = derivative;
-    if (phase.nterms) {
-      const auto* metadata = static_cast<const int32_t*>(phase.inputs[12].data);
-      const int nlow = metadata[5 * term + 2];
-      const int nhigh = metadata[5 * term + 3];
-      const int stop = field.dims[axis];
-      const int packed = p[axis] < nlow ? p[axis] :
-          (p[axis] >= stop - nhigh ? nlow + p[axis] - stop + nhigh : -1);
-      if (packed >= 0) {
-        int q[3] = {p[0], p[1], p[2]};
-        q[axis] = packed;
-        const int psi = 13 + 3 * phase.nterms + term;
-        const float a = Read(phase.inputs[base], q);
-        const float b = Read(phase.inputs[base + 1], q);
-        const float k = Read(phase.inputs[base + 2], q);
-        const float old = (material_gradient ||
-            (CoefficientMode == 2 && Active(launch, base + 1))) ?
-            Read(phase.inputs[psi], q) : 0.0f;
-        const float gp = ReadPsiCotangent(launch, term, q) + gd;
-        if (material_gradient) corrected = k * derivative + (b * old + a * derivative);
-        if (CoefficientMode == 2 && Active(launch, base)) Add(launch.gradients[base], q, derivative * gp);
-        if (CoefficientMode == 2 && Active(launch, base + 1)) Add(launch.gradients[base + 1], q, old * gp);
-        if (CoefficientMode == 2 && Active(launch, base + 2)) Add(launch.gradients[base + 2], q, derivative * gd);
-        if (Active(launch, psi))
-          static_cast<float*>(launch.gradients[psi].data)[Offset(phase.inputs[psi], q) +
-              (CotangentBank(launch) ^ 1) * launch.psi_bank_stride[term]] =
-              b * gp;
-        gd = k * gd + a * gp;
-      }
-    }
-    if (material_gradient) curl += curl_sign * corrected;
-    if (metric_gradient) {
-      const auto& metric = launch.metric_gradients[axis];
-      auto* address = static_cast<float*>(metric.data) +
-                      (metric.rank == 0 ? 0 : p[axis]);
-      if (metric.rank == 0 || axis != 2) WarpAdd(address, raw * gd);
-      else atomicAdd(address, raw * gd);
-    }
-  }
-  if (CoefficientMode == 1 || (CoefficientMode == 2 && Active(launch, 9 + component)))
-    Accumulate(launch.gradients[9 + component], field, p,
-               sign * curl * g +
-               ((launch.accumulate_material &&
-                 SameShape(launch.gradients[9 + component], field))
-                ? Read(launch.gradients[9 + component], p) : 0.0f));
-}
-
-template <int Phase, int CoefficientMode>
-__global__ void PhaseAdjoint(BeamzAdjointLaunch launch) {
-  const int p[3] = {static_cast<int>(blockIdx.z * blockDim.z + threadIdx.z),
-                    static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y),
-                    static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x)};
-  ComponentAdjoint<Phase, 0, CoefficientMode>(launch, p);
-  ComponentAdjoint<Phase, 1, CoefficientMode>(launch, p);
-  ComponentAdjoint<Phase, 2, CoefficientMode>(launch, p);
-}
-
-// The chunk transpose has fixed active columns and contiguous Yee fields.
-// Prepare their addressing once, outside the kernel, including zero strides
-// for broadcast coefficients. The generic kernel still handles all other VJPs.
 struct AdjointView {
   float *data;
   int stride[3];
@@ -358,6 +46,7 @@ struct AdjointField {
 };
 
 struct MaterialAdjoint {
+  static constexpr bool general = false;
   AdjointField target[3], source[3];
   AdjointView target_cotangent[3], target_gradient[3];
   AdjointView source_cotangent[3], source_gradient[3], source_decay[3];
@@ -371,6 +60,14 @@ struct MaterialAdjoint {
   int metallic_edges;
   int psi_bank_stride[6];
   const int *reverse_iteration;
+};
+
+struct GeneralAdjoint : MaterialAdjoint {
+  static constexpr bool general = true;
+  AdjointView profile_gradient[18];
+  float *metric_gradient[3];
+  bool dense_decay[3], dense_material[3];
+  bool accumulate_sources, accumulate_material;
 };
 
 AdjointView View(const BeamzBuffer &buffer, bool broadcast = false) {
@@ -389,12 +86,23 @@ AdjointField Field(const BeamzBuffer &buffer) {
           {int(buffer.dims[0]), int(buffer.dims[1]), int(buffer.dims[2])}};
 }
 
-MaterialAdjoint PrepareMaterialAdjoint(const BeamzAdjointLaunch &launch,
-                                       const BeamzBuffer *curls,
-                                       const BeamzBuffer *old_e,
-                                       const BeamzBuffer *decay_gradients) {
-  MaterialAdjoint result{};
+template <class Data>
+Data PrepareAdjoint(const BeamzAdjointLaunch &launch, const BeamzBuffer *curls,
+                    const BeamzBuffer *old_e, const BeamzBuffer *decay_gradients) {
+  Data result{};
+  const auto gradient = [&](int input, bool broadcast = false) {
+    if constexpr (Data::general) {
+      if (!Active(launch, input)) return AdjointView{};
+    }
+    return View(launch.gradients[input], broadcast);
+  };
   const auto &phase = launch.phase;
+  if constexpr (Data::general) {
+    result.accumulate_sources = launch.accumulate_sources;
+    result.accumulate_material = launch.accumulate_material;
+    for (int index = 0; index < 3 * phase.nterms; ++index)
+      result.profile_gradient[index] = gradient(13 + index, true);
+  }
   result.metallic_edges = phase.metallic_edges;
   result.metadata = static_cast<const int *>(phase.inputs[12].data);
   result.uniform_cpml_thickness = phase.uniform_cpml_thickness;
@@ -404,13 +112,20 @@ MaterialAdjoint PrepareMaterialAdjoint(const BeamzAdjointLaunch &launch,
     result.target[c] = Field(phase.inputs[c]);
     result.source[c] = Field(phase.inputs[3 + c]);
     result.target_cotangent[c] = View(phase.outputs[c]);
-    result.target_gradient[c] = View(launch.gradients[c]);
+    result.target_gradient[c] = gradient(c);
     result.source_cotangent[c] = View(launch.source_cotangents[c]);
-    result.source_gradient[c] = View(launch.gradients[3 + c]);
+    result.source_gradient[c] = gradient(3 + c);
     result.source_decay[c] = View(launch.source_decays[c], true);
     result.decay[c] = View(phase.inputs[6 + c], true);
     result.coefficient[c] = View(phase.inputs[9 + c], true);
-    result.material_gradient[c] = View(launch.gradients[9 + c]);
+    result.material_gradient[c] = gradient(9 + c, Data::general);
+    if constexpr (Data::general) {
+      result.decay_gradient[c] = gradient(6 + c, true);
+      result.dense_decay[c] = SameShape(phase.inputs[c], launch.gradients[6 + c]);
+      result.dense_material[c] = SameShape(phase.inputs[c], launch.gradients[9 + c]);
+      if (phase.metric_kind && Active(launch, 13 + 4 * phase.nterms + c))
+        result.metric_gradient[c] = static_cast<float *>(launch.metric_gradients[c].data);
+    }
     if (curls)
       result.curl[c] = View(curls[c]);
     if (old_e) {
@@ -426,7 +141,7 @@ MaterialAdjoint PrepareMaterialAdjoint(const BeamzAdjointLaunch &launch,
     const int psi = 13 + 3 * phase.nterms + t;
     result.psi_old[t] = View(phase.inputs[psi]);
     result.psi_cotangent[t] = View(phase.outputs[3 + t]);
-    result.psi_gradient[t] = View(launch.gradients[psi]);
+    result.psi_gradient[t] = gradient(psi);
     result.psi_bank_stride[t] = launch.psi_bank_stride[t];
     result.cpml_a[t] = View(phase.inputs[13 + 3 * t], true);
     result.cpml_b[t] = View(phase.inputs[14 + 3 * t], true);
@@ -480,8 +195,14 @@ __device__ __forceinline__ float MetricAt(const MaterialAdjoint &data,
   return data.metric[Axis][p];
 }
 
-template <int Phase, int Term, int Metric, bool Cpml, bool UniformSlabs>
-__device__ __forceinline__ float WeightedCotangent(const MaterialAdjoint &data,
+template <class Data>
+__device__ __forceinline__ float CpmlSum(float scale, float field, float coupling, float memory) {
+  if constexpr (Data::general) return __fmaf_rn(coupling, memory, scale * field);
+  return scale * field + coupling * memory;
+}
+
+template <int Phase, int Term, int Metric, bool Cpml, bool UniformSlabs, class Data>
+__device__ __forceinline__ float WeightedCotangent(const Data &data,
                                                    const int *p, float inv_dx,
                                                    int bank) {
   constexpr int component = Term / 2;
@@ -503,15 +224,17 @@ __device__ __forceinline__ float WeightedCotangent(const MaterialAdjoint &data,
       const float gp =
           psi.data[Index(psi, q) + bank * data.psi_bank_stride[Term]] +
           weighted;
-      weighted = Read(data.cpml_k[Term], q) * weighted +
-                 Read(data.cpml_a[Term], q) * gp;
+      weighted = CpmlSum<Data>(Read(data.cpml_k[Term], q), weighted,
+                               Read(data.cpml_a[Term], q), gp);
     }
   }
-  return MetricAt<axis, Metric>(data, inv_dx, p[axis]) * weighted;
+  const float scale = MetricAt<axis, Metric>(data, inv_dx, p[axis]);
+  if constexpr (Data::general) return __fmul_rn(scale, weighted);
+  return scale * weighted;
 }
 
-template <int Phase, int Term, int Metric, bool Cpml, bool UniformSlabs>
-__device__ __forceinline__ float Gather(const MaterialAdjoint &data,
+template <int Phase, int Term, int Metric, bool Cpml, bool UniformSlabs, class Data>
+__device__ __forceinline__ float Gather(const Data &data,
                                         const AdjointField &source,
                                         const int *p, float inv_dx, int bank) {
   constexpr int axis = CurlTerm<Term>().derivative_axis;
@@ -544,144 +267,171 @@ __device__ __forceinline__ float Gather(const MaterialAdjoint &data,
   return g;
 }
 
-template <int Term, int Metric>
-__device__ __forceinline__ float
-PrimalElectricDifference(const MaterialAdjoint &data, const int *p,
-                         float inv_dx) {
+__device__ __forceinline__ void Accumulate(const AdjointView &gradient, const int *point,
+                                           float value, bool dense = false, bool add = false) {
+  if (!gradient.data) return;
+  auto *address = gradient.data + Index(gradient, point);
+  if (dense) *address = add ? value + *address : value;
+  else if (!gradient.stride[2]) WarpAdd(address, value);
+  else atomicAdd(address, value);
+}
+
+template <int Phase, int Term>
+__device__ __forceinline__ float PrimalDifference(const MaterialAdjoint &data, const int *point) {
   constexpr int axis = CurlTerm<Term>().derivative_axis;
   const auto &source = data.source[CurlTerm<Term>().source_component];
-  const int coord = p[axis];
-  int neighbor[3] = {p[0], p[1], p[2]};
+  int neighbor[3] = {point[0], point[1], point[2]};
+  if constexpr (Phase == 0) {
+    ++neighbor[axis];
+    return Read(source.view, neighbor) - Read(source.view, point);
+  }
   --neighbor[axis];
+  const int coord = point[axis];
   const bool high = coord < source.size[axis] &&
                     (coord > 0 || (data.metallic_edges & (1 << (2 * axis))));
   const bool low = coord > 0 && (coord < source.size[axis] ||
                                  (data.metallic_edges & (1 << (2 * axis + 1))));
-  const float raw = (high ? Read(source.view, p) : 0.0f) -
-                    (low ? Read(source.view, neighbor) : 0.0f);
-  return raw * MetricAt<axis, Metric>(data, inv_dx, coord);
+  return (high ? Read(source.view, point) : 0.0f) - (low ? Read(source.view, neighbor) : 0.0f);
 }
 
 template <int Phase, int Term, int Metric, bool Cpml, bool UniformSlabs,
-          bool SavedCurl>
+          bool SavedCurl, class Data>
 __device__ __forceinline__ float
-TransposeRecurrence(const MaterialAdjoint &data, const AdjointField &target,
-                    const int *p, float inv_dx, int bank, float gcurl) {
+TransposeRecurrence(const Data &data, const AdjointField &target,
+                    const int *point, float inv_dx, int bank, float gcurl) {
   constexpr int axis = CurlTerm<Term>().derivative_axis;
-  const float derivative =
-      Phase == 1 && !SavedCurl
-          ? PrimalElectricDifference<Term, Metric>(data, p, inv_dx)
-          : 0.0f;
+  bool material = Phase == 1 && !SavedCurl;
+  bool need_difference = material;
+  if constexpr (Data::general) {
+    material = data.material_gradient[Term / 2].data != nullptr;
+    need_difference = material || data.metric_gradient[axis] ||
+        (Cpml && (data.profile_gradient[3 * Term].data || data.profile_gradient[3 * Term + 2].data));
+  }
+  const float raw = need_difference ? PrimalDifference<Phase, Term>(data, point) : 0.0f;
+  const float derivative = need_difference ? raw * MetricAt<axis, Metric>(data, inv_dx, point[axis]) : 0.0f;
+  float corrected = derivative;
+  float adjoint = (Term & 1) ? -gcurl : gcurl;
   if constexpr (Cpml) {
-    const int packed =
-        PackedCoordinate<Term, UniformSlabs>(data, target.size[axis], p[axis]);
+    const int packed = PackedCoordinate<Term, UniformSlabs>(data, target.size[axis], point[axis]);
     if (packed >= 0) {
-      int q[3] = {p[0], p[1], p[2]};
-      q[axis] = packed;
-      const float b = Read(data.cpml_b[Term], q);
+      int slab[3] = {point[0], point[1], point[2]};
+      slab[axis] = packed;
+      const float decay = Read(data.cpml_b[Term], slab);
       const auto &psi = data.psi_cotangent[Term];
       const auto &gradient = data.psi_gradient[Term];
       const int stride = data.psi_bank_stride[Term];
-      const float gp = psi.data[Index(psi, q) + bank * stride] +
-                       ((Term & 1) ? -gcurl : gcurl);
-      gradient.data[Index(gradient, q) + (bank ^ 1) * stride] = b * gp;
-      if constexpr (Phase == 1 && !SavedCurl)
-        return Read(data.cpml_k[Term], q) * derivative +
-               (b * Read(data.psi_old[Term], q) +
-                Read(data.cpml_a[Term], q) * derivative);
+      const float memory = psi.data[Index(psi, slab) + bank * stride] + adjoint;
+      if (!Data::general || gradient.data)
+        gradient.data[Index(gradient, slab) + (bank ^ 1) * stride] = decay * memory;
+      if (material)
+        corrected = Read(data.cpml_k[Term], slab) * derivative +
+                    CpmlSum<Data>(decay, Read(data.psi_old[Term], slab),
+                                  Read(data.cpml_a[Term], slab), derivative);
+      if constexpr (Data::general) {
+        const auto *profiles = data.profile_gradient + 3 * Term;
+        Accumulate(profiles[0], slab, derivative * memory);
+        if (profiles[1].data) Accumulate(profiles[1], slab, Read(data.psi_old[Term], slab) * memory);
+        Accumulate(profiles[2], slab, derivative * adjoint);
+        adjoint = CpmlSum<Data>(Read(data.cpml_k[Term], slab), adjoint,
+                                Read(data.cpml_a[Term], slab), memory);
+      }
     }
   }
-  return derivative;
+  if constexpr (Data::general && Metric != 0) {
+    if (auto *gradient = data.metric_gradient[axis]) {
+      if constexpr (Metric == 2) gradient += point[axis];
+      if constexpr (Metric == 1 || axis != 2) WarpAdd(gradient, raw * adjoint);
+      else atomicAdd(gradient, raw * adjoint);
+    }
+  }
+  return corrected;
 }
 
 template <int Phase, int Component, int Metric, bool Cpml, bool UniformSlabs,
-          bool SavedCurl>
-__device__ __forceinline__ void
-TransposeMaterialComponent(const MaterialAdjoint &data, const int *p,
-                           float inv_dx, int bank) {
+          bool SavedCurl, class Data>
+__device__ __forceinline__ void TransposeComponent(const Data &data, const int *point,
+                                                   float inv_dx, int bank) {
   const auto &source = data.source[Component];
-  if (Contains(source, p)) {
-    constexpr int first[3] = {2, 1, 0}, second[3] = {5, 4, 3};
-    const float gathered =
-        Gather<Phase, first[Component], Metric, Cpml, UniformSlabs>(
-            data, source, p, inv_dx, bank) +
-        Gather<Phase, second[Component], Metric, Cpml, UniformSlabs>(
-            data, source, p, inv_dx, bank);
-    float base = Read(data.source_cotangent[Component], p);
-    if constexpr (Phase == 0) {
-      if (Wall<1, Component>(data.metallic_edges, source, p))
-        base = 0.0f;
-      base *= Read(data.source_decay[Component], p);
+  const auto &source_gradient = data.source_gradient[Component];
+  if ((!Data::general || source_gradient.data) && Contains(source, point)) {
+    constexpr int first = 2 - Component;
+    float gathered = Gather<Phase, first, Metric, Cpml, UniformSlabs>(data, source, point, inv_dx, bank) +
+                     Gather<Phase, first + 3, Metric, Cpml, UniformSlabs>(data, source, point, inv_dx, bank);
+    bool accumulate = true;
+    if constexpr (Data::general) accumulate = data.accumulate_sources;
+    if (accumulate) {
+      float base = Read(data.source_cotangent[Component], point);
+      if constexpr (Phase == 0) {
+        if (Wall<1, Component>(data.metallic_edges, source, point)) base = 0.0f;
+        base *= Read(data.source_decay[Component], point);
+      }
+      gathered += base;
     }
-    const auto &gradient = data.source_gradient[Component];
-    gradient.data[Index(gradient, p)] = gathered + base;
+    source_gradient.data[Index(source_gradient, point)] = gathered;
   }
-
   const auto &target = data.target[Component];
-  if (!Contains(target, p))
-    return;
-  const float g = Wall<Phase, Component>(data.metallic_edges, target, p)
-                      ? 0.0f
-                      : Read(data.target_cotangent[Component], p);
+  if (!Contains(target, point)) return;
+  const float incoming = Wall<Phase, Component>(data.metallic_edges, target, point)
+                             ? 0.0f : Read(data.target_cotangent[Component], point);
   constexpr float sign = Phase == 0 ? -1.0f : 1.0f;
-  const float gcurl = sign * Read(data.coefficient[Component], p) * g;
-  const float first =
-      TransposeRecurrence<Phase, 2 * Component, Metric, Cpml, UniformSlabs,
-                          SavedCurl>(data, target, p, inv_dx, bank, gcurl);
-  const float second =
-      TransposeRecurrence<Phase, 2 * Component + 1, Metric, Cpml, UniformSlabs,
-                          SavedCurl>(data, target, p, inv_dx, bank, gcurl);
-  if constexpr (Phase == 0) {
-    const auto &gradient = data.target_gradient[Component];
-    gradient.data[Index(gradient, p)] = Read(data.decay[Component], p) * g;
-  } else {
-    const auto &gradient = data.material_gradient[Component];
-    const float curl =
-        SavedCurl ? Read(data.curl[Component], p) : first - second;
-    gradient.data[Index(gradient, p)] += curl * g;
+  const float gcurl = sign * Read(data.coefficient[Component], point) * incoming;
+  const float first = TransposeRecurrence<Phase, 2 * Component, Metric, Cpml, UniformSlabs,
+                                           SavedCurl>(data, target, point, inv_dx, bank, gcurl);
+  const float second = TransposeRecurrence<Phase, 2 * Component + 1, Metric, Cpml, UniformSlabs,
+                                            SavedCurl>(data, target, point, inv_dx, bank, gcurl);
+  const auto &diagonal = data.target_gradient[Component];
+  if (Data::general ? diagonal.data != nullptr : Phase == 0)
+    diagonal.data[Index(diagonal, point)] = Read(data.decay[Component], point) * incoming;
+  const auto &gradient = data.material_gradient[Component];
+  const auto &decay = data.decay_gradient[Component];
+  if constexpr (Data::general) {
+    if (decay.data) Accumulate(decay, point, Read(target.view, point) * incoming, data.dense_decay[Component]);
+    Accumulate(gradient, point, sign * (first - second) * incoming + 0.0f,
+               data.dense_material[Component], data.accumulate_material);
+  } else if constexpr (Phase == 1) {
+    const float curl = SavedCurl ? Read(data.curl[Component], point) : first - second;
+    gradient.data[Index(gradient, point)] += curl * incoming;
     if constexpr (SavedCurl) {
-      const auto &decay_gradient = data.decay_gradient[Component];
-      if (decay_gradient.data)
-        decay_gradient.data[Index(decay_gradient, p)] +=
-            Read(data.old_e[Component], p) * g;
+      if (decay.data) decay.data[Index(decay, point)] += Read(data.old_e[Component], point) * incoming;
     }
   }
 }
 
-template <int Phase, int Metric, bool Cpml, bool UniformSlabs, bool SavedCurl>
-__global__ void
-PhaseAdjointMaterial(const __grid_constant__ MaterialAdjoint data,
-                     float inv_dx) {
-  const int p[3] = {static_cast<int>(blockIdx.z),
-                    static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y),
-                    static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x)};
+template <int Phase, int Metric, bool Cpml, bool UniformSlabs, bool SavedCurl, class Data>
+__global__ void PhaseAdjoint(const __grid_constant__ Data data, float inv_dx) {
+  const int point[3] = {static_cast<int>(blockIdx.z),
+                        static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y),
+                        static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x)};
   const int bank = data.reverse_iteration ? (*data.reverse_iteration & 1) : 0;
-  TransposeMaterialComponent<Phase, 0, Metric, Cpml, UniformSlabs, SavedCurl>(
-      data, p, inv_dx, bank);
-  TransposeMaterialComponent<Phase, 1, Metric, Cpml, UniformSlabs, SavedCurl>(
-      data, p, inv_dx, bank);
-  TransposeMaterialComponent<Phase, 2, Metric, Cpml, UniformSlabs, SavedCurl>(
-      data, p, inv_dx, bank);
+  TransposeComponent<Phase, 0, Metric, Cpml, UniformSlabs, SavedCurl>(data, point, inv_dx, bank);
+  TransposeComponent<Phase, 1, Metric, Cpml, UniformSlabs, SavedCurl>(data, point, inv_dx, bank);
+  TransposeComponent<Phase, 2, Metric, Cpml, UniformSlabs, SavedCurl>(data, point, inv_dx, bank);
 }
 
-template <int Phase, int Metric, bool SavedCurl>
-void EnqueueMaterialAdjoint(cudaStream_t stream,
-                            const BeamzAdjointLaunch &launch, dim3 blocks,
-                            dim3 threads, const BeamzBuffer *curls,
-                            const BeamzBuffer *old_e = nullptr,
-                            const BeamzBuffer *decay_gradients = nullptr) {
-  const auto data =
-      PrepareMaterialAdjoint(launch, curls, old_e, decay_gradients);
-  const float inv_dx = launch.phase.inv_resolution;
-  if (!launch.phase.nterms)
-    PhaseAdjointMaterial<Phase, Metric, false, false, SavedCurl>
-        <<<blocks, threads, 0, stream>>>(data, inv_dx);
-  else if (launch.phase.uniform_cpml_thickness)
-    PhaseAdjointMaterial<Phase, Metric, true, true, SavedCurl>
-        <<<blocks, threads, 0, stream>>>(data, inv_dx);
+template <int Phase, int Metric, bool SavedCurl, class Data>
+void EnqueueAdjoint(cudaStream_t stream, const BeamzLaunch &phase, dim3 blocks,
+                    dim3 threads, const Data &data) {
+  if (!phase.nterms)
+    PhaseAdjoint<Phase, Metric, false, false, SavedCurl>
+        <<<blocks, threads, 0, stream>>>(data, phase.inv_resolution);
+  else if (!Data::general && phase.uniform_cpml_thickness)
+    PhaseAdjoint<Phase, Metric, true, true, SavedCurl>
+        <<<blocks, threads, 0, stream>>>(data, phase.inv_resolution);
   else
-    PhaseAdjointMaterial<Phase, Metric, true, false, SavedCurl>
-        <<<blocks, threads, 0, stream>>>(data, inv_dx);
+    PhaseAdjoint<Phase, Metric, true, false, SavedCurl>
+        <<<blocks, threads, 0, stream>>>(data, phase.inv_resolution);
+}
+
+template <int Phase, bool SavedCurl, class Data>
+cudaError_t DispatchAdjoint(cudaStream_t stream, const BeamzLaunch &phase, dim3 blocks,
+                            dim3 threads, const Data &data) {
+  if (phase.metric_kind == 0)
+    EnqueueAdjoint<Phase, 0, SavedCurl>(stream, phase, blocks, threads, data);
+  else if (phase.metric_kind == 1)
+    EnqueueAdjoint<Phase, 1, SavedCurl>(stream, phase, blocks, threads, data);
+  else
+    EnqueueAdjoint<Phase, 2, SavedCurl>(stream, phase, blocks, threads, data);
+  return cudaPeekAtLastError();
 }
 
 template <int Phase>
@@ -697,10 +447,6 @@ cudaError_t LaunchPhase(cudaStream_t stream, const BeamzAdjointLaunch &launch,
   const dim3 blocks((sizes[2] + 31) / 32, (sizes[1] + 3) / 4, sizes[0]);
   // Specialize the common lossless inverse-design cases, while keeping the
   // complete coefficient/CPML/metric VJP for callers who train those inputs.
-  constexpr uint64_t coefficient_bits =
-      (((uint64_t{1} << 31) - 1) & ~((uint64_t{1} << 6) - 1) & ~(uint64_t{1} << 12)) |
-      (uint64_t{7} << 37);
-  const uint64_t coefficients = launch.gradient_mask & coefficient_bits;
   const uint64_t psi_mask = launch.phase.nterms ? uint64_t{63} << 31 : 0;
   const bool material =
       launch.accumulate_sources &&
@@ -712,44 +458,20 @@ cudaError_t LaunchPhase(cudaStream_t stream, const BeamzAdjointLaunch &launch,
                  SameShape(launch.gradients[10], launch.phase.inputs[1]) &&
                  SameShape(launch.gradients[11], launch.phase.inputs[2]));
   if (material) {
+    const auto data = PrepareAdjoint<MaterialAdjoint>(launch, curls, old_e, decay_gradients);
     if constexpr (Phase == 1) {
-      if (curls) {
-        if (launch.phase.metric_kind == 0)
-          EnqueueMaterialAdjoint<1, 0, true>(stream, launch, blocks, threads,
-                                             curls, old_e, decay_gradients);
-        else if (launch.phase.metric_kind == 1)
-          EnqueueMaterialAdjoint<1, 1, true>(stream, launch, blocks, threads,
-                                             curls, old_e, decay_gradients);
-        else
-          EnqueueMaterialAdjoint<1, 2, true>(stream, launch, blocks, threads,
-                                             curls, old_e, decay_gradients);
-        return cudaPeekAtLastError();
-      }
+      if (curls) return DispatchAdjoint<Phase, true>(stream, launch.phase, blocks, threads, data);
     }
-    if (launch.phase.metric_kind == 0)
-      EnqueueMaterialAdjoint<Phase, 0, false>(stream, launch, blocks, threads,
-                                              nullptr);
-    else if (launch.phase.metric_kind == 1)
-      EnqueueMaterialAdjoint<Phase, 1, false>(stream, launch, blocks, threads,
-                                              nullptr);
-    else
-      EnqueueMaterialAdjoint<Phase, 2, false>(stream, launch, blocks, threads,
-                                              nullptr);
-    return cudaPeekAtLastError();
+    return DispatchAdjoint<Phase, false>(stream, launch.phase, blocks, threads, data);
   }
-  if (curls)
-    return cudaErrorInvalidValue;
-  if (coefficients == 0)
-    PhaseAdjoint<Phase, 0><<<blocks, threads, 0, stream>>>(launch);
-  else if (coefficients == (uint64_t{7} << 9))
-    PhaseAdjoint<Phase, 1><<<blocks, threads, 0, stream>>>(launch);
-  else
-    PhaseAdjoint<Phase, 2><<<blocks, threads, 0, stream>>>(launch);
-  return cudaPeekAtLastError();
+  if (curls) return cudaErrorInvalidValue;
+  const auto data = PrepareAdjoint<GeneralAdjoint>(launch, nullptr, nullptr, nullptr);
+  return DispatchAdjoint<Phase, false>(stream, launch.phase, blocks, threads, data);
 }
 
 cudaError_t Zero(cudaStream_t stream, const BeamzBuffer& value) {
-  const int64_t count = Elements(value);
+  int64_t count = 1;
+  for (int axis = 0; axis < value.rank; ++axis) count *= value.dims[axis];
   return count == 0 ? cudaSuccess :
       cudaMemsetAsync(value.data, 0, count * sizeof(float), stream);
 }
@@ -764,42 +486,21 @@ static int LaunchAdjoint(void *stream, const BeamzAdjointLaunch &launch,
   const int payload = 13 + 4 * phase.nterms;
   // Packed material codebooks have no exact material VJP.
   // The differentiable planner supplies ordinary float32 coefficients instead.
-  for (int index = 0; index < payload; ++index) {
+  for (int index = 0; index < payload + 3; ++index) {
     if (index == 12) continue;
-    if (phase.inputs[index].element_type != kBeamzF32 ||
-        launch.gradients[index].element_type != kBeamzF32 ||
-        (Active(launch, index) && !SameShape(phase.inputs[index], launch.gradients[index])) ||
-        Elements(phase.inputs[index]) > std::numeric_limits<int>::max()) {
+    const auto& input = index < payload ? phase.inputs[index] : phase.metrics[index - payload];
+    const auto& gradient = index < payload ? launch.gradients[index] : launch.metric_gradients[index - payload];
+    if (input.element_type != kBeamzF32 || gradient.element_type != kBeamzF32 ||
+        (Active(launch, index) && !SameShape(input, gradient)))
       return cudaErrorInvalidValue;
-    }
-  }
-  for (int component = 0; component < 3; ++component) {
-    for (int index : {6 + component, 9 + component}) {
-      const auto& value = phase.inputs[index];
-      if (value.rank != 0 && value.rank != 3) return cudaErrorInvalidValue;
-      for (int axis = 0; value.rank == 3 && axis < 3; ++axis) {
-        if (value.dims[axis] != 1 &&
-            value.dims[axis] != phase.inputs[component].dims[axis]) {
-          return cudaErrorInvalidValue;
-        }
-      }
-    }
-  }
-  for (int axis = 0; axis < 3; ++axis) {
-    if ((Active(launch, payload + axis) &&
-         !SameShape(phase.metrics[axis], launch.metric_gradients[axis])) ||
-        launch.metric_gradients[axis].element_type != kBeamzF32) {
-      return cudaErrorInvalidValue;
-    }
   }
   auto cuda_stream = static_cast<cudaStream_t>(stream);
-  for (int index = 0; index < payload; ++index) {
+  for (int index = 6; index < 13 + 3 * phase.nterms; ++index) {
     if (index == 12) continue;
     if (launch.accumulate_material && index >= 9 && index < 12) continue;
     // Fields, recurrence memories, and whole-grid coefficients have exactly
     // one writer per element. Only broadcast reductions need initialization.
-    if (index < 6 || index >= 13 + 3 * phase.nterms) continue;
-    if (index >= 6 && index < 12 &&
+    if (index < 12 &&
         SameShape(launch.gradients[index], phase.inputs[(index - 6) % 3])) continue;
     if (auto error = Zero(cuda_stream, launch.gradients[index]);
         error != cudaSuccess) return error;

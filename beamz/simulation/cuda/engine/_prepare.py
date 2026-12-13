@@ -9,7 +9,7 @@ import numpy as np
 from beamz.simulation import _cuda_abi as abi
 
 from ._capabilities import _METRICS, _Unsupported, _validate
-from ._contracts import _CPML, _FIELDS, _YEE
+from ._contracts import _CPML, _DFT, _FIELDS, _YEE, _Packet
 
 _CHUNK_STEPS = 256
 _RECORDING_STAGING_BYTES = 64 << 20
@@ -181,49 +181,36 @@ def _compile(simulation: Any = "", module: Any = "", *, steps: int = 0, memory_b
     return program
 
 
-def _pack(arguments: tuple[Any, ...] = (), fields: tuple[Any, ...] = (), *, cpml: bool = True) -> tuple[Any, ...]:
+def _pack_electric(coeffs, state):
     from beamz.simulation.cuda.storage.material_blocks import pack_material_blocks
+    from beamz.simulation.kernels import phase_materials
 
-    indices = (_CPML if cpml else _YEE).inputs
-    values = list(arguments)
-    sources = [np.asarray(values[indices["e_source_x"] + c]) for c in range(3)]
-    if all(v.dtype == np.int32 and v.ndim in (1, 2) for v in sources):
-        return arguments
-    lossless = True
-    for c, source in enumerate(sources):
-        decay = np.asarray(values[indices["e_decay_x"] + c])
-        if (
-            source.dtype != np.float32
-            or not np.isfinite(source).all()
-            or decay.dtype != np.float32
-            or not np.isfinite(decay).all()
-        ):
-            raise ValueError(
-                "Native CUDA requires finite FP32 electric coefficients"
-            )
-        lossless &= bool(np.all(decay == np.float32(1)))
-    if not lossless:
-        return arguments
-    if all(v.ndim == 0 for v in sources):
-        pool = np.asarray([v.item() for v in sources], np.float32)
-        tables = (pool,) * 3
+    material = tuple(map(np.asarray, phase_materials(coeffs, 1)))
+    decay, source = material[:3], material[3:]
+    if all(value.dtype == np.int32 and value.ndim in (1, 2) for value in source):
+        return coeffs
+    if not all(value.dtype == np.float32 and np.isfinite(value).all() for value in material):
+        raise ValueError("Native CUDA requires finite FP32 electric coefficients")
+    if not all(np.all(value == np.float32(1)) for value in decay):
+        return coeffs
+    shapes = (state.ex.shape, state.ey.shape, state.ez.shape)
+    if all(value.ndim == 0 for value in source):
+        tables = (np.asarray(source, np.float32),) * 3
         codes = tuple(
-            np.full((1, (int(np.prod(fields[len(_FIELDS)//2 + c].shape)) + 31) // 32), ~c, np.int32)
-            for c in range(3)
+            np.full((1, (prod(shape) + 31) // 32), ~index, np.int32)
+            for index, shape in enumerate(shapes)
         )
     else:
-        dense = tuple(
-            np.broadcast_to(v, fields[len(_FIELDS)//2 + c].shape) for c, v in enumerate(sources)
-        )
+        dense = tuple(np.broadcast_to(value, shape) for value, shape in zip(source, shapes, strict=True))
         packed = pack_material_blocks(dense, max_bytes=2**63 - 1)
         if packed is None:
-            raise ValueError(
-                "Cannot losslessly encode rectilinear electric coefficients"
-            )
+            raise ValueError("Cannot losslessly encode rectilinear electric coefficients")
         tables, codes = packed
-    values[indices["e_decay_x"]:indices["e_source_x"]] = tables
-    values[indices["e_source_x"]:indices["e_term_metadata"]] = codes
-    return tuple(values)
+    return coeffs._replace(**{
+        f"e_{kind}_{axis}": value
+        for kind, values in (("decay", tables), ("source", codes))
+        for axis, value in zip("xyz", values, strict=True)
+    })
 
 
 def _source_scatter(spec, shape, timing, component, *, index_dtype: type[np.int32] | type[np.int64] = np.int32):
@@ -344,63 +331,83 @@ def _host_buffers(module, arguments, attributes, zeroable, *, known_zero=False):
     return tuple(buffers), {key: value.item() if hasattr(value, "item") else value for key, value in attributes.items()}
 
 
-def _host_program(state, ctx, coeffs, graph, sources, monitors, steps, *,
-                  ownership=True, packed_material=False):
-    """Complete the resident or halo-exchange packet after local graph lowering."""
+def _initial_state(simulation, program, *, logical=None):
+    from beamz.simulation.model import SimulationState
+    from beamz.simulation.observe import empty_monitor_values
+
+    zero = np.float32(0)
+    if logical is None:
+        fields = {name: np.asarray(getattr(program.grid, name.capitalize())) for name in _FIELDS}
+        cpml = program.boundary.cpml
+        magnetic, electric = cpml.h_terms, cpml.e_terms
+    else:
+        fields = {name: np.broadcast_to(zero, shape) for name, shape in logical.items()}
+        magnetic = electric = ()
+    return SimulationState(
+        **fields,
+        cpml_psi_h_terms=tuple(np.broadcast_to(zero, term.slab.shape) for term in magnetic),
+        cpml_psi_e_terms=tuple(np.broadcast_to(zero, term.slab.shape) for term in electric),
+        **empty_monitor_values(program, num_steps=simulation.num_steps, host_recorders=True, virtual_dft=True),
+        t=np.asarray(simulation.time[0], np.float32), current_step=np.asarray(0, np.int32),
+    )
+
+
+def _spectral(program):
+    return tuple(m for m in program.monitors if m.dft_enabled and m.freq_count and m.dft_point_count)
+
+
+def _host_program(module, state, ctx, coeffs, graph, sources, specs, steps, *,
+                  ownership=True, known_zero=False):
+    """Lower resident and halo-exchange packets from the same launch bank order."""
     from beamz.simulation.cuda import runtime as rt
 
-    arguments, values, aliases = graph
+    layout = _CPML if ctx.boundary.cpml.enabled else _YEE
+    packed = rt.pack_dft_monitors(
+        specs, host=True, ragged=getattr(module, "compiled_ragged_dft_gather", False),
+    ) if specs else None
     if ownership:
-        fields = rt._fields(state)
-        virtual = tuple(np.broadcast_to(np.zeros((), field.dtype), field.shape) for field in fields)
-        virtual += (np.empty(0, np.float32),) * abi.FIELD_COUNT
-        arguments, values, aliases = rt._append_inout(arguments, values, aliases, virtual)
+        fields = (np.broadcast_to(np.zeros((), field.dtype), field.shape) for field in rt._fields(state))
+        graph.inout(fields)
+    mutable = len(graph.banks)
+    if ownership:
+        graph.inout((np.empty(0, np.float32),) * abi.FIELD_COUNT)
     slabs, *masks = sources
-    arguments, values, aliases, _, count = rt._monitor_io(
-        state, monitors, (*arguments, *slabs), values, aliases,
-        observation_origin=state.t, observation_step_offset=0, host=True,
-    )
+    graph.arguments.extend(slabs)
+    dft = len(graph.banks)
+    count = rt._add_monitors(graph, state, packed, state.t, 0, host=True)
     if ownership:
-        arguments += (np.empty(0, np.int32),) * abi.MSTEP_PLAN_BUFFER_COUNT
-    attributes = rt._mstep_attributes(
-        ctx, coeffs, steps, count, masks, ownership=ownership, packed_material=packed_material,
-    )
-    return arguments, values, aliases, attributes
+        graph.arguments.extend((np.empty(0, np.int32),) * abi.MSTEP_PLAN_BUFFER_COUNT)
+        if len(graph.arguments) != layout.input_count or len(graph.banks) != layout.output_count:
+            raise ValueError("Unexpected shared native packet ABI")
+    attributes = rt._mstep_attributes(ctx, coeffs, steps, count, masks, ownership=ownership)
+    zeroable = layout.zeroable
+    if known_zero:
+        zeroable = set(graph.banks[:mutable])
+        zeroable.update(graph.banks[dft:dft + len(_DFT)])
+    return _host_buffers(module, graph.arguments, attributes, zeroable, known_zero=known_zero)
 
 
-def _capture(
-    program: Any = "", state: Any = "", steps: int = 0, *, native_effects: bool = False,
-    clamp_source_tails: bool = False, ragged_gather: bool = False,
-    minimum_recorder_chunk: int = 1,
-) -> dict[str, Any]:
+def _capture(module, program, state, steps, *, minimum_recorder_chunk=1):
     from beamz.simulation.cuda import runtime as rt
     from beamz.simulation.execute import build_step_context
 
     ctx = build_step_context(program, low_memory=True)
-    layout = _CPML if ctx.boundary.cpml.enabled else _YEE
-    _validate(program, ctx, native_effects=native_effects)
+    _validate(program, ctx, native_effects=hasattr(module.NativeSession, "configure_effects"))
     if state.polarization: raise _Unsupported("Native compiler does not support dispersive state")
     groups, scatters = _host_sources(ctx, lambda name: getattr(state, name).shape)
-    spectral = tuple(
-        m for m in program.monitors if m.dft_enabled and m.freq_count and m.dft_point_count
-    )
+    spectral = _spectral(program)
     if spectral and state.dft_vec_re.dtype != np.float32:
         raise _Unsupported("Native vector DFT acquisition requires FP32 accumulators")
-    monitors = rt.pack_dft_monitors(spectral, host=True, ragged=ragged_gather) if spectral else None
     coeffs, tensor = program.coefficients, ()
     if coeffs.e_inverse_offdiagonal.size:
         coeffs, tensor = _host_tensor(ctx, coeffs)
-    arguments, values, aliases = rt._graph_io(state, ctx, coeffs)
-    if program.config.metric_kind != "isotropic_uniform" and not tensor:
-        arguments = _pack(arguments, rt._fields(state), cpml=ctx.boundary.cpml.enabled)
+    elif program.config.metric_kind != "isotropic_uniform":
+        coeffs = _pack_electric(coeffs, state)
+    graph = rt._graph_io(state, ctx, coeffs)
+    clamp_source_tails = getattr(module, "compiled_clamped_source_tails", False)
     source_arguments = rt._source_group_arguments(groups, clamp_source_tails=clamp_source_tails)
     sources = (source_arguments, *rt._source_group_masks(groups))
-    arguments, values, aliases, attributes = _host_program(
-        state, ctx, coeffs, (arguments, values, aliases), sources, monitors, steps,
-        packed_material=np.asarray(arguments[layout.inputs["e_source_x"]]).dtype == np.int32,
-    )
-    if len(arguments) != layout.input_count or len(values) != layout.output_count:
-        raise ValueError("Unexpected shared native packet ABI")
+    buffers, attributes = _host_program(module, state, ctx, coeffs, graph, sources, spectral, steps)
     recorders, chunk, recording_bytes = _recorder_inputs(
         program, state, minimum_chunk=minimum_recorder_chunk,
     )
@@ -410,16 +417,7 @@ def _capture(
     )
     if clamp_source_tails:
         attributes["clamp_source_tails"] = True
-    return dict(
-        arguments=arguments,
-        result_values=values,
-        aliases=aliases,
-        attributes=attributes,
-        legacy_mstep_plan=False,
-        effects=(tensor, scatters, recorders),
-        effects_bytes=effects_bytes,
-        chunk_steps=chunk,
-    )
+    return _Packet(buffers, attributes), (tensor, scatters, recorders), effects_bytes, chunk
 
 
 def _lower_coefficients(program, module, coefficient_table):

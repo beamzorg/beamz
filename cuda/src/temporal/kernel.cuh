@@ -17,22 +17,17 @@
 #define BEAMZ_NATIVE_ASYMMETRIC_SWIZZLE 0
 #endif
 namespace beamz::cuda::moving_native {
-template<int Material,bool UniformMetric> struct KernelFacts {
- static constexpr int material=Material;
- static constexpr bool uniform_metric=UniformMetric;
-};
+using trace_native::Contains;
+using trace_native::InitialField;
+using trace_native::FinalField;
+using trace_native::KernelFacts;
+using trace_native::Source;
 constexpr int BZ=7,BY=15,BX=31,CZ=8,CY=16,CX=32,Threads=512;
 constexpr int PAD=CZ*CY*CX,SurfacePoints=beamz::cuda::moving::kTrailSurfacePoints;
 constexpr int LowXPoints=BZ*BY;
 constexpr size_t SharedBytes=3ULL*PAD*sizeof(float)+16*sizeof(size_t)+3*sizeof(int)+6ULL*LowXPoints*sizeof(float);
 constexpr size_t ProfileCachedSharedBytes=SharedBytes+864ULL*sizeof(float);
 static_assert(SharedBytes==51812&&ProfileCachedSharedBytes==55268,"Exact appended profile layout");
-struct Source {
- const float* coefficients=nullptr;const float* waveforms=nullptr;
- const int32_t* starts=nullptr;const int32_t* current_step=nullptr;
- int count=0,nz=0,ny=0,nx=0,ntime=0;
- bool coincident=false,disjoint=false;
-};
 enum GeneralEffect : unsigned {
  WideBoundary=1, GeneralSource=2, DenseMaterial=4, VolumeOutput=8,
 };
@@ -72,13 +67,6 @@ __host__ __device__ __forceinline__ int Surface(int z,int y,int x){
  if(x==BX-1)return BY*CX+(BZ-1)*CX+z*CY+y;
  return -1;
 }
-template<int Axes=-1>__device__ __forceinline__ bool Contains(const MstepCompactField&f,int z,int y,int x){
- if constexpr(Axes==1)return unsigned(z)<unsigned(f.z);
- if constexpr(Axes==2)return unsigned(y)<unsigned(f.y);
- if constexpr(Axes==4)return unsigned(x)<unsigned(f.x);
- return z>=0&&y>=0&&x>=0&&z<f.z&&y<f.y&&x<f.x;}
-__host__ __device__ __forceinline__ const MstepCompactField& InitialField(const Parameters&p,int field){return p.phase[field/3].own[field%3];}
-__host__ __device__ __forceinline__ const MstepCompactField& FinalField(const Parameters&p,int field){return p.phase[field/3].output[field%3];}
 __device__ __forceinline__ const MstepCompactField& MacroFinalField(const Parameters&p,int field,int bank){return (bank&1)?InitialField(p,field):FinalField(p,field);}
 template<int Axes=-1>__device__ __forceinline__ float Initial(const Parameters&p,int field,int z,int y,int x,int bank=0){
  const auto&f=(bank&1)?FinalField(p,field):InitialField(p,field);return Contains<Axes>(f,z,y,x)?__ldcg(f.data+z*f.plane+y*f.row+x):0.f;
@@ -120,13 +108,6 @@ __device__ __noinline__ void RecordVolume(const Parameters&p,int field,int offse
  }
 }
 
-// Each slot is a distinct family/term; everykind retains its own24FP32 bits.
-__host__ __device__ __forceinline__ int IndependentProfileCacheIndex(int slot,int kind,int packed){
- return (slot*3+(kind-2))*24+packed;
-}
-__device__ __forceinline__ float ReadIndependentProfileCache(const float*profiles,int slot,int kind,int packed){
- return profiles[IndependentProfileCacheIndex(slot,kind,packed)];
-}
 template<int Axes=-1>__device__ __forceinline__ void StageIndependentCpmlProfiles(const Parameters&p,float*profiles){
  if(threadIdx.x<512)for(int i=threadIdx.x;i<864;i+=512){
   const int profile=i/24,packed=i%24,slot=profile/3,kind=profile%3;
@@ -138,9 +119,6 @@ template<int Axes=-1>__device__ __forceinline__ void StageIndependentCpmlProfile
 }
 
 // Source waveform indices depend on time/contributor, never spatial cell.
-__device__ __forceinline__ float SourceWave(const Parameters&p,const float*stage,int field,int source,int version){
- return stage[(p.source_wave_offsets[field]+source)*p.depth+version-1];
-}
 __device__ __forceinline__ void StageSourceWaves(const Parameters&p,int step_offset,float*stage){
  #pragma unroll
  for(int field=0;field<6;++field){const auto&s=p.sources[field];
@@ -183,107 +161,12 @@ __device__ __noinline__ float ApplyUnstagedGroup(const Source& source,int time,
 
 // Fast is admitted only for source/CPML/observation/native-wall-free OWNED
 // trajectories. Startup field reads always retain real support checks.
-template<class Layout,bool Fast,bool IsotropicH,int Policy=(Fast?0:5),bool UniformE=false,int ActiveAxes=-1,bool CachedProfiles=false,bool StagedSources=false,bool General=false> struct Environment {
- // This specialization requires packed lossless E and a unit isotropic H decay.
- static constexpr bool UnitDecay = IsotropicH;
- static constexpr bool SupportSafe=Fast||(Policy>=2&&Policy<=4);
- static constexpr bool HasCpml=Policy==1||Policy==5;
- static constexpr bool HasSources=Policy==3||Policy==4||Policy==5;
- static constexpr bool HasObserve=Policy==2||Policy==4||Policy==5;
- const Parameters&p;uint8_t flags;const float*profiles=nullptr;int step_offset=0,raw_step_offset=0;const float*source_waves=nullptr;
- __device__ __forceinline__ bool Valid(int field,int z,int y,int x)const{
-  if constexpr(SupportSafe)return true;
-  const int nz=p.physical_n[0],ny=p.physical_n[1],nx=p.physical_n[2];
-  // The symmetric CPML12 footprint encloses the whole one-cell import halo.
-  // A certified single-axis trajectory is interior on the two remaining axes.
-  if constexpr(!General&&HasCpml&&ActiveAxes==1)return unsigned(z)<unsigned(nz+(field==2||field==3||field==4));
-  if constexpr(!General&&HasCpml&&ActiveAxes==2)return unsigned(y)<unsigned(ny+(field==1||field==3||field==5));
-  if constexpr(!General&&HasCpml&&ActiveAxes==4)return unsigned(x)<unsigned(nx+(field==0||field==4||field==5));
-  if(z<0||y<0||x<0||z>nz||y>ny||x>nx)return false;
-  const bool iz=z<nz,iy=y<ny,ix=x<nx;
-  return field==0?(iz&&iy):field==1?(iz&&ix):field==2?(iy&&ix):field==3?ix:field==4?iy:iz;
- }
- __device__ __forceinline__ int Packed(int slot,int z,int y,int x)const{
-  const int family=slot/6,term=slot%6,axis=beamz::cuda::yee::CpmlAxis(term);
-  const int coord=axis==0?z:axis==1?y:x;
-  const int size=p.physical_n[axis]+family;
-  if constexpr(!General)return coord<12?coord:24+coord-size;
-  const auto&psi=p.phase[family].psi[term];
-  return coord<psi.low?coord:psi.low+coord-(size-psi.high);
- }
- __device__ __forceinline__ bool LocalActive(int slot,int z,int y,int x)const{
-  if constexpr(!HasCpml)return false;
-  const int family=slot/6,term=slot%6,axis=beamz::cuda::yee::CpmlAxis(term);
-  if constexpr(ActiveAxes>=0){if(!(ActiveAxes&(1u<<axis)))return false;}
-  else if(!(flags&(2u<<axis)))return false;
-  const int coord=axis==0?z:axis==1?y:x;
-  const int size=p.physical_n[axis]+family;
-  if constexpr(!General)return coord<12||coord>=size-12;
-  const auto&psi=p.phase[family].psi[term];
-  return coord<psi.low||coord>=size-psi.high;
- }
- __device__ __forceinline__ int PsiOffset(int slot,int z,int y,int x)const{
-  const int family=slot/6,term=slot%6,axis=beamz::cuda::yee::CpmlAxis(term);
-  const int packed=Packed(slot,z,y,x);
-  if constexpr(!General){
-   const int c=term/2;
-   const int ny=axis==1?24:p.physical_n[1]+(family?(c!=1):(c==1));
-   const int nx=axis==2?24:p.physical_n[2]+(family?(c!=0):(c==0));
-   return ((axis==0?packed:z)*ny+(axis==1?packed:y))*nx+(axis==2?packed:x);
-  }
-  const auto&psi=p.phase[family].psi[term];
-  return (axis==0?packed:z)*psi.plane+(axis==1?packed:y)*psi.row+(axis==2?packed:x);
- }
- __device__ __forceinline__ float LoadLocal(int slot,int z,int y,int x)const{
-  // Mutable within the same CTA/window: ordinary coherent loads, never __ldg.
-  const auto* input=p.phase[slot/6].psi[slot%6].input;
-  const int offset=PsiOffset(slot,z,y,x);
-  return input[offset];
- }
- __device__ __forceinline__ void StoreLocal(int slot,int z,int y,int x,float value)const{
-  auto* output=p.phase[slot/6].psi[slot%6].output;
-  const int offset=PsiOffset(slot,z,y,x);
-  output[offset]=value;
- }
- __device__ __forceinline__ float Coefficient(int kind,int index,int z,int y,int x)const{
-  if(kind>=2){const int packed=Packed(index,z,y,x);
-   if constexpr(CachedProfiles)return ReadIndependentProfileCache(profiles,index,kind,packed);
-   else{const auto&psi=p.phase[index/6].psi[index%6];return kind==2?__ldg(psi.a+packed):kind==3?__ldg(psi.b+packed):__ldg(psi.inv+packed);}
-  }
-  if(index<3){
-   if constexpr(IsotropicH)return kind==0?1.f:p.h_source;
-   if constexpr(General)if(p.isotropic_h)return kind==0?1.f:p.h_source;
-   const auto&v=p.phase[0];
-   if constexpr(!General)return kind==0?__ldg(v.decay[index]):__ldg(v.source[index]);
-   return kind==0?CompactCoefficient(v.decay[index],v.decay_strides[index],z,y,x):
-                  CompactCoefficient(v.source[index],v.source_strides[index],z,y,x);}
-  const int c=index-3;const auto&v=p.phase[1];
-  if constexpr(General&&!IsotropicH)if(v.dense_e)return kind==0?CompactCoefficient(v.decay[c],v.decay_strides[c],z,y,x):
-                                                      CompactCoefficient(v.source[c],v.source_strides[c],z,y,x);
-  if(kind==0)return 1.f;
-  if constexpr(UniformE)return p.common_e[c];
-  const int linear=(z*(p.physical_n[1]+(c!=1))+y)*(p.physical_n[2]+(c!=0))+x;
-  if constexpr(General||Layout::material==2)if(!General||p.material_layout==2){
-   const int h=__ldg(reinterpret_cast<const int32_t*>(v.codes[c])+(linear>>5));
-   return __ldg(v.tables[c]+(h<0?~h:h+(linear&31)));
-  }
-  return beamz::cuda::yee::PackedMaterialSource(v.tables[c],v.table_sizes[c],v.codes[c],linear);
- }
- __device__ __forceinline__ float Difference(int phase,int source,int axis,int z,int y,int x,float center,float adjacent)const{
-  const auto&v=p.phase[phase];
-  const int coordinate=axis==0?z:axis==1?y:x;
-  if constexpr(!General&&!SupportSafe)
-   if(phase&&(ActiveAxes<0||(ActiveAxes&(1<<axis)))&&(coordinate==0||coordinate==p.physical_n[axis]))return 0.f;
-  float metric;
-  if constexpr(Layout::uniform_metric)metric=v.inv;
-  else metric=v.metric_kind==0?v.inv:__ldg(v.metrics[axis]+(v.metric_kind==1?0:coordinate));
-  // H's forward wall guard is unreachable after the output support check.
-  if constexpr(General&&!SupportSafe){if(phase){
-   if(coordinate==0)return v.metallic_edges&(1<<(2*axis))?beamz::cuda::yee::ScaleYeeDifference(center,metric):0.f;
-   if(coordinate==p.physical_n[axis])return v.metallic_edges&(2<<(2*axis))?beamz::cuda::yee::ScaleYeeDifference(-adjacent,metric):0.f;
-  }}
-  return beamz::cuda::yee::ScaleYeeDifference(phase?__fsub_rn(center,adjacent):__fsub_rn(adjacent,center),metric);
- }
+template<class Cell, bool SupportSafe, bool HasSources, bool HasObserve, bool StagedSources, bool General>
+struct MovingCell : Cell {
+ using Cell::p;
+ using Cell::flags;
+ int step_offset=0,raw_step_offset=0;
+ const float* source_waves=nullptr;
  __device__ __forceinline__ float Sparse(int group,int field,int time,int z,int y,int x,float value)const{
   const int first=p.scatter_offsets[group],last=p.scatter_offsets[group+1];
   if(first==last)return value;
@@ -316,19 +199,7 @@ template<class Layout,bool Fast,bool IsotropicH,int Policy=(Fast?0:5),bool Unifo
    if constexpr(HasSources)if(!constrained&&(flags&beamz::cuda::moving::kMayHaveSources)){
     const auto&s=p.sources[field];
     if(s.count&&(!General||s.count==1||s.coincident)){
-     // Captured coincident starts are equal; one contributor is coincident by definition.
-     const int sz=z-s.starts[0],sy=y-s.starts[1],sx=x-s.starts[2];
-     if(sz>=0&&sy>=0&&sx>=0&&sz<s.nz&&sy<s.ny&&sx<s.nx){
-      int time=0;if constexpr(!StagedSources){time=*s.current_step+p.macro_step+step_offset+version-1;time=max(0,min(time,s.ntime-1));}
-      const int spatial=(sz*s.ny+sy)*s.nx+sx,volume=s.nz*s.ny*s.nx;
-      // Ordinary single-source injection contracts; coincident scatter products are rounded first.
-      if(s.count==1)value=__fmaf_rn(__ldg(s.coefficients+spatial),(StagedSources?SourceWave(p,source_waves,field,0,version):__ldg(s.waveforms+time)),value);
-      else{
-       #pragma unroll 4
-       for(int source=0;source<s.count;++source)
-        value=__fadd_rn(value,__fmul_rn(__ldg(s.coefficients+source*volume+spatial),(StagedSources?SourceWave(p,source_waves,field,source,version):__ldg(s.waveforms+source*s.ntime+time))));
-      }
-     }
+     value=Cell::template Finish<StagedSources>(field,version,z,y,x,value,step_offset,source_waves);
     }else if constexpr(General){
      if(s.count)value=ApplyUnstagedGroup(s,*p.current_step+p.macro_step+step_offset+version-1,z,y,x,value);
     }
@@ -346,6 +217,13 @@ template<class Layout,bool Fast,bool IsotropicH,int Policy=(Fast?0:5),bool Unifo
   return value;
  }
 };
+template<class Layout, bool Fast, bool IsotropicH, int Policy=(Fast?0:5), bool UniformE=false,
+         int ActiveAxes=-1, bool CachedProfiles=false, bool StagedSources=false, bool General=false>
+using Environment=MovingCell<
+    trace_native::CompiledCell<Parameters,Layout,Fast||(Policy>=2&&Policy<=4),Policy==1||Policy==5,
+                               ActiveAxes,General,IsotropicH,UniformE,CachedProfiles>,
+    Fast||(Policy>=2&&Policy<=4),Policy>=3,Policy==2||Policy==4||Policy==5,StagedSources,General>;
+
 template<int Phase,int Component,bool CheckSupport,class Env,class Read>
 __device__ __forceinline__ float AdvanceCell(Env& env,Read read,int version,int z,int y,int x) {
  const auto with_pre=[&] __device__(int field,int step,int dz,int dy,int dx){
@@ -847,19 +725,6 @@ __global__ __launch_bounds__(1024,1) void TemporalEffects(
  }else TemporalEffectBody<Layout,IsotropicH,Policy,-1,StagedSources,General>(p,ids);
 }
 
-inline bool MakeSource(const BeamzSourceGroupLaunch&g,Source*out){
- *out={};if(g.coefficients.dims[0]==0)return true;
- if(g.coefficients.rank!=4||g.coefficients.element_type!=kBeamzF32||
-    g.waveforms.rank!=2||g.waveforms.element_type!=kBeamzF32||
-    g.starts.element_type!=kBeamzS32||g.current_step.element_type!=kBeamzS32||
-    g.coefficients.dims[0]<1||g.waveforms.dims[0]!=g.coefficients.dims[0])return false;
- for(int a=0;a<4;++a)if(g.coefficients.dims[a]<1||g.coefficients.dims[a]>INT32_MAX)return false;
- if(g.waveforms.dims[1]<1||g.waveforms.dims[1]>INT32_MAX)return false;
- out->coefficients=static_cast<const float*>(g.coefficients.data);out->waveforms=static_cast<const float*>(g.waveforms.data);
- out->starts=static_cast<const int32_t*>(g.starts.data);out->current_step=static_cast<const int32_t*>(g.current_step.data);
- out->count=g.coefficients.dims[0];out->nz=g.coefficients.dims[1];out->ny=g.coefficients.dims[2];out->nx=g.coefficients.dims[3];out->ntime=g.waveforms.dims[1];
- out->coincident=g.coincident;out->disjoint=g.disjoint;return true;
-}
 inline bool Prepare(const BeamzProgramLaunch&program,const BeamzBuffer*final,
  const BeamzNativeMovingWorkspace&w,int macro,Parameters*out,int*layout){
  using namespace beamz::cuda::moving;
@@ -886,17 +751,12 @@ inline bool Prepare(const BeamzProgramLaunch&program,const BeamzBuffer*final,
  for(int term=0;term<h.nterms;++term){
   if(h.inputs[31+term].data!=h.outputs[3+term].data||e.inputs[31+term].data!=e.outputs[3+term].data)return false;
  }
- int minimum[3]={INT32_MAX,INT32_MAX,INT32_MAX},maximum[3]={0,0,0};
- for(int field=0;field<6;++field){const auto&f=FinalField(*out,field);const int dim[3]={f.z,f.y,f.x};for(int a=0;a<3;++a){minimum[a]=std::min(minimum[a],dim[a]);maximum[a]=std::max(maximum[a],dim[a]);}
-  for(int input=0;input<6;++input)if(field!=input&&f.data==InitialField(*out,input).data)return false; // Only same-component aliasing is proved.
- }
- for(int field=0;field<6;++field){const auto&f=FinalField(*out,field);const int dz=field==2||field==3||field==4,dy=field==1||field==3||field==5,dx=field==0||field==4||field==5;
-  if(f.z!=minimum[0]+dz||f.y!=minimum[1]+dy||f.x!=minimum[2]+dx)return false;
- }
- for(int axis=0;axis<3;++axis)out->physical_n[axis]=minimum[axis];
+ if(!trace_native::PrepareGrid(*out))return false;
+ for(int field=0;field<6;++field)for(int input=0;input<6;++input)
+  if(field!=input&&FinalField(*out,field).data==InitialField(*out,input).data)return false;
  int64_t tiles=1;
  const int reach=(tensor?2:1)*w.depth;
- for(int a=0;a<3;++a){if(w.counts[a]!=(int64_t(maximum[a])+reach+sizes[a]-1)/sizes[a])return false;tiles*=w.counts[a];}
+ for(int a=0;a<3;++a){if(w.counts[a]!=(int64_t(out->physical_n[a])+1+reach+sizes[a]-1)/sizes[a])return false;tiles*=w.counts[a];}
  if(tiles!=w.tile_count||w.rank_count!=w.counts[0]+w.counts[1]+w.counts[2]-2||w.rank_offsets_host[0]!=0||w.rank_offsets_host[w.rank_count]!=w.tile_count)return false;
  for(int rank=0;rank<w.rank_count;++rank){const int count=w.rank_offsets_host[rank+1]-w.rank_offsets_host[rank];if(count<0||count>w.max_frontier||w.bulk_counts_host[rank]<0||w.bulk_counts_host[rank]>count)return false;}
 #if BEAMZ_CUDA_NATIVE_MOVING_POLICIES

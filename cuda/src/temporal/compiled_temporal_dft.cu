@@ -8,67 +8,6 @@ using beamz::cuda::temporal::kDftFrequencyBatch;
 namespace {
 struct DftFields {const float*values;int key_count;float dt;const int32_t*index_offsets;const void* remapped;int index_width;};
 
-__device__ __forceinline__ float ObservationTime(
-    const DftFields& fields, const BeamzDftGroupLaunch& monitors, int step_offset) {
-  const int64_t step = static_cast<const int32_t*>(monitors.elapsed_steps.data)[0]
-                      + static_cast<int64_t>(step_offset) + 1;
-  return __fmaf_rn(static_cast<float>(step), fields.dt,
-                  static_cast<const float*>(monitors.time.data)[0]);
-}
-
-__global__ void PrepareDftPhases(DftFields fields, BeamzDftGroupLaunch monitors,
-                                 int step_offset) {
-  const int frequency = blockIdx.x * blockDim.x + threadIdx.x;
-  const int monitor = blockIdx.y;
-  const int max_frequency_count =
-      static_cast<int>(monitors.frequencies.dims[1]);
-  if (monitor >= monitors.monitor_count || frequency >= max_frequency_count) {
-    return;
-  }
-  const int frequency_offset = monitor * max_frequency_count + frequency;
-  const int phase_offset = frequency_offset + blockIdx.z *
-                                                  monitors.monitor_count *
-                                                  max_frequency_count;
-  step_offset += blockIdx.z;
-  float window = 0.0f;
-  float phase_sin = 0.0f;
-  float phase_cos = 0.0f;
-  const auto *counts = static_cast<const int32_t *>(monitors.counts.data);
-  const int frequency_count = counts[5 * monitor];
-  const int interval =
-      counts[5 * monitor + 2] > 0 ? counts[5 * monitor + 2] : 1;
-  const auto *codes = static_cast<const int32_t *>(monitors.codes.data);
-  if (frequency < frequency_count && frequency_count > 0 &&
-      frequency_count <= max_frequency_count &&
-      (codes[2 * monitor] == 0 || codes[2 * monitor] == 1) &&
-      (codes[2 * monitor + 1] == 0 || codes[2 * monitor + 1] == 1)) {
-    const int64_t absolute_step =
-        static_cast<int64_t>(
-            static_cast<const int32_t *>(monitors.current_step.data)[0]) +
-        step_offset;
-    const float time = ObservationTime(fields, monitors, step_offset);
-    const auto *windows = static_cast<const float *>(monitors.windows.data);
-    const float start = windows[3 * monitor];
-    const float end = windows[3 * monitor + 1];
-    if (absolute_step % interval == 0 && time >= start && time <= end) {
-      window = 1.0f;
-      if (codes[2 * monitor] == 1 && isfinite(end) && end > start) {
-        const float tau =
-            fminf(fmaxf((time - start) / (end - start), 0.0f), 1.0f);
-        window = 0.5f * (1.0f - cosf(6.2831853071795864769f * tau));
-      }
-      const float frequency_hz = static_cast<const float *>(
-          monitors.frequencies.data)[frequency_offset];
-      sincosf(6.2831853071795864769f * frequency_hz * time, &phase_sin,
-              &phase_cos);
-    }
-  }
-  static_cast<float *>(monitors.phase_window.data)[phase_offset] = window;
-  static_cast<float *>(monitors.phase_sin.data)[phase_offset] = phase_sin;
-  static_cast<float *>(monitors.phase_cos.data)[phase_offset] = phase_cos;
-}
-
-
 // The eight-corner gather is invariant throughout each time block.
 struct EightNeighbors {
  int indices[8];float weights[8];
@@ -245,8 +184,8 @@ cudaError_t BeamzEnqueueTemporalDft(cudaStream_t stream,const BeamzLaunch&h,cons
  auto monitors=input;const size_t count=size_t(depth)*input.monitor_count*input.frequencies.dims[1];
  monitors.phase_window.data=phase;monitors.phase_sin.data=phase+count;monitors.phase_cos.data=phase+2*count;
  const DftFields fields{static_cast<const float*>(e.outputs[0].data),int(e.outputs[0].dims[2]),e.dt,index_offsets,remapped,index_width};
- PrepareDftPhases<<<dim3((monitors.frequencies.dims[1]+31)/32,monitors.monitor_count,depth),32,0,stream>>>(fields,monitors,offset);
- if(auto status=cudaPeekAtLastError();status!=cudaSuccess)return status;
+ const auto status = BeamzEnqueueDftPhases(stream, fields.dt, monitors, offset, depth);
+ if(status!=cudaSuccess)return status;
  const int blocks=(monitors.dft_re.dims[0]+127)/128;
  if(blocks){
   if(monitors.frequencies.dims[1]>=kDftFrequencyBatch){

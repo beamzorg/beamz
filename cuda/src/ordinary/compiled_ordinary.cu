@@ -14,18 +14,15 @@
 #include "cell.cuh"
 #include "native_runtime.h"
 namespace beamz::cuda::compiled_native {
-struct Source {
- const float* coefficients=nullptr;const float* waveforms=nullptr;
- const int32_t* starts=nullptr;const int32_t* current_step=nullptr;
- int count=0,nz=0,ny=0,nx=0,ntime=0;
-};
+using trace_native::Contains;
+using trace_native::InitialField;
+using trace_native::FinalField;
+using trace_native::KernelFacts;
+using trace_native::Source;
 struct Parameters {
  MstepCompactEdgeView phase[2];Source sources[6];
  int macro_step,physical_n[3];MstepIndexDecode index_decode;
 };
-__device__ __forceinline__ bool Contains(const MstepCompactField&f,int z,int y,int x){return z>=0&&y>=0&&x>=0&&z<f.z&&y<f.y&&x<f.x;}
-__host__ __device__ __forceinline__ const MstepCompactField& InitialField(const Parameters&p,int field){return p.phase[field/3].own[field%3];}
-__host__ __device__ __forceinline__ const MstepCompactField& FinalField(const Parameters&p,int field){return p.phase[field/3].output[field%3];}
 template<int Phase>
 __device__ __forceinline__ float ReadField(const Parameters&p,int field,int z,int y,int x){
  // The magnetic phase overwrites or publishes H before E reads it. During
@@ -35,94 +32,8 @@ __device__ __forceinline__ float ReadField(const Parameters&p,int field,int z,in
 }
 // Prepare proves canonical CPML12, scalar H coefficients and coincident source
 // starts; unsupported descriptors use the shared general Program operation.
-template<int Layout,bool Bulk=false> struct Environment {
- const Parameters&p;
- __device__ __forceinline__ bool Valid(int field,int z,int y,int x)const{
-  const int nz=p.physical_n[0],ny=p.physical_n[1],nx=p.physical_n[2];
-  if(z<0||y<0||x<0||z>nz||y>ny||x>nx)return false;
-  const bool iz=z<nz,iy=y<ny,ix=x<nx;
-  return field==0?(iz&&iy):field==1?(iz&&ix):field==2?(iy&&ix):field==3?ix:field==4?iy:iz;
- }
- __device__ __forceinline__ int Packed(int slot,int z,int y,int x)const{
-  const int family=slot/6,term=slot%6,axis=beamz::cuda::yee::CpmlAxis(term);
-  const int coord=axis==0?z:axis==1?y:x;
-  const int size=p.physical_n[axis]+family;
-  return coord<12?coord:24+coord-size;
- }
- __device__ __forceinline__ bool LocalActive(int slot,int z,int y,int x)const{
-  if constexpr(Bulk)return false;
-  const int family=slot/6,term=slot%6,axis=beamz::cuda::yee::CpmlAxis(term);
-  const int coord=axis==0?z:axis==1?y:x;
-  const int size=p.physical_n[axis]+family;
-  return coord<12||coord>=size-12;
- }
- __device__ __forceinline__ int PsiOffset(int slot,int z,int y,int x)const{
-  const int family=slot/6,term=slot%6,axis=beamz::cuda::yee::CpmlAxis(term),c=term/2;
-  const int packed=Packed(slot,z,y,x);
-  // Prepare proves dense canonical CPML slabs, so strides follow geometry for every shape.
-  const int ny=axis==1?24:p.physical_n[1]+(family?(c!=1):(c==1));
-  const int nx=axis==2?24:p.physical_n[2]+(family?(c!=0):(c==0));
-  return ((axis==0?packed:z)*ny+(axis==1?packed:y))*nx+(axis==2?packed:x);
- }
- __device__ __forceinline__ float LoadLocal(int slot,int z,int y,int x)const{
-  // Mutable within the same CTA/window: ordinary coherent loads, never __ldg.
-  return p.phase[slot/6].psi[slot%6].input[PsiOffset(slot,z,y,x)];
- }
- __device__ __forceinline__ void StoreLocal(int slot,int z,int y,int x,float value)const{
-  p.phase[slot/6].psi[slot%6].output[PsiOffset(slot,z,y,x)]=value;
- }
- __device__ __forceinline__ float Coefficient(int kind,int index,int z,int y,int x)const{
-  if(kind>=2){const int packed=Packed(index,z,y,x);
-   const auto&psi=p.phase[index/6].psi[index%6];return kind==2?__ldg(psi.a+packed):kind==3?__ldg(psi.b+packed):__ldg(psi.inv+packed);
-  }
-  if(index<3)return kind==0?__ldg(p.phase[0].decay[index]):__ldg(p.phase[0].source[index]);
-  const int c=index-3;const auto&v=p.phase[1];const int linear=(z*(p.physical_n[1]+(c!=1))+y)*(p.physical_n[2]+(c!=0))+x;
-  if(kind==0)return Layout==3?__ldg(v.decay[c]):1.f;
-  if constexpr(Layout==3) return __ldg(v.source[c]+linear);
-  else if constexpr(Layout==2){const int h=__ldg(reinterpret_cast<const int32_t*>(v.codes[c])+(linear>>5));return __ldg(v.tables[c]+(h<0?~h:h+(linear&31)));}
-  else return beamz::cuda::yee::PackedMaterialSource(v.tables[c],v.table_sizes[c],v.codes[c],linear);
- }
- __device__ __forceinline__ float Difference(int phase,int source,int axis,int z,int y,int x,float center,float adjacent)const{
-  // H's forward wall guard is unreachable after the output support check.
-  if(!Bulk && phase){const int coordinate=axis==0?z:axis==1?y:x;
-   if(coordinate==0||coordinate==p.physical_n[axis])return 0.f;
-  }
-  const auto&v=p.phase[phase];
-  const int coordinate=axis==0?z:axis==1?y:x;
-  const float metric=v.metric_kind==0?v.inv:__ldg(v.metrics[axis]+(v.metric_kind==1?0:coordinate));
-  return beamz::cuda::yee::ScaleYeeDifference(phase?__fsub_rn(center,adjacent):__fsub_rn(adjacent,center),metric);
- }
- __device__ __forceinline__ float Finish(int field,int version,int z,int y,int x,float value)const{
-  const auto&s=p.sources[field];
-  if(s.count){
-   const int sz=z-s.starts[0],sy=y-s.starts[1],sx=x-s.starts[2];
-   if(sz>=0&&sy>=0&&sx>=0&&sz<s.nz&&sy<s.ny&&sx<s.nx){
-    int time=*s.current_step+p.macro_step+version-1;time=max(0,min(time,s.ntime-1));
-    const int spatial=(sz*s.ny+sy)*s.nx+sx,volume=s.nz*s.ny*s.nx;
-    // Single-source injection contracts; coincident scatter products round first.
-    if(s.count==1)value=__fmaf_rn(__ldg(s.coefficients+spatial),__ldg(s.waveforms+time),value);
-    else{
-     #pragma unroll 4
-     for(int source=0;source<s.count;++source)
-      value=__fadd_rn(value,__fmul_rn(__ldg(s.coefficients+source*volume+spatial),__ldg(s.waveforms+source*s.ntime+time)));
-    }
-   }
-  }
-  return value;
- }
-};
-inline bool MakeSource(const BeamzSourceGroupLaunch&g,Source*out){
- *out={};if(g.coefficients.dims[0]==0)return true;
- if(g.coefficients.rank!=4||g.coefficients.element_type!=kBeamzF32||
-    g.waveforms.rank!=2||g.waveforms.element_type!=kBeamzF32||
-    g.starts.element_type!=kBeamzS32||g.current_step.element_type!=kBeamzS32||
-    g.coefficients.dims[0]<1||(g.coefficients.dims[0]>1&&!g.coincident)||g.waveforms.dims[0]!=g.coefficients.dims[0])return false;
- for(int a=0;a<4;++a)if(g.coefficients.dims[a]<1||g.coefficients.dims[a]>INT32_MAX)return false;
- if(g.waveforms.dims[1]<1||g.waveforms.dims[1]>INT32_MAX)return false;
- out->coefficients=static_cast<const float*>(g.coefficients.data);out->waveforms=static_cast<const float*>(g.waveforms.data);
- out->starts=static_cast<const int32_t*>(g.starts.data);out->current_step=static_cast<const int32_t*>(g.current_step.data);
- out->count=g.coefficients.dims[0];out->nz=g.coefficients.dims[1];out->ny=g.coefficients.dims[2];out->nx=g.coefficients.dims[3];out->ntime=g.waveforms.dims[1];return true;
-}
+template<int Layout,bool Bulk=false>
+using Environment=trace_native::CompiledCell<Parameters,KernelFacts<Layout,false>,Bulk,!Bulk,7>;
 
 template <int Phase, int Layout, bool Bulk, int C>
 __device__ __forceinline__ float Compute(const Parameters& p, int z, int y, int x) {
@@ -172,19 +83,19 @@ inline bool PrepareOrdinary(const BeamzProgramLaunch&program,int step,Parameters
  const bool dense_e=program.e_ab.inputs[9].element_type==kBeamzF32;
  if(!MakeMstepCompactEdge(program.h_ab,&out->phase[0],&hl)||
     !MakeMstepCompactEdge(program.e_ab,&out->phase[1],layout,dense_e))return false;
- int minimum[3]{INT32_MAX,INT32_MAX,INT32_MAX};
+ if(!trace_native::PrepareGrid(*out))return false;
+ const auto& minimum=out->physical_n;
  for(int field=0;field<6;++field){const auto&f=InitialField(*out,field);
-  minimum[0]=std::min(minimum[0],f.z);minimum[1]=std::min(minimum[1],f.y);minimum[2]=std::min(minimum[2],f.x);
   if(f.row!=f.x||f.plane!=f.x*f.y||(!(replay&&field<3)&&FinalField(*out,field).data!=f.data))return false;
  }
- const int dz[6]{0,0,1,1,1,0},dy[6]{0,1,0,1,0,1},dx[6]{1,0,0,0,1,1};
- for(int field=0;field<6;++field){const auto&f=InitialField(*out,field);
-  if(f.z!=minimum[0]+dz[field]||f.y!=minimum[1]+dy[field]||f.x!=minimum[2]+dx[field])return false;
- }
- int64_t cells=1;for(int a=0;a<3;++a){if(minimum[a]<=24)return false;out->physical_n[a]=minimum[a];cells*=minimum[a]+1;}
+ int64_t cells=1;
+ for(int extent:minimum){if(extent<=24)return false;cells*=extent+1;}
  if(cells>INT32_MAX)return false;
  for(int g=0;g<3;++g)if(program.source_groups[g].coefficients.dims[0])return false;
- for(int f=0;f<6;++f)if(!MakeSource(program.source_groups[3+f],&out->sources[f]))return false;
+ for(int field=0;field<6;++field){
+  auto& source=out->sources[field];
+  if(!MakeSource(program.source_groups[3+field],&source)||(source.count>1&&!source.coincident))return false;
+ }
  for(int phase=0;phase<2;++phase)for(int term=0;term<6;++term){
   const auto&psi=out->phase[phase].psi[term];if(!(replay&&phase==1)&&psi.input!=psi.output)return false;
  }

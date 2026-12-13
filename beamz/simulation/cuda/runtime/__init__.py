@@ -271,11 +271,9 @@ def reverse_material_step(
         raise ValueError(
             "The native material transpose requires matching H/E CPML plans"
         )
-    fields = tuple(
-        getattr(cotangent, name) for name in ("ex", "ey", "ez", "hx", "hy", "hz")
-    )
-    sources = tuple(getattr(coeffs, f"e_source_{axis}") for axis in "xyz")
-    arguments = (
+    names = (*_FIELDS[3:], *_FIELDS[:3])
+    fields = tuple(getattr(cotangent, name) for name in names)
+    launch = _Launch([
         *_phase_materials(coeffs, _PHASE_H),
         *_phase_materials(coeffs, _PHASE_E),
         *_cpml_parameters(h_terms),
@@ -284,56 +282,32 @@ def reverse_material_step(
         *_phase_metrics(ctx, _PHASE_E),
         *known_h,
         *old_psi_e,
-        *fields,
-        *psi_banks,
-        *gradients[:3],
-        iteration,
-    )
-    cotangent_start = 23 + 7 * nterms
-    material_start = 6 + 2 * nterms
-    accumulated_start = cotangent_start + 6 + 2 * nterms
-    results = (
-        *fields,
-        *psi_banks,
-        *(
-            source if active else _EMPTY
-            for source, active in zip(sources, axes, strict=True)
-        ),
-        *fields[3:],
-    )
-    aliases = {cotangent_start + index: index for index in range(6 + 2 * nterms)}
-    aliases.update(
-        {
-            accumulated_start + index: material_start + index
-            for index, active in enumerate(axes)
-            if active
-        }
-    )
+    ], [])
+    launch.inout(fields)
+    psi = launch.inout(psi_banks)
+    source = launch.inout(gradients[:3], active=axes)
+    launch.banks.extend(fields[3:])
+    launch.arguments.append(iteration)
+    decay = slice(0, 0)
     if old_e:
-        decay_gradients = gradients[3:]
-        decay_out = len(results)
-        aliases.update({len(arguments) + 3 + c: decay_out + c for c in range(3)})
-        arguments += (*old_e, *decay_gradients)
-        results += decay_gradients
+        launch.arguments.extend(old_e)
+        decay = launch.inout(gradients[3:])
+    extra = ()
     if packed_monitors is not None:
-        arguments += (
+        launch.arguments.extend((
             *packed_monitors,
-            cotangent.dft_vec_re,
-            cotangent.dft_vec_im,
-            cotangent.dft_weight_sum,
+            *(getattr(cotangent, name) for name in _DFT),
             observation_origin,
             cotangent.current_step,
             observation_step_offset,
-        )
+        ))
         monitors, frequencies = packed_monitors[2].shape
         steps = (
             _dft_phase_steps(packed_monitors, iteration.size) if batch_dft_phases else 1
         )
         phase = jax.ShapeDtypeStruct((monitors * steps, frequencies), jnp.float32)
-        results += (phase,) * 3
-    call = _ffi_call(abi.CUDA_MATERIAL_ADJOINT_TARGET, results, aliases)
-    outputs = call(
-        *arguments,
+        extra = (phase,) * 3
+    attributes = dict(
         abi_version=np.int32(CUDA_ABI_VERSION),
         cuda_flags=np.int32(ctx.config.cuda_flags),
         nterms=np.int32(nterms),
@@ -352,16 +326,9 @@ def reverse_material_step(
             | (16 if old_e else 0)
         ),
     )
-    state = cotangent._replace(
-        **dict(zip(("ex", "ey", "ez", "hx", "hy", "hz"), outputs[:6], strict=True)),
-        cpml_psi_h_terms=cotangent.cpml_psi_h_terms,
-        cpml_psi_e_terms=cotangent.cpml_psi_e_terms,
-    )
-    material = tuple(outputs[material_start : material_start + 3])
-    if old_e:
-        material += tuple(outputs[decay_out : decay_out + 3])
-    result = (state, material, tuple(outputs[6 : 6 + 2 * nterms]))
-    return result
+    outputs = launch.call(abi.CUDA_MATERIAL_ADJOINT_TARGET, attributes, extra=extra)
+    state = cotangent._replace(**dict(zip(names, outputs[:6], strict=True)))
+    return state, (*outputs[source], *outputs[decay]), tuple(outputs[psi])
 
 
 def _discard(values):
@@ -432,6 +399,33 @@ def _program_attributes(ctx, nsteps: int, plan: NativeSchedulePlan):
     }
 
 
+@dataclass(slots=True)
+class _Launch:
+    """ABI-ordered inputs and output banks: alias indices or fresh buffer prototypes."""
+
+    arguments: list
+    banks: list[int | jax.Array | np.ndarray]
+
+    def inout(self, buffers, *, active=None):
+        start, output = len(self.arguments), len(self.banks)
+        self.arguments.extend(buffers)
+        indices = range(start, len(self.arguments))
+        if active is None:
+            self.banks.extend(indices)
+        else:
+            self.banks.extend(index if enabled else _EMPTY
+                              for index, enabled in zip(indices, active, strict=True))
+        return slice(output, len(self.banks))
+
+    def call(self, target, attributes, *, tensor=None, extra=()):
+        if tensor is not None:
+            self.arguments.extend(tensor[:-3])
+            self.inout(tensor[-3:])
+        aliases = {bank: output for output, bank in enumerate(self.banks) if isinstance(bank, int)}
+        values = (self.arguments[bank] if isinstance(bank, int) else bank for bank in self.banks)
+        return _ffi_call(target, (*values, *extra), aliases)(*self.arguments, **attributes)
+
+
 def _ffi_phase(
     target: str,
     phase: int,
@@ -458,19 +452,14 @@ def _ffi_phase(
         )
     if terms and len(terms) != 6:
         raise ValueError("3D CUDA CPML requires exactly six derivative terms per phase")
-    arguments = (
-        *targets,
-        *sources,
-        *materials,
-        *_cpml_parameters(terms),
-        *psi_terms,
-        *metrics,
-        *((shard_geometry,) if shard_geometry is not None else ()),
-        *shard_halos,
-    )
-    psi_start = 13 + 3 * len(terms)
-    aliases = {0: 0, 1: 1, 2: 2}
-    aliases.update({psi_start + index: 3 + index for index in range(len(psi_terms))})
+    launch = _Launch([], [])
+    launch.inout(targets)
+    launch.arguments.extend((*sources, *materials, *_cpml_parameters(terms)))
+    launch.inout(psi_terms)
+    launch.arguments.extend(metrics)
+    if shard_geometry is not None:
+        launch.arguments.append(shard_geometry)
+    launch.arguments.extend(shard_halos)
     attributes = dict(
         abi_version=np.int32(CUDA_ABI_VERSION),
         cuda_flags=np.int32(cuda_flags),
@@ -482,16 +471,8 @@ def _ffi_phase(
         metric_kind=np.int32(metric_kind),
     )
     if differentiable:
-        return _phase_with_vjp(arguments, (*targets, *psi_terms), attributes)
-    results = (*targets, *psi_terms)
-    if tensor_payload is not None:
-        from beamz.simulation.cuda.storage.tensor import append_io
-
-        arguments, results, aliases = append_io(
-            arguments, results, aliases, tensor_payload
-        )
-    call = _ffi_call(target, results, aliases)
-    outputs = call(*arguments, **attributes)
+        return _phase_with_vjp(tuple(launch.arguments), (*targets, *psi_terms), attributes)
+    outputs = launch.call(target, attributes, tensor=tensor_payload)
     return tuple(outputs[: 3 + len(terms)])
 
 
@@ -543,12 +524,11 @@ def _graph_io(state, ctx, coeffs, plan: NativeSchedulePlan | None = None):
                 )
                 for value in fields
             )
-    arguments: list[jax.Array | np.ndarray] = list(fields)
-    banks = list(range(_FIELD_COUNT))
+    launch = _Launch(list(fields), list(range(_FIELD_COUNT)))
+    arguments = launch.arguments
 
     def workspace(values):
-        banks.extend(range(len(arguments), len(arguments) + len(values)))
-        arguments.extend(jnp.empty_like(value) for value in values)
+        launch.inout(jnp.empty_like(value) for value in values)
 
     if temporal_steps and not cpml.enabled:
         workspace(fields)
@@ -566,14 +546,12 @@ def _graph_io(state, ctx, coeffs, plan: NativeSchedulePlan | None = None):
         if temporal_steps:
             workspace(fields)
         for start in (abi.CPML_H_PSI_INPUT_OFFSET, abi.CPML_E_PSI_INPUT_OFFSET):
-            banks.extend(range(start, start + _CPML_TERM_COUNT))
+            launch.banks.extend(range(start, start + _CPML_TERM_COUNT))
         if temporal_steps:
             workspace((*state.cpml_psi_h_terms, *state.cpml_psi_e_terms))
             if temporal_steps == 2:
                 workspace(fields)
-    values = tuple(arguments[index] for index in banks)
-    aliases = {source: output for output, source in enumerate(banks)}
-    return tuple(arguments), values, aliases
+    return launch
 
 
 def _field_padding(ctx):
@@ -764,15 +742,9 @@ def _native_schedule_flags(
     return flags
 
 
-def _mstep_attributes(
-    ctx, coeffs, steps, count, masks, *, ownership=True, packed_material=False
-):
+def _mstep_attributes(ctx, coeffs, steps, count, masks, *, ownership=True):
     """Use the same ownership packet for native sessions and traced mstep calls."""
-    flags = 0
-    if ownership:
-        flags = _native_schedule_flags(ctx, coeffs, sources=True, monitors=count)
-        if packed_material:
-            flags |= abi.NATIVE_SCHEDULE_PACKED_MATERIAL
+    flags = _native_schedule_flags(ctx, coeffs, sources=True, monitors=count) if ownership else 0
     coincident, disjoint = masks
     plan = NativeSchedulePlan(
         layout=abi.PROGRAM_LAYOUT_YEE_IN_PLACE,
@@ -874,56 +846,23 @@ def replay_source_group_steps(
     state, ctx, coeffs, groups, nsteps, *, record_curl=False, record_decay=False
 ):
     """Write the material-adjoint tape directly from the shared CUDA step."""
-    arguments, state_results, state_aliases = _graph_io(state, ctx, coeffs)
-    inputs = (*arguments, *_source_group_arguments(groups), state.current_step)
+    launch = _graph_io(state, ctx, coeffs)
+    launch.arguments.extend(_source_group_arguments(groups))
+    launch.arguments.append(state.current_step)
     # A taped checkpoint replays the ordinary one-step transition; the time
     # dimension of the tape does not change the physical field-bank layout.
     plan = _native_schedule_plan(state, ctx, coeffs, 1, kind="source", groups=groups)
     if record_curl:
-        tape = tuple(
-            jax.ShapeDtypeStruct((nsteps, *value.shape), value.dtype)
-            for value in (state.ex, state.ey, state.ez)
-        )
-        outputs = _ffi_call(
-            _program_target(ctx),
-            (*state_results, *(tape * (2 if record_decay else 1))),
-            state_aliases,
-        )(*inputs, **_program_attributes(ctx, nsteps, plan))
-        start = len(state_results)
-        return (
-            outputs[start : start + 3],
-            (_EMPTY,) * len(state.cpml_psi_e_terms),
-            outputs[start + 3 :],
-        )
-    # In the replay packet, only E fields and magnetic CPML are writable
-    # scratch. H fields and electric CPML write directly into their tapes.
-    scratch_positions = {
-        3: 0,
-        4: 1,
-        5: 2,
-        **{6 + term: 3 + term for term in range(len(state.cpml_psi_h_terms))},
-    }
-    aliases = {
-        src: scratch_positions[dst]
-        for src, dst in state_aliases.items()
-        if dst in scratch_positions
-    }
-    scratch = (
-        state.ex,
-        state.ey,
-        state.ez,
-        *state.cpml_psi_h_terms,
-    )
-    saved = (state.hx, state.hy, state.hz, *state.cpml_psi_e_terms)
-    tape = tuple(
-        jax.ShapeDtypeStruct((nsteps, *value.shape), value.dtype) for value in saved
-    )
-    outputs = _ffi_call(_program_target(ctx), (*scratch, *tape), aliases)(
-        *inputs,
-        **_program_attributes(ctx, nsteps, plan),
-    )
-    first = len(scratch)
-    return outputs[first : first + 3], outputs[first + 3 :], ()
+        saved = (state.ex, state.ey, state.ez) * (2 if record_decay else 1)
+    else:
+        saved = (state.hx, state.hy, state.hz, *state.cpml_psi_e_terms)
+        launch.banks = launch.banks[3 : 6 + len(state.cpml_psi_h_terms)]
+    tape = tuple(jax.ShapeDtypeStruct((nsteps, *value.shape), value.dtype) for value in saved)
+    outputs = launch.call(_program_target(ctx), _program_attributes(ctx, nsteps, plan), extra=tape)
+    frames = outputs[len(launch.banks) :]
+    if record_curl:
+        return frames[:3], (_EMPTY,) * len(state.cpml_psi_e_terms), frames[3:]
+    return frames[:3], frames[3:], ()
 
 
 def _host_monitor_gathers(monitors, max_points, neighbors, *, ragged):
@@ -1094,27 +1033,7 @@ def _pair_publication_mask(state, packed_monitors):
     return mask
 
 
-def _append_inout(arguments, values, aliases, buffers):
-    """Append a contiguous bank that is written back in place."""
-    aliases = dict(aliases)
-    aliases.update(
-        {len(arguments) + index: len(values) + index for index in range(len(buffers))}
-    )
-    return (*arguments, *buffers), (*values, *buffers), aliases
-
-
-def _monitor_io(
-    state,
-    packed,
-    arguments,
-    values,
-    aliases,
-    *,
-    observation_origin,
-    observation_step_offset,
-    phase_steps=1,
-    host=False,
-):
+def _add_monitors(launch, state, packed, origin, offset, *, phase_steps=1, host=False):
     """Lower the common DFT arena, phase workspace and absolute clocks."""
     xp = np if host else jnp
     if packed is None:
@@ -1137,22 +1056,10 @@ def _monitor_io(
         xp.zeros((max(1, count) * phase_steps, frequencies), np.float32)
         for _ in range(3)
     )
-    monitor_start = len(values)
-    arguments, values, aliases = _append_inout(
-        (*arguments, *packed), values, aliases, (*dft, *phase)
-    )
-    return (
-        (
-            *arguments,
-            observation_origin,
-            state.current_step,
-            xp.asarray(observation_step_offset, np.int32),
-        ),
-        values,
-        aliases,
-        monitor_start,
-        count,
-    )
+    launch.arguments.extend(packed)
+    launch.inout((*dft, *phase))
+    launch.arguments.extend((origin, state.current_step, xp.asarray(offset, np.int32)))
+    return count
 
 
 def _replace_dft(state, outputs, start):
@@ -1234,14 +1141,15 @@ def run_program_steps(
         groups=() if groups is None else groups,
         monitor_count=count,
     )
-    arguments, values, aliases = _graph_io(state, ctx, coeffs, plan)
+    launch = _graph_io(state, ctx, coeffs, plan)
     if plan.flags & abi.NATIVE_SCHEDULE_SOURCES:
         if groups is None:
             groups = (None,) * _SOURCE_GROUP_COUNT
-        arguments += _source_group_arguments(groups)
+        launch.arguments.extend(_source_group_arguments(groups))
         if kind in {"source", "steps"}:
-            arguments += (state.current_step,)
-    monitor_start = len(values)
+            launch.arguments.append(state.current_step)
+    monitor_start = len(launch.banks)
+    extra = ()
     if kind in {"monitor", "tensor"}:
         phase_steps = plan.temporal_steps
         # The CPML12 traced launcher and the temporal launcher manage their own
@@ -1252,33 +1160,18 @@ def run_program_steps(
             and _uniform_cpml_thickness(ctx) != 12
         ):
             phase_steps = _dft_phase_steps(packed_monitors, nsteps)
-        arguments, values, aliases, _, _ = _monitor_io(
-            state,
-            packed_monitors,
-            arguments,
-            values,
-            aliases,
-            observation_origin=state.t
-            if observation_origin is None
-            else observation_origin,
-            observation_step_offset=observation_step_offset,
-            phase_steps=phase_steps,
+        _add_monitors(
+            launch, state, packed_monitors,
+            state.t if observation_origin is None else observation_origin,
+            observation_step_offset, phase_steps=phase_steps,
         )
         if plan.temporal_steps == 2 and packed_monitors is not None:
             points = int(packed_monitors[0].shape[2])
-            values += (jnp.empty((count, 6, points, 2), jnp.float32),)
-            arguments += (_pair_publication_mask(state, packed_monitors),)
-    if tensor_payload is not None:
-        from beamz.simulation.cuda.storage.tensor import append_io
-
-        arguments, values, aliases = append_io(
-            arguments, values, aliases, tensor_payload
-        )
-        target = abi.CUDA_PROGRAM_TARGET
-    else:
-        target = _program_target(ctx)
-    outputs = _ffi_call(target, values, aliases)(
-        *arguments, **_program_attributes(ctx, nsteps, plan)
+            extra = (jnp.empty((count, 6, points, 2), jnp.float32),)
+            launch.arguments.append(_pair_publication_mask(state, packed_monitors))
+    target = abi.CUDA_PROGRAM_TARGET if tensor_payload is not None else _program_target(ctx)
+    outputs = launch.call(
+        target, _program_attributes(ctx, nsteps, plan), tensor=tensor_payload, extra=extra
     )
     cpml = ctx.boundary.cpml.enabled
     if cpml and plan.uses_temporal_fields:

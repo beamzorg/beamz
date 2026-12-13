@@ -285,31 +285,24 @@ def run_mstep(
     fields = rt._fields(state)
     if any(f.dtype != jnp.float32 for f in fields):
         raise CudaBackendUnavailable("cuda_mstep requires float32 fields")
-    arguments, values, aliases = rt._graph_io(state, ctx, coeffs)
-    state_count = len(values)
+    launch = rt._graph_io(state, ctx, coeffs)
+    state_count = len(launch.banks)
     final = tuple(jnp.empty_like(f) for f in fields)
     target, scratch_cells = plan.allocation
     scratch = tuple(jnp.zeros((scratch_cells,), jnp.float32) for _ in fields)
-    arguments, values, aliases = rt._append_inout(
-        arguments, values, aliases, (*final, *scratch)
-    )
-    arguments = (*arguments, *rt._source_group_arguments(groups))
-    arguments, values, aliases, monitor_start, count = rt._monitor_io(
-        state,
-        packed_monitors,
-        arguments,
-        values,
-        aliases,
-        observation_origin=observation_origin,
-        observation_step_offset=observation_step_offset,
+    launch.inout((*final, *scratch))
+    launch.arguments.extend(rt._source_group_arguments(groups))
+    monitor_start = len(launch.banks)
+    count = rt._add_monitors(
+        launch, state, packed_monitors, observation_origin, observation_step_offset
     )
     if plan_buffers is None:
         plan_buffers = tuple(jnp.asarray(a) for a in _plan_arrays(plan))
-    arguments = (*arguments, *plan_buffers)
+    launch.arguments.extend(plan_buffers)
     attributes = rt._mstep_attributes(
         ctx, coeffs, nsteps, count, rt._source_group_masks(groups)
     )
-    outputs = rt._ffi_call(target, values, aliases)(*arguments, **attributes)
+    outputs = launch.call(target, attributes)
     bank = state_count if (nsteps // 2) % 2 else 0
     result = state._replace(
         **rt._graph_updates(outputs, field_start=bank, cpml=ctx.boundary.cpml.enabled)

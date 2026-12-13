@@ -3,7 +3,6 @@
 import jax.numpy as jnp
 
 from beamz.const import EPS_0
-from beamz.simulation import _cuda_abi as abi
 from beamz.simulation.tensor_regions import TensorRegion
 
 
@@ -62,13 +61,6 @@ def payload(ctx, coeffs, *, scratch_factory=jnp.empty):
         for c in range(3)
     )
     return (values, jnp.asarray(origin, jnp.int32), *widths, *scratch)
-
-
-def append_io(arguments, results, aliases, tensor):
-    aliases = dict(aliases)
-    for c in range(3):
-        aliases[len(arguments) + abi.TENSOR_INPUT_COUNT - 3 + c] = len(results) + c
-    return (*arguments, *tensor), (*results, *tensor[-3:]), aliases
 
 
 def run_steps(
