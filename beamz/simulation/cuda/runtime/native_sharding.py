@@ -486,8 +486,16 @@ def _local_packet(
     graph = rt._graph_io(state, graph_context, coefficients)
     sources = _local_sources(groups, axis, lo, stops, rt)
     buffers, attributes = _host_program(
-        module, state, context, coefficients, graph, sources, specs, program.config.num_steps,
-        ownership=bool(ownership), known_zero=True,
+        module,
+        state,
+        context,
+        coefficients,
+        graph,
+        sources,
+        specs,
+        program.config.num_steps,
+        ownership=bool(ownership),
+        known_zero=True,
     )
     if compact:
         # Local metadata is authoritative. Internal Yee faces are transparent.
@@ -499,7 +507,9 @@ def _local_packet(
         attributes["boundary_code"] = boundary_code
     packet = buffers, attributes, geometry, specs, scatter
     if ownership:
-        payload = _resident_packet_bytes(buffers, module, _CPML if cpml.enabled else _YEE)
+        payload = _resident_packet_bytes(
+            buffers, module, _CPML if cpml.enabled else _YEE
+        )
         if not (tensor_payload or scatter_sources or initial.recorded_fields):
             return packet, ((), (), (), ()), payload
         tensor = (
