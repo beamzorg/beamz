@@ -18,6 +18,7 @@ import numpy as np
 import beamz.simulation.kernels as ops
 from beamz import _region_array
 from beamz._cache_tokens import HashToken, cache_token
+from beamz._helpers import env_bool
 from beamz.design.discretization import MaterialGrid
 from beamz.devices._boundary_compile import BoundaryData, lower_boundaries
 from beamz.devices._immutable import immutable_snapshot
@@ -968,10 +969,7 @@ def compile_program(
     request = simulation.to_request(
         num_steps=steps,
         loop_kind=_loop_kind(os.getenv("BEAMZ_COMPILED_LOOP_KIND", "scan")),
-        source_single_slab_dense=os.getenv("BEAMZ_SOURCE_SINGLE_SLAB_DENSE", "")
-        .strip()
-        .lower()
-        in {"1", "true", "yes", "on"},
+        source_single_slab_dense=env_bool("BEAMZ_SOURCE_SINGLE_SLAB_DENSE"),
         backend=backend,
         schedule=schedule,
         expected_runs=expected_runs,

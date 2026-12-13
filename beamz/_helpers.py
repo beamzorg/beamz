@@ -37,17 +37,9 @@ def positive_integer(value, *, name: str) -> int:
 def env_bool(name: str, default: bool = False) -> bool:
     """Read a conventional truthy environment flag with an explicit default."""
     value = os.getenv(name)
-    return (
-        bool(default)
-        if value is None
-        else value.strip().lower()
-        in {
-            "1",
-            "true",
-            "yes",
-            "on",
-        }
-    )
+    if value is None:
+        return bool(default)
+    return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def get_si_scale_and_label(value):
@@ -155,12 +147,7 @@ def dxdt(
         Spatial resolution in metres and time step in seconds.
     """
     return calc_optimal_fdtd_params(
-        wavelength=wavelength,
-        n_max=n_max,
-        dims=dims,
-        safety_factor=safety_factor,
-        points_per_wavelength=points_per_wavelength,
-        **kwargs,
+        wavelength, n_max, dims, safety_factor, points_per_wavelength, **kwargs
     )
 
 

@@ -24,6 +24,7 @@ from beamz._helpers import (
     _finish_inline_progress,
     _print_inline_progress,
     _print_inline_status,
+    env_bool,
 )
 from beamz.const import EPS_0, MU_0
 from beamz.devices.monitors.compiler import vector_dft_only
@@ -966,46 +967,20 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
 
 
 def _init_persistent_cache():
-    # 1. Honor explicit opt-in and opt-out environment controls before changing JAX's
-    # process-wide compilation-cache configuration.
-    if os.environ.get("BEAMZ_ENABLE_JAX_PERSISTENT_CACHE", "").strip().lower() not in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }:
+    if (
+        not env_bool("BEAMZ_ENABLE_JAX_PERSISTENT_CACHE")
+        or env_bool("BEAMZ_DISABLE_JAX_PERSISTENT_CACHE")
+        or os.environ.get("JAX_COMPILATION_CACHE_DIR")
+    ):
         return
-
-    if os.environ.get("BEAMZ_DISABLE_JAX_PERSISTENT_CACHE", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }:
-        return
-
-    # 2. Derive a cache namespace from JAX version, backend, architecture, and Python ABI
-    # so incompatible executables are never reused.
-    py_tag = f"py{sys.version_info.major}{sys.version_info.minor}"
-    backend = jax.default_backend()
-    arch = platform.machine() or "unknown"
-    cache_dir = os.environ.get(
-        "BEAMZ_JAX_CACHE_DIR",
-        str(
-            pathlib.Path.home()
-            / ".cache"
-            / "beamz"
-            / "jax_cache"
-            / f"jax-{jax.__version__}"
-            / backend
-            / arch
-            / py_tag
-        ),
-    )
-    # 3. Preserve a user-provided JAX cache directory; otherwise configure the derived
-    # Beamz location through the newest available JAX API with a compatibility fallback.
-    if os.environ.get("JAX_COMPILATION_CACHE_DIR"):
-        return
+    cache_dir = os.getenv("BEAMZ_JAX_CACHE_DIR")
+    if cache_dir is None:
+        # Keep incompatible JAX executables in separate namespaces.
+        root = pathlib.Path.home() / ".cache" / "beamz" / "jax_cache"
+        version = f"jax-{jax.__version__}"
+        abi = f"py{sys.version_info.major}{sys.version_info.minor}"
+        arch = platform.machine() or "unknown"
+        cache_dir = str(root / version / jax.default_backend() / arch / abi)
     try:
         from jax.experimental.compilation_cache import compilation_cache as cc
 

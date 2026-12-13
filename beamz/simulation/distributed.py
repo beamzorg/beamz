@@ -102,9 +102,7 @@ def exchange_faces(value, *, axis, num_devices, lower=True, upper=True):
 
 def exchange_halos(value, *, axis, num_devices, lower=True, upper=True):
     """Attach exchanged faces for the pure-JAX stencil representation."""
-    low, high = exchange_faces(
-        value, axis=axis, num_devices=num_devices, lower=lower, upper=upper
-    )
+    low, high = exchange_faces(**locals())
     return jnp.concatenate((low, value, high), axis=axis)
 
 
