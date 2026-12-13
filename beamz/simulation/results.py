@@ -49,6 +49,14 @@ class _RunConfigLike(Protocol):
     polarization_2d: str
 
 
+def _optional_member(owner: Any, name: str, expected: type) -> None:
+    value = getattr(owner, name)
+    if value is not None and not isinstance(value, expected):
+        raise TypeError(
+            f"{type(owner).__name__}.{name} must be a {expected.__name__} or None."
+        )
+
+
 def _counts(owner: Any, *names: str, positive: bool = False) -> None:
     for name in names:
         value = getattr(owner, name)
@@ -402,10 +410,7 @@ class FieldMetadata:
     materials: MaterialRegion | None = None
 
     def __post_init__(self):
-        if self.materials is not None and not isinstance(
-            self.materials, MaterialRegion
-        ):
-            raise TypeError("FieldMetadata.materials must be a MaterialRegion or None.")
+        _optional_member(self, "materials", MaterialRegion)
         if not isinstance(self.component_shapes, Mapping):
             raise TypeError("FieldMetadata.component_shapes must be a mapping.")
         object.__setattr__(self, "grid_shape", tuple(map(int, self.grid_shape)))
@@ -662,6 +667,16 @@ def _raw_dft_fields(
     return fields
 
 
+def _snapshot_fields(values: Mapping[str, np.ndarray]) -> Mapping[str, np.ndarray]:
+    if not isinstance(values, Mapping):
+        raise TypeError("MonitorResults field collections must be mappings.")
+    return (
+        values
+        if isinstance(values, observe._OwnedFields)
+        else immutable_snapshot(values)
+    )
+
+
 @dataclass(frozen=True)
 class MonitorResults:
     """Store the immutable acquisitions produced by one monitor.
@@ -755,25 +770,23 @@ class MonitorResults:
     def __post_init__(self):
         if not isinstance(self.monitor, _Monitor):
             raise TypeError("MonitorResults.monitor must be a canonical monitor.")
-        for name, expected in (
-            ("material_region", MaterialRegion),
-            ("sample_region", SnappedRegion),
+        _optional_member(self, "material_region", MaterialRegion)
+        _optional_member(self, "sample_region", SnappedRegion)
+        object.__setattr__(self, "fields", _snapshot_fields(self.fields))
+        # Raw and displayed spectra share one snapshot until normalization.
+        for name, freeze in (
+            ("dft_fields", _snapshot_fields),
+            ("power_spectrum", readonly_array),
         ):
             value = getattr(self, name)
-            if value is not None and not isinstance(value, expected):
-                raise TypeError(
-                    f"MonitorResults.{name} must be a {expected.__name__} or None."
-                )
-        for name in ("fields", "dft_fields"):
-            values = getattr(self, name)
-            if not isinstance(values, Mapping):
-                raise TypeError("MonitorResults field collections must be mappings.")
-            if not isinstance(values, observe._OwnedFields):
-                object.__setattr__(self, name, immutable_snapshot(values))
+            raw = getattr(self, "_raw_" + name)
+            snapshot = freeze(value)
+            original = snapshot if raw is None or raw is value else freeze(raw)
+            object.__setattr__(self, name, snapshot)
+            object.__setattr__(self, "_raw_" + name, original)
         for name in (
             "power_history",
             "power_timestamps",
-            "power_spectrum",
             "field_times",
             "field_steps",
             "dft_frequencies",
@@ -790,20 +803,6 @@ class MonitorResults:
         for name in ("dft_base_dt", "resolution", "normal_sign", "power_scale"):
             object.__setattr__(self, name, float(getattr(self, name)))
         object.__setattr__(self, "normal_axis", int(self.normal_axis))
-        fields = self._raw_dft_fields
-        power = self._raw_power_spectrum
-        if fields is None:
-            fields = self.dft_fields
-        elif fields is not self.dft_fields and not isinstance(
-            fields, observe._OwnedFields
-        ):
-            fields = immutable_snapshot(fields)
-        if power is None:
-            power = self.power_spectrum
-        elif power is not self.power_spectrum:
-            power = readonly_array(power)
-        object.__setattr__(self, "_raw_dft_fields", fields)
-        object.__setattr__(self, "_raw_power_spectrum", power)
 
     def get_dft_frequencies(self):
         """Return frequencies associated with frequency-domain acquisitions.
@@ -1115,15 +1114,8 @@ class SimulationResults:
             self.normalization_source, len(self.sources)
         )
         object.__setattr__(self, "normalization_source", source)
-        for name, expected in (
-            ("termination", RunTermination),
-            ("performance", SimulationPerformance),
-        ):
-            value = getattr(self, name)
-            if value is not None and not isinstance(value, expected):
-                raise TypeError(
-                    f"SimulationResults.{name} must be {expected.__name__} or None."
-                )
+        _optional_member(self, "termination", RunTermination)
+        _optional_member(self, "performance", SimulationPerformance)
 
     def __getitem__(self, name):
         """Return a named monitor result.

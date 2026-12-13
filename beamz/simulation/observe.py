@@ -50,61 +50,42 @@ class SourceNormalization:
     launch_power_ratio: np.ndarray | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(
-            self,
-            "waveform_spectrum",
-            readonly_array(self.waveform_spectrum, dtype=np.complex128),
-        )
+        spectrum = readonly_array(self.waveform_spectrum, dtype=np.complex128)
+        object.__setattr__(self, "waveform_spectrum", spectrum)
         if self.launch_power_ratio is not None:
-            object.__setattr__(
-                self,
-                "launch_power_ratio",
-                readonly_array(self.launch_power_ratio, dtype=float),
-            )
+            power = readonly_array(self.launch_power_ratio, dtype=float)
+            object.__setattr__(self, "launch_power_ratio", power)
 
     @property
     def field_amplitude_norm(self) -> np.ndarray:
         """Return complex field-amplitude normalization by frequency."""
-        spectrum = np.asarray(self.waveform_spectrum, dtype=np.complex128).reshape(-1)
-        power = self.launch_power_ratio
-        if power is None:
-            return spectrum
-        power = np.asarray(power, dtype=float).reshape(-1)
-        if power.shape != spectrum.shape:
-            return spectrum
-        scale = np.ones_like(power)
-        valid = np.isfinite(power) & (power > 1e-24)
-        scale[valid] = np.sqrt(power[valid])
-        return spectrum * scale
+        spectrum = self.waveform_spectrum.reshape(-1)
+        ratio = _launch_ratio(self.launch_power_ratio, spectrum.size)
+        return spectrum if ratio is None else spectrum * np.sqrt(ratio)
 
     @property
     def power_norm(self) -> np.ndarray:
         """Return real power normalization by frequency."""
-        spectrum = np.asarray(self.waveform_spectrum, dtype=np.complex128).reshape(-1)
-        scale = np.abs(spectrum) ** 2
-        power = self.launch_power_ratio
-        if power is None:
-            return scale
-        power = np.asarray(power, dtype=float).reshape(-1)
-        if power.shape == spectrum.shape:
-            valid = np.isfinite(power) & (power > 1e-24)
-            scale[valid] *= power[valid]
+        scale = np.abs(self.waveform_spectrum.reshape(-1)) ** 2
+        ratio = _launch_ratio(self.launch_power_ratio, scale.size)
+        if ratio is not None:
+            scale *= ratio
         return scale
 
 
-def _source_launch_power_ratio(source, freqs, *, fields=None, dt=None):
-    if not isinstance(source, ModeSource):
-        return None
-    power = source.launch_power_normalization_spectrum(freqs, fields=fields, dt=dt)
+def _launch_ratio(
+    power: Any, count: int, *, measured: bool = False
+) -> np.ndarray | None:
+    """Apply unit gain at unusable frequencies and ignore missing calibrations."""
     if power is None:
         return None
-    power = np.asarray(power, dtype=float).reshape(-1)
-    if power.shape != np.asarray(freqs).reshape(-1).shape:
+    ratio = np.asarray(power, dtype=float).reshape(-1)
+    if ratio.size != count:
         return None
-    valid = np.isfinite(power) & (power > 1e-24)
-    if not np.any(valid):
+    valid = np.isfinite(ratio) & (ratio > 1e-24)
+    if measured and not np.any(valid):
         return None
-    return np.where(valid, power, 1.0)
+    return ratio if np.all(valid) else np.where(valid, ratio, 1.0)
 
 
 def _signal_dft_spectrum(signal, sample_times, freqs, *, quadrature=None):
@@ -194,9 +175,13 @@ def _source_normalization(sources, freqs, *, time, fields, dt, is_3d, spectra):
             continue
         spectrum = np.asarray(spectrum, dtype=np.complex128).reshape(-1)
         if spectrum.shape == freqs.shape and np.any(np.abs(spectrum) > 1e-12):
+            power = None
+            if isinstance(source, ModeSource):
+                power = source.launch_power_normalization_spectrum(
+                    freqs, fields=fields, dt=dt
+                )
             return SourceNormalization(
-                spectrum,
-                _source_launch_power_ratio(source, freqs, fields=fields, dt=dt),
+                spectrum, _launch_ratio(power, freqs.size, measured=True)
             )
     return None
 
@@ -338,55 +323,44 @@ def _normalization_index(source: int | None, count: int) -> int | None:
 def renormalize_result(result, source: int | None):
     """Return an immutable raw or source-normalized view of a run result."""
     source = _normalization_index(source, len(result.sources))
-    raw_monitors = {}
-    changed = result.normalization_source is not None
+    # Calibration uses only frequency coordinates and materials. Check every
+    # acquisition first so a missing reference leaves the entire run raw.
+    calibrations = {}
+    if source is not None:
+        spectra = {}
+        for name, monitor in result.monitors.items():
+            if not (monitor._raw_dft_fields or monitor._raw_power_spectrum.size):
+                continue
+            normalization = normalization_from_result(
+                result, monitor, source=source, spectra=spectra
+            )
+            if normalization is None:
+                calibrations.clear()
+                break
+            calibrations[name] = normalization
+
+    updates = {}
     for name, monitor in result.monitors.items():
         fields, power = monitor._raw_dft_fields, monitor._raw_power_spectrum
-        if fields is not monitor.dft_fields or power is not monitor.power_spectrum:
-            monitor = replace(monitor, dft_fields=fields or {}, power_spectrum=power)
-            changed = True
-        raw_monitors[name] = monitor
-    raw_result = (
-        replace(result, monitors=raw_monitors, normalization_source=None)
-        if changed
-        else result
-    )
-    if source is None:
-        return raw_result
-
-    calibrations = {}
-    # Waveforms share one acquisition window; spatial launch calibration remains
-    # monitor-specific. Keep this reuse local to one normalization operation.
-    spectra = {}
-    for name, monitor in raw_monitors.items():
-        if not (monitor.dft_fields or monitor.power_spectrum.size):
-            continue
-        normalization = normalization_from_result(
-            raw_result, monitor, source=source, spectra=spectra
-        )
-        if normalization is None:
-            return raw_result
-        calibrations[name] = normalization
-
-    if not calibrations:
-        return raw_result
-    normalized = dict(raw_monitors)
-    for name, normalization in calibrations.items():
-        monitor = raw_monitors[name]
-        field_scale = np.asarray(normalization.field_amplitude_norm, np.complex128)
-        normalized[name] = replace(
-            monitor,
-            dft_fields=_OwnedFields(
+        if name in calibrations:
+            normalization = calibrations[name]
+            scale = np.asarray(normalization.field_amplitude_norm, np.complex128)
+            fields = _OwnedFields(
                 {
-                    component: _scale_frequency_axis(values, field_scale)
-                    for component, values in monitor.dft_fields.items()
+                    component: _scale_frequency_axis(values, scale)
+                    for component, values in fields.items()
                 }
-            ),
-            power_spectrum=_scale_frequency_axis(
-                monitor.power_spectrum, normalization.power_norm
-            ),
-        )
-    return replace(raw_result, monitors=normalized, normalization_source=source)
+            )
+            power = _scale_frequency_axis(power, normalization.power_norm)
+        if fields is not monitor.dft_fields or power is not monitor.power_spectrum:
+            updates[name] = replace(monitor, dft_fields=fields, power_spectrum=power)
+
+    source = source if calibrations else None
+    if not updates and source == result.normalization_source:
+        return result
+    return replace(
+        result, monitors={**result.monitors, **updates}, normalization_source=source
+    )
 
 
 def step_hits_interval(step, interval):
