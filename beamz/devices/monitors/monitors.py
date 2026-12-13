@@ -5,9 +5,9 @@ import numpy as np
 from beamz._helpers import positive_integer
 from beamz.devices._immutable import (
     finite_tuple,
-    immutable_snapshot,
     nonnegative_finite_extents,
     readonly_1d_array,
+    shifted_center,
 )
 from beamz.devices._placement import (
     line_region_points,
@@ -15,8 +15,8 @@ from beamz.devices._placement import (
     snap_axis_aligned_line_region,
     snap_plane_region,
 )
-from beamz.devices.modes.specs import ModeSpec
-from beamz.lattice import yee_plane_coordinates_3d
+from beamz.devices.modes.specs import ModeSpec, snapshot_mode_spec
+from beamz.lattice import _FIELD_COMPONENTS, yee_plane_coordinates_3d
 
 
 def _normalize_center_size(center, size):
@@ -31,15 +31,12 @@ def _normalize_center_size(center, size):
     return center, size
 
 
-def _plane_start_end_from_center_size(center, size):
-    center, size = _normalize_center_size(center, size)
-    abs_size = np.abs(np.asarray(size, dtype=float))
-    normal_index = int(np.argmin(abs_size))
-    lower = [center[i] - 0.5 * size[i] for i in range(3)]
-    upper = [center[i] + 0.5 * size[i] for i in range(3)]
-    lower[normal_index] = center[normal_index]
-    upper[normal_index] = center[normal_index]
-    return tuple(lower), tuple(upper)
+def _components(values, label: str) -> tuple[str, ...]:
+    fields = tuple(map(str, values))
+    invalid = set(fields).difference(_FIELD_COMPONENTS)
+    if not fields or invalid:
+        raise ValueError(f"Unsupported {label}: {sorted(invalid)}")
+    return fields
 
 
 def _line_normal_2d(start, end) -> tuple[str, float] | None:
@@ -95,21 +92,28 @@ class _Monitor:
     def size_spec(self):
         return self.size
 
+    def _edge(self, sign: int) -> tuple[float, ...]:
+        normal = self.plane_normal
+        return tuple(
+            v if a == normal else v + sign * 0.5 * s
+            for v, s, a in zip(self.center, self.size, "xyz", strict=True)
+        )
+
     @property
     def start(self):
-        return _plane_start_end_from_center_size(self.center, self.size)[0]
+        return self._edge(-1)
 
     @property
     def end(self):
-        return _plane_start_end_from_center_size(self.center, self.size)[1]
+        return self._edge(1)
 
     @property
     def plane_normal(self):
-        return ("x", "y", "z")[int(np.argmin(np.abs(np.asarray(self.size))))]
+        return "xyz"[self.size.index(min(self.size))]
 
     @property
     def plane_position(self):
-        return self.center[{"x": 0, "y": 1, "z": 2}[self.plane_normal]]
+        return self.center["xyz".index(self.plane_normal)]
 
     @property
     def position(self):
@@ -117,7 +121,7 @@ class _Monitor:
 
     @property
     def is_3d(self):
-        return int(np.count_nonzero(np.asarray(self.size) > 0.0)) >= 2
+        return sum(s > 0 for s in self.size) >= 2
 
     def updated_copy(self, **changes):
         return replace(self, **changes)
@@ -274,41 +278,36 @@ class _Monitor:
 
     def shifted(self, offset):
         """Return a translated monitor."""
-        delta = tuple(float(value) for value in offset)
-        if len(delta) != 3:
-            raise ValueError("Monitor offsets must contain three values.")
-        return replace(
-            self,
-            center=tuple(
-                value + shift for value, shift in zip(self.center, delta, strict=True)
-            ),
-        )
+        return self.updated_copy(center=shifted_center(self.center, offset, "Monitor"))
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
-class FieldMonitor(_Monitor):
+class _FrequencyMonitor(_Monitor):
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        name = type(self).__name__
+        if self.freqs.size == 0:
+            raise ValueError(f"{name} requires at least one frequency.")
+        if (
+            not isinstance(self, FieldMonitor)
+            and sum(s <= 1e-15 for s in self.size) != 1
+        ):
+            raise ValueError(f"{name} size must contain exactly one zero extent.")
+
+
+@dataclass(frozen=True, kw_only=True, eq=False)
+class FieldMonitor(_FrequencyMonitor):
     """Record selected frequency-domain field components on a plane or line."""
 
     fields: tuple[str, ...] = ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
 
     def __post_init__(self) -> None:
-        if not np.any(
-            np.isclose(
-                tuple(float(value) for value in self.size),
-                0.0,
-                rtol=0.0,
-                atol=1e-15,
-            )
-        ):
+        if not any(abs(float(s)) <= 1e-15 for s in self.size):
             raise ValueError("FieldMonitor size must contain at least one zero extent.")
         super().__post_init__()
-        if self.freqs.size == 0:
-            raise ValueError("FieldMonitor requires at least one frequency.")
-        fields = tuple(str(component) for component in self.fields)
-        invalid = set(fields) - {"Ex", "Ey", "Ez", "Hx", "Hy", "Hz"}
-        if not fields or invalid:
-            raise ValueError(f"Unsupported FieldMonitor fields: {sorted(invalid)}")
-        object.__setattr__(self, "fields", fields)
+        object.__setattr__(
+            self, "fields", _components(self.fields, "FieldMonitor fields")
+        )
 
     @property
     def dft_components(self):
@@ -332,10 +331,7 @@ class FieldRecorder(_Monitor):
         center=None,
         size=None,
     ):
-        components = tuple(str(component) for component in components)
-        invalid = set(components) - {"Ex", "Ey", "Ez", "Hx", "Hy", "Hz"}
-        if not components or invalid:
-            raise ValueError(f"Unsupported FieldRecorder components: {sorted(invalid)}")
+        components = _components(components, "FieldRecorder components")
         if (center is None) != (size is None):
             raise ValueError("FieldRecorder requires both center and size.")
         region = "domain" if center is None else "slice"
@@ -368,24 +364,12 @@ class FieldRecorder(_Monitor):
     def shifted(self, offset):
         if self.region == "domain":
             return self
-        delta = tuple(float(value) for value in offset)
-        return self.updated_copy(
-            center=tuple(
-                value + shift for value, shift in zip(self.center, delta, strict=True)
-            )
-        )
+        return super().shifted(offset)
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
-class FluxMonitor(_Monitor):
+class FluxMonitor(_FrequencyMonitor):
     """Record frequency-domain power flux through a center/size plane."""
-
-    def __post_init__(self) -> None:
-        super().__post_init__()
-        if self.freqs.size == 0:
-            raise ValueError("FluxMonitor requires at least one frequency.")
-        if np.count_nonzero(np.isclose(self.size, 0.0, rtol=0.0, atol=1e-15)) != 1:
-            raise ValueError("FluxMonitor size must contain exactly one zero extent.")
 
     @property
     def dft_components(self):
@@ -397,22 +381,17 @@ class FluxMonitor(_Monitor):
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
-class ModeMonitor(_Monitor):
+class ModeMonitor(_FrequencyMonitor):
     """Record modal amplitudes on a center/size plane."""
 
     mode_spec: ModeSpec = field(default_factory=ModeSpec)
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        if self.freqs.size == 0:
-            raise ValueError("ModeMonitor requires at least one frequency.")
-        if np.count_nonzero(np.isclose(self.size, 0.0, rtol=0.0, atol=1e-15)) != 1:
-            raise ValueError("ModeMonitor size must contain exactly one zero extent.")
-        mode_spec = immutable_snapshot(self.mode_spec)
-        if not isinstance(mode_spec, ModeSpec):
-            raise TypeError("ModeMonitor mode_spec must be a ModeSpec.")
-        object.__setattr__(self, "mode_spec", mode_spec)
+        object.__setattr__(
+            self, "mode_spec", snapshot_mode_spec(self.mode_spec, "ModeMonitor")
+        )
 
     @property
     def dft_components(self):
-        return ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
+        return _FIELD_COMPONENTS

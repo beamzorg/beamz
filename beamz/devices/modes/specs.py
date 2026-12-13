@@ -9,7 +9,12 @@ from typing import Any
 
 import numpy as np
 
-from beamz.devices._immutable import immutable_snapshot, readonly_array
+from beamz.devices._immutable import (
+    finite_tuple,
+    immutable_snapshot,
+    nonnegative_finite_extents,
+    readonly_array,
+)
 
 
 @dataclass(frozen=True)
@@ -116,6 +121,27 @@ class ModeSpec:
             object.__setattr__(self, "polarization", pol)
 
 
+def normalize_mode_plane(device: Any, name: str) -> None:
+    """Normalize the signed plane shared by ports and modal sources."""
+    center = finite_tuple(device.center, name=f"{name} center")
+    size = nonnegative_finite_extents(device.size, name=f"{name} size")
+    if len(center) != 3 or len(size) != 3:
+        raise ValueError(f"{name} center and size must contain three values.")
+    direction = str(device.direction)
+    if direction not in {"+", "-"}:
+        raise ValueError(f"{name} direction must be '+' or '-'.")
+    object.__setattr__(device, "center", center)
+    object.__setattr__(device, "size", size)
+    object.__setattr__(device, "direction", direction)
+
+
+def snapshot_mode_spec(value: Any, name: str) -> ModeSpec:
+    spec = immutable_snapshot(value)
+    if not isinstance(spec, ModeSpec):
+        raise TypeError(f"{name} mode_spec must be a ModeSpec.")
+    return spec
+
+
 @dataclass(frozen=True)
 class ModeData:
     """Store immutable modal fields returned by a mode solve.
@@ -194,15 +220,10 @@ class ModeData:
         object.__setattr__(
             self, "frequencies", readonly_array(self.frequencies, dtype=float)
         )
-        object.__setattr__(
-            self, "neffs", readonly_array(self.neffs, dtype=np.complex128)
-        )
-        object.__setattr__(
-            self, "e_fields", readonly_array(self.e_fields, dtype=np.complex128)
-        )
-        object.__setattr__(
-            self, "h_fields", readonly_array(self.h_fields, dtype=np.complex128)
-        )
+        for name in ("neffs", "e_fields", "h_fields"):
+            object.__setattr__(
+                self, name, readonly_array(getattr(self, name), dtype=np.complex128)
+            )
         object.__setattr__(self, "eps_profiles", readonly_array(self.eps_profiles))
         if self.eps_profile_fulls is not None:
             object.__setattr__(

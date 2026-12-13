@@ -471,16 +471,10 @@ def _lower_gaussian_source(
     material_region = np.asarray(component_material_at(ctx.fields, component, index))
     constant = MU_0 if is_te else EPS_0
     values = -np.asarray(profile) * ctx.dt / (constant * material_region)
-    waveform = TemporalWaveform(
-        sample_waveform(
-            lambda time, step: _signal_value(source.signal, time, step),
-            t0=ctx.t0,
-            dt=ctx.dt,
-            num_steps=ctx.num_steps,
-            offset_fn=lambda t, dt: t + 0.5 * dt,
-            total_steps=ctx.total_steps,
-        )
-    )
+    times = ctx.t0 + np.arange(ctx.total_steps) * ctx.dt + 0.5 * ctx.dt
+    signal = () if source.signal is None else source.signal
+    samples = interpolate_time_signal(signal, times, ctx.dt)
+    waveform = TemporalWaveform(jnp.asarray(samples, dtype=jnp.float32))
     timing = "h" if is_te else "pre_e"
     entry = _injection_entry(
         component, timing, index, values, waveform, tuple(target.shape)
@@ -516,12 +510,6 @@ def _lower_mode_source(
         taper=source.band_taper,
     )
     return _mode_launch_injection_plan(launch_plan, waveform, ctx)
-
-
-def _signal_value(signal, time, dt):
-    if signal is None:
-        return 0.0
-    return interpolate_time_signal(signal, time, dt)
 
 
 def _sample_temporal_waveform(

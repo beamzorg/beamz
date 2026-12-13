@@ -12,10 +12,15 @@ from beamz.devices._immutable import (
     canonical_tuple,
     finite_tuple,
     immutable_snapshot,
-    nonnegative_finite_extents,
     normalize_source_signal,
+    shifted_center,
 )
-from beamz.devices.modes.specs import ModeData, ModeSpec
+from beamz.devices.modes.specs import (
+    ModeData,
+    ModeSpec,
+    normalize_mode_plane,
+    snapshot_mode_spec,
+)
 
 from .time import chebyshev_frequency_nodes
 
@@ -75,8 +80,22 @@ def plane_axis_and_spans(plane):
     return axis, center, spans
 
 
+class _Source:
+    __slots__ = ()
+
+    def updated_copy(self, **changes):
+        """Return a source with selected configuration fields replaced.
+
+        Parameters
+        ----------
+        **changes
+            Source field names and replacement values.
+        """
+        return replace(cast(Any, self), **changes)
+
+
 @dataclass(frozen=True)
-class ModeSource:
+class ModeSource(_Source):
     """Inject a solved waveguide mode through a finite plane.
 
     The zero extent in ``size`` selects the injection axis. ``direction`` is
@@ -105,13 +124,7 @@ class ModeSource:
     )
 
     def __post_init__(self) -> None:
-        center = finite_tuple(self.center, name="ModeSource center")
-        size = nonnegative_finite_extents(self.size, name="ModeSource size")
-        if len(center) != 3 or len(size) != 3:
-            raise ValueError("ModeSource center and size must contain three values.")
-        direction = str(self.direction)
-        if direction not in {"+", "-"}:
-            raise ValueError("ModeSource direction must be '+' or '-'.")
+        normalize_mode_plane(self, "ModeSource")
         power = float(self.power)
         if not np.isfinite(power) or power < 0.0:
             raise ValueError("ModeSource power must be non-negative and finite.")
@@ -121,13 +134,8 @@ class ModeSource:
         freq0 = getattr(source_time, "freq0", None)
         if freq0 is None or not np.isfinite(float(freq0)) or float(freq0) <= 0.0:
             raise ValueError("ModeSource source_time must define a positive freq0.")
-        object.__setattr__(self, "center", center)
-        object.__setattr__(self, "size", size)
         object.__setattr__(self, "source_time", source_time)
-        object.__setattr__(self, "direction", direction)
-        mode_spec = immutable_snapshot(self.mode_spec)
-        if not isinstance(mode_spec, ModeSpec):
-            raise TypeError("ModeSource mode_spec must be a ModeSpec.")
+        mode_spec = snapshot_mode_spec(self.mode_spec, "ModeSource")
         object.__setattr__(self, "mode_spec", mode_spec)
         if self.band_taper is not None:
             taper = finite_tuple(self.band_taper, name="ModeSource band taper")
@@ -168,21 +176,9 @@ class ModeSource:
         fwidth = float(getattr(self.source_time, "fwidth", self.frequency / 10.0))
         return chebyshev_frequency_nodes(self.frequency, fwidth, count)
 
-    def updated_copy(self, **changes):
-        """Return a source with selected canonical fields replaced."""
-        return replace(self, **changes)
-
     def shifted(self, offset):
         """Return a translated source."""
-        delta = tuple(float(value) for value in offset)
-        if len(delta) != 3:
-            raise ValueError("ModeSource offsets must contain three values.")
-        return replace(
-            self,
-            center=tuple(
-                value + shift for value, shift in zip(self.center, delta, strict=True)
-            ),
-        )
+        return replace(self, center=shifted_center(self.center, offset, "ModeSource"))
 
     def solve_modes(
         self,
@@ -241,7 +237,7 @@ class ModeSource:
 
 
 @dataclass(frozen=True, slots=True)
-class GaussianSource:
+class GaussianSource(_Source):
     """Inject a Gaussian spatial profile into an FDTD simulation.
 
     In 2D it excites the active out-of-plane component: ``Ez`` for TMz and
@@ -288,16 +284,6 @@ class GaussianSource:
             normalize_source_signal(self.signal, name="GaussianSource.signal"),
         )
 
-    def updated_copy(self, **changes):
-        """Return a source with selected configuration fields replaced.
-
-        Parameters
-        ----------
-        **changes
-            Source field names and replacement values.
-        """
-        return replace(self, **changes)
-
     def shifted(self, offset):
         """Return the source translated by a physical coordinate offset.
 
@@ -335,7 +321,7 @@ def _as_direction(value) -> Direction3D:
 
 
 @dataclass(frozen=True, slots=True)
-class GaussianBeamSource:
+class GaussianBeamSource(_Source):
     """Launch an angled 3D Gaussian beam through a planar TF/SF boundary.
 
     Parameters
@@ -399,15 +385,18 @@ class GaussianBeamSource:
         object.__setattr__(self, "size", canonical_tuple(self.size, dtype=float))
         object.__setattr__(self, "source_time", immutable_snapshot(self.source_time))
         object.__setattr__(self, "direction", _as_direction(self.direction))
-        object.__setattr__(self, "angle_theta", float(self.angle_theta))
-        object.__setattr__(self, "angle_phi", float(self.angle_phi))
-        object.__setattr__(self, "pol_angle", float(self.pol_angle))
-        object.__setattr__(
-            self,
-            "waist_radius",
-            None if self.waist_radius is None else float(self.waist_radius),
-        )
-        object.__setattr__(self, "waist_distance", float(self.waist_distance))
+        for name in (
+            "angle_theta",
+            "angle_phi",
+            "pol_angle",
+            "waist_distance",
+            "background_index",
+        ):
+            object.__setattr__(self, name, float(getattr(self, name)))
+        for name in ("waist_radius", "wavelength"):
+            value = getattr(self, name)
+            if value is not None:
+                object.__setattr__(self, name, float(value))
         power_value = float(self.power)
         if not np.isfinite(power_value) or power_value < 0.0:
             raise ValueError(
@@ -415,12 +404,6 @@ class GaussianBeamSource:
                 f"got {self.power!r}."
             )
         object.__setattr__(self, "power", power_value)
-        object.__setattr__(self, "background_index", float(self.background_index))
-        object.__setattr__(
-            self,
-            "wavelength",
-            None if self.wavelength is None else float(self.wavelength),
-        )
         object.__setattr__(self, "max_shift", int(max(1, self.max_shift)))
 
     def shifted(self, offset):
@@ -437,16 +420,6 @@ class GaussianBeamSource:
                 a + b for a, b in zip(self.center, tuple(offset), strict=True)
             ),
         )
-
-    def updated_copy(self, **changes):
-        """Return a beam with selected configuration fields replaced.
-
-        Parameters
-        ----------
-        **changes
-            Beam-source field names and replacement values.
-        """
-        return replace(self, **changes)
 
     def source_spectrum(self, freqs, *, normalize: bool = True) -> np.ndarray | None:
         """Return the complex temporal spectrum at frequencies in hertz.
@@ -479,7 +452,7 @@ class GaussianBeamSource:
 
 
 @dataclass(frozen=True, slots=True)
-class CustomSource:
+class CustomSource(_Source):
     """Describe an immutable precomputed field injection.
 
     Parameters
@@ -513,22 +486,11 @@ class CustomSource:
     def __post_init__(self) -> None:
         object.__setattr__(self, "component", str(self.component))
         object.__setattr__(self, "timing", str(self.timing))
-        object.__setattr__(self, "index", immutable_snapshot(self.index))
-        object.__setattr__(self, "coeff", immutable_snapshot(self.coeff))
-        object.__setattr__(self, "waveform", immutable_snapshot(self.waveform))
+        for name in ("index", "coeff", "waveform"):
+            object.__setattr__(self, name, immutable_snapshot(getattr(self, name)))
         object.__setattr__(
             self, "target_shape", tuple(int(v) for v in self.target_shape)
         )
-
-    def updated_copy(self, **changes):
-        """Return an injection with selected immutable fields replaced.
-
-        Parameters
-        ----------
-        **changes
-            Injection field names and replacement values.
-        """
-        return replace(self, **changes)
 
     def shifted(self, offset):
         """Keep grid-indexed injections unchanged by coordinate normalization."""

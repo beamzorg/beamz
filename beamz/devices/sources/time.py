@@ -29,21 +29,20 @@ def _discrete_spectrum(values, times, freqs):
 
 
 def interpolate_time_signal(signal, time, dt):
-    """Linearly interpolate a real-valued source signal at an arbitrary time."""
-    arr = np.asarray(signal, dtype=np.float64)
-    if arr.size <= 0:
-        return 0.0
-
-    idx_float = float(time / dt)
-    idx_low = int(np.floor(idx_float))
-    idx_high = idx_low + 1
-    frac = idx_float - idx_low
-
-    if 0 <= idx_low < arr.size - 1:
-        return float((1.0 - frac) * arr[idx_low] + frac * arr[idx_high])
-    if idx_low == arr.size - 1:
-        return float(arr[idx_low])
-    return 0.0
+    """Interpolate scalar or array times, holding the last sample for one step."""
+    values = np.asarray(signal, dtype=np.float64).reshape(-1)
+    times = np.asarray(time, dtype=np.float64)
+    result = np.zeros_like(times)
+    if values.size:
+        ticks = times / dt
+        if not np.all(np.isfinite(ticks)):
+            raise ValueError("Source sample times must be finite in timestep units.")
+        valid = (ticks >= 0) & (ticks < values.size - 1)
+        low = np.floor(ticks[valid]).astype(np.intp)
+        fraction = ticks[valid] - low
+        result[valid] = (1 - fraction) * values[low] + fraction * values[low + 1]
+        result[(ticks >= values.size - 1) & (ticks < values.size)] = values[-1]
+    return float(result) if times.ndim == 0 else result
 
 
 def analytic_signal_quadrature(signal):
@@ -111,50 +110,26 @@ def sample_source_waveforms(
     if offset_fn is not None:
         times = np.fromiter((offset_fn(float(t), float(dt)) for t in times), float, n)
 
+    def evaluate(values) -> np.ndarray:
+        if callable(values):
+            fn = cast(Callable[[float], float], values)
+            return np.fromiter((float(fn(float(t))) for t in times), float, n)
+        return np.asarray(interpolate_time_signal(values, times, dt))
+
     if hasattr(source, "sample") and signal_quadrature is None:
         signal, quadrature = source.sample(times)
-        return (
-            jnp.asarray(np.asarray(signal, dtype=np.float64).reshape(-1)),
-            jnp.asarray(np.asarray(quadrature, dtype=np.float64).reshape(-1)),
-        )
-
-    if callable(source):
-        source_fn = cast(Callable[[float], float], source)
-        signal = np.asarray(
-            [float(source_fn(float(t))) for t in times], dtype=np.float64
-        )
-        default_quadrature = np.zeros_like(signal)
     else:
-        signal_array = np.asarray(source, dtype=np.float64).reshape(-1)
-        signal = np.asarray(
-            [interpolate_time_signal(signal_array, t, dt) for t in times],
-            dtype=np.float64,
-        )
-        default_quadrature = analytic_signal_quadrature(signal_array)
-
-    if signal_quadrature is None:
-        quadrature = (
-            np.zeros_like(signal)
-            if callable(source)
-            else np.asarray(
-                [interpolate_time_signal(default_quadrature, t, dt) for t in times],
-                dtype=np.float64,
-            )
-        )
-    elif callable(signal_quadrature):
-        quadrature_fn = cast(Callable[[float], float], signal_quadrature)
-        quadrature = np.asarray(
-            [float(quadrature_fn(float(t))) for t in times],
-            dtype=np.float64,
-        )
-    else:
-        quadrature_array = np.asarray(signal_quadrature, dtype=np.float64).reshape(-1)
-        quadrature = np.asarray(
-            [interpolate_time_signal(quadrature_array, t, dt) for t in times],
-            dtype=np.float64,
-        )
-
-    return jnp.asarray(signal), jnp.asarray(quadrature)
+        signal = evaluate(source)
+        if signal_quadrature is not None:
+            quadrature = evaluate(signal_quadrature)
+        elif callable(source):
+            quadrature = np.zeros_like(signal)
+        else:
+            quadrature = evaluate(analytic_signal_quadrature(source))
+    return (
+        jnp.asarray(np.asarray(signal, dtype=np.float64).reshape(-1)),
+        jnp.asarray(np.asarray(quadrature, dtype=np.float64).reshape(-1)),
+    )
 
 
 def partition_weights_by_frequency(
@@ -463,28 +438,15 @@ class GaussianPulse:
         width = self._time_width()
         peak = float(self.offset) / fwidth
         df = freq_arr - float(self.freq0)
-        spectrum = (
-            float(self.amplitude)
-            * width
-            * np.sqrt(2.0 * np.pi)
-            * np.exp(-0.5 * (df / fwidth) ** 2)
-            * np.exp(1j * 2.0 * np.pi * df * peak)
-        )
-        dc = np.exp(-0.5 * (float(self.freq0) / fwidth) ** 2)
+        scale = float(self.amplitude) * width * np.sqrt(2.0 * np.pi)
+        phase = np.exp(1j * 2.0 * np.pi * df * peak)
+        spectrum = scale * np.exp(-0.5 * (df / fwidth) ** 2) * phase
         if self.remove_dc_component:
-            spectrum -= (
-                float(self.amplitude)
-                * width
-                * np.sqrt(2.0 * np.pi)
-                * dc
-                * np.exp(-0.5 * (freq_arr / fwidth) ** 2)
-                * np.exp(1j * 2.0 * np.pi * df * peak)
-            )
+            dc = np.exp(-0.5 * (float(self.freq0) / fwidth) ** 2)
+            spectrum -= scale * dc * np.exp(-0.5 * (freq_arr / fwidth) ** 2) * phase
+            scale *= -np.expm1(-((float(self.freq0) / fwidth) ** 2))
         if normalize:
-            center = float(self.amplitude) * width * np.sqrt(2.0 * np.pi)
-            if self.remove_dc_component:
-                center *= -np.expm1(-((float(self.freq0) / fwidth) ** 2))
-            spectrum = spectrum / max(abs(center), 1e-300)
+            spectrum = spectrum / max(abs(scale), 1e-300)
         return np.asarray(spectrum, dtype=np.complex128)
 
     def dft_normalization_spectrum(self, freqs: npt.ArrayLike) -> np.ndarray:

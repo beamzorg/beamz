@@ -99,6 +99,15 @@ def nonnegative_finite_extents(value: Any, *, name: str) -> tuple[float, ...]:
     return values
 
 
+def shifted_center(
+    center: tuple[float, ...], offset: Any, name: str
+) -> tuple[float, ...]:
+    delta = tuple(map(float, offset))
+    if len(delta) != 3:
+        raise ValueError(f"{name} offsets must contain three values.")
+    return tuple(value + shift for value, shift in zip(center, delta, strict=True))
+
+
 def normalize_source_signal(signal: Any, *, name: str = "signal") -> Any:
     if callable(signal):
         raise TypeError(
