@@ -195,27 +195,16 @@ def _remaining_source_activity(
     """Return the maximum future source amplitude relative to each term's peak."""
     total_steps = int(total_steps)
     activity = np.zeros(total_steps, dtype=np.float64)
-    seen = set()
-    for source in program.sources:
-        waveform_key = id(source.waveform)
-        if waveform_key in seen:
-            continue
-        seen.add(waveform_key)
-        waveform = np.abs(np.asarray(source.waveform).reshape(-1))
-        if waveform.size == 0:
-            continue
-        peak = float(np.max(waveform, initial=0.0))
+    waveforms = {id(src.waveform): src.waveform for src in program.sources}
+    for values in waveforms.values():
+        amplitude = np.abs(np.asarray(values).reshape(-1))
+        peak = float(amplitude.max(initial=0.0))
         if peak > 0.0:
-            copied = min(total_steps, waveform.size)
-            np.maximum(
-                activity[:copied],
-                waveform[:copied].astype(np.float64) / peak,
-                out=activity[:copied],
-            )
-            if copied < total_steps:
-                np.maximum(
-                    activity[copied:], float(waveform[-1]) / peak, out=activity[copied:]
-                )
+            samples = amplitude[:total_steps].astype(np.float64) / peak
+            np.maximum(activity[: samples.size], samples, out=activity[: samples.size])
+            if samples.size < total_steps:
+                tail = activity[samples.size :]
+                np.maximum(tail, samples[-1], out=tail)
     np.maximum.accumulate(activity[::-1], out=activity[::-1])
     return activity
 
@@ -271,20 +260,14 @@ def _relative_monitor_change(
     if current.keys() != previous.keys():
         raise ValueError("Automatic termination monitor values changed structure.")
     changes = []
-    for key, current_value in current.items():
-        previous_value = previous[key]
-        if current_value.shape != previous_value.shape:
+    for key, value in current.items():
+        old = previous[key]
+        if value.shape != old.shape:
             raise ValueError("Automatic termination monitor values changed shape.")
-        numerator = float(np.linalg.norm(current_value - previous_value))
-        denominator = max(
-            float(np.linalg.norm(current_value)),
-            float(np.linalg.norm(previous_value)),
-        )
-        changes.append(
-            0.0
-            if denominator <= np.finfo(float).tiny and numerator <= np.finfo(float).tiny
-            else numerator / denominator
-        )
+        delta = float(np.linalg.norm(value - old))
+        norm = max(float(np.linalg.norm(value)), float(np.linalg.norm(old)))
+        tiny = np.finfo(float).tiny
+        changes.append(0.0 if delta <= tiny and norm <= tiny else delta / norm)
     return max(changes, default=0.0)
 
 
@@ -550,23 +533,21 @@ def forward_step(
             local_single_owner=cfg.backend == "cuda_streamed",
         )
 
-    # 1. Pre-E sources precede H because their waveform is normalized at this leapfrog
-    # phase; the selected kernel then advances the canonical magnetic fields.
+    # Pre-E sources precede the magnetic half-step on the leapfrog grid.
     state = inject(carry, "pre_e")
     if ctx.boundary.periodic_axes:
         state = constrain_phase(state, ctx.boundary, "pre_e")
     dispersion = program.dispersion
-    anisotropic = dispersion.anisotropic if dispersion is not None else None
+    anisotropic = getattr(dispersion, "anisotropic", None)
     if anisotropic is not None:
-        from beamz.simulation.anisotropic import snapshot_electric, snapshot_magnetic
+        from beamz.simulation import anisotropic as tensor
         from beamz.simulation.dispersion import (
             update_anisotropic_electric,
             update_anisotropic_magnetic,
         )
 
-        # Streamed CUDA runs the corrections as native kernels.
         native_tensor = cfg.backend == "cuda_streamed" and not cfg.sharding.enabled
-        old_h_boxes = snapshot_magnetic(state, anisotropic)
+        old_h_boxes = tensor.snapshot_magnetic(state, anisotropic)
     state = update_kernel.update_h(state, ctx, coeffs)
     if anisotropic is not None:
         # Map the vacuum increment through mu^-1 before H sources inject.
@@ -609,14 +590,14 @@ def forward_step(
     # 3. Advance E, inject its sources, and restore its masks before observation.
     old_e_state = state
     if anisotropic is not None:
-        old_e_boxes = snapshot_electric(state, anisotropic)
+        old_e_boxes = tensor.snapshot_electric(state, anisotropic)
     state = update_kernel.update_e(state, ctx, coeffs)
     if anisotropic is not None:
-        from beamz.simulation.anisotropic import update_static_electric
-
         # Map the vacuum increment through the full static tensors before E
         # sources inject, mirroring the permeability mapping above.
-        state = update_static_electric(old_e_boxes, state, anisotropic, native_tensor)
+        state = tensor.update_static_electric(
+            old_e_boxes, state, anisotropic, native_tensor
+        )
     state = inject(state, "e")
     from beamz.simulation.dispersion import update_dispersion
 
@@ -638,12 +619,7 @@ def forward_step(
         else observation_time
     )
     state = monitor_runtime.update_monitors(
-        program,
-        state,
-        state.current_step,
-        t_phys,
-        ctx.dt_scalar,
-        *state[:6],
+        program, state, state.current_step, t_phys, ctx.dt_scalar, *state[:6]
     )
     if cfg.backend == "jax" and cfg.is_3d and not cfg.sharding.enabled:
         # Keep a common field layout across scan iterations. Recent JAX can
@@ -657,13 +633,10 @@ def forward_step(
             pass
         else:
             layout_type = getattr(layout, "DeviceLocalLayout", layout.Layout)
+            constraint = layout_type((0, 1, 2))
+            fields = (with_layout_constraint(v, constraint) for v in state[:6])
             state = state._replace(
-                **{
-                    name: with_layout_constraint(
-                        getattr(state, name), layout_type((0, 1, 2))
-                    )
-                    for name in SimulationState._fields[:6]
-                }
+                **dict(zip(SimulationState._fields[:6], fields, strict=True))
             )
     return state._replace(
         t=t_phys,
@@ -1755,31 +1728,25 @@ def run_until_terminated(
     total = int(simulation.num_steps)
     chunk_steps = min(int(policy.chunk_steps), total)
 
-    def compile_segment(steps: int, show_progress: bool = False):
-        return simulation.compile(
-            num_steps=steps,
-            sharding=sharding,
-            backend=backend,
-            schedule=schedule,
-            expected_runs=expected_runs,
-            progress=show_progress,
-        )
-
+    compile_segment = partial(
+        simulation.compile,
+        sharding=sharding,
+        backend=backend,
+        schedule=schedule,
+        expected_runs=expected_runs,
+    )
     first_program = (
         _native.program
         if _native is not None
-        else compile_segment(chunk_steps, progress)
+        else compile_segment(num_steps=chunk_steps, progress=progress)
     )
     if first_program.grid.material_grid.dispersion:
         raise ValueError(
             "Automatic energy termination does not yet include dispersive material energy. Use a fixed run_time and check spectral convergence with advance()."
         )
     monitors = _selected_monitors(first_program, policy)
-    monitor_tolerance = (
-        None if policy.monitor_change is None else float(policy.monitor_change)
-    )
-    use_monitor = monitor_tolerance is not None and bool(monitors)
-    if policy.field_decay == 0.0 and not use_monitor:
+    tolerance = policy.monitor_change if monitors else None
+    if policy.field_decay == 0.0 and tolerance is None:
         raise ValueError(
             "Automatic termination has no applicable field or monitor criterion."
         )
@@ -1801,12 +1768,14 @@ def run_until_terminated(
         else SimulationState.initial(first_program.grid, t=float(simulation.time[0]))
     )
     current_step = int(state.current_step)
-    previous_energy: float | None = None
-    previous_monitor: dict[tuple[str, str, int], np.ndarray] | None = None
-    energy = peak_energy = max_field = 0.0
+    previous_energy = 0.0
+    tiny = np.finfo(float).tiny
+    previous_monitor = None
+    peak_energy = max_field = 0.0
     field_decay = monitor_change = None
     source_decay = _source_residual(source_activity, 0)
     successful_checks = growth_checks = 0
+    measurements: dict[str, Any] = {}
     reason = "time_limit"
     program = first_program
     runtime_s = 0.0
@@ -1840,7 +1809,9 @@ def run_until_terminated(
                 break
             steps = min(chunk_steps, total - current_step)
             if _native is None and steps != chunk_steps:
-                program = stepper.programs[steps] = compile_segment(steps)
+                program = stepper.programs[steps] = compile_segment(
+                    num_steps=steps, progress=False
+                )
             state, elapsed = stepper._advance(steps, snapshot=monitor_session is None)
             if monitor_session is not None:
                 state = monitor_session._clock_state()
@@ -1851,11 +1822,7 @@ def run_until_terminated(
                     _finish_inline_progress()
                     compiling = False
                     _print_inline_progress(0, total, label="Running simulation")
-                _print_inline_progress(
-                    current_step,
-                    total,
-                    label="Running simulation",
-                )
+                _print_inline_progress(current_step, total, label="Running simulation")
 
             if _native is None and terms is None:
                 terms = _energy_terms(first_program, state)
@@ -1877,61 +1844,55 @@ def run_until_terminated(
                 reason = "nonfinite"
             else:
                 peak_energy = max(peak_energy, energy)
-                field_decay = (
-                    energy / peak_energy if peak_energy > np.finfo(float).tiny else 0.0
-                )
+                field_decay = energy / peak_energy if peak_energy > tiny else 0.0
                 source_decay = _source_residual(source_activity, current_step)
                 source_off = source_decay <= policy.source_decay
-                monitor_change = change
-                if (
-                    source_off
-                    and previous_energy is not None
-                    and previous_energy > np.finfo(float).tiny
+                monitor_change = change if tolerance is not None else None
+                growing = (
+                    previous_energy > tiny
                     and energy > policy.growth_factor * previous_energy
-                ):
-                    growth_checks += 1
-                else:
-                    growth_checks = 0
+                )
+                growth_checks = growth_checks + 1 if source_off and growing else 0
                 if growth_checks >= policy.growth_checks:
                     reason = "diverged"
                 else:
-                    eligible = source_off and current_step >= policy.min_steps
-                    energy_stable = (
-                        policy.field_decay == 0.0 or field_decay <= policy.field_decay
+                    stable = (
+                        source_off
+                        and current_step >= policy.min_steps
+                        and (
+                            not policy.field_decay or field_decay <= policy.field_decay
+                        )
+                        and (
+                            tolerance is None
+                            or (change is not None and change <= tolerance)
+                        )
                     )
-                    monitor_stable = not use_monitor or (
-                        monitor_change is not None
-                        and monitor_tolerance is not None
-                        and monitor_change <= monitor_tolerance
-                    )
-                    successful_checks = (
-                        successful_checks + 1
-                        if eligible and energy_stable and monitor_stable
-                        else 0
-                    )
+                    successful_checks = successful_checks + 1 if stable else 0
                     if successful_checks >= policy.consecutive_checks:
                         reason = "converged"
 
+            # Both reports describe the same completed check, including failures.
+            measurements = dict(
+                field_decay=field_decay,
+                monitor_change=monitor_change,
+                source_decay=source_decay,
+                energy=energy,
+                consecutive_checks=successful_checks,
+            )
             if progress_callback is not None:
                 progress_callback(
                     RunProgress(
-                        step=current_step,
-                        total_steps=total,
-                        time=float(state.t),
-                        elapsed=perf_counter() - wall_start,
-                        field_decay=field_decay,
-                        monitor_change=monitor_change if use_monitor else None,
-                        source_decay=source_decay,
-                        energy=energy,
-                        consecutive_checks=successful_checks,
+                        current_step,
+                        total,
+                        float(state.t),
+                        perf_counter() - wall_start,
+                        **measurements,
                     )
                 )
-
             if reason != "time_limit":
                 break
-
             previous_energy = energy
-            previous_monitor = current_monitor if use_monitor else None
+            previous_monitor = current_monitor if tolerance is not None else None
     finally:
         if progress:
             _finish_inline_progress()
@@ -1950,13 +1911,9 @@ def run_until_terminated(
         steps=int(state.current_step),
         time=float(state.t),
         converged=reason == "converged",
-        field_decay=field_decay,
-        monitor_change=monitor_change if use_monitor else None,
-        source_decay=source_decay,
-        energy=energy,
         peak_energy=peak_energy,
         max_field=max_field,
-        consecutive_checks=successful_checks,
+        **measurements,
     )
     if report.converged and state.dft_weight_sum.size:
         weights = np.array(state.dft_weight_sum, dtype=np.float64, copy=True)
