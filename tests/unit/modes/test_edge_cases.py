@@ -229,7 +229,9 @@ def test_discrete_mode_and_solver_reject_invalid_requests(monkeypatch):
     with pytest.raises(TypeError, match="ModePlaneSpec"):
         discrete_module.solve_beamz_mode(object())  # type: ignore[arg-type]
 
-    monkeypatch.setattr(discrete_module, "solve_grid", lambda **_kwargs: object())
+    monkeypatch.setattr(
+        discrete_module, "solve_grid", lambda **_kwargs: SimpleNamespace(solver_info={})
+    )
     monkeypatch.setattr(discrete_module, "_candidate_modes", lambda *_args: [])
     with pytest.raises(ValueError, match="only 0 modes"):
         discrete_module.solve_beamz_mode(_mode_plane_spec())
@@ -237,7 +239,6 @@ def test_discrete_mode_and_solver_reject_invalid_requests(monkeypatch):
 
 def test_discrete_helpers_cover_degenerate_and_reverse_paths():
     assert discrete_module._boundary_refractive_index(np.empty((0, 0))) == 0.0
-    assert discrete_module._polarization_fraction({}, "x", None) == 1.0
     assert discrete_module._dominant_phase(np.empty(0)) == 0.0
     assert discrete_module._tukey(0, 0.2).size == 0
 

@@ -409,37 +409,27 @@ def _solve_beamz_mode(
 
 
 def _shared_mode_basis(spec, *, candidate_cache=None, basis_cache=None):
+    if basis_cache is None:
+        return _resolve_mode_basis(spec, candidate_cache=candidate_cache)
+    # All indices of a single preview frequency share the final candidate pool.
+    family = {
+        f.name: getattr(spec, f.name)
+        for f in dataclass_fields(spec)
+        if f.name != "mode_index"
+    }
     requested = max(spec.num_modes or 1, spec.mode_index + 1)
-    # One family has one final pool, independent of which member is prepared.
-    # This cache is request-local (one preview frequency), never process-global.
-    key = (
-        (
-            solve_grid,
-            requested,
-            cache_token(
-                {
-                    f.name: getattr(spec, f.name)
-                    for f in dataclass_fields(spec)
-                    if f.name != "mode_index"
-                }
-            ),
-        )
-        if basis_cache is not None
-        else None
-    )
-    if basis_cache is not None and key in basis_cache:
-        basis = basis_cache[key]
-    else:
-        basis = _resolve_mode_basis(spec, candidate_cache=candidate_cache)
-        if basis_cache is not None:
-            basis_cache[key] = basis
-    return basis
+    key = solve_grid, requested, cache_token(family)
+    if key not in basis_cache:
+        basis_cache[key] = _resolve_mode_basis(spec, candidate_cache=candidate_cache)
+    return basis_cache[key]
 
 
 @dataclass(frozen=True)
 class _ResolvedModeBasis:
-    result: Result
+    # Solver arrays can be released once the collocated candidates are available.
+    solver_info: dict[str, Any]
     candidates: tuple[_ModeCandidate, ...]
+    fractions: tuple[float, ...]
     candidate_count: int
     qualifying_count: int | None
 
@@ -518,16 +508,17 @@ def _resolve_mode_basis(
             normal_axis=_AXIS_INDEX[spec.axis],
         )
 
-        candidates = _candidate_modes(result, spec)
-        ranks = [_mode_rank(c, spec) for c in candidates] if search else None
-        qualifying = (
-            None
-            if ranks is None
-            else sum(pol and bool(confined) for pol, confined, _ in ranks)
+        candidates, fractions, qualifying = _sort_modes(
+            _candidate_modes(result, spec), spec
         )
-        if qualifying is None or qualifying >= requested or mode_count >= limit:
-            ordered = _sort_modes(candidates, spec, ranks=ranks)
-            return _ResolvedModeBasis(result, tuple(ordered), mode_count, qualifying)
+        if not search or qualifying >= requested or mode_count >= limit:
+            return _ResolvedModeBasis(
+                result.solver_info or {},
+                candidates,
+                fractions,
+                mode_count,
+                qualifying if search else None,
+            )
         mode_count = min(2 * mode_count, limit)
 
 
@@ -604,8 +595,8 @@ def _prepare_solver_fields(spec: ModePlaneSpec, basis: _ResolvedModeBasis):
             "mode_index": spec.mode_index,
             "candidate_count": basis.candidate_count,
             "selected_neff": complex(selected["neff"]),
-            "aperture_fraction": _aperture_fraction(selected, spec),
-            "solver_info": basis.result.solver_info or {},
+            "aperture_fraction": basis.fractions[spec.mode_index],
+            "solver_info": basis.solver_info,
             "edge_intensity_fraction": edge_fraction,
             "fields_decay_at_boundary": edge_fraction <= 0.01,
         },
@@ -945,63 +936,48 @@ def _candidate_modes(result, spec: ModePlaneSpec) -> list[_ModeCandidate]:
     ]
 
 
-def _mode_rank(
-    candidate: _ModeCandidate, spec: ModePlaneSpec
-) -> tuple[bool, bool, float]:
-    fraction = _polarization_fraction(candidate["fields"], spec.axis, spec.polarization)
-    minimum = spec.min_aperture_fraction
-    return candidate_rank(
-        candidate["neff"],
-        polarization_matches=fraction >= 0.5,
-        aperture_fraction=_aperture_fraction(candidate, spec)
-        if minimum is not None
-        else 1.0,
-        minimum=minimum,
-    )
-
-
 def _sort_modes(
-    candidates: list[_ModeCandidate],
-    spec: ModePlaneSpec,
-    *,
-    ranks: list[tuple] | None = None,
-) -> list[_ModeCandidate]:
-    keys = ranks if ranks is not None else [_mode_rank(c, spec) for c in candidates]
-    order = sorted(range(len(candidates)), key=keys.__getitem__, reverse=True)
-    return [candidates[i] for i in order]
-
-
-def _aperture_fraction(candidate: _ModeCandidate, spec: ModePlaneSpec) -> float:
-    """Area-weighted transverse electric intensity inside the injection aperture.
-
-    This is a selection diagnostic, not electromagnetic energy or modal power.
-    Grouping by a threshold preserves neff ordering among confined modes.
-    """
+    candidates: list[_ModeCandidate], spec: ModePlaneSpec
+) -> tuple[tuple[_ModeCandidate, ...], tuple[float, ...], int]:
+    # The aperture is fixed for the candidate pool. Only the intensity varies.
     axes = spec.transverse_axes
-    extents = {a: v for a, v in zip(axes, (spec.height, spec.width), strict=True)}
     edges = [_axis_edges(spec, a) for a in axes]
-    centers = [(e[:-1] + e[1:]) / 2 for e in edges]
-    masks = [
-        abs(c - spec.center[_AXIS_INDEX[a]]) <= 0.5 * extents[a]
-        for a, c in zip(axes, centers, strict=True)
-    ]
     area = np.multiply.outer(*(np.diff(e) for e in edges))
-    intensity = sum(abs(candidate["fields"]["E" + a]) ** 2 for a in axes)
-    density = intensity * area
-    return float(
-        np.sum(density * np.logical_and.outer(*masks))
-        / max(float(np.sum(density)), np.finfo(float).tiny)
+    masks = [
+        abs((edge[:-1] + edge[1:]) / 2 - spec.center[_AXIS_INDEX[a]]) <= extent / 2
+        for a, edge, extent in zip(axes, edges, (spec.height, spec.width), strict=True)
+    ]
+    inside = np.logical_and.outer(*masks)
+    electric = tuple("E" + a for a in _solver_axes_for_axis(spec.axis))
+    ranks, fractions = [], []
+    for mode in candidates:
+        first, second = (abs(mode["fields"][key]) ** 2 for key in electric)
+        intensity = first + second
+        density = intensity * area
+        # This is transverse electric intensity, not electromagnetic power.
+        fraction = float(
+            np.sum(density * inside) / max(float(np.sum(density)), np.finfo(float).tiny)
+        )
+        fractions.append(fraction)
+        matches = True
+        if spec.polarization is not None:
+            preferred = first if spec.polarization == "te" else second
+            matches = np.sum(preferred) / (np.sum(intensity) + 1e-18) >= 0.5
+        ranks.append(
+            candidate_rank(
+                mode["neff"],
+                polarization_matches=bool(matches),
+                aperture_fraction=fraction,
+                minimum=spec.min_aperture_fraction,
+            )
+        )
+    order = sorted(range(len(candidates)), key=ranks.__getitem__, reverse=True)
+    qualifying = sum(pol and bool(confined) for pol, confined, _ in ranks)
+    return (
+        tuple(candidates[i] for i in order),
+        tuple(fractions[i] for i in order),
+        qualifying,
     )
-
-
-def _polarization_fraction(
-    fields: dict[str, np.ndarray], axis: AxisName, polarization: PolarizationName | None
-) -> float:
-    if polarization is None:
-        return 1.0
-    first, second = (abs(fields["E" + a]) ** 2 for a in _solver_axes_for_axis(axis))
-    numerator = np.sum(first if polarization == "te" else second)
-    return float(numerator / (np.sum(first + second) + 1e-18))
 
 
 def _select_phase_reference_component(

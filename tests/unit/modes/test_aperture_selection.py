@@ -1,6 +1,7 @@
 """Spatial selection must distinguish a port guide from an outside structure."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -8,7 +9,7 @@ import pytest
 from beamz import ModeSpec
 from beamz._cache_tokens import cache_token
 from beamz.devices.modes import discrete
-from beamz.devices.modes.discrete import ModePlaneSpec, _aperture_fraction, _sort_modes
+from beamz.devices.modes.discrete import ModePlaneSpec, _sort_modes
 
 
 def spec():
@@ -41,18 +42,31 @@ def test_confined_polarization_family_precedes_outside_higher_index_mode():
     wire = candidate(2.4, 4, 4)
     substrate = candidate(3.0, 0, 4)
     tm = candidate(3.2, 4, 4, "Ez")
-    assert _aperture_fraction(wire, spec()) == 1
-    assert _aperture_fraction(substrate, spec()) == 0
-    assert _sort_modes([substrate, tm, wire], spec()) == [wire, substrate, tm]
-    assert (
-        _sort_modes([substrate, wire], replace(spec(), min_aperture_fraction=None))[0]
-        is substrate
+    modes, fractions, qualifying = _sort_modes([substrate, tm, wire], spec())
+    assert modes == (wire, substrate, tm)
+    assert fractions == (1, 0, 1)
+    assert qualifying == 1
+    modes, _, _ = _sort_modes(
+        [substrate, wire], replace(spec(), min_aperture_fraction=None)
     )
+    assert modes[0] is substrate
+
+
+def test_unfiltered_mode_pool_accepts_both_polarizations():
+    te = candidate(2.4, 4, 4)
+    tm = candidate(3.2, 4, 4, "Ez")
+    modes, fractions, qualifying = _sort_modes(
+        [te, tm], replace(spec(), polarization=None)
+    )
+    assert modes == (tm, te)
+    assert fractions == (1, 1)
+    assert qualifying == 2
 
 
 def test_confined_modes_preserve_effective_index_order():
     modes = [candidate(2.0, 3, 3), candidate(2.5, 4, 4)]
-    assert _sort_modes(modes, spec())[0] is modes[1]
+    ordered, _, _ = _sort_modes(modes, spec())
+    assert ordered[0] is modes[1]
 
 
 @pytest.mark.parametrize(
@@ -82,7 +96,7 @@ def test_candidate_search_expands_or_fails_explicitly(monkeypatch, find_wire):
 
     def solve(_cache, **options):
         counts.append(options["num_modes"])
-        return object()
+        return SimpleNamespace(solver_info={})
 
     monkeypatch.setattr(discrete, "_solve_candidate_pool", solve)
     monkeypatch.setattr(
@@ -124,11 +138,13 @@ def test_expansion_assigns_unique_modes_from_one_final_family(
 
     def solve(**kwargs):
         counts.append(kwargs["num_modes"])
-        return kwargs["num_modes"]
+        return SimpleNamespace(solver_info={}, count=kwargs["num_modes"])
 
     monkeypatch.setattr(discrete, "solve_grid", solve)
     monkeypatch.setattr(
-        discrete, "_candidate_modes", lambda count, _: [a] if count < 18 else [b, a]
+        discrete,
+        "_candidate_modes",
+        lambda result, _: [a] if result.count < 18 else [b, a],
     )
     monkeypatch.setattr(
         discrete,
@@ -161,7 +177,9 @@ def test_missing_unused_member_does_not_invalidate_available_mode(monkeypatch):
         num_modes=2,
     )
     monkeypatch.setattr(
-        discrete, "_solve_candidate_pool", lambda *_args, **_kwargs: object()
+        discrete,
+        "_solve_candidate_pool",
+        lambda *_args, **_kwargs: SimpleNamespace(solver_info={}),
     )
     monkeypatch.setattr(discrete, "_candidate_modes", lambda *_: [candidate(2.4, 4, 4)])
 
