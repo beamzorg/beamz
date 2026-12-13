@@ -87,18 +87,13 @@ def _normalize_domain(domain, size):
 
 def _structure_to_domain(structure, offset, domain_size):
     # Clip infinite boxes to the finite simulation domain before shifting centered geometry.
-    if isinstance(structure, Box):
-        if any(not np.isfinite(v) for v in structure.size):
-            structure = Box(
-                center=structure.center,
-                size=tuple(
-                    float(d) if not np.isfinite(s) else min(float(s), float(d))
-                    for s, d in zip(structure.size, domain_size, strict=True)
-                ),
-                material=structure.material,
-            )
-        return structure.to_rectangle(offset=offset, material=structure.material)
-    return structure.shift(*offset)
+    if not isinstance(structure, Box):
+        return structure.shift(*offset)
+    if not all(map(np.isfinite, structure.size)):
+        structure = structure.updated_copy(
+            size=tuple(map(min, structure.size, domain_size))
+        )
+    return structure.to_rectangle(offset=offset)
 
 
 def _shift_devices(
@@ -106,7 +101,6 @@ def _shift_devices(
     offset: tuple[float, ...] = (0.0, 0.0, 0.0),
     plane: str = "xy",
 ) -> tuple[Any, ...]:
-    # Only planar Gaussian positions use in-plane coordinates.
     # Only planar Gaussian positions use in-plane coordinates.
     shifted = []
     for device in devices or ():
@@ -130,7 +124,7 @@ def _normalize_plane_2d(plane) -> str:
 def _shift_grid_spec_to_domain(grid_spec, offset):
     """Translate public mesh constraints with their geometry and devices."""
 
-    def translate(point: tuple = ()) -> tuple:
+    def translate(point: tuple) -> tuple:
         return tuple(
             None if v is None else v + d for v, d in zip(point, offset, strict=True)
         )
@@ -161,10 +155,13 @@ def _prepare_design(
 
     offset = tuple(v * 0.5 for v in size)
     medium = background or (design.background if design is not None else Material(1.0))
-    translated = Design(*size, background=medium)
-    if design is not None:
-        for structure in design.structures:
-            translated += _structure_to_domain(structure, offset, size)
+    # Construct once to avoid copying and revalidating every preceding shape.
+    shapes = design.structures if design is not None else ()
+    translated = Design(
+        *size,
+        background=medium,
+        structures=(_structure_to_domain(s, offset, size) for s in shapes),
+    )
     if grid_spec is not None:
         grid_spec = _shift_grid_spec_to_domain(grid_spec, offset)
     return translated, offset, grid_spec

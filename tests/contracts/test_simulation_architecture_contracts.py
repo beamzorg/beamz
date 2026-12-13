@@ -180,6 +180,35 @@ def test_array_inputs_are_copied_and_marked_readonly():
         source.signal[0] = 1.0
 
 
+def test_centered_design_translates_in_one_ordered_pass(monkeypatch):
+    shapes = tuple(
+        Box(
+            center=(x * 1e-7, 0, 0), size=(1e-7, np.inf, 1e-7), material=Material(2 + x)
+        )
+        for x in range(8)
+    )
+    design = Design(background=Material(1), structures=shapes)
+    checked = []
+    validate = Design._validate_structure
+
+    def track(shape):
+        checked.append(shape)
+        validate(shape)
+
+    monkeypatch.setattr(Design, "_validate_structure", staticmethod(track))
+    sim = Simulation(
+        design, domain=(2e-6, 1e-6, 1e-6), resolution=1e-7, time=np.arange(3) * 1e-17
+    )
+    assert tuple(checked) == sim.design.structures
+    for original, shifted in zip(shapes, checked, strict=True):
+        assert shifted.material == original.material
+        assert np.isinf(original.size[1])
+        assert shifted.height == 1e-6
+        np.testing.assert_allclose(
+            shifted.position, (original.center[0] + 0.95e-6, 0, 0.45e-6)
+        )
+
+
 def test_design_and_geometry_inputs_are_immutable_specs():
     background = Material(permittivity=1.0)
     core = Material(permittivity=12.0)

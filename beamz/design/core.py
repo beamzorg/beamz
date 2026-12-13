@@ -218,7 +218,6 @@ class Design:
         structure : Polygon or Box
             Immutable geometry to place above existing structures.
         """
-        self._validate_structure(structure)
         return self.updated_copy(structures=(*self.structures, structure))
 
     def updated_copy(self, **changes):
