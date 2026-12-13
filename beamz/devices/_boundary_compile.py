@@ -23,6 +23,7 @@ from beamz._region_array import (
 from beamz.const import EPS_0, LIGHT_SPEED, MU_0
 from beamz.design.discretization import MaterialGrid
 from beamz.devices.boundaries import (
+    _AXIS_FACES,
     PEC,
     PML,
     Absorber,
@@ -31,9 +32,13 @@ from beamz.devices.boundaries import (
     normalize_boundaries,
     periodic_storage_axes,
 )
-from beamz.lattice import yee_curl_terms
+from beamz.lattice import _FIELD_COMPONENTS, yee_curl_terms
 
-_COMPONENTS = ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
+_FACE_AXES = {
+    edge: (axis, side)
+    for axis, faces in _AXIS_FACES.items()
+    for edge, side in zip(faces, ("low", "high"), strict=True)
+}
 
 
 def _rectilinear_geometry(fields):
@@ -147,40 +152,23 @@ def compile_metallic_masks(
     """Compile PEC walls as component-aligned axis profiles without volume masks."""
     is_3d = len(material_shape) == 3
     metallic_edges = resolve_metallic_edges(boundaries, is_3d)
-    wall_specs = (
-        {
-            "front": (0, 0, ("Ex", "Ey", "Hz")),
-            "back": (0, -1, ("Ex", "Ey", "Hz")),
-            "bottom": (1, 0, ("Ex", "Ez", "Hy")),
-            "top": (1, -1, ("Ex", "Ez", "Hy")),
-            "left": (2, 0, ("Ey", "Ez", "Hx")),
-            "right": (2, -1, ("Ey", "Ez", "Hx")),
-        }
+    # A perfect conductor suppresses tangential E and normal H. The 2D
+    # reduction retains only the three components of its polarization.
+    active = (
+        _FIELD_COMPONENTS
         if is_3d
-        else (
-            {
-                "bottom": (0, 0, ("Ez", "Hy")),
-                "top": (0, -1, ("Ez", "Hy")),
-                "left": (1, 0, ("Ez", "Hx")),
-                "right": (1, -1, ("Ez", "Hx")),
-            }
-            if polarization_2d == "tm"
-            else {
-                "bottom": (0, 0, ("Ex",)),
-                "top": (0, -1, ("Ex",)),
-                "left": (1, 0, ("Ey",)),
-                "right": (1, -1, ("Ey",)),
-            }
-        )
+        else (("Ez", "Hx", "Hy") if polarization_2d == "tm" else ("Ex", "Ey", "Hz"))
     )
     profiles = {
         name: [np.zeros(n, bool) for n in component_shapes[name]]
-        for name in _COMPONENTS
+        for name in _FIELD_COMPONENTS
     }
     for edge in metallic_edges:
-        axis, index, components = wall_specs[edge]
-        for component in components:
-            profiles[component][axis][index] = True
+        normal, side = _FACE_AXES[edge]
+        axis = len(material_shape) - 1 - "xyz".index(normal)
+        for component in active:
+            if (component[0] == "H") == (component[1] == normal):
+                profiles[component][axis][0 if side == "low" else -1] = True
     return {name: SeparableMask(values) for name, values in profiles.items()}
 
 
@@ -236,17 +224,12 @@ class _AbsorberCompiler:
 
     def compile_absorber_regions(self, fields, domain_size, resolution, dt):
         """Create grid-aligned masks and graded conductivity profiles."""
-        # Resolve geometry-dependent arrays now so runtime code stays branch-free and
-        # shape-static.
         profile = self._resolved_profile_boundary(fields, resolution, dt)
-
+        out = profile._create_profiles(fields, domain_size)
         if self.spec.formulation == "cpml":
-            out = profile._create_cpml_profiles(fields, domain_size)
             self._extend_cpml_materials_to_absorber(fields, out)
-            return out
-
-        out = profile._create_sponge_profiles(fields, domain_size)
-        self._warn_if_material_not_extruded(fields, out)
+        else:
+            self._warn_if_material_not_extruded(fields, out)
         return out
 
     def _resolved_profile_boundary(self, fields, resolution, dt):
@@ -308,27 +291,15 @@ class _AbsorberCompiler:
         # 1. Map public wall names to storage axes for the current dimensionality; 2D
         # planes omit one physical axis and therefore need a plane-specific mapping.
         mat = np.asarray(material)
-        edge_axes = {
-            "left": ("x", "low"),
-            "right": ("x", "high"),
-            "bottom": ("y", "low"),
-            "top": ("y", "high"),
-            "front": ("z", "low"),
-            "back": ("z", "high"),
-        }
         is_3d = mat.ndim == 3
-        axis_map = {axis: i for i, axis in enumerate("zyx" if is_3d else "yx")}
-        # 2. For each active wall, collapse its sigma grid transversely to a 1D activity
-        # profile and count contiguous absorber cells inward from that wall.
+        storage = "zyx" if is_3d else "yx"
         edge_counts = []
         for edge in edges_for_dimension(self.spec.edges, is_3d):
-            axis_name, side = edge_axes.get(edge, (None, None))
-            if axis_name not in axis_map:
-                continue
+            axis_name, side = _FACE_AXES[edge]
             sigma = pml_data.get(f"sigma_{axis_name}")
             if sigma is None:
                 continue
-            axis = axis_map[axis_name]
+            axis = storage.index(axis_name)
             active_1d = np.any(
                 np.asarray(sigma) > 0.0,
                 axis=tuple(i for i in range(material.ndim) if i != axis),
@@ -453,53 +424,33 @@ class _AbsorberCompiler:
     def _compute_1d_cpml_profile(self, coords, length, low_active, high_active):
         """Compute 1D CPML sigma/kappa/alpha profiles."""
         coords = np.asarray(coords, dtype=jax.dtypes.canonicalize_dtype(coords.dtype))
-        # Build this profile on its exact staggered support to avoid interpolation
-        # inside timestep kernels.
         if self.cell_thickness is not None:
-            # A cell-count default must retain exactly the same number of layers on
-            # uniform, axis-uniform, and fully rectilinear grids. Grade in logical
-            # cell coordinates; explicit physical thicknesses continue to use the
-            # realized metric coordinates supplied by the caller.
-            cells = int(coords.shape[0])
-            coords = np.arange(cells, dtype=np.float32) + 0.5
-            length = float(cells)
-        sigma = np.zeros_like(coords)
-        kappa = np.ones_like(coords)
-        alpha = np.zeros_like(coords)
-        thickness = max(
-            float(self.cell_thickness)
-            if self.cell_thickness is not None
-            else self._physical_thickness(),
-            1e-30,
-        )
+            length = float(coords.size)
+            coords = np.arange(coords.size, dtype=np.float32) + 0.5
+            thickness = max(float(self.cell_thickness), 1e-30)
+        else:
+            thickness = max(self._physical_thickness(), 1e-30)
         if self.spec.sigma_max is None or self.spec.alpha_max is None:
             raise ValueError(
                 "CPML profile parameters must be resolved before sampling."
             )
-        sigma_max = self.spec.sigma_max
-        alpha_max = self.spec.alpha_max
-
-        def apply_side(dist):
-            # Grade sigma/kappa inward while alpha decreases toward the interior interface.
-            graded = np.clip(dist / thickness, 0.0, 1.0)
-            side_sigma = sigma_max * graded**self.spec.m
-            side_kappa = 1.0 + (self.spec.kappa_max - 1.0) * graded**self.spec.m
-            side_alpha = alpha_max * (1.0 - graded)
-            mask = dist > 0
-            return mask, side_sigma, side_kappa, side_alpha
-
+        sigma, kappa, alpha = (
+            np.zeros_like(coords),
+            np.ones_like(coords),
+            np.zeros_like(coords),
+        )
         for active, dist in (
             (low_active, thickness - coords),
             (high_active, coords - (length - thickness)),
         ):
             if active:
-                mask, side_sigma, side_kappa, side_alpha = apply_side(
-                    np.clip(dist, 0.0, None)
+                graded = np.clip(np.clip(dist, 0.0, None) / thickness, 0.0, 1.0)
+                ramp = graded**self.spec.m
+                sigma = sigma + self.spec.sigma_max * ramp
+                kappa = np.where(
+                    dist > 0, 1.0 + (self.spec.kappa_max - 1.0) * ramp, kappa
                 )
-                sigma = sigma + side_sigma
-                kappa = np.where(mask, side_kappa, kappa)
-                alpha = np.where(mask, side_alpha, alpha)
-
+                alpha = np.where(dist > 0, self.spec.alpha_max * (1.0 - graded), alpha)
         return sigma, kappa, alpha
 
     def _compute_fdtdx_staggered_profile_1d(
@@ -521,180 +472,105 @@ class _AbsorberCompiler:
 
         # 1. Start from vacuum CPML values and convert the physical thickness to an integer
         # cell count used by FDTDX's discrete grading convention.
-        sigma = np.zeros((int(total_samples),), dtype=np.float32)
-        kappa = np.ones((int(total_samples),), dtype=np.float32)
-        alpha = np.zeros((int(total_samples),), dtype=np.float32)
-
-        pml_cells = max(
-            int(self.cell_thickness)
-            if self.cell_thickness is not None
-            else int(round(self._physical_thickness() / max(float(spacing), 1e-30))),
-            1,
-        )
-        sigma_order = float(self.spec.m if sigma_order is None else sigma_order)
-        kappa_order = float(self.spec.m if kappa_order is None else kappa_order)
-        alpha_order = float(1.0 if alpha_order is None else alpha_order)
-
-        def apply_u(u):
-            # Evaluate normalized polynomial profiles once for either low or high side distance.
-            dtype = sigma.dtype
-            u = np.clip(np.asarray(u, dtype=dtype), 0.0, 1.0)
-            one = np.asarray(1.0, dtype=dtype)
-            return (
-                np.asarray(self.spec.sigma_max, dtype=dtype) * np.power(u, sigma_order),
-                one
-                + (np.asarray(self.spec.kappa_max, dtype=dtype) - one)
-                * np.power(u, kappa_order),
-                np.asarray(self.spec.alpha_max, dtype=dtype)
-                * np.power(one - u, alpha_order),
-            )
-
-        # 2. Place the profile on physical Yee coordinates. Complete E supports have
-        # wall-aligned samples at i*dx for i=0..N, while H supports have one sample per
-        # material cell at (i+1/2)*dx for i=0..N-1. Deriving both absorber sides from
-        # these coordinates avoids separate low/high recipes drifting by half a cell.
-        if sample_kind == "E":
-            offset = 0.0
-            inferred_domain_cells = int(total_samples) - 1
-        elif sample_kind == "H":
-            offset = 0.5
-            inferred_domain_cells = int(total_samples)
-        else:
+        if sample_kind not in ("E", "H"):
             raise ValueError(f"Unsupported CPML sample kind {sample_kind!r}")
-        domain_cells = (
-            inferred_domain_cells if domain_cells is None else int(domain_cells)
+        samples = int(total_samples)
+        cells = (
+            samples - (sample_kind == "E")
+            if domain_cells is None
+            else int(domain_cells)
         )
-        if domain_cells <= 0:
+        if cells <= 0:
             raise ValueError("CPML domain_cells must be positive.")
-        coords = np.arange(int(total_samples), dtype=np.float32) + np.asarray(
-            offset, dtype=np.float32
-        )
 
-        physical_coordinates = (
-            None
-            if sample_coordinates is None or self.cell_thickness is not None
-            else np.asarray(sample_coordinates, dtype=np.float32)
-        )
-        physical_thickness = (
-            0.0 if physical_coordinates is None else self._physical_thickness()
-        )
-        distance_scale = (
-            max(float(pml_cells), 1e-30)
-            if physical_coordinates is None
-            else max(physical_thickness, 1e-30)
-        )
-
-        def apply_side(dist):
-            mask = dist > 0.0
-            side_sigma, side_kappa, side_alpha = apply_u(dist / distance_scale)
-            return mask, side_sigma, side_kappa, side_alpha
-
-        # 3. Evaluate each active side from the same domain coordinate system. The
-        # interface sample has zero CPML strength and remains an identity update.
-        if physical_coordinates is not None:
+        # Explicit distances grade a stretched grid in metres. Uniform and default
+        # cell-count layers use the same normalized distances in cell coordinates.
+        if sample_coordinates is not None and self.cell_thickness is None:
             if domain_bounds is None:
                 raise ValueError(
                     "Physical CPML sample coordinates require domain_bounds."
                 )
-            lower_bound, upper_bound = (float(value) for value in domain_bounds)
-            coords = physical_coordinates
-
-        low_dist, high_dist, limit = (
-            (
-                float(pml_cells) - coords,
-                coords - float(domain_cells - pml_cells),
-                float(pml_cells),
+            lo, hi = map(float, domain_bounds)
+            coords = np.asarray(sample_coordinates, dtype=np.float32)
+            width = self._physical_thickness()
+        else:
+            lo, hi = 0.0, float(cells)
+            coords = np.arange(samples, dtype=np.float32) + np.float32(
+                0.5 if sample_kind == "H" else 0
             )
-            if physical_coordinates is None
-            else (
-                physical_thickness - (coords - lower_bound),
-                coords - (upper_bound - physical_thickness),
-                physical_thickness,
-            )
-        )
-        for active, distance in ((low_active, low_dist), (high_active, high_dist)):
-            if active:
-                mask, side_sigma, side_kappa, side_alpha = apply_side(
-                    np.clip(distance, 0.0, limit)
-                )
-                sigma = np.where(mask, np.maximum(sigma, side_sigma), sigma)
-                kappa = np.where(mask, np.maximum(kappa, side_kappa), kappa)
-                alpha = np.where(mask, np.maximum(alpha, side_alpha), alpha)
+            count = self.cell_thickness
+            if count is None:
+                count = round(self._physical_thickness() / max(float(spacing), 1e-30))
+            width = float(max(int(count), 1))
 
-        # 5. Return aligned sigma, kappa, and alpha vectors for broadcasting onto the
-        # corresponding directional derivative.
+        sigma_order = float(self.spec.m if sigma_order is None else sigma_order)
+        kappa_order = float(self.spec.m if kappa_order is None else kappa_order)
+        alpha_order = float(1.0 if alpha_order is None else alpha_order)
+        sigma = np.zeros(samples, dtype=np.float32)
+        kappa, alpha = np.ones_like(sigma), np.zeros_like(sigma)
+        one = np.float32(1)
+        for active, distance in (
+            (low_active, width - (coords - lo)),
+            (high_active, coords - (hi - width)),
+        ):
+            if not active:
+                continue
+            depth = np.clip(distance, 0.0, width)
+            mask = depth > 0.0
+            u = np.clip(
+                np.asarray(depth / max(width, 1e-30), dtype=np.float32), 0.0, 1.0
+            )
+            s = np.asarray(self.spec.sigma_max, dtype=np.float32) * np.power(
+                u, sigma_order
+            )
+            k = one + (
+                np.asarray(self.spec.kappa_max, dtype=np.float32) - one
+            ) * np.power(u, kappa_order)
+            a = np.asarray(self.spec.alpha_max, dtype=np.float32) * np.power(
+                one - u, alpha_order
+            )
+            # Opposite slabs may overlap in a short domain.
+            sigma = np.where(mask, np.maximum(sigma, s), sigma)
+            kappa = np.where(mask, np.maximum(kappa, k), kappa)
+            alpha = np.where(mask, np.maximum(alpha, a), alpha)
         return sigma, kappa, alpha
 
-    def _create_sponge_profiles(self, fields, domain_size):
-        """Create sponge profiles from one axis-driven 2D/3D implementation."""
-        shape = tuple(fields.permittivity.shape)
-        width, height, depth = domain_size
-        if len(shape) == 3:
-            axes = (
-                ("z", depth, 0, "front", "back"),
-                ("y", height, 1, "bottom", "top"),
-                ("x", width, 2, "left", "right"),
-            )
-        else:
-            axes = (
-                ("y", height, 0, "bottom", "top"),
-                ("x", width, 1, "left", "right"),
-            )
-
-        edges = set(edges_for_dimension(self.spec.edges, len(shape) == 3))
-        profiles = {f"sigma_{name}": jnp.zeros(shape) for name in "xyz"}
-        mask = jnp.zeros(shape, dtype=bool)
-        for name, length, axis, low_edge, high_edge in axes:
-            geometry = _rectilinear_geometry(fields)
-            coords = (
-                jnp.asarray(geometry.centers(name) - geometry.axis_edges(name)[0])
-                if geometry is not None
-                else jnp.linspace(0, length, shape[axis])
-            )
-            sigma = self._compute_1d_profile(
-                coords, length, low_edge in edges, high_edge in edges
-            )
-            broadcast_shape = [1] * len(shape)
-            broadcast_shape[axis] = shape[axis]
-            grid = jnp.broadcast_to(jnp.reshape(sigma, broadcast_shape), shape)
-            profiles[f"sigma_{name}"] = grid
-            mask |= grid > 0
-        return {"formulation": "sponge", "mask": mask, **profiles}
-
-    def _create_cpml_profiles(self, fields, domain_size):
-        """Sample static CPML profiles on cell and Yee supports in 2D or 3D."""
+    def _create_profiles(self, fields: Any, domain_size: tuple) -> dict[str, Any]:
         shape = fields.permittivity.shape
-        dimensions = len(shape)
-        is_3d = dimensions == 3
-        axis_index = dict(
-            zip("xyz"[:dimensions], reversed(range(dimensions)), strict=True)
-        )
-        walls = {"x": ("left", "right"), "y": ("bottom", "top"), "z": ("front", "back")}
-        axes = {
-            axis: (shape[index], domain_size["xyz".index(axis)], *walls[axis])
-            for axis, index in axis_index.items()
-        }
+        dims = len(shape)
+        is_3d = dims == 3
         edges = set(edges_for_dimension(self.spec.edges, is_3d))
         geometry = _rectilinear_geometry(fields)
+        cpml = self.spec.formulation == "cpml"
         families = ("sigma", "kappa", "alpha")
+        out: dict[str, Any] = {"formulation": self.spec.formulation}
+        if not cpml:
+            out.update({f"sigma_{name}": jnp.zeros(shape) for name in "xyz"})
+            out["mask"] = jnp.zeros(shape, dtype=bool)
 
-        def expand(axis, value):
-            support = [1] * dimensions
-            support[axis_index[axis]] = value.size
-            return value.reshape(support)
-
-        out: dict[str, Any] = {"formulation": "cpml"}
-        for axis, (cells, length, low, high) in axes.items():
-            coords = (
-                geometry.centers(axis) - geometry.axis_edges(axis)[0]
-                if geometry is not None
-                else np.linspace(0, length, cells)
-            )
-            values = self._compute_1d_cpml_profile(
-                coords, length, low in edges, high in edges
-            )
-            for family, value in zip(families, values, strict=True):
-                out[f"{family}_{axis}"] = expand(axis, value)
+        axes = {}
+        for i, name in enumerate("xyz"[:dims]):
+            axis = dims - 1 - i
+            cells, length = shape[axis], domain_size[i]
+            low, high = (face in edges for face in _AXIS_FACES[name])
+            axes[name] = cells, length, low, high
+            if geometry is None:
+                coords = (np if cpml else jnp).linspace(0, length, cells)
+            else:
+                coords = geometry.centers(name) - geometry.axis_edges(name)[0]
+            support = [1] * dims
+            support[axis] = cells
+            if cpml:
+                values = self._compute_1d_cpml_profile(coords, length, low, high)
+                for family, value in zip(families, values, strict=True):
+                    out[f"{family}_{name}"] = value.reshape(support)
+            else:
+                sigma = self._compute_1d_profile(jnp.asarray(coords), length, low, high)
+                grid = jnp.broadcast_to(sigma.reshape(support), shape)
+                out[f"sigma_{name}"] = grid
+                out["mask"] |= grid > 0
+        if not cpml:
+            return out
 
         polarization = "tm" if is_3d else fields.polarization_2d
         staggered = out
@@ -707,34 +583,30 @@ class _AbsorberCompiler:
             out["mask"] = (out["sigma_x"] > 0) | (out["sigma_y"] > 0)
             staggered = {}
             out[f"{polarization}_xy_cpml"] = staggered
-        for term in (
-            *yee_curl_terms("H", is_3d, polarization),
-            *yee_curl_terms("E", is_3d, polarization),
-        ):
-            axis = term.direction
-            samples = getattr(fields, term.target).shape[term.axis]
-            kind = term.target[0]
-            cells, length, low, high = axes[axis]
-            values = self._compute_fdtdx_staggered_profile_1d(
-                samples,
-                float(length) / max(cells, 1),
-                low in edges,
-                high in edges,
-                sample_kind=kind,
-                domain_cells=cells,
-                sample_coordinates=(
-                    geometry.axis_edges(axis)
-                    if geometry is not None and kind == "E"
-                    else (geometry.centers(axis) if geometry is not None else None)
-                ),
-                domain_bounds=(
-                    (geometry.axis_edges(axis)[0], geometry.axis_edges(axis)[-1])
-                    if geometry is not None
-                    else None
-                ),
-            )
-            for family, value in zip(families, values, strict=True):
-                staggered[f"{term.profile}_{family}"] = expand(axis, value)
+        for kind in ("H", "E"):
+            for term in yee_curl_terms(kind, is_3d, polarization):
+                name = term.direction
+                cells, length, low, high = axes[name]
+                samples = getattr(fields, term.target).shape[term.axis]
+                coordinates = bounds = None
+                if geometry is not None:
+                    walls = geometry.axis_edges(name)
+                    coordinates = walls if kind == "E" else geometry.centers(name)
+                    bounds = walls[0], walls[-1]
+                values = self._compute_fdtdx_staggered_profile_1d(
+                    samples,
+                    float(length) / max(cells, 1),
+                    low,
+                    high,
+                    sample_kind=kind,
+                    domain_cells=cells,
+                    sample_coordinates=coordinates,
+                    domain_bounds=bounds,
+                )
+                support = [1] * dims
+                support[term.axis] = samples
+                for family, value in zip(families, values, strict=True):
+                    staggered[f"{term.profile}_{family}"] = value.reshape(support)
         return out
 
 

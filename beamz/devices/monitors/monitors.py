@@ -157,52 +157,29 @@ class _Monitor:
         if snapped is not None:
             return line_region_points(snapped)
 
-        start_x_grid = int(round(self.start[0] / dx))
-        start_y_grid = int(round(self.start[1] / dy))
-        end_x_grid = int(round(self.end[0] / dx))
-        end_y_grid = int(round(self.end[1] / dy))
-
-        if abs(end_x_grid - start_x_grid) > abs(end_y_grid - start_y_grid):
-            num_points = abs(end_x_grid - start_x_grid) + 1
-            x_indices = np.linspace(start_x_grid, end_x_grid, num_points, dtype=int)
-            y_indices = np.linspace(start_y_grid, end_y_grid, num_points, dtype=int)
-        else:
-            num_points = abs(end_y_grid - start_y_grid) + 1
-            x_indices = np.linspace(start_x_grid, end_x_grid, num_points, dtype=int)
-            y_indices = np.linspace(start_y_grid, end_y_grid, num_points, dtype=int)
-
-        return list(zip(x_indices, y_indices, strict=True))
+        start = (round(self.start[0] / dx), round(self.start[1] / dy))
+        end = (round(self.end[0] / dx), round(self.end[1] / dy))
+        count = 1 + max(abs(b - a) for a, b in zip(start, end, strict=True))
+        x, y = np.linspace(start, end, count, dtype=int).T
+        return list(zip(x, y, strict=True))
 
     def _line_sample_coords_2d(self, dx, dy, field_shape=None):
         snapped = self.get_snapped_region(dx=dx, dy=dy, field_shape=field_shape)
         if snapped is None:
             return None
-        if snapped.normal_axis == "x":
-            interval = snapped.axis_interval("y")
-            if interval is None:
-                return None
-            y = (
-                np.arange(int(interval.start), int(interval.stop), dtype=np.float64)
-                + 0.5
-            ) * float(dy)
-            if self.end is not None:
-                x_coord = 0.5 * (float(self.start[0]) + float(self.end[0]))
-            else:
-                x_coord = float(self.start[0])
-            x = np.full(y.shape, x_coord, dtype=np.float64)
-            return x, y
-        interval = snapped.axis_interval("x")
+        normal = 0 if snapped.normal_axis == "x" else 1
+        tangent = 1 - normal
+        interval = snapped.axis_interval("xy"[tangent])
         if interval is None:
             return None
-        x = (
-            np.arange(int(interval.start), int(interval.stop), dtype=np.float64) + 0.5
-        ) * float(dx)
+        coords = (
+            np.arange(interval.start, interval.stop, dtype=np.float64) + 0.5
+        ) * float((dx, dy)[tangent])
+        position = float(self.start[normal])
         if self.end is not None:
-            y_coord = 0.5 * (float(self.start[1]) + float(self.end[1]))
-        else:
-            y_coord = float(self.start[1])
-        y = np.full(x.shape, y_coord, dtype=np.float64)
-        return x, y
+            position = 0.5 * (position + float(self.end[normal]))
+        fixed = np.full_like(coords, position)
+        return (fixed, coords) if normal == 0 else (coords, fixed)
 
     def get_grid_slice_3d(self, dx, dy, dz, field_shape):
         """Return array indices for a 3D plane monitor.
@@ -224,31 +201,14 @@ class _Monitor:
         if snapped is not None:
             return plane_region_slices(snapped)
 
-        if self.plane_normal == "z":
-            # xy plane at fixed z
-            z_idx = int(round(self.plane_position / dz))
-            x_start = int(round(self.start[0] / dx))
-            x_end = int(round(self.end[0] / dx))
-            y_start = int(round(self.start[1] / dy))
-            y_end = int(round(self.end[1] / dy))
-            return z_idx, slice(y_start, y_end), slice(x_start, x_end)
-
-        elif self.plane_normal == "y":
-            # xz plane at fixed y
-            y_idx = int(round(self.plane_position / dy))
-            x_start = int(round(self.start[0] / dx))
-            x_end = int(round(self.end[0] / dx))
-            z_start = int(round(self.start[2] / dz))
-            z_end = int(round(self.end[2] / dz))
-            return slice(z_start, z_end), y_idx, slice(x_start, x_end)
-        else:  # x normal
-            # yz plane at fixed x
-            x_idx = int(round(self.plane_position / dx))
-            y_start = int(round(self.start[1] / dy))
-            y_end = int(round(self.end[1] / dy))
-            z_start = int(round(self.start[2] / dz))
-            z_end = int(round(self.end[2] / dz))
-            return slice(z_start, z_end), slice(y_start, y_end), x_idx
+        normal = "xyz".index(self.plane_normal)
+        start, end = self.start, self.end
+        return tuple(
+            round(self.plane_position / step)
+            if i == normal
+            else slice(round(start[i] / step), round(end[i] / step))
+            for i, step in ((2, dz), (1, dy), (0, dx))
+        )
 
     def get_analysis_plane_coords_3d(
         self,
@@ -286,38 +246,26 @@ class _Monitor:
         field_shape : tuple of int, optional
             Base field shape in ``(z, y, x)`` order; required for 3D monitors.
         """
-        if field_shape is not None and len(tuple(field_shape)) == 3:
-            if dz is None or field_shape is None:
+        if field_shape is None:
+            return None
+        shape = tuple(map(int, field_shape))
+        start = tuple(map(float, self.start))
+        end = self.end
+        if len(shape) == 3:
+            if dz is None:
                 return None
             return snap_plane_region(
-                start=tuple(float(v) for v in self.start),
-                end=(
-                    None
-                    if getattr(self, "end", None) is None
-                    else tuple(float(v) for v in self.end)
-                ),
-                plane_normal=str(getattr(self, "plane_normal", "z")).lower(),
-                size=(
-                    None
-                    if getattr(self, "end", None) is not None
-                    else tuple(float(v) for v in getattr(self, "size", (0.0, 0.0)))
-                ),
+                start=start,
+                end=None if end is None else tuple(map(float, end)),
+                plane_normal=self.plane_normal,
+                size=tuple(map(float, self.size)) if end is None else None,
                 dx=float(dx),
                 dy=float(dy),
                 dz=float(dz),
-                shape=tuple(int(v) for v in field_shape),
+                shape=shape,
             )
-
-        if field_shape is not None:
-            shape = tuple(int(v) for v in field_shape)
-        else:
-            return None
         return snap_axis_aligned_line_region(
-            tuple(float(v) for v in self.start),
-            tuple(float(v) for v in self.end),
-            float(dx),
-            float(dy),
-            shape,
+            start, tuple(map(float, end)), float(dx), float(dy), shape
         )
 
     def get_dft_frequencies(self):
