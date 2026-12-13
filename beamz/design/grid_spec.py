@@ -822,49 +822,11 @@ def _geometry_regions(
 def _unique_coordinates(values: list[float], extent: float) -> np.ndarray:
     tolerance = 64.0 * np.finfo(float).eps * max(1.0, abs(extent))
     result = []
-    for value in sorted(float(np.clip(item, 0.0, extent)) for item in values):
+    for value in np.sort(np.clip(np.asarray(values, dtype=float), 0.0, extent)):
         if not result or value - result[-1] > tolerance:
             result.append(value)
     result[0], result[-1] = 0.0, extent
     return np.asarray(result, dtype=np.float64)
-
-
-def _axis_constraints(
-    axis: int,
-    extent: float,
-    background_spacing: float,
-    regions: list[_Region],
-    spec: GridSpec,
-    coordinate_offset: float,
-) -> tuple[np.ndarray, np.ndarray]:
-    coordinates = [0.0, extent]
-    effective_regions = []
-    for region in regions:
-        if region.spacing[axis] is None:
-            continue
-        coordinates.extend((region.lower[axis], region.upper[axis]))
-        effective_regions.append(region)
-    for point in spec.snapping_points:
-        value = point[axis]
-        if value is not None:
-            value = float(value) + coordinate_offset
-        if value is not None and 0.0 < value < extent:
-            coordinates.append(value)
-    coords = _unique_coordinates(coordinates, extent)
-    limits = np.empty(coords.size - 1, dtype=np.float64)
-    for index, midpoint in enumerate(0.5 * (coords[:-1] + coords[1:])):
-        limit = background_spacing
-        for region in effective_regions:
-            if (
-                not region.enforced
-                and region.lower[axis] <= midpoint <= region.upper[axis]
-            ):
-                limit = min(limit, float(region.spacing[axis]))
-        for region in effective_regions:
-            if region.enforced and region.lower[axis] <= midpoint <= region.upper[axis]:
-                limit = float(region.spacing[axis])
-        limits[index] = _clamp_spacing(limit, spec)
-    return coords, limits
 
 
 def _realize_graded_grid(design: Any, spec: GridSpec) -> RectilinearGrid:
@@ -878,31 +840,43 @@ def _realize_graded_grid(design: Any, spec: GridSpec) -> RectilinearGrid:
         wavelength / (_material_index(design.background) * spec.min_steps_per_wvl),
         spec,
     )
-    active_count = 2 if float(design.depth) == 0.0 else 3
-    dimensions = active_count
+    dimensions = 2 if float(design.depth) == 0.0 else 3
     constraints = []
-    predicted_counts = []
+    predicted_counts = [1, 1, 1]
     minimum_spacing = np.inf
-    for axis in range(active_count):
-        domain_limit = extents[axis] / spec.min_steps_per_sim_size
-        coords, limits = _axis_constraints(
-            axis,
-            extents[axis],
-            min(background_spacing, domain_limit),
-            regions,
-            spec,
-            coordinate_offset[axis],
+    # Stable ordering keeps the last enforced override in overlapping cells.
+    regions.sort(key=lambda r: r.enforced)
+    for axis, extent in enumerate(extents[:dimensions]):
+        spans = [
+            (r.lower[axis], r.upper[axis], float(dl), r.enforced)
+            for r in regions
+            if (dl := r.spacing[axis]) is not None
+        ]
+        points = [
+            value + coordinate_offset[axis]
+            for p in spec.snapping_points
+            if (value := p[axis]) is not None
+        ]
+        coords = _unique_coordinates(
+            [0.0, extent, *points, *(v for lo, hi, _, _ in spans for v in (lo, hi))],
+            extent,
         )
+        midpoints = 0.5 * (coords[:-1] + coords[1:])
+        limit = min(background_spacing, extent / spec.min_steps_per_sim_size)
+        limits = np.full(midpoints.shape, limit, dtype=np.float64)
+        for lo, hi, spacing, enforced in spans:
+            # Search only the covered interval, including both endpoints.
+            start = midpoints.searchsorted(lo)
+            stop = midpoints.searchsorted(hi, side="right")
+            cells = limits[start:stop]
+            cells[:] = spacing if enforced else np.minimum(cells, spacing)
+        np.clip(limits, spec.dl_min or 0.0, spec.dl_max or np.inf, out=limits)
         constraints.append((coords, limits))
         minimum_spacing = min(minimum_spacing, float(np.min(limits)))
-        predicted_counts.append(
-            sum(
-                max(1, math.ceil(float(length) / float(limit) - 1e-12))
-                for length, limit in zip(np.diff(coords), limits, strict=True)
-            )
+        predicted_counts[axis] = sum(
+            max(1, math.ceil(float(length) / float(limit) - 1e-12))
+            for length, limit in zip(np.diff(coords), limits, strict=True)
         )
-    if active_count == 2:
-        predicted_counts.append(1)
     _validate_grid_shape_budget(
         cast(tuple[int, int, int], tuple(predicted_counts)),
         spec,
@@ -929,7 +903,7 @@ def _realize_graded_grid(design: Any, spec: GridSpec) -> RectilinearGrid:
             context=f"after realizing {'xyz'[axis]} axis",
             minimum_spacing=float(minimum_spacing),
         )
-    if active_count == 2:
+    if dimensions == 2:
         edges.append(np.asarray([0.0, 1.0]))
     return RectilinearGrid(*edges)
 
