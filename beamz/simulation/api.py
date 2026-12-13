@@ -83,9 +83,9 @@ def _normalize_domain(domain, size):
     sim_size = size if domain is None else domain
     if sim_size is None:
         return None
-    sim_size = tuple(float(v) for v in sim_size)
+    sim_size = tuple(map(float, sim_size))
     if len(sim_size) == 2:
-        sim_size = (sim_size[0], sim_size[1], 0.0)
+        return (*sim_size, 0.0)
     if len(sim_size) != 3:
         raise ValueError("Simulation size must be a 2D or 3D tuple.")
     return sim_size
@@ -179,37 +179,13 @@ def _prepare_design(
     return translated, offset, grid_spec
 
 
-def _prepare_material_grid(
-    material_grid: MaterialGrid,
-    design: Design | None,
-    domain: Any,
-    size: Any,
-    background: Any,
-    grid_spec: GridSpec | None,
-    raster_options: Any,
-) -> tuple[Design, RectilinearGrid, tuple]:
+def _grid_domain(
+    material_grid: MaterialGrid, requested: tuple | None
+) -> tuple[RectilinearGrid, tuple, Design]:
     """Recover the domain and coordinate translation from a solver grid."""
-    if not isinstance(material_grid, MaterialGrid):
-        raise TypeError("Simulation material_grid must be a MaterialGrid.")
-    if design is not None:
-        raise ValueError("Pass either design=... or material_grid=..., not both.")
-    if background is not None:
-        raise ValueError("background cannot be combined with material_grid.")
-    if grid_spec is not None:
-        raise ValueError(
-            "grid_spec cannot be combined with material_grid; the grid has "
-            "already been rasterized."
-        )
-    if raster_options is not None:
-        raise ValueError(
-            "raster_options cannot be combined with material_grid; smoothing has "
-            "already been applied."
-        )
-
     grid = material_grid.grid
     assert grid is not None
     extent = grid.extent if len(material_grid.shape) == 3 else (*grid.extent[:2], 0.0)
-    requested = _normalize_domain(domain, size)
     if requested is not None and not np.allclose(
         requested, extent, rtol=32.0 * np.finfo(float).eps, atol=0.0
     ):
@@ -217,9 +193,9 @@ def _prepare_material_grid(
             "Simulation domain/size must match the material_grid grid extents."
         )
     return (
-        Design(*extent, background=Material(1.0)),
         grid,
         tuple(-float(x) for x in grid.origin),
+        Design(*extent, background=Material(1.0)),
     )
 
 
@@ -234,10 +210,10 @@ def _resolved_raster_options(
     if not isinstance(options, RasterOptions):
         raise TypeError("raster_options must be RasterOptions or None.")
     if options.reference_frequency is None:
-        frequencies = [
+        frequencies = (
             getattr(getattr(s, "source_time", None), "freq0", None)
             for s in (() if sources is None else sources)
-        ]
+        )
         positive = [
             float(f) for f in frequencies if f is not None and np.isfinite(f) and f > 0
         ]
@@ -246,38 +222,6 @@ def _resolved_raster_options(
     storage_axes = periodic_storage_axes(boundaries, is_3d=is_3d, plane_2d=plane_2d)
     axes = "zyx" if is_3d else "yx"
     return replace(options, periodic_axes=tuple(axes[i] for i in sorted(storage_axes)))
-
-
-def _rasterize_scene_for_simulation(
-    scene,
-    raster_grid,
-    raster_options,
-    polarization: Literal["tm", "te"],
-    *,
-    sources=None,
-    boundaries=(),
-    plane_2d="xy",
-):
-    """Convert an imported scene into the same solver grid used by Design."""
-
-    from beamz.design.raster import Grid, Scene
-    from beamz.design.raster.integration import _rasterize_solver_grid
-
-    if not isinstance(scene, Scene):
-        raise TypeError("Simulation scene must be a raster Scene.")
-    if not isinstance(raster_grid, Grid):
-        raise TypeError("Simulation raster_grid must be a raster Grid.")
-    dimensions = 2 if raster_grid.shape[2] == 1 else 3
-    options = _resolved_raster_options(
-        raster_options,
-        sources,
-        boundaries=boundaries,
-        is_3d=dimensions == 3,
-        plane_2d=plane_2d,
-    )
-    if dimensions == 3 and polarization != "tm":
-        raise ValueError("polarization applies only to 2D simulations.")
-    return _rasterize_solver_grid(scene, raster_grid, options, dimensions, polarization)
 
 
 def _setup_device_policy(policy: str | None) -> tuple[str, str]:
@@ -512,14 +456,25 @@ class Simulation:
             # Raster topology and boundary compilation must see the same input,
             # including when boundaries were supplied as a one-shot iterable.
             boundaries = normalize_boundaries(boundaries)
-            material_grid = _rasterize_scene_for_simulation(
-                scene,
-                raster_grid,
+            from beamz.design.raster import Grid, Scene
+            from beamz.design.raster.integration import _rasterize_solver_grid
+
+            if not isinstance(scene, Scene):
+                raise TypeError("Simulation scene must be a raster Scene.")
+            if not isinstance(raster_grid, Grid):
+                raise TypeError("Simulation raster_grid must be a raster Grid.")
+            dimensions = 2 if raster_grid.shape[2] == 1 else 3
+            options = _resolved_raster_options(
                 raster_options,
-                polarization,
-                sources=sources,
+                sources,
                 boundaries=boundaries,
+                is_3d=dimensions == 3,
                 plane_2d=plane_2d,
+            )
+            if dimensions == 3 and polarization != "tm":
+                raise ValueError("polarization applies only to 2D simulations.")
+            material_grid = _rasterize_solver_grid(
+                scene, raster_grid, options, dimensions, polarization
             )
             raster_options = None
         # Coordinates, mesh and clock are resolved once for every input form.
@@ -538,8 +493,27 @@ class Simulation:
                     else spec._target_spacing()
                 )
         else:
-            design, grid, offset = _prepare_material_grid(
-                material_grid, design, domain, size, background, spec, raster_options
+            if not isinstance(material_grid, MaterialGrid):
+                raise TypeError("Simulation material_grid must be a MaterialGrid.")
+            if design is not None:
+                raise ValueError(
+                    "Pass either design=... or material_grid=..., not both."
+                )
+            if background is not None:
+                raise ValueError("background cannot be combined with material_grid.")
+            if grid_spec is not None:
+                raise ValueError(
+                    "grid_spec cannot be combined with material_grid; the grid has "
+                    "already been rasterized."
+                )
+            if raster_options is not None:
+                raise ValueError(
+                    "raster_options cannot be combined with material_grid; smoothing has "
+                    "already been applied."
+                )
+
+            grid, offset, design = _grid_domain(
+                material_grid, _normalize_domain(domain, size)
             )
             resolution = material_grid.resolution
 
