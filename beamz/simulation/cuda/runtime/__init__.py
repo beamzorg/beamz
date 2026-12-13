@@ -273,16 +273,19 @@ def reverse_material_step(
         )
     names = (*_FIELDS[3:], *_FIELDS[:3])
     fields = tuple(getattr(cotangent, name) for name in names)
-    launch = _Launch([
-        *_phase_materials(coeffs, _PHASE_H),
-        *_phase_materials(coeffs, _PHASE_E),
-        *_cpml_parameters(h_terms),
-        *_cpml_parameters(e_terms),
-        *_phase_metrics(ctx, _PHASE_H),
-        *_phase_metrics(ctx, _PHASE_E),
-        *known_h,
-        *old_psi_e,
-    ], [])
+    launch = _Launch(
+        [
+            *_phase_materials(coeffs, _PHASE_H),
+            *_phase_materials(coeffs, _PHASE_E),
+            *_cpml_parameters(h_terms),
+            *_cpml_parameters(e_terms),
+            *_phase_metrics(ctx, _PHASE_H),
+            *_phase_metrics(ctx, _PHASE_E),
+            *known_h,
+            *old_psi_e,
+        ],
+        [],
+    )
     launch.inout(fields)
     psi = launch.inout(psi_banks)
     source = launch.inout(gradients[:3], active=axes)
@@ -294,13 +297,15 @@ def reverse_material_step(
         decay = launch.inout(gradients[3:])
     extra = ()
     if packed_monitors is not None:
-        launch.arguments.extend((
-            *packed_monitors,
-            *(getattr(cotangent, name) for name in _DFT),
-            observation_origin,
-            cotangent.current_step,
-            observation_step_offset,
-        ))
+        launch.arguments.extend(
+            (
+                *packed_monitors,
+                *(getattr(cotangent, name) for name in _DFT),
+                observation_origin,
+                cotangent.current_step,
+                observation_step_offset,
+            )
+        )
         monitors, frequencies = packed_monitors[2].shape
         steps = (
             _dft_phase_steps(packed_monitors, iteration.size) if batch_dft_phases else 1
@@ -413,17 +418,28 @@ class _Launch:
         if active is None:
             self.banks.extend(indices)
         else:
-            self.banks.extend(index if enabled else _EMPTY
-                              for index, enabled in zip(indices, active, strict=True))
+            self.banks.extend(
+                index if enabled else _EMPTY
+                for index, enabled in zip(indices, active, strict=True)
+            )
         return slice(output, len(self.banks))
 
     def call(self, target, attributes, *, tensor=None, extra=()):
         if tensor is not None:
             self.arguments.extend(tensor[:-3])
             self.inout(tensor[-3:])
-        aliases = {bank: output for output, bank in enumerate(self.banks) if isinstance(bank, int)}
-        values = (self.arguments[bank] if isinstance(bank, int) else bank for bank in self.banks)
-        return _ffi_call(target, (*values, *extra), aliases)(*self.arguments, **attributes)
+        aliases = {
+            bank: output
+            for output, bank in enumerate(self.banks)
+            if isinstance(bank, int)
+        }
+        values = (
+            self.arguments[bank] if isinstance(bank, int) else bank
+            for bank in self.banks
+        )
+        return _ffi_call(target, (*values, *extra), aliases)(
+            *self.arguments, **attributes
+        )
 
 
 def _ffi_phase(
@@ -471,7 +487,9 @@ def _ffi_phase(
         metric_kind=np.int32(metric_kind),
     )
     if differentiable:
-        return _phase_with_vjp(tuple(launch.arguments), (*targets, *psi_terms), attributes)
+        return _phase_with_vjp(
+            tuple(launch.arguments), (*targets, *psi_terms), attributes
+        )
     outputs = launch.call(target, attributes, tensor=tensor_payload)
     return tuple(outputs[: 3 + len(terms)])
 
@@ -744,7 +762,11 @@ def _native_schedule_flags(
 
 def _mstep_attributes(ctx, coeffs, steps, count, masks, *, ownership=True):
     """Use the same ownership packet for native sessions and traced mstep calls."""
-    flags = _native_schedule_flags(ctx, coeffs, sources=True, monitors=count) if ownership else 0
+    flags = (
+        _native_schedule_flags(ctx, coeffs, sources=True, monitors=count)
+        if ownership
+        else 0
+    )
     coincident, disjoint = masks
     plan = NativeSchedulePlan(
         layout=abi.PROGRAM_LAYOUT_YEE_IN_PLACE,
@@ -857,8 +879,12 @@ def replay_source_group_steps(
     else:
         saved = (state.hx, state.hy, state.hz, *state.cpml_psi_e_terms)
         launch.banks = launch.banks[3 : 6 + len(state.cpml_psi_h_terms)]
-    tape = tuple(jax.ShapeDtypeStruct((nsteps, *value.shape), value.dtype) for value in saved)
-    outputs = launch.call(_program_target(ctx), _program_attributes(ctx, nsteps, plan), extra=tape)
+    tape = tuple(
+        jax.ShapeDtypeStruct((nsteps, *value.shape), value.dtype) for value in saved
+    )
+    outputs = launch.call(
+        _program_target(ctx), _program_attributes(ctx, nsteps, plan), extra=tape
+    )
     frames = outputs[len(launch.banks) :]
     if record_curl:
         return frames[:3], (_EMPTY,) * len(state.cpml_psi_e_terms), frames[3:]
@@ -1161,17 +1187,25 @@ def run_program_steps(
         ):
             phase_steps = _dft_phase_steps(packed_monitors, nsteps)
         _add_monitors(
-            launch, state, packed_monitors,
+            launch,
+            state,
+            packed_monitors,
             state.t if observation_origin is None else observation_origin,
-            observation_step_offset, phase_steps=phase_steps,
+            observation_step_offset,
+            phase_steps=phase_steps,
         )
         if plan.temporal_steps == 2 and packed_monitors is not None:
             points = int(packed_monitors[0].shape[2])
             extra = (jnp.empty((count, 6, points, 2), jnp.float32),)
             launch.arguments.append(_pair_publication_mask(state, packed_monitors))
-    target = abi.CUDA_PROGRAM_TARGET if tensor_payload is not None else _program_target(ctx)
+    target = (
+        abi.CUDA_PROGRAM_TARGET if tensor_payload is not None else _program_target(ctx)
+    )
     outputs = launch.call(
-        target, _program_attributes(ctx, nsteps, plan), tensor=tensor_payload, extra=extra
+        target,
+        _program_attributes(ctx, nsteps, plan),
+        tensor=tensor_payload,
+        extra=extra,
     )
     cpml = ctx.boundary.cpml.enabled
     if cpml and plan.uses_temporal_fields:
