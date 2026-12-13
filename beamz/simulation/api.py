@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import os
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from importlib import import_module
 from typing import Any, Literal
 
@@ -81,19 +81,6 @@ def _analysis_function(module: str, name: str):
     return getattr(import_module(f"beamz.analysis.{module}"), name)
 
 
-def _design_depth(design) -> float:
-    return float(design.depth)
-
-
-def _design_domain(design):
-    # Assemble extents in public x/y/z order rather than the z/y/x array-storage order.
-    return (float(design.width), float(design.height), _design_depth(design))
-
-
-def _design_is_3d(design) -> bool:
-    return bool(design.is_3d)
-
-
 def _normalize_domain(domain, size):
     # Collapse flexible public inputs here so internal code handles one validated representation.
     if domain is not None and size is not None and tuple(domain) != tuple(size):
@@ -144,44 +131,6 @@ def _normalize_plane_2d(plane) -> str:
     return plane
 
 
-def _time_from_run_time(time, run_time, grid_spec, resolution, dims):
-    # Preserve an explicit time grid; otherwise derive a stable step and include the endpoint.
-    if time is not None or run_time is None:
-        return time
-    spec = grid_spec
-    if spec is None:
-        representative = (
-            resolution.minimum_spacing
-            if hasattr(resolution, "minimum_spacing")
-            else resolution
-        )
-        spec = GridSpec.uniform(representative)
-    dt = spec.resolve_time_step(resolution, dims=dims)
-    return np.arange(0.0, float(run_time) + 0.5 * dt, dt)
-
-
-def _resolve_design_time_and_grid(
-    design,
-    *,
-    grid_spec,
-    resolution,
-    time,
-    run_time,
-):
-    # Compute and cache the authoritative setup value.
-    use_realized_grid = grid_spec is not None and grid_spec.is_automatic
-    if grid_spec is None:
-        grid = _realize_uniform_grid(design, resolution)
-    else:
-        grid = grid_spec.realize(design)
-        resolution = (
-            grid.minimum_spacing if use_realized_grid else grid_spec._target_spacing()
-        )
-    dims = 3 if _design_is_3d(design) else 2
-    time = _time_from_run_time(time, run_time, grid_spec, grid, dims)
-    return resolution, grid, time, use_realized_grid
-
-
 def _shift_grid_spec_to_domain(grid_spec, offset):
     """Translate public mesh constraints with their geometry and devices."""
     return replace(
@@ -206,78 +155,42 @@ def _shift_grid_spec_to_domain(grid_spec, offset):
     )
 
 
-def _prepare_design(design, *, domain, size, background, grid_spec, resolution, time, run_time, plane_2d):  # fmt: skip
-    # 1. Resolve the optional domain/size alias. An already domain-based design can keep its coordinates and only needs grid/time normalization.
-    sim_size = _normalize_domain(domain, size)
-    if design is not None and not isinstance(design, Design):
-        raise TypeError("Simulation design must be a canonical Design.")
-    if design is not None and sim_size is None:
-        resolution, grid, time, use_realized_grid = _resolve_design_time_and_grid(
-            design,
-            grid_spec=grid_spec,
-            resolution=resolution,
-            time=time,
-            run_time=run_time,
-        )
-        return design, resolution, grid, time, (0.0, 0.0, 0.0), use_realized_grid
-    if design is not None and not design._centered_coordinates:
-        resolution, grid, time, use_realized_grid = _resolve_design_time_and_grid(
-            design,
-            grid_spec=grid_spec,
-            resolution=resolution,
-            time=time,
-            run_time=run_time,
-        )
-        return design, resolution, grid, time, (0.0, 0.0, 0.0), use_realized_grid
-    # 2. A centered-coordinate design or explicit size must be converted into Beamz's
-    # positive-domain coordinate system; reject the request when neither form is present.
-    if sim_size is None:
+def _prepare_design(
+    design: Design | None,
+    size: tuple | None,
+    background: Any,
+    grid_spec: GridSpec | None,
+) -> tuple[Design, tuple, GridSpec | None]:
+    """Translate centered geometry and mesh constraints into the same domain."""
+    if design is not None:
+        if not isinstance(design, Design):
+            raise TypeError("Simulation design must be a canonical Design.")
+        if size is None or not design._centered_coordinates:
+            return design, (0.0, 0.0, 0.0), grid_spec
+    if size is None:
         raise ValueError("Simulation requires either design=... or domain=....")
-    design_structures = list(design.structures) if design is not None else []
-    source_structures = design_structures
-    background = background or (
-        design.background if design is not None else Material(1.0)
-    )
-    offset = (0.5 * sim_size[0], 0.5 * sim_size[1], 0.5 * sim_size[2])
-    # 3. Rebuild the design at the requested domain size and translate every structure by the half-domain offset so its physical placement is preserved.
-    new_design = Design(
-        width=sim_size[0], height=sim_size[1], depth=sim_size[2], background=background
-    )
-    for structure in source_structures:
-        new_design += _structure_to_domain(structure, offset, sim_size)
+
+    offset = tuple(v * 0.5 for v in size)
+    medium = background or (design.background if design is not None else Material(1.0))
+    translated = Design(*size, background=medium)
+    if design is not None:
+        for structure in design.structures:
+            translated += _structure_to_domain(structure, offset, size)
     if grid_spec is not None:
-        # Mesh requests use the same public coordinates as geometry and devices.
         grid_spec = _shift_grid_spec_to_domain(grid_spec, offset)
-    # 4. Resolve adaptive spacing from the rebuilt material set, derive the final time
-    # grid, and return the offset needed to shift sources and monitors consistently.
-    resolution, grid, time, use_realized_grid = _resolve_design_time_and_grid(
-        new_design,
-        grid_spec=grid_spec,
-        resolution=resolution,
-        time=time,
-        run_time=run_time,
-    )
-    public_offset = (
-        offset if new_design.is_3d else grid_vector_to_physical_2d(offset, plane_2d)
-    )
-    return new_design, resolution, grid, time, public_offset, use_realized_grid
+    return translated, offset, grid_spec
 
 
 def _prepare_material_grid(
-    material_grid,
-    *,
-    design,
-    domain,
-    size,
-    background,
-    grid_spec,
-    raster_options,
-    time,
-    run_time,
-    plane_2d,
-):
-    """Create domain metadata for an already rasterized solver grid."""
-
+    material_grid: MaterialGrid,
+    design: Design | None,
+    domain: Any,
+    size: Any,
+    background: Any,
+    grid_spec: GridSpec | None,
+    raster_options: Any,
+) -> tuple[Design, RectilinearGrid, tuple]:
+    """Recover the domain and coordinate translation from a solver grid."""
     if not isinstance(material_grid, MaterialGrid):
         raise TypeError("Simulation material_grid must be a MaterialGrid.")
     if design is not None:
@@ -295,51 +208,20 @@ def _prepare_material_grid(
             "already been applied."
         )
 
-    assert material_grid.grid is not None
-    inferred_size = (
-        material_grid.grid.extent
-        if len(material_grid.shape) == 3
-        else (*material_grid.grid.extent[:2], 0.0)
-    )
-    requested_size = _normalize_domain(domain, size)
-    if requested_size is not None and not np.allclose(
-        requested_size,
-        inferred_size,
-        rtol=32.0 * np.finfo(float).eps,
-        atol=0.0,
+    grid = material_grid.grid
+    assert grid is not None
+    extent = grid.extent if len(material_grid.shape) == 3 else (*grid.extent[:2], 0.0)
+    requested = _normalize_domain(domain, size)
+    if requested is not None and not np.allclose(
+        requested, extent, rtol=32.0 * np.finfo(float).eps, atol=0.0
     ):
         raise ValueError(
             "Simulation domain/size must match the material_grid grid extents."
         )
-
-    metadata_design = Design(
-        width=inferred_size[0],
-        height=inferred_size[1],
-        depth=inferred_size[2],
-        background=Material(1.0),
-    )
-    dimensions = 3 if len(material_grid.shape) == 3 else 2
-    resolved_time = _time_from_run_time(
-        time,
-        run_time,
-        None,
-        material_grid.grid,
-        dimensions,
-    )
-    origin = material_grid.grid.origin
-    grid_offset = (-float(origin[0]), -float(origin[1]), -float(origin[2]))
-    offset = (
-        grid_offset
-        if dimensions == 3
-        else grid_vector_to_physical_2d(grid_offset, plane_2d)
-    )
     return (
-        metadata_design,
-        material_grid.resolution,
-        material_grid.grid,
-        resolved_time,
-        offset,
-        False,
+        Design(*extent, background=Material(1.0)),
+        grid,
+        tuple(-float(x) for x in grid.origin),
     )
 
 
@@ -380,7 +262,8 @@ def _rasterize_scene_for_simulation(
 ):
     """Convert an imported scene into the same solver grid used by Design."""
 
-    from beamz.design.raster import Grid, Scene, rasterize
+    from beamz.design.raster import Grid, Scene
+    from beamz.design.raster.integration import _rasterize_solver_grid
 
     if not isinstance(scene, Scene):
         raise TypeError("Simulation scene must be a raster Scene.")
@@ -396,70 +279,12 @@ def _rasterize_scene_for_simulation(
     )
     if dimensions == 3 and polarization != "tm":
         raise ValueError("polarization applies only to 2D simulations.")
-    from beamz.design.dispersion import PoleResidue
-
-    has_dispersion = any(isinstance(m, PoleResidue) for m in scene.materials)
-    options = replace(
-        options,
-        components=(f"two_dimensional_{polarization}" if dimensions == 2 else "all"),
-    )
-    material_grid = MaterialGrid.from_raster_result(
-        rasterize(scene, raster_grid, options=options, _for_solver=True),
-        dimensions=dimensions,
-        polarization=polarization,
-        _owned_raster_arrays=True,
-    )
-    if has_dispersion:
-        from beamz.design.raster.dispersion import rasterize_dispersion
-
-        regions, interfaces = rasterize_dispersion(
-            scene,
-            raster_grid,
-            kind="3d" if dimensions == 3 else "2d",
-            polarization=polarization,
-            quality=options.quality,
-            resolution=material_grid.resolution,
-            cache_directory=None,
-            smoothing=options.smoothing,
-            metal_smoothing=options.metal_smoothing,
-            reference_frequency=options.reference_frequency,
-            periodic_axes=options.periodic_axes,
-        )
-        material_grid = replace(
-            material_grid, dispersion=regions, dispersion_interfaces=interfaces
-        )
-    from beamz.design.raster.dispersion import (
-        has_tensor_dispersion,
-        rasterize_tensor_dispersion,
-    )
-
-    if has_tensor_dispersion(scene):
-        material_grid = replace(
-            material_grid,
-            tensor_dispersion=rasterize_tensor_dispersion(
-                scene,
-                raster_grid,
-                kind="3d" if dimensions == 3 else "2d",
-                polarization=polarization,
-                quality=options.quality,
-                resolution=material_grid.resolution,
-                cache_directory=None,
-                periodic_axes=options.periodic_axes,
-            ),
-        )
-    return material_grid
+    return _rasterize_solver_grid(scene, raster_grid, options, dimensions, polarization)
 
 
-def _setup_device_policy_label(policy) -> str:
-    # An explicit argument overrides the environment; both become one normalized label later.
-    return os.getenv("BEAMZ_SETUP_DEVICE", "auto") if policy is None else str(policy)
-
-
-def _setup_device_context(policy, *, design, resolution):
-    # Device selection affects setup allocation only; numerical compilation chooses separately.
-    del design, resolution
-    resolved = _setup_device_policy_label(policy)
-    normalized = resolved.strip().lower()
+def _setup_device_policy(policy: str | None) -> tuple[str, str]:
+    label = os.getenv("BEAMZ_SETUP_DEVICE", "auto") if policy is None else str(policy)
+    normalized = label.strip().lower()
     if normalized not in {
         "auto",
         "cpu",
@@ -473,25 +298,15 @@ def _setup_device_context(policy, *, design, resolution):
     use_cpu = normalized in {"cpu", "host"} or (
         env_bool("BEAMZ_SETUP_CPU", False) and normalized == "auto"
     )
-    if not use_cpu:
-        return nullcontext(None), "default"
-    try:
-        import jax
-
-        devices = jax.devices("cpu")
-        return (
-            (jax.default_device(devices[0]), "cpu")
-            if devices
-            else (nullcontext(None), "default")
-        )
-    except Exception:
-        return nullcontext(None), "default"
+    if use_cpu and not isinstance(_resolved_setup_device_context("cpu"), nullcontext):
+        return label, "cpu"
+    return label, "default"
 
 
 def _normalize_devices(*, sources, monitors):
     def dedupe(devices, *, expected_types, kind):
         # Deduplicate by identity, not equality, because equal devices may be intentional repeats.
-        seen, out = set(), []
+        unique = {}
         for device in devices:
             if type(device) not in expected_types:
                 expected = ", ".join(cls.__name__ for cls in expected_types)
@@ -499,24 +314,16 @@ def _normalize_devices(*, sources, monitors):
                     f"Simulation {kind} must use canonical immutable device types "
                     f"({expected}); got {type(device).__name__}."
                 )
-            if id(device) not in seen:
-                seen.add(id(device))
-                out.append(device)
-        return out
+            unique[id(device)] = device
+        return tuple(unique.values())
 
-    # Normalize both collections through the same identity/type policy before name checks.
     sources = dedupe(sources, expected_types=CANONICAL_SOURCE_TYPES, kind="sources")
     monitors = dedupe(monitors, expected_types=_MONITOR_TYPES, kind="monitors")
-    duplicates = sorted(
-        {
-            monitor.name
-            for monitor in monitors
-            if sum(m.name == monitor.name for m in monitors) > 1
-        }
-    )
+    counts = Counter(m.name for m in monitors)
+    duplicates = sorted(name for name, count in counts.items() if count > 1)
     if duplicates:
         raise ValueError(f"Duplicate monitor names: {', '.join(duplicates)}.")
-    return tuple(sources), tuple(monitors)
+    return sources, monitors
 
 
 def _normalize_time(time):
@@ -717,38 +524,34 @@ class Simulation:
                 plane_2d=plane_2d,
             )
             raster_options = None
-        # 1. Normalize alternative domain, grid, and time forms into one concrete design;
-        # this also returns any coordinate translation introduced by size-based domains.
+        # Coordinates, mesh and clock are resolved once for every input form.
+        spec = grid_spec
         if material_grid is None:
-            design, resolution, grid, time, offset, uses_realized_grid = (
-                _prepare_design(
-                    design=design,
-                    domain=domain,
-                    size=size,
-                    background=background,
-                    grid_spec=grid_spec,
-                    resolution=resolution,
-                    time=time,
-                    run_time=run_time,
-                    plane_2d=plane_2d,
-                )
+            design, offset, spec = _prepare_design(
+                design, _normalize_domain(domain, size), background, spec
             )
+            if spec is None:
+                grid = _realize_uniform_grid(design, resolution)
+            else:
+                grid = spec.realize(design)
+                resolution = (
+                    grid.minimum_spacing
+                    if spec.is_automatic
+                    else spec._target_spacing()
+                )
         else:
-            design, resolution, grid, time, offset, uses_realized_grid = (
-                _prepare_material_grid(
-                    material_grid,
-                    design=design,
-                    domain=domain,
-                    size=size,
-                    background=background,
-                    grid_spec=grid_spec,
-                    raster_options=raster_options,
-                    time=time,
-                    run_time=run_time,
-                    plane_2d=plane_2d,
-                )
+            design, grid, offset = _prepare_material_grid(
+                material_grid, design, domain, size, background, spec, raster_options
             )
-        # 2. Shift sources and monitors into the normalized domain coordinate system so their public positions remain physically unchanged.
+            resolution = material_grid.resolution
+
+        is_3d = bool(design.is_3d)
+        if time is None and run_time is not None:
+            clock = spec if spec is not None else GridSpec.uniform(grid.minimum_spacing)
+            dt = clock.resolve_time_step(grid, dims=3 if is_3d else 2)
+            time = np.arange(0.0, float(run_time) + 0.5 * dt, dt)
+        if not is_3d:
+            offset = grid_vector_to_physical_2d(offset, plane_2d)
         if offset != (0.0, 0.0, 0.0):
             sources = tuple(
                 _shift_device_to_domain(s, offset, plane_2d=plane_2d)
@@ -759,9 +562,6 @@ class Simulation:
                 for m in (monitors or ())
             )
 
-        # 3. Canonicalize devices, time, plane, and boundaries before resolving the setup
-        # device; subsequent cache identity depends on these normalized values.
-        is_3d = _design_is_3d(design)
         if is_3d and polarization != "tm":
             raise ValueError("polarization applies only to 2D simulations.")
         if (
@@ -793,12 +593,8 @@ class Simulation:
 
             if not isinstance(raster_options, RasterOptions):
                 raise TypeError("raster_options must be RasterOptions or None.")
-        setup_device_policy = _setup_device_policy_label(setup_device)
-        _, setup_device_resolved = _setup_device_context(
-            setup_device, design=design, resolution=resolution
-        )
-        # 4. Assign the fully normalized specification atomically through the frozen
-        # dataclass escape hatch so no partially initialized simulation is observable.
+        setup_device_policy, setup_device_resolved = _setup_device_policy(setup_device)
+        uses_realized_grid = spec is not None and spec.is_automatic
         object.__setattr__(self, "design", design)
         object.__setattr__(self, "material_grid", material_grid)
         object.__setattr__(self, "sources", sources)
@@ -827,7 +623,11 @@ class Simulation:
         tuple of float
             Width, height, and depth in metres. A 2D simulation has zero depth.
         """
-        return _design_domain(self.design)
+        return (
+            float(self.design.width),
+            float(self.design.height),
+            float(self.design.depth),
+        )
 
     @property
     def domain(self):
@@ -849,7 +649,7 @@ class Simulation:
         bool
             ``True`` for a three-dimensional lattice and ``False`` for a 2D plane.
         """
-        return _design_is_3d(self.design)
+        return bool(self.design.is_3d)
 
     @property
     def dt(self):
@@ -887,23 +687,16 @@ class Simulation:
         This is an advanced introspection method. Use :meth:`updated_copy` to
         construct a modified simulation instead of editing the returned values.
         """
-        return (
-            self.design,
-            self.material_grid,
-            self.sources,
-            self.monitors,
-            self.boundaries,
-            self.resolution,
-            self.grid,
-            self.time,
-            self.plane_2d,
-            self.polarization,
-            self.grid_spec,
-            self.run_time,
-            self.setup_device_policy,
-            self.normalize_source,
-            self.raster_options,
-        )
+        return tuple(self._spec_values().values())
+
+    def _spec_values(self) -> dict[str, Any]:
+        # Preserve declaration order in cache identity and exclude derived state.
+        derived = {"setup_device_resolved", "coordinate_offset", "_uses_realized_grid"}
+        return {
+            f.name: getattr(self, f.name)
+            for f in fields(Simulation)
+            if f.name not in derived
+        }
 
     def __eq__(self, other):
         # Compare canonical cache tokens so array content, not object identity, defines equality.
@@ -948,29 +741,17 @@ class Simulation:
         Replacement goes through the normal constructor validation and therefore
         produces independent compilation-cache identity when numerical inputs change.
         """
-        # Reject unknown replacement keys before reconstructing through the canonical constructor.
-        allowed = {
-            "design",
-            "material_grid",
-            "sources",
-            "monitors",
-            "boundaries",
-            "resolution",
-            "time",
-            "plane_2d",
-            "polarization",
-            "grid_spec",
-            "run_time",
-            "setup_device",
-            "normalize_source",
-            "raster_options",
-        }
-        unknown = set(changes) - allowed
+        values = self._spec_values()
+        del values["grid"]
+        values["setup_device"] = values.pop("setup_device_policy")
+        if self.material_grid is not None:
+            values["design"] = None
+        unknown = changes.keys() - values.keys()
         if unknown:
             raise TypeError(
                 f"Unknown Simulation field(s): {', '.join(sorted(unknown))}."
             )
-        # 2. Preserve the existing coordinate translation unless the design itself changes; replacement devices must be shifted into that normalized domain.
+        # Preserve the existing coordinate translation unless the design itself changes; replacement devices must be shifted into that normalized domain.
         material_source_changed = "design" in changes or "material_grid" in changes
         offset = (0.0, 0.0, 0.0) if material_source_changed else self.coordinate_offset
         if offset != (0.0, 0.0, 0.0):
@@ -980,23 +761,6 @@ class Simulation:
                         _shift_device_to_domain(value, offset, plane_2d=self.plane_2d)
                         for value in changes[name] or ()
                     )
-        # 3. Start from the current public specification and overlay validated changes so omitted values retain their normalized forms.
-        values = {
-            "design": None if self.material_grid is not None else self.design,
-            "material_grid": self.material_grid,
-            "sources": self.sources,
-            "monitors": self.monitors,
-            "boundaries": self.boundaries,
-            "resolution": self.resolution,
-            "time": self.time,
-            "plane_2d": self.plane_2d,
-            "polarization": self.polarization,
-            "grid_spec": self.grid_spec,
-            "run_time": self.run_time,
-            "setup_device": self.setup_device_policy,
-            "normalize_source": self.normalize_source,
-            "raster_options": self.raster_options,
-        }
         values.update(changes)
         if "design" in changes and "material_grid" not in changes:
             values["material_grid"] = None
