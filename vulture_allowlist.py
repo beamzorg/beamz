@@ -163,6 +163,8 @@ MaterialVariant.references
 MaterialVariant.conditions
 
 # Public modal diagnostics/reference API, exercised by notebooks and tests.
+inverse_operator
+inverse_magnetic_operator
 unresolved_flux
 normalized_to
 
