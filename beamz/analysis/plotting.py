@@ -11,6 +11,8 @@ from typing import Any, cast
 import numpy as np
 
 from beamz._helpers import get_si_scale_and_label
+from beamz._plane_array import physical_crop
+from beamz._region_array import RegionArray
 from beamz.analysis._coordinates import _axis_extent, monitor_plane_coordinates_3d
 from beamz.analysis.data import (
     AnalysisData,
@@ -229,6 +231,12 @@ def plot_design(
     return fig, ax
 
 
+def _plane(values: Any, normal: str, index: int) -> np.ndarray:
+    """Select the plane before reading a lazy, broadcast or device volume."""
+    selector = tuple(index if a == normal else slice(None) for a in "zyx")
+    return np.asarray(physical_crop(values[selector]))
+
+
 def extract_axis_aligned_slice(
     values,
     *,
@@ -242,7 +250,7 @@ def extract_axis_aligned_slice(
     unit=1.0,
 ) -> AxisSlice:
     """Extract a 3D array plane and attach consistent display coordinates."""
-    array = np.asarray(values)
+    array = values if isinstance(values, RegionArray) else np.asarray(values)
     normal = str(axis).lower()
     if array.ndim != 3 or normal not in _PLANE_AXES:
         raise ValueError("Axis-aligned slices require a 3D array and x, y, or z axis.")
@@ -269,7 +277,7 @@ def extract_axis_aligned_slice(
         else index * float(step) - offset[normal]
     )
     return AxisSlice(
-        np.take(array, index, axis=i),
+        _plane(array, normal, index).copy(),
         normal,
         vertical,
         horizontal,
@@ -854,7 +862,7 @@ def plot_simulation_permittivity(
     micrometres. A 3D simulation accepts one x, y, or z slice (z=0 by default).
     """
     materials = sim._material_grid()
-    eps = np.real(np.asarray(materials.permittivity))
+    eps = materials.permittivity
     grid = materials.grid
     origin = _simulation_origin(sim)
     edges = {
@@ -878,12 +886,13 @@ def plot_simulation_permittivity(
             0,
             len(edges[normal]) - 2,
         )
-        eps = np.take(eps, int(index), axis=_AXIS_INDEX[normal])
+        eps = _plane(eps, normal, int(index))
     elif sim.plane_2d != "xy" or normal != "z":
         raise ValueError("2D permittivity plotting currently supports the xy plane.")
     vertical, horizontal = _PLANE_AXES[normal]
     x_edges, y_edges = edges[horizontal] / _UM, edges[vertical] / _UM
     fig, ax = _figure_axes(ax, figsize=figsize or (7.0, 4.5))
+    eps = np.real(np.asarray(eps))
     image, _ = plot_field_view(
         ax, eps, x_edges=x_edges, y_edges=y_edges, cmap=cmap, vmin=vmin, vmax=vmax
     )
@@ -980,7 +989,7 @@ def plot_simulation(
             values = [_material_category_array(materials.permittivity)]
     else:
         fields = static_fields(sim)
-        eps = np.asarray(fields.permittivity)
+        eps = fields.permittivity
         if eps.ndim != 3:
             return plot_design(
                 sim.design,
@@ -1153,29 +1162,17 @@ def _plot_image(
     *,
     ax=None,
     figsize=None,
-    extent=None,
     xlabel="x (um)",
     ylabel="y (um)",
     title=None,
-    cmap="RdBu",
     colorbar=True,
     show=True,
-    vmin=None,
-    vmax=None,
     xlim=None,
     ylim=None,
-    interpolation="nearest",
+    **image,
 ):
     fig, ax = _figure_axes(ax, figsize=(6.0, 4.0) if figsize is None else figsize)
-    im, _view = plot_field_view(
-        ax,
-        values,
-        extent=extent,
-        cmap=cmap,
-        vmin=vmin,
-        vmax=vmax,
-        interpolation=interpolation,
-    )
+    im, _ = plot_field_view(ax, values, **image)
     ax.set(xlabel=xlabel, ylabel=ylabel)
     if title:
         ax.set_title(title)
@@ -1210,12 +1207,14 @@ def _select_saved_field(da, *, frame=None, z=None, y=None):
     return selected
 
 
-def _monitor_frequency_index(data, frequency):
+def _monitor_frequency_index(data, frequency, frequency_index: int | None = None):
     freqs = np.asarray(data.frequencies, dtype=float)
     if freqs.size == 0:
         raise ValueError(f"Monitor {data.name!r} has no DFT data.")
     if frequency is None:
-        return 0, freqs
+        if frequency_index is None:
+            return 0, freqs
+        frequency = freqs[int(np.clip(frequency_index, 0, freqs.size - 1))]
     return int(np.argmin(np.abs(freqs - float(frequency)))), freqs
 
 
@@ -1372,14 +1371,7 @@ def plot_dft_field(
         raise ValueError("DFT field monitor plane_normal must be one of x, y, or z.")
     axis0, axis1 = _PLANE_AXES[axis]
 
-    freqs = np.asarray(data.frequencies, dtype=float)
-    selected_frequency = (
-        freqs[int(np.clip(frequency_index, 0, max(freqs.size - 1, 0)))]
-        if frequency is None and freqs.size
-        else frequency
-    )
-    f_idx, freqs = _monitor_frequency_index(data, selected_frequency)
-
+    f_idx, freqs = _monitor_frequency_index(data, frequency, frequency_index)
     field_key = str(field)
     coordinate_context = data.coordinates
     plane_shape, target0, target1, sample_region = _monitor_plane_shape_and_coords(
@@ -1402,43 +1394,30 @@ def plot_dft_field(
         origin = _simulation_origin(coordinate_context)
     origin_by_axis = dict(zip("xyz", map(float, origin), strict=True))
     grid = getattr(coordinate_context, "grid", None)
-    plot_x_edges = plot_y_edges = None
-    intervals = {}
-    if grid is not None:
-        edges = []
-        for name in (axis1, axis0):
+
+    def bounds(name: str, points: np.ndarray) -> np.ndarray:
+        if grid is not None:
             interval = sample_region.axis_interval(name)
             if interval is None:
                 raise ValueError(
                     "A 3D DFT monitor is missing a tangential grid interval."
                 )
-            intervals[name] = interval
-            bounds = grid.axis_edges(name)[interval.start : interval.stop + 1]
-            edges.append((bounds - origin_by_axis[name]) / _UM)
-        x_edges, y_edges = edges
-        extent = (x_edges[0], x_edges[-1], y_edges[0], y_edges[-1])
-        if not all(map(_edges_are_uniform, edges)):
-            plot_x_edges, plot_y_edges = edges
-    else:
-        # Uniform monitor coordinates are cell centres, so the border is
-        # half a sample beyond the first and last coordinate on each axis.
-        bounds = []
-        for name, points in ((axis1, target1), (axis0, target0)):
+            edges = grid.axis_edges(name)[interval.start : interval.stop + 1]
+        else:
+            # Uniform coordinates are centres. Show the outside cell faces.
             coords = np.asarray(points, dtype=float)
-            step = (
-                np.diff(coords).mean()
-                if coords.size > 1
-                else float(simulation.resolution)
-            )
-            bounds.extend(
-                (edge - origin_by_axis[name]) / _UM
-                for edge in (coords[0] - step / 2, coords[-1] + step / 2)
-            )
-        extent = tuple(bounds)
-    fig, ax = _figure_axes(ax, figsize=figsize)
+            step = np.diff(coords).mean() if coords.size > 1 else float(data.resolution)
+            edges = np.array([coords[0] - step / 2, coords[-1] + step / 2])
+        return (edges - origin_by_axis[name]) / _UM
+
+    x_edges, y_edges = bounds(axis1, target1), bounds(axis0, target0)
     coordinates: dict[str, Any] = dict(
-        extent=extent, x_edges=plot_x_edges, y_edges=plot_y_edges
+        extent=(x_edges[0], x_edges[-1], y_edges[0], y_edges[-1])
     )
+    graded = not all(map(_edges_are_uniform, (x_edges, y_edges)))
+    if graded:
+        coordinates.update(x_edges=x_edges, y_edges=y_edges)
+    fig, ax = _figure_axes(ax, figsize=figsize)
     im, _ = plot_field_view(
         ax,
         view,
@@ -1455,10 +1434,10 @@ def plot_dft_field(
         materials = simulation.materials
         if materials is None:
             return
-        eps = np.asarray(materials.permittivity)
+        eps = materials.permittivity
         if eps.ndim != 3 or not eps.size:
             return
-        if plot_x_edges is not None:
+        if graded:
             # Apply the same intervals used for the monitor image to its material crop.
             selectors = []
             for name, offset, count in zip(
@@ -1470,12 +1449,12 @@ def plot_dft_field(
                         return
                     selectors.append(index)
                 else:
-                    interval = intervals[name]
+                    interval = sample_region.intervals[name]
                     start, stop = interval.start - offset, interval.stop - offset
                     if not 0 <= start < stop <= count:
                         return
                     selectors.append(slice(start, stop))
-            values = eps[tuple(selectors)]
+            values = physical_crop(eps[tuple(selectors)])
             coords: dict[str, Any] = coordinates
         else:
             # Uniform snapshots can extend beyond the monitor. Resolve both the
@@ -1526,8 +1505,7 @@ def plot_dft_field(
         ax.vlines(x_edges, y_edges[0], y_edges[-1], **style)
         ax.hlines(y_edges, x_edges[0], x_edges[-1], **style)
 
-    ax.set_xlabel(f"{axis1} (um)")
-    ax.set_ylabel(f"{axis0} (um)")
+    ax.set(xlabel=f"{axis1} (um)", ylabel=f"{axis0} (um)")
     plane_value = position - origin_by_axis[axis]
     ax.set_title(f"cross section at {axis}={plane_value / _UM:.2f} (um)")
     if xlim is not None:

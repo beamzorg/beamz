@@ -18,6 +18,25 @@ from beamz.design import MaterialGrid
 from beamz.design.raster import Grid, Material, Scene, rasterize
 
 
+@pytest.mark.parametrize("axis", "xyz")
+def test_section_reads_only_one_material_plane(axis):
+    from beamz._region_array import RegionArray
+
+    volume = np.arange(6 * 5 * 4).reshape(6, 5, 4)
+    normal = "zyx".index(axis)
+    reads = []
+
+    def read(window):
+        reads.append(window)
+        return volume[window]
+
+    lazy = RegionArray(volume.shape, volume.dtype, read)
+    section = extract_axis_aligned_slice(lazy, axis=axis, index=2, step=1.0)
+    assert len(reads) == 1 and reads[0][normal] == slice(2, 3)
+    np.testing.assert_array_equal(section.values, np.take(volume, 2, axis=normal))
+    assert not np.shares_memory(section.values, volume)
+
+
 def test_dft_field_plot_keeps_compiled_uniform_monitor_region():
     """Re-snapping decimal bounds with the grid can add a spurious edge cell."""
     dx = 100e-9
