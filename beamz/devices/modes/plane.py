@@ -403,6 +403,9 @@ def _local_mode_plane_spec(
         )
         bounds[a] = (axis_origins[a], float(axis_origins[a] + length))
     return {
+        "width": width,
+        "height": height,
+        "resolution": resolution,
         "scalar_permittivity": physical_crop(
             np.asarray(eps_profile)[tuple(crop_slices)]
         ),
@@ -457,16 +460,10 @@ def _solve_mode_plane_3d(
     yee_tensors=None,
     magnetic_tensors=None,
     frequency,
-    resolution,
     dt,
     axis,
     direction,
-    grid_shape,
-    center,
-    width,
-    height,
     plane_index,
-    offset_index,
     mode_index,
     polarization,
     target_neff,
@@ -475,34 +472,25 @@ def _solve_mode_plane_3d(
     solver_direction=None,
     material_origin_zyx=(0, 0, 0),
     solver=solve_beamz_mode,
-    grid=None,
     force_symmetry=False,
     min_aperture_fraction: float | None = None,
     solver_padding_cells: int | tuple[int, int] | None = None,
+    **geometry: Any,
 ) -> DiscreteMode | _SolverMode:
     """Solve one finite 3D mode plane and return globally indexed fields."""
     axis_index = _AXIS_POS_3D[axis]
     profile_index = int(plane_index) - int(material_origin_zyx[axis_index])
     eps_profile = np.moveaxis(permittivity, axis_index, 0)[profile_index]
+    halo = TENSOR_MODE_NORMAL_HALO if yee_tensors or magnetic_tensors else 0
     local_plane = _local_mode_plane_spec(
         eps_profile,
         axis=axis,
-        grid_shape=grid_shape,
-        center=center,
-        width=width,
-        height=height,
         plane_index=plane_index,
-        offset_index=offset_index,
-        resolution=resolution,
-        snapped_region=snapped_region,
-        aperture_pad_cells=(
-            0 if solver_padding_cells is None else solver_padding_cells
-        ),
-        normal_halo_cells=(
-            TENSOR_MODE_NORMAL_HALO if yee_tensors or magnetic_tensors else 0
-        ),
+        aperture_pad_cells=solver_padding_cells or 0,
+        normal_halo_cells=halo,
         material_origin_zyx=material_origin_zyx,
-        grid=grid,
+        snapped_region=snapped_region,
+        **geometry,
     )
 
     def crop(tensors):
@@ -518,17 +506,13 @@ def _solve_mode_plane_3d(
     )
     local_tensors = crop(electric_support)
     local_magnetic = crop(magnetic_tensors)
-    component_permittivity, component_permeability = _local_component_materials(
-        permittivity, permeability, local_plane, yee_materials=yee_materials
+    epsilon, mu = _local_component_materials(
+        permittivity,
+        permeability,
+        local_plane,
+        yee_materials=yee_materials,
+        magnetic=local_magnetic,
     )
-    if local_magnetic:
-        # Read just the active H diagonal. A one-channel tensor is isotropic.
-        component_permeability = {}
-        for i, a in enumerate("xyz"):
-            packed = local_magnetic["mu_h" + a]
-            component_permeability["H" + a] = np.asarray(
-                packed[0 if len(packed) == 1 else i], dtype=float
-            )
     electric_coupled = has_cross_terms(local_tensors)
     coupled = electric_coupled or has_cross_terms(local_magnetic)
     if coupled:
@@ -544,7 +528,7 @@ def _solve_mode_plane_3d(
             )
         if not electric_coupled:
             local_tensors = _diagonal_electric_support(
-                component_permittivity, local_plane["grid_shape"]
+                epsilon, local_plane["grid_shape"]
             )
         local_magnetic = {
             name: expand_packed(value) for name, value in local_magnetic.items()
@@ -587,15 +571,15 @@ def _solve_mode_plane_3d(
         ModePlaneSpec(
             scalar_permittivity=local_plane["scalar_permittivity"],
             frequency=frequency,
-            resolution=resolution,
+            resolution=local_plane["resolution"],
             dt=dt,
             axis=axis,
             direction=direction,
             solver_direction=solver_direction or direction,
             transverse_axes=cast(tuple[AxisName, AxisName], plane_axes_3d(axis)),
             grid_shape=local_plane["grid_shape"],
-            component_permittivity=component_permittivity,
-            component_permeability=component_permeability,
+            component_permittivity=epsilon,
+            component_permeability=mu,
             diagonal_permittivity=diagonal_permittivity,
             yee_tensors=local_tensors,
             offdiagonal_permittivity=cross_profiles("epsilon"),
@@ -603,10 +587,10 @@ def _solve_mode_plane_3d(
             magnetic_tensors=local_magnetic,
             offdiagonal_permeability=(cross_profiles("mu") if local_magnetic else {}),
             center=local_plane["center"],
-            width=float(width),
-            height=float(height),
-            plane_index=int(local_plane["plane_index"]),
-            offset_index=int(local_plane["offset_index"]),
+            width=float(local_plane["width"]),
+            height=float(local_plane["height"]),
+            plane_index=local_plane["plane_index"],
+            offset_index=local_plane["offset_index"],
             mode_index=int(mode_index),
             polarization=polarization,
             target_neff=target,
@@ -619,26 +603,19 @@ def _solve_mode_plane_3d(
         )
     )
     origins = local_plane["axis_origins"]
-    mode = replace(
-        mode,
-        diagnostics={
-            **mode.diagnostics,
-            "solver_padding_cells": solver_padding_cells,
-            "solver_bounds": local_plane["solver_bounds"],
-        },
+    diagnostics = dict(
+        mode.diagnostics,
+        solver_padding_cells=solver_padding_cells,
+        solver_bounds=local_plane["solver_bounds"],
     )
     if isinstance(mode, _SolverMode):
-        return replace(
-            mode,
-            grid_edges=tuple(
-                edges + origins[name]
-                for name, edges in zip(
-                    mode.transverse_axes, mode.grid_edges, strict=True
-                )
-            ),
-        )
+        axes = zip(mode.transverse_axes, mode.grid_edges, strict=True)
+        edges = tuple(values + origins[name] for name, values in axes)
+        return replace(mode, grid_edges=edges, diagnostics=diagnostics)
     return _shift_discrete_mode_to_global(
-        mode, origin_zyx=local_plane["origin_zyx"], axis_offset=origins[axis]
+        replace(mode, diagnostics=diagnostics),
+        origin_zyx=local_plane["origin_zyx"],
+        axis_offset=origins[axis],
     )
 
 
@@ -675,18 +652,17 @@ def _local_diagonal_materials(tensors, normal_axis, profile_index, crop, *, shap
             raise ValueError(
                 f"{property_name} tensor must have compact shape (1|3|6, z, y, x)"
             )
+        section = np.moveaxis(tensor, normal_axis + 1, 1)[:, profile_index]
         return {
-            component: np.moveaxis(
-                tensor[0 if tensor.shape[0] == 1 else index], normal_axis, 0
-            )[profile_index][crop]
-            for index, component in enumerate(("xx", "yy", "zz"))
+            a + a: section[0 if len(section) == 1 else i][crop]
+            for i, a in enumerate("xyz")
         }
 
     return profiles("epsilon"), profiles("mu")
 
 
 def _local_component_materials(
-    permittivity, permeability, local_plane, *, yee_materials=None
+    permittivity, permeability, local_plane, *, yee_materials=None, magnetic=None
 ):
     """Sample local voxel materials on the six Yee component lattices."""
     origin = local_plane["material_start"]
@@ -696,33 +672,43 @@ def _local_component_materials(
         selection = tuple(slice(i, i + n) for i, n in zip(origin, shape, strict=True))
         return np.asarray(values)[selection]
 
+    samples = {}
     if yee_materials:
         missing = {_TENSOR[c] for c in shapes} - yee_materials.keys()
         if missing:
             raise ValueError(
                 f"Mode plane is missing Yee materials: {', '.join(sorted(missing))}."
             )
-        samples = {}
-        for component, shape in shapes.items():
-            name = _TENSOR[component]
-            result = crop(yee_materials[name], shape)
-            if result.shape != shape:
+        for c, extent in shapes.items():
+            name = _TENSOR[c]
+            value = crop(yee_materials[name], extent)
+            if value.shape != extent:
                 raise ValueError(
-                    f"Local {name} crop has shape {result.shape}, expected {shape}."
+                    f"Local {name} crop has shape {value.shape}, expected {extent}."
                 )
-            samples[component] = result
+            samples[c] = value
     else:
         shape = local_plane["grid_shape"]
-        cells = {
-            "E": crop(permittivity, shape),
-            "H": crop(np.broadcast_to(permeability, np.shape(permittivity)), shape),
-        }
-        samples = {
-            c: np.asarray(
-                sample_voxel_grid_at_component_3d(cells[c[0]], c, stored_shape=s)
+        cells = {"E": crop(permittivity, shape)}
+        if not magnetic:
+            cells["H"] = crop(
+                np.broadcast_to(permeability, np.shape(permittivity)), shape
             )
-            for c, s in shapes.items()
-        }
+        for c, extent in shapes.items():
+            if c[0] in cells:
+                samples[c] = np.asarray(
+                    sample_voxel_grid_at_component_3d(
+                        cells[c[0]], c, stored_shape=extent
+                    )
+                )
+
+    # Packed H tensors supersede scalar permeability at every magnetic site.
+    if magnetic:
+        for i, a in enumerate("xyz"):
+            packed = magnetic["mu_h" + a]
+            samples["H" + a] = np.asarray(
+                packed[0 if len(packed) == 1 else i], dtype=float
+            )
     return tuple({k: v for k, v in samples.items() if k[0] == kind} for kind in "EH")
 
 
