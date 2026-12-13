@@ -151,24 +151,22 @@ class RectilinearGrid:
     ) -> RectilinearGrid:
         """Realize constant per-axis spacings from a physical lower corner."""
         counts = _positive_counts(shape)
-        if isinstance(spacing, tuple):
-            spacings = tuple(float(value) for value in spacing)
-        else:
-            spacings = (float(spacing),) * 3
+        spacings = (
+            tuple(map(float, spacing))
+            if isinstance(spacing, tuple)
+            else (float(spacing),) * 3
+        )
         if len(spacings) != 3 or any(
             not np.isfinite(value) or value <= 0.0 for value in spacings
         ):
             raise ValueError("Grid spacing must contain three positive finite values.")
-        spacing_x, spacing_y, spacing_z = spacings
-        spacings = (spacing_x, spacing_y, spacing_z)
         lower = tuple(float(value) for value in origin)
         if len(lower) != 3 or not np.all(np.isfinite(lower)):
             raise ValueError("Grid origin must contain three finite coordinates.")
         return cls(
             *(
-                lower[index]
-                + spacings[index] * np.arange(counts[index] + 1, dtype=np.float64)
-                for index in range(3)
+                start + step * np.arange(n + 1, dtype=np.float64)
+                for start, step, n in zip(lower, spacings, counts, strict=True)
             )
         )
 
@@ -319,24 +317,12 @@ class RectilinearGrid:
         edges = self.axis_edges(axis)
         coordinate = float(coordinate)
         if snap == "lower":
-            return int(
-                np.clip(
-                    np.searchsorted(edges, coordinate, side="right") - 1,
-                    0,
-                    edges.size - 1,
-                )
-            )
+            return max(0, int(np.searchsorted(edges, coordinate, side="right")) - 1)
+        upper = min(int(np.searchsorted(edges, coordinate)), edges.size - 1)
         if snap == "upper":
-            return int(
-                np.clip(
-                    np.searchsorted(edges, coordinate, side="left"), 0, edges.size - 1
-                )
-            )
+            return upper
         if snap != "nearest":
             raise ValueError(f"Unknown grid snapping rule {snap!r}.")
-        upper = int(
-            np.clip(np.searchsorted(edges, coordinate, side="left"), 0, edges.size - 1)
-        )
         lower = max(0, upper - 1)
         return (
             lower
