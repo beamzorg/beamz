@@ -31,30 +31,23 @@ def _phase(state, ctx, coeffs, *, phase):
     axis = plan.layout.axis
     shapes = distributed.phase_shapes(plan.layout, phase)
     native_coefficients = ctx.config.backend != "jax"
-    loss = (
-        "decay"
-        if native_coefficients
-        else ("sigma_m" if phase == 0 else "conductivity")
-    )
+    loss = "decay" if native_coefficients else ("sigma_m", "conductivity")[phase]
     inputs = phase_inputs(state, ctx, coeffs, phase, loss=loss)
     edges = ctx.boundary.cpml.metallic_edges
 
     def update(origin, targets, sources, materials, terms, memories, _metrics):
         halos = distributed.phase_halos(plan.layout, phase, sources, attach=True)
+        # Pad each halo once, for both tangential derivatives.
+        padding = [(0, 0) if d == axis else (1, 1) for d in range(3)]
+        padded = tuple(jnp.pad(source, padding) for source in halos)
         fields, next_memories = [], []
         for component, target in enumerate(targets):
             shape = target.shape
             physical = shapes[component]
-            coords = []
-            valid = jnp.asarray(True)
-            constrained = jnp.asarray(False)
-            for d in range(3):
-                broadcast = [1, 1, 1]
-                broadcast[d] = shape[d]
-                coordinate = jnp.arange(shape[d]).reshape(broadcast) + (
-                    origin if d == axis else 0
-                )
-                coords.append(coordinate)
+            coords = list(jnp.indices(shape, sparse=True))
+            coords[axis] += origin
+            valid, constrained = jnp.asarray(True), jnp.asarray(False)
+            for d, coordinate in enumerate(coords):
                 valid = valid & (coordinate < physical[d])
                 if (phase == 0) == (d == 2 - component):
                     if _EDGES[d][0] in edges:
@@ -65,40 +58,24 @@ def _phase(state, ctx, coeffs, *, phase):
             for which, (source_component, derivative_axis) in enumerate(
                 CURL_TERMS[component]
             ):
-                source = halos[source_component]
-                # One-cell zero pads make both stagger directions static slices.
-                padding = [(0, 0) if d == axis else (1, 1) for d in range(3)]
-                padded = jnp.pad(source, padding)
-                starts = [1, 1, 1]
-                neighbor = starts.copy()
-                neighbor[derivative_axis] += 1 if phase == 0 else -1
-
-                def sample(indices, padded=padded, shape=shape):
-                    return padded[
-                        tuple(
-                            slice(start, start + n)
-                            for start, n in zip(indices, shape, strict=True)
-                        )
-                    ]
-
-                center, adjacent = sample(starts), sample(neighbor)
+                source = padded[source_component]
+                center = jax.lax.dynamic_slice(source, (1, 1, 1), shape)
+                neighbor = [1, 1, 1]
+                neighbor[derivative_axis] = 2 if phase == 0 else 0
+                adjacent = jax.lax.dynamic_slice(source, neighbor, shape)
                 derivative = (
                     adjacent - center if phase == 0 else center - adjacent
                 ) / ctx.resolution
                 coordinate = coords[derivative_axis]
                 source_stop = shapes[3 + source_component][derivative_axis]
                 if phase == 0:
-                    derivative = cast(
-                        jax.Array,
-                        jnp.where(coordinate + 1 < source_stop, derivative, 0),
-                    )
+                    allowed = coordinate + 1 < source_stop
                 else:
-                    allowed = (coordinate > 0) & (coordinate < source_stop)
-                    if _EDGES[derivative_axis][0] in edges:
-                        allowed = allowed | (coordinate == 0)
-                    if _EDGES[derivative_axis][1] in edges:
-                        allowed = allowed | (coordinate == source_stop)
-                    derivative = cast(jax.Array, jnp.where(allowed, derivative, 0))
+                    low, high = _EDGES[derivative_axis]
+                    allowed = (coordinate >= int(low not in edges)) & (
+                        coordinate < source_stop + int(high in edges)
+                    )
+                derivative = jnp.where(allowed, derivative, 0)
                 term_index = 2 * component + which
                 if not terms:
                     curl = curl + (1 if which == 0 else -1) * derivative
@@ -106,26 +83,20 @@ def _phase(state, ctx, coeffs, *, phase):
                 term = terms[term_index]
                 original = memories[term_index]
                 memory = distributed.unpack_psi(original)
-                packed = jnp.arange(term.slab.low + term.slab.high)
-                global_positions = cast(
-                    jax.Array,
-                    jnp.where(
-                        packed < term.slab.low,
-                        packed,
-                        physical[term.axis] - term.slab.high + packed - term.slab.low,
-                    ),
+                lo, hi = term.slab.low, term.slab.high
+                stop = physical[term.axis]
+                positions = jnp.concatenate(
+                    (jnp.arange(lo), jnp.arange(stop - hi, stop))
                 )
-                indices = global_positions - (origin if term.axis == axis else 0)
+                indices = positions - (origin if term.axis == axis else 0)
                 owned = (indices >= 0) & (indices < shape[term.axis])
                 reshape = [1, 1, 1]
-                reshape[term.axis] = len(packed)
+                reshape[term.axis] = lo + hi
                 selected = jnp.take(derivative, indices, axis=term.axis, mode="clip")
-                next_memory = cast(
-                    jax.Array,
-                    jnp.where(
-                        owned.reshape(reshape), term.b * memory + term.a * selected, 0
-                    ),
-                ).astype(memory.dtype)
+                updated = term.b * memory + term.a * selected
+                next_memory = jnp.where(owned.reshape(reshape), updated, 0).astype(
+                    memory.dtype
+                )
                 correction = selected * (term.inv_kappa - 1) + next_memory
                 # Positive out-of-range indices are dropped; negative indices must
                 # never wrap around and modify the opposite physical boundary.

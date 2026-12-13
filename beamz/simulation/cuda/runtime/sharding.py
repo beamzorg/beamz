@@ -63,17 +63,11 @@ def _phase(state, ctx, coeffs, *, phase):
         extent = targets[0].shape[axis]
         header = jnp.stack((jnp.int32(axis), origin, jnp.int32(tensor_update)))[None, :]
         geometry = jnp.concatenate((header, shapes), axis=0)
-        local_psi = tuple(map(distributed.unpack_psi, psi))
         local_psi = tuple(
             distributed._owned_psi(
-                value,
-                term,
-                axis=axis,
-                origin=origin,
-                extent=extent,
-                logical_shape=logical[term.component],
+                distributed.unpack_psi(v), t, plan.layout, origin, extent
             )
-            for value, term in zip(local_psi, terms, strict=True)
+            for v, t in zip(psi, terms, strict=True)
         )
         outputs = phase_call(
             abi.CUDA_SHARDED_TARGET,
