@@ -19,43 +19,42 @@ class MaterialProtocol(Protocol):
 
 _UNSET = object()
 
+# Both static materials and frequency-dependent poles store xx, yy, zz, xy, xz, yz.
+_PACKED_ENTRIES = ((0, 1, 2, 0, 0, 1), (0, 1, 2, 1, 2, 2))
+_MATRIX_INDEX = np.array(((0, 3, 4), (3, 1, 5), (4, 5, 2)))
+
+
+def _packed_from_any(value: Any, name: str, *, scaled: bool = True) -> np.ndarray:
+    array = np.asarray(value, dtype=np.float64)
+    if array.shape in ((), (3,)):
+        packed = np.zeros(6)
+        packed[:3] = array
+        return packed
+    if array.shape == (6,):
+        return array.copy()
+    if array.shape == (3, 3):
+        scale = np.abs(array).max(initial=1.0) if scaled else 1.0
+        if not np.allclose(array, array.T, rtol=1e-12, atol=1e-14 * scale):
+            raise ValueError(f"{name} must be symmetric.")
+        return array[_PACKED_ENTRIES]
+    raise ValueError(
+        f"{name} must be a scalar, three diagonal values, six packed symmetric "
+        "values, or a symmetric 3x3 matrix."
+    )
+
 
 def _tensor(
     value: Any,
     name: str,
     *,
-    positive_definite: bool,
+    positive_definite: bool = True,
 ) -> tuple[float, float, float, float, float, float]:
     """Normalize scalar, diagonal, packed, or matrix constitutive input."""
 
-    array = np.asarray(value, dtype=np.float64)
-    if array.shape == ():
-        scalar = float(array)
-        packed = (scalar, scalar, scalar, 0.0, 0.0, 0.0)
-    elif array.shape == (3,):
-        packed = (float(array[0]), float(array[1]), float(array[2]), 0.0, 0.0, 0.0)
-    elif array.shape == (6,):
-        packed = tuple(float(component) for component in array)
-    elif array.shape == (3, 3):
-        if not np.allclose(array, array.T, rtol=1e-12, atol=1e-14):
-            raise ValueError(f"{name} must be symmetric.")
-        packed = (
-            float(array[0, 0]),
-            float(array[1, 1]),
-            float(array[2, 2]),
-            float(array[0, 1]),
-            float(array[0, 2]),
-            float(array[1, 2]),
-        )
-    else:
-        raise ValueError(
-            f"{name} must be a scalar, three diagonal values, six packed "
-            "symmetric values, or a symmetric 3x3 matrix."
-        )
+    packed = _packed_from_any(value, name, scaled=False)
     if not np.isfinite(packed).all():
         raise ValueError(f"{name} must contain finite values.")
-    xx, yy, zz, xy, xz, yz = packed
-    matrix = np.asarray(((xx, xy, xz), (xy, yy, yz), (xz, yz, zz)))
+    matrix = packed[_MATRIX_INDEX]
     eigenvalues = np.linalg.eigvalsh(matrix)
     scale = max(1.0, float(np.max(np.abs(matrix))))
     tolerance = 64.0 * np.finfo(float).eps * scale
@@ -63,7 +62,7 @@ def _tensor(
         raise ValueError(f"{name} must be positive definite.")
     if not positive_definite and np.any(eigenvalues < -tolerance):
         raise ValueError(f"{name} must be positive semidefinite.")
-    return packed  # type: ignore[return-value]
+    return tuple(packed.tolist())
 
 
 def _compact(tensor: tuple[float, ...]):
@@ -103,31 +102,16 @@ class Material:
             raise TypeError("Pass only one of permittivity or epsilon_r.")
         if permeability is not _UNSET and mu_r is not _UNSET:
             raise TypeError("Pass only one of permeability or mu_r.")
-        epsilon = (
-            1.0
-            if permittivity is epsilon_r is _UNSET
-            else (epsilon_r if epsilon_r is not _UNSET else permittivity)
-        )
-        mu = (
-            1.0
-            if permeability is mu_r is _UNSET
-            else (mu_r if mu_r is not _UNSET else permeability)
-        )
-        object.__setattr__(
-            self,
-            "_epsilon_r",
-            _tensor(epsilon, "permittivity", positive_definite=True),
-        )
-        object.__setattr__(
-            self,
-            "_mu_r",
-            _tensor(mu, "permeability", positive_definite=True),
-        )
-        object.__setattr__(
-            self,
-            "_conductivity",
-            _tensor(conductivity, "conductivity", positive_definite=False),
-        )
+        if epsilon_r is not _UNSET:
+            permittivity = epsilon_r
+        if mu_r is not _UNSET:
+            permeability = mu_r
+        eps = 1.0 if permittivity is _UNSET else permittivity
+        mu = 1.0 if permeability is _UNSET else permeability
+        object.__setattr__(self, "_epsilon_r", _tensor(eps, "permittivity"))
+        object.__setattr__(self, "_mu_r", _tensor(mu, "permeability"))
+        sigma = _tensor(conductivity, "conductivity", positive_definite=False)
+        object.__setattr__(self, "_conductivity", sigma)
 
     @property
     def permittivity(self):
@@ -157,8 +141,7 @@ class Material:
     @property
     def max_permittivity(self) -> float:
         """Return the largest principal relative permittivity."""
-        xx, yy, zz, xy, xz, yz = self._epsilon_r
-        return float(np.linalg.eigvalsh(((xx, xy, xz), (xy, yy, yz), (xz, yz, zz)))[-1])
+        return float(np.linalg.eigvalsh(np.asarray(self._epsilon_r)[_MATRIX_INDEX])[-1])
 
     def get_sample(self, x=0, y=0, z=None):
         """Return permittivity, permeability, and conductivity."""
@@ -190,28 +173,14 @@ class Material:
 
     def updated_copy(self, **changes):
         """Return a material with selected coefficients replaced."""
-        allowed = {
-            "permittivity",
-            "permeability",
-            "conductivity",
-            "epsilon_r",
-            "mu_r",
-        }
-        unknown = set(changes) - allowed
+        aliases = {"permittivity": "epsilon_r", "permeability": "mu_r"}
+        unknown = (
+            changes.keys() - aliases.keys() - set(aliases.values()) - {"conductivity"}
+        )
         if unknown:
             raise TypeError(f"Unknown Material field(s): {', '.join(sorted(unknown))}.")
-        values = {
-            "permittivity": self.permittivity,
-            "permeability": self.permeability,
-            "conductivity": self.conductivity,
-        }
-        if "epsilon_r" in changes:
-            if "permittivity" in changes:
-                raise TypeError("Pass only one of permittivity or epsilon_r.")
-            values["permittivity"] = changes.pop("epsilon_r")
-        if "mu_r" in changes:
-            if "permeability" in changes:
-                raise TypeError("Pass only one of permeability or mu_r.")
-            values["permeability"] = changes.pop("mu_r")
-        values.update(changes)
-        return type(self)(**values)
+        for name, alias in aliases.items():
+            if alias not in changes:
+                changes.setdefault(name, getattr(self, name))
+        changes.setdefault("conductivity", self.conductivity)
+        return type(self)(**changes)

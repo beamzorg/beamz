@@ -31,47 +31,18 @@ import numpy as np
 import numpy.typing as npt
 
 from beamz.const import EPS_0, LIGHT_SPEED, MU_0
-from beamz.design.materials import Material
-
-_PACKED_INDEX = ((0, 3, 4), (3, 1, 5), (4, 5, 2))
-
-
-def _packed_from_any(value: Any, name: str) -> np.ndarray:
-    """Return a symmetric tensor as a packed ``(xx, yy, zz, xy, xz, yz)`` array."""
-
-    array = np.asarray(value, dtype=np.float64)
-    if array.shape == ():
-        return np.array([array, array, array, 0.0, 0.0, 0.0], dtype=np.float64)
-    if array.shape == (3,):
-        return np.array([*array, 0.0, 0.0, 0.0], dtype=np.float64)
-    if array.shape == (6,):
-        return array.copy()
-    if array.shape == (3, 3):
-        if not np.allclose(
-            array, array.T, rtol=1e-12, atol=1e-14 * np.abs(array).max(initial=1.0)
-        ):
-            raise ValueError(f"{name} must be symmetric.")
-        return np.array(
-            [
-                array[0, 0],
-                array[1, 1],
-                array[2, 2],
-                array[0, 1],
-                array[0, 2],
-                array[1, 2],
-            ]
-        )
-    raise ValueError(
-        f"{name} must be a scalar, three diagonal values, six packed symmetric "
-        "values, or a symmetric 3x3 matrix."
-    )
+from beamz.design.materials import (
+    _MATRIX_INDEX,
+    _PACKED_ENTRIES,
+    Material,
+    _packed_from_any,
+)
 
 
 def packed_to_matrix(packed) -> np.ndarray:
     """Expand packed ``(xx, yy, zz, xy, xz, yz)`` values into a 3x3 matrix."""
 
-    packed = np.asarray(packed)
-    return packed[..., np.asarray(_PACKED_INDEX)]
+    return np.asarray(packed)[..., _MATRIX_INDEX]
 
 
 def _matrix_from_any(
@@ -85,11 +56,9 @@ def _matrix_from_any(
     if array.shape == (3,):
         return np.diag(array)
     if array.shape == (6,):
-        return packed_to_matrix(array).astype(dtype)
-    if array.shape == (9,):
+        return packed_to_matrix(array)
+    if array.shape in ((9,), (3, 3)):
         return array.reshape(3, 3).copy()
-    if array.shape == (3, 3):
-        return array.copy()
     raise ValueError(
         f"{name} must be a scalar, three diagonal values, six packed symmetric "
         "values, nine row-major values, or a 3x3 matrix."
@@ -99,17 +68,7 @@ def _matrix_from_any(
 def _symmetric_packed(matrix: np.ndarray) -> np.ndarray:
     """Packed ``(xx, yy, zz, xy, xz, yz)`` symmetric part of a 3x3 matrix."""
 
-    symmetric = 0.5 * (matrix + matrix.T)
-    return np.array(
-        [
-            symmetric[0, 0],
-            symmetric[1, 1],
-            symmetric[2, 2],
-            symmetric[0, 1],
-            symmetric[0, 2],
-            symmetric[1, 2],
-        ]
-    )
+    return (0.5 * (matrix + matrix.T))[_PACKED_ENTRIES]
 
 
 def skew_values(matrix) -> np.ndarray:
@@ -312,7 +271,7 @@ class TensorPole:
 
     @property
     def weight_matrix(self) -> np.ndarray:
-        return packed_to_matrix(np.asarray(self.weight))
+        return packed_to_matrix(self.weight)
 
     @property
     def edot_packed(self) -> np.ndarray:
@@ -499,19 +458,16 @@ def _poles(values, name: str) -> tuple:
 
 def _pole_spec(pole):
     if isinstance(pole, GyrotropicPole):
-        return {
-            "gyrotropic": [
-                pole.strength,
-                pole.resonance,
-                pole.damping,
-                list(pole.gyration),
-            ]
-        }
-    if pole.edot is not None:
-        return {
-            "ccpr": [pole.resonance, pole.damping, list(pole.weight), list(pole.edot)]
-        }
-    return [pole.resonance, pole.damping, list(pole.weight)]
+        params = [pole.strength, pole.resonance, pole.damping, list(pole.gyration)]
+        return {"gyrotropic": params}
+    params = [pole.resonance, pole.damping, list(pole.weight)]
+    return params if pole.edot is None else {"ccpr": [*params, list(pole.edot)]}
+
+
+def _pole_scales(pole: TensorPole | GyrotropicPole) -> tuple[float, ...]:
+    strength = np.sqrt(np.abs(pole.weight_matrix).max())
+    derivative = float(np.abs(getattr(pole, "edot_packed", 0.0)).max())
+    return pole.resonance, pole.damping, strength, derivative
 
 
 def _pole_from_spec(spec):
@@ -642,20 +598,15 @@ class AnisotropicMedium(Material):
             permeability=_symmetric_packed(mu),
             conductivity=np.diag(sigma).copy(),
         )
-        object.__setattr__(
-            self, "_epsilon_skew", tuple(float(v) for v in skew_values(epsilon))
-        )
-        object.__setattr__(self, "_mu_skew", tuple(float(v) for v in skew_values(mu)))
-        object.__setattr__(self, "_sigma", tuple(float(v) for v in sigma.reshape(-1)))
-        object.__setattr__(
-            self, "_sigma_m", tuple(float(v) for v in sigma_m.reshape(-1))
-        )
-        object.__setattr__(
-            self, "electric_poles", _poles(electric_poles, "electric_poles")
-        )
-        object.__setattr__(
-            self, "magnetic_poles", _poles(magnetic_poles, "magnetic_poles")
-        )
+        object.__setattr__(self, "_epsilon_skew", tuple(skew_values(epsilon).tolist()))
+        object.__setattr__(self, "_mu_skew", tuple(skew_values(mu).tolist()))
+        object.__setattr__(self, "_sigma", tuple(sigma.ravel().tolist()))
+        object.__setattr__(self, "_sigma_m", tuple(sigma_m.ravel().tolist()))
+        for name, poles in (
+            ("electric_poles", electric_poles),
+            ("magnetic_poles", magnetic_poles),
+        ):
+            object.__setattr__(self, name, _poles(poles, name))
         if frequency_range is not None:
             band = tuple(float(f) for f in frequency_range)
             if (
@@ -681,17 +632,7 @@ class AnisotropicMedium(Material):
         """
 
         poles = (*self.electric_poles, *self.magnetic_poles)
-        scales = [
-            s
-            for p in poles
-            for s in (
-                p.resonance,
-                p.damping,
-                np.sqrt(np.abs(p.weight_matrix).max()),
-                float(np.abs(getattr(p, "edot_packed", 0.0)).max()),
-            )
-            if s > 0.0
-        ]
+        scales = [s for p in poles for s in _pole_scales(p) if s > 0.0]
         if not scales:
             return
         frequencies = np.geomspace(min(scales) * 1e-4, max(scales) * 1e4, 8192) / (
@@ -806,14 +747,12 @@ class AnisotropicMedium(Material):
     @property
     def permittivity_matrix(self) -> np.ndarray:
         """Full static (high-frequency) relative permittivity, 3x3."""
-        return packed_to_matrix(np.asarray(self._epsilon_r)) + skew_matrix(
-            self._epsilon_skew
-        )
+        return packed_to_matrix(self._epsilon_r) + skew_matrix(self._epsilon_skew)
 
     @property
     def permeability_matrix(self) -> np.ndarray:
         """Full static (high-frequency) relative permeability, 3x3."""
-        return packed_to_matrix(np.asarray(self._mu_r)) + skew_matrix(self._mu_skew)
+        return packed_to_matrix(self._mu_r) + skew_matrix(self._mu_skew)
 
     @property
     def conductivity_matrix(self) -> np.ndarray:
@@ -993,13 +932,7 @@ class AnisotropicMedium(Material):
         else:
             poles = (*self.electric_poles, *self.magnetic_poles)
             scales = [
-                max(
-                    p.resonance,
-                    p.damping,
-                    np.sqrt(np.abs(p.weight_matrix).max()),
-                    float(np.abs(getattr(p, "edot_packed", 0.0)).max()),
-                    float(np.linalg.norm(getattr(p, "gyration", (0.0, 0.0, 0.0)))),
-                )
+                max(*_pole_scales(p), np.linalg.norm(getattr(p, "gyration", 0.0)))
                 for p in poles
             ]
             frequencies = np.geomspace(min(scales) / 1e3, max(scales) * 1e3, 4096) / (
@@ -1041,29 +974,19 @@ class AnisotropicMedium(Material):
         conductivities are written as nested 3x3 lists.
         """
 
-        def poles(values):
-            return [_pole_spec(p) for p in values]
-
-        def tensor(packed, skew):
-            if any(skew):
-                matrix = packed_to_matrix(np.asarray(packed)) + skew_matrix(skew)
-                return matrix.tolist()
-            return list(packed)
-
         sigma = self.conductivity_matrix
+        diagonal = np.array_equal(sigma, np.diag(np.diag(sigma)))
+        eps = self.permittivity_matrix if any(self._epsilon_skew) else self._epsilon_r
+        mu = self.permeability_matrix if any(self._mu_skew) else self._mu_r
         spec = {
-            "permittivity": tensor(self._epsilon_r, self._epsilon_skew),
-            "permeability": tensor(self._mu_r, self._mu_skew),
-            "conductivity": (
-                list(self._conductivity[:3])
-                if np.array_equal(sigma, np.diag(np.diag(sigma)))
-                else sigma.tolist()
-            ),
-            "electric_poles": poles(self.electric_poles),
-            "magnetic_poles": poles(self.magnetic_poles),
-            "frequency_range": (
-                None if self.frequency_range is None else list(self.frequency_range)
-            ),
+            "permittivity": np.asarray(eps).tolist(),
+            "permeability": np.asarray(mu).tolist(),
+            "conductivity": (sigma.diagonal() if diagonal else sigma).tolist(),
+            "electric_poles": [_pole_spec(p) for p in self.electric_poles],
+            "magnetic_poles": [_pole_spec(p) for p in self.magnetic_poles],
+            "frequency_range": list(self.frequency_range)
+            if self.frequency_range
+            else None,
         }
         if any(self._sigma_m):
             spec["magnetic_conductivity"] = self.magnetic_conductivity_matrix.tolist()
