@@ -6,8 +6,7 @@ import os
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass, replace
-from importlib import import_module
+from dataclasses import dataclass, fields, replace
 from typing import Any, Literal
 
 import numpy as np
@@ -62,18 +61,13 @@ from beamz.simulation.model import (
 )
 from beamz.simulation.preparation_trace import trace_preparation
 from beamz.simulation.results import MonitorResults as MonitorResults
-from beamz.simulation.results import RunProgress
+from beamz.simulation.results import RunProgress, _analysis_function
 from beamz.simulation.results import SimulationResults as SimulationResults
 from beamz.simulation.results import SimulationRun as SimulationRun
 
 _MONITOR_TYPES = (FieldMonitor, FieldRecorder, FluxMonitor, ModeMonitor)
 _MAX_MATERIAL_GRIDS = 4
 _MATERIAL_GRID_CACHE = OrderedDict()
-
-
-def _analysis_function(module: str, name: str):
-    """Resolve analysis lazily so solver imports remain dependency-safe."""
-    return getattr(import_module(f"beamz.analysis.{module}"), name)
 
 
 def _normalize_domain(domain, size):
@@ -113,17 +107,14 @@ def _shift_devices(
     plane: str = "xy",
 ) -> tuple[Any, ...]:
     # Only planar Gaussian positions use in-plane coordinates.
+    # Only planar Gaussian positions use in-plane coordinates.
     shifted = []
     for device in devices or ():
         position = getattr(device, "position", None)
-        planar = position is not None and len(position) == 2
-        shifted.append(
-            device.shifted(
-                lattice.in_plane_vector_2d(offset, plane)
-                if planar and len(offset) == 3
-                else offset
-            )
-        )
+        delta = offset
+        if position is not None and len(position) == 2 and len(offset) == 3:
+            delta = lattice.in_plane_vector_2d(offset, plane)
+        shifted.append(device.shifted(delta))
     return tuple(shifted)
 
 
@@ -657,23 +648,16 @@ class Simulation:
 
     def _spec_values(self) -> dict[str, Any]:
         # Constructor keywords in canonical cache order, plus the realized grid.
-        return dict(
-            design=self.design,
-            material_grid=self.material_grid,
-            sources=self.sources,
-            monitors=self.monitors,
-            boundaries=self.boundaries,
-            resolution=self.resolution,
-            grid=self.grid,
-            time=self.time,
-            plane_2d=self.plane_2d,
-            polarization=self.polarization,
-            grid_spec=self.grid_spec,
-            run_time=self.run_time,
-            setup_device=self.setup_device_policy,
-            normalize_source=self.normalize_source,
-            raster_options=self.raster_options,
-        )
+        # Dataclass order defines cache identity. Host policy resolution and
+        # coordinate translations are derived, never constructor overrides.
+        derived = {"setup_device_resolved", "coordinate_offset", "_uses_realized_grid"}
+        return {
+            "setup_device" if f.name == "setup_device_policy" else f.name: getattr(
+                self, f.name
+            )
+            for f in fields(Simulation)
+            if f.name not in derived
+        }
 
     def __eq__(self, other):
         if not isinstance(other, Simulation):

@@ -210,7 +210,7 @@ class PlainProgress:
         if normalized_total is None:
             self._write_line(description)
         else:
-            self._write_progress(description, completed=0, total=normalized_total)
+            self.update(task_id)
         return task_id
 
     def update(
@@ -236,23 +236,21 @@ class PlainProgress:
         if not self._enabled:
             return
         if self._can_inline():
-            self._output.write(f"\r{_STATUS_MARKER}{message}\n")
-            self._output.flush()
+            _print_inline_status(message + "\n", file=self._output)
         else:
             self._output.write(f"{_STATUS_MARKER}{message}\n")
 
     def _write_progress(self, description: str, *, completed: int, total: int) -> None:
         if not self._enabled:
             return
-        message = _format_progress_message(
-            completed,
-            total,
-            label=description.rstrip("."),
-            unit="items",
-        )
         if self._can_inline():
-            self._output.write(f"\r{_STATUS_MARKER}{message}")
-            self._output.flush()
+            _print_inline_progress(
+                completed,
+                total,
+                label=description.rstrip("."),
+                unit="items",
+                file=self._output,
+            )
         elif completed == 0:
             self._output.write(f"{_STATUS_MARKER}{description}\n")
 
@@ -290,12 +288,8 @@ def _print_inline_progress(
     unit: str = "steps",
     file: TextIO | None = None,
 ) -> None:
-    import sys
-
-    output = file if file is not None else sys.stdout
     message = _format_progress_message(completed, total, label=label, unit=unit)
-    output.write(f"\r{_STATUS_MARKER}{message}")
-    output.flush()
+    _print_inline_status(message, file=file)
 
 
 def _finish_inline_progress(*, file: TextIO | None = None) -> None:
