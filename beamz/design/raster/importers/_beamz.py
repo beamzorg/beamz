@@ -87,142 +87,67 @@ def from_beamz(
             materials.append(material)
         return material_ids[key]
 
+    from beamz.design import structures
+
     background_id = add_material(design.background)
     objects = []
-    for index, structure in enumerate(design.structures, start=1):
-        from beamz.design.structures import Box as BeamZBox
-        from beamz.design.structures import Rectangle as BeamZRectangle
-        from beamz.design.structures import Sphere as BeamZSphere
+    planar = design.depth == 0
+    height = float(two_dimensional_depth) if planar else padded_size[2]
 
-        material_id = add_material(structure.material)
+    def upper(value: float, axis: int) -> float:
+        return (
+            padded_size[axis] if _same_coordinate(value, physical_size[axis]) else value
+        )
 
-        def add(
-            geometry: Any,
-            _material_id: int = material_id,
-            _index: int = index,
-        ) -> None:
-            objects.append(Object(geometry, _material_id, _index, _index))
-
-        if isinstance(structure, BeamZBox):
-            lower_values = tuple(float(value) for value in structure.lower)
-            upper_values = tuple(float(value) for value in structure.upper)
-            lower = (lower_values[0], lower_values[1], lower_values[2])
-            upper = (upper_values[0], upper_values[1], upper_values[2])
-            if design.depth == 0:
-                lower = (lower[0], lower[1], 0.0)
-                upper = (upper[0], upper[1], float(two_dimensional_depth))
-            elif lower[2] == upper[2]:
-                lower = (lower[0], lower[1], 0.0)
-                upper = (upper[0], upper[1], padded_size[2])
-            adjusted_upper = tuple(
-                padded_size[axis]
-                if _same_coordinate(upper[axis], physical_size[axis])
-                else upper[axis]
-                for axis in range(3)
-            )
-            geometry = Box(
-                lower,
-                (adjusted_upper[0], adjusted_upper[1], adjusted_upper[2]),
-            )
-            add(geometry)
-            continue
-        if isinstance(structure, BeamZSphere):
-            center = np.asarray(structure.center, dtype=np.float64)
-            radius = float(structure.radius)
-            if design.depth == 0:
-                squared_cross_section = radius**2 - float(center[2]) ** 2
-                if squared_cross_section <= 0.0:
+    for index, item in enumerate(design.structures, start=1):
+        material_id = add_material(item.material)
+        if isinstance(item, structures.Sphere):
+            x, y, z = item.center
+            radius = float(item.radius)
+            if planar:
+                # The design plane cuts the sphere at z=0.
+                squared = radius**2 - z**2
+                if squared <= 0.0:
                     continue
-                cross_section_radius = np.sqrt(squared_cross_section)
-                add(
-                    Cylinder(
-                        center=(float(center[0]), float(center[1])),
-                        radius=float(cross_section_radius),
-                        z_min=0.0,
-                        z_max=float(two_dimensional_depth),
-                    )
+                geometry = Cylinder((x, y), float(np.sqrt(squared)), 0.0, height)
+            else:
+                geometry = Sphere((x, y, z), radius)
+        elif isinstance(item, structures.Box):
+            x, y, z = item.lower
+            right, top, end = item.upper
+            if planar or z == end:
+                z, end = 0.0, height
+            geometry = Box((x, y, z), (upper(right, 0), upper(top, 1), upper(end, 2)))
+        else:
+            sidewall = float(getattr(item, "sidewall_angle", 0.0) or 0.0)
+            z = 0.0 if planar else float(getattr(item, "z", 0.0) or 0.0)
+            depth = float(getattr(item, "depth", 0.0) or design.depth)
+            end = height if planar else upper(z + depth, 2)
+            if isinstance(item, structures.Rectangle) and not sidewall:
+                x, y, _ = item.vertices[0]
+                right, top, _ = item.vertices[2]
+                geometry = Box((x, y, z), (upper(right, 0), upper(top, 1), end))
+            else:
+                vertices = _extend_clipped_polygon(
+                    tuple((float(x), float(y)) for x, y, *_ in item.vertices),
+                    design_size=physical_size[:2],
+                    padded_size=padded_size[:2],
                 )
-                continue
-
-            add(
-                Sphere(
-                    center=(float(center[0]), float(center[1]), float(center[2])),
-                    radius=radius,
+                holes = tuple(
+                    tuple((float(x), float(y)) for x, y, *_ in ring)
+                    for ring in getattr(item, "interiors", ())
                 )
-            )
-            continue
-
-        sidewall = float(getattr(structure, "sidewall_angle", 0.0) or 0.0)
-        if isinstance(structure, BeamZRectangle) and sidewall == 0.0:
-            z_min = (
-                0.0
-                if design.depth == 0
-                else float(structure.z if structure.z is not None else 0.0)
-            )
-            depth = (
-                float(two_dimensional_depth)
-                if design.depth == 0
-                else float(structure.depth or design.depth)
-            )
-            x_min, y_min, *_ = structure.vertices[0]
-            geometry = Box(
-                (float(x_min), float(y_min), z_min),
-                (
-                    padded_size[0]
-                    if _same_coordinate(
-                        float(x_min + structure.width), physical_size[0]
+                if len(vertices) < 3:
+                    raise TypeError(
+                        f"Unsupported BeamZ structure {type(item).__name__}."
                     )
-                    else float(x_min + structure.width),
-                    padded_size[1]
-                    if _same_coordinate(
-                        float(y_min + structure.height), physical_size[1]
+                polygon = Polygon(vertices, holes)
+                if sidewall:
+                    reference = float(getattr(item, "width_to_z", 0.0) or 0.0)
+                    geometry = TaperedExtrudedPolygon(
+                        polygon, z, end, sidewall, reference
                     )
-                    else float(y_min + structure.height),
-                    padded_size[2]
-                    if design.depth > 0
-                    and _same_coordinate(z_min + depth, physical_size[2])
-                    else z_min + depth,
-                ),
-            )
-            add(geometry)
-            continue
-
-        vertices = _extend_clipped_polygon(
-            tuple((float(x), float(y)) for x, y, *_ in structure.vertices),
-            design_size=physical_size[:2],
-            padded_size=padded_size[:2],
-        )
-        holes = tuple(
-            tuple((float(x), float(y)) for x, y, *_ in ring)
-            for ring in getattr(structure, "interiors", ())
-        )
-        if len(vertices) < 3:
-            raise TypeError(f"Unsupported BeamZ structure {type(structure).__name__}.")
-        z_min = float(getattr(structure, "z", 0.0))
-        depth = float(getattr(structure, "depth", 0.0))
-        if design.depth == 0:
-            z_min = 0.0
-            depth = float(two_dimensional_depth)
-        elif depth == 0:
-            depth = float(design.depth)
-        z_max = z_min + depth
-        if design.depth > 0 and _same_coordinate(z_max, physical_size[2]):
-            z_max = padded_size[2]
-        polygon = Polygon(vertices, holes)
-        geometry = (
-            TaperedExtrudedPolygon(
-                polygon,
-                z_min=z_min,
-                z_max=z_max,
-                sidewall_angle_degrees=sidewall,
-                width_to_z=float(getattr(structure, "width_to_z", 0.0) or 0.0),
-            )
-            if sidewall != 0.0
-            else ExtrudedPolygon(
-                polygon,
-                z_min=z_min,
-                z_max=z_max,
-            )
-        )
-        add(geometry)
+                else:
+                    geometry = ExtrudedPolygon(polygon, z, end)
+        objects.append(Object(geometry, material_id, index, index))
     return Scene(tuple(materials), tuple(objects), background_id)

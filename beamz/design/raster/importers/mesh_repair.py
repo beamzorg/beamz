@@ -152,22 +152,22 @@ def repair_mesh(
         if merged_vertices:
             actions.append(f"merged {merged_vertices} coincident vertices")
 
-    removed_degenerate = 0
-    if options.remove_degenerate:
-        mask = _nondegenerate_faces(repaired, tolerance)
-        removed_degenerate = int(len(mask) - np.count_nonzero(mask))
-        if removed_degenerate:
+    removed = {"degenerate": 0, "duplicate": 0}
+    for kind, enabled in (
+        ("degenerate", options.remove_degenerate),
+        ("duplicate", options.remove_duplicate_faces),
+    ):
+        if not enabled:
+            continue
+        mask = (
+            _nondegenerate_faces(repaired, tolerance)
+            if kind == "degenerate"
+            else repaired.unique_faces()
+        )
+        count = removed[kind] = int(len(mask) - np.count_nonzero(mask))
+        if count:
             repaired.update_faces(mask)
-            actions.append(f"removed {removed_degenerate} degenerate triangles")
-
-    removed_duplicates = 0
-    if options.remove_duplicate_faces:
-        mask = repaired.unique_faces()
-        removed_duplicates = int(len(mask) - np.count_nonzero(mask))
-        if removed_duplicates:
-            repaired.update_faces(mask)
-            actions.append(f"removed {removed_duplicates} duplicate triangles")
-
+            actions.append(f"removed {count} {kind} triangles")
     if options.remove_unreferenced_vertices:
         original = len(repaired.vertices)
         repaired.remove_unreferenced_vertices()
@@ -210,22 +210,19 @@ def repair_mesh(
     except ValueError as exc:
         inspection_error = str(exc)
     valid = after is not None and after.valid_for_rasterization
-    remaining_items = list(_remaining_issues(after, inspection_error))
-    if after is not None and inspection_error is not None:
-        remaining_items.append(inspection_error)
-    remaining_items.extend(warnings)
+    remaining = _remaining_issues(after, inspection_error) + tuple(warnings)
     report = MeshRepairReport(
         before=before,
         after=after,
         tolerance=tolerance,
         merged_vertices=merged_vertices,
-        removed_degenerate_triangles=removed_degenerate,
-        removed_duplicate_triangles=removed_duplicates,
+        removed_degenerate_triangles=removed["degenerate"],
+        removed_duplicate_triangles=removed["duplicate"],
         removed_unreferenced_vertices=removed_unreferenced,
         filled_triangles=filled_triangles,
         winding_or_normals_fixed=normals_fixed,
         valid_for_rasterization=valid,
         actions=tuple(actions),
-        remaining_issues=tuple(remaining_items),
+        remaining_issues=remaining,
     )
     return MeshRepairResult(mesh, report)
