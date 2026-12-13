@@ -1132,7 +1132,7 @@ def run_program(
     program: CompiledProgram, state: SimulationState, *, donate_state: bool = False
 ) -> SimulationState:
     """Place state and coefficients, then execute the program's cached scan."""
-    scan, arguments = _prepare_execution(**locals())
+    scan, arguments = _prepare_execution(program, state, donate_state=donate_state)
     return scan(*arguments)
 
 
@@ -1205,7 +1205,7 @@ def step_program(
     """Execute a program compiled for exactly one canonical timestep."""
     if program.config.num_steps != 1:
         raise ValueError("CompiledProgram.step() requires num_steps=1.")
-    return run_program(**locals())
+    return run_program(program, state, donate_state=donate_state)
 
 
 def _decode_monitor_results(
@@ -1305,7 +1305,9 @@ def compiled_xla_memory_analysis(
     program: CompiledProgram, state: SimulationState, *, monitor_steps: int
 ) -> dict:
     """Return backend memory data for the exact placed program and state."""
-    scan, arguments = _prepare_execution(program, runtime_inputs(**locals()))
+    scan, arguments = _prepare_execution(
+        program, runtime_inputs(program, state, monitor_steps=monitor_steps)
+    )
     compiled = (
         scan if hasattr(scan, "memory_analysis") else scan.lower(*arguments).compile()
     )

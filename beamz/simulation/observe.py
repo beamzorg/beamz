@@ -165,7 +165,9 @@ def source_normalization(
     sources, freqs, *, time=None, fields=None, dt=None, is_3d=True
 ):
     """Interpret source configuration as a frequency-domain normalization."""
-    return _source_normalization(**locals(), spectra={})
+    return _source_normalization(
+        sources, freqs, time=time, fields=fields, dt=dt, is_3d=is_3d, spectra={}
+    )
 
 
 def _source_normalization(sources, freqs, *, time, fields, dt, is_3d, spectra):

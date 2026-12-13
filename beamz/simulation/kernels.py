@@ -419,16 +419,6 @@ def tm_xy_curl_e_to_h_2d_metric(ez, metrics):
     return curls["Hx"], curls["Hy"]
 
 
-def _tm_e_curl(hx, hy, ez_shape, **options):
-    curls, _ = _yee_curls(
-        yee_curl_terms("E", False, "tm"),
-        {"Hx": hx, "Hy": hy},
-        target_shapes={"Ez": ez_shape},
-        **options,
-    )
-    return curls["Ez"]
-
-
 def tm_xy_curl_h_to_e_2d(
     hx,
     hy,
@@ -438,7 +428,16 @@ def tm_xy_curl_h_to_e_2d(
     periodic_axes=frozenset(),
     periodic_phases=(),
 ):
-    return _tm_e_curl(**locals())
+    curls, _ = _yee_curls(
+        yee_curl_terms("E", False, "tm"),
+        {"Hx": hx, "Hy": hy},
+        resolution=resolution,
+        target_shapes={"Ez": ez_shape},
+        metallic_edges=metallic_edges,
+        periodic_axes=periodic_axes,
+        periodic_phases=periodic_phases,
+    )
+    return curls["Ez"]
 
 
 def tm_xy_curl_h_to_e_2d_metric(
@@ -450,7 +449,16 @@ def tm_xy_curl_h_to_e_2d_metric(
     periodic_axes=frozenset(),
     periodic_phases=(),
 ):
-    return _tm_e_curl(**locals())
+    curls, _ = _yee_curls(
+        yee_curl_terms("E", False, "tm"),
+        {"Hx": hx, "Hy": hy},
+        metrics=metrics,
+        target_shapes={"Ez": ez_shape},
+        metallic_edges=metallic_edges,
+        periodic_axes=periodic_axes,
+        periodic_phases=periodic_phases,
+    )
+    return curls["Ez"]
 
 
 def te_xy_curl_e_to_h_2d(ex, ey, resolution, hz_shape):

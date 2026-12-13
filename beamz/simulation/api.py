@@ -6,7 +6,7 @@ import os
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, replace
 from importlib import import_module
 from typing import Any, Literal
 
@@ -558,16 +558,27 @@ class Simulation:
 
             if not isinstance(raster_options, RasterOptions):
                 raise TypeError("raster_options must be RasterOptions or None.")
-        # Freeze the resolved fields only. Constructor inputs such as scene and
-        # raster_grid are transient, even when a subclass declares extra fields.
-        resolved = locals().copy()
-        resolved["setup_device_policy"], resolved["setup_device_resolved"] = (
-            _setup_device_policy(setup_device)
-        )
-        resolved["coordinate_offset"] = tuple(map(float, offset))
-        resolved["_uses_realized_grid"] = spec is not None and spec.is_automatic
-        for field in fields(Simulation):
-            object.__setattr__(self, field.name, resolved[field.name])
+        # Store the public grid spec. Only the realized grid uses translated coordinates.
+        setup_device_policy, setup_device_resolved = _setup_device_policy(setup_device)
+        uses_realized_grid = spec is not None and spec.is_automatic
+        object.__setattr__(self, "design", design)
+        object.__setattr__(self, "material_grid", material_grid)
+        object.__setattr__(self, "sources", sources)
+        object.__setattr__(self, "monitors", monitors)
+        object.__setattr__(self, "boundaries", boundaries)
+        object.__setattr__(self, "resolution", resolution)
+        object.__setattr__(self, "grid", grid)
+        object.__setattr__(self, "time", time)
+        object.__setattr__(self, "plane_2d", plane_2d)
+        object.__setattr__(self, "polarization", polarization)
+        object.__setattr__(self, "grid_spec", grid_spec)
+        object.__setattr__(self, "run_time", run_time)
+        object.__setattr__(self, "setup_device_policy", setup_device_policy)
+        object.__setattr__(self, "setup_device_resolved", setup_device_resolved)
+        object.__setattr__(self, "normalize_source", normalize_source)
+        object.__setattr__(self, "raster_options", raster_options)
+        object.__setattr__(self, "coordinate_offset", tuple(float(v) for v in offset))
+        object.__setattr__(self, "_uses_realized_grid", uses_realized_grid)
 
     @property
     def size(self):
@@ -645,13 +656,24 @@ class Simulation:
         return tuple(self._spec_values().values())
 
     def _spec_values(self) -> dict[str, Any]:
-        # Preserve declaration order in cache identity and exclude derived state.
-        derived = {"setup_device_resolved", "coordinate_offset", "_uses_realized_grid"}
-        return {
-            f.name: getattr(self, f.name)
-            for f in fields(Simulation)
-            if f.name not in derived
-        }
+        # Constructor keywords in canonical cache order, plus the realized grid.
+        return dict(
+            design=self.design,
+            material_grid=self.material_grid,
+            sources=self.sources,
+            monitors=self.monitors,
+            boundaries=self.boundaries,
+            resolution=self.resolution,
+            grid=self.grid,
+            time=self.time,
+            plane_2d=self.plane_2d,
+            polarization=self.polarization,
+            grid_spec=self.grid_spec,
+            run_time=self.run_time,
+            setup_device=self.setup_device_policy,
+            normalize_source=self.normalize_source,
+            raster_options=self.raster_options,
+        )
 
     def __eq__(self, other):
         if not isinstance(other, Simulation):
@@ -696,8 +718,6 @@ class Simulation:
         """
         values = self._spec_values()
         del values["grid"]
-        del values["setup_device_policy"]
-        values["setup_device"] = self.setup_device_policy
         if self.material_grid is not None:
             values["design"] = None
         unknown = changes.keys() - values.keys()
@@ -921,7 +941,17 @@ class Simulation:
         Compatible native CUDA runs return detached CUDA field buffers when the
         budget allows, and use CPU snapshots when CUDA checkpoint storage is unavailable.
         """
-        return _execute("step", **locals())
+        return execute_simulation(
+            self,
+            "step",
+            state=state,
+            num_steps=1,
+            donate_state=donate_state,
+            backend=backend,
+            schedule=schedule,
+            expected_runs=expected_runs,
+            performance=False,
+        )
 
     def to_request(
         self,
@@ -1323,7 +1353,21 @@ class Simulation:
         Native CUDA returns detached checkpoints and can reuse its resident buffers
         when continuing immediately from the latest checkpoint.
         """
-        return _execute("advance", **locals())
+        return execute_simulation(
+            self,
+            "advance",
+            state=state,
+            num_steps=num_steps,
+            donate_state=donate_state,
+            progress=bool(progress),
+            store_full_materials=bool(store_full_materials),
+            sharding=sharding,
+            backend=backend,
+            schedule=schedule,
+            expected_runs=expected_runs,
+            performance=bool(performance),
+            progress_callback=progress_callback,
+        )
 
     def run(
         self,
@@ -1410,7 +1454,19 @@ class Simulation:
         final :class:`SimulationState` is required. Use :meth:`step` only for
         state-only single-timestep debugging.
         """
-        return _execute("run", **locals())
+        return execute_simulation(
+            self,
+            "run",
+            progress=bool(progress),
+            store_full_materials=bool(store_full_materials),
+            sharding=sharding,
+            backend=backend,
+            schedule=schedule,
+            expected_runs=expected_runs,
+            termination=termination,
+            performance=bool(performance),
+            progress_callback=progress_callback,
+        )
 
     def plot(self, **kwargs):
         """Create a Matplotlib view of the simulation layout.
@@ -1529,14 +1585,3 @@ class Simulation:
         """
         # Route display through the plotting API while changing only the presentation flag.
         return self.view3d(**kwargs)
-
-
-def _execute(
-    mode: Literal["step", "advance", "run"], *, self: Simulation, **options: Any
-) -> Any:
-    if mode == "step":
-        options.update(num_steps=1, performance=False)
-    else:
-        for name in ("progress", "store_full_materials", "performance"):
-            options[name] = bool(options[name])
-    return execute_simulation(self, mode, **options)

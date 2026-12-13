@@ -223,7 +223,18 @@ def density_to_polygons(
 
     Coordinates and spacings are in metres. Interior rings remain holes.
     """
-    options = locals().copy()
-    options.pop("material")
-    geometry = density_to_shapely_geometry(**options)
+    geometry = density_to_shapely_geometry(
+        density,
+        level=level,
+        x0=x0,
+        y0=y0,
+        dx=dx,
+        dy=dy,
+        min_area=min_area,
+        mode=mode,
+        sample_spacing=sample_spacing,
+        region_mask=region_mask,
+        fixed_solid=fixed_solid,
+        fixed_void=fixed_void,
+    )
     return shapely_geometry_to_polygons(geometry, material=material)
