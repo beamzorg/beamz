@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from itertools import chain
 from typing import Any, cast
 
 import numpy as np
@@ -42,157 +43,49 @@ def _merge_group_key(structure):
     )
 
 
-def _to_shapely(structure):
-    """Convert a beamz structure to a Shapely polygon, or None if not possible."""
-    if hasattr(structure, "interiors") and structure.interiors:
-        valid_interiors = [list(i_path) for i_path in structure.interiors if i_path]
-        if structure.vertices and valid_interiors:
-            poly = ShapelyPolygon(shell=structure.vertices, holes=valid_interiors)
-        elif structure.vertices:
-            poly = ShapelyPolygon(shell=structure.vertices)
-        else:
-            return None
-    elif hasattr(structure, "vertices") and structure.vertices:
-        poly = ShapelyPolygon(shell=structure.vertices)
-    else:
-        return None
-    return poly if poly.is_valid else None
-
-
-def _group_by_material(structures):
-    """Group structures by material key and convert to Shapely polygons.
-
-    Returns (material_groups, structures_to_remove) where material_groups maps
-    material_key -> list of (structure, shapely_polygon) tuples.
-    """
-    material_groups = {}
-    structures_to_remove = []
-    for structure in structures:
-        material = getattr(structure, "material", None)
-        if not material:
+def _unify_polygons(structures: tuple) -> tuple:
+    """Replace each compatible group at its first position in painter's order."""
+    groups = {}
+    for index, shape in enumerate(structures):
+        # Rings retain their parametric inner and outer radii.
+        if isinstance(shape, Ring) or not getattr(shape, "material", None):
             continue
-        key = _merge_group_key(structure)
-        shapely_poly = _to_shapely(structure)
-        if shapely_poly is None:
+        if not getattr(shape, "vertices", None):
             continue
-        material_groups.setdefault(key, []).append((structure, shapely_poly))
-        structures_to_remove.append(structure)
-    return material_groups, structures_to_remove
+        holes = [path for path in (getattr(shape, "interiors", ()) or ()) if path]
+        polygon = ShapelyPolygon(shape.vertices, holes)
+        if polygon.is_valid:
+            groups.setdefault(_merge_group_key(shape), {})[index] = polygon
 
-
-def _find_rings_to_preserve(material_groups, structures_to_remove):
-    """Identify Ring structures that should not be merged (they have interiors)."""
-    rings_to_preserve = []
-    for structure_group in material_groups.values():
-        if len(structure_group) <= 1:
+    result = [[shape] for shape in structures]
+    for group in groups.values():
+        if len(group) < 2:
             continue
-        for _idx, (struct, _shapely) in enumerate(structure_group):
-            if isinstance(struct, Ring):
-                rings_to_preserve.append(struct)
-                if struct in structures_to_remove:
-                    structures_to_remove.remove(struct)
-    return rings_to_preserve
-
-
-def _shapely_to_polygons(merged, material, first_structure):
-    """Convert a merged Shapely geometry back to beamz Polygon(s).
-
-    Returns a list of Polygon objects, or None if conversion fails.
-    """
-    depth = getattr(first_structure, "depth", 0)
-    z = getattr(first_structure, "z", 0)
-    sidewall_angle = getattr(first_structure, "sidewall_angle", 0.0)
-    width_to_z = getattr(first_structure, "width_to_z", 0.0)
-
-    def _geom_to_polygon(geom):
-        exterior_coords = list(geom.exterior.coords[:-1])
-        if not exterior_coords or len(exterior_coords) < 3:
-            return None
-        interior_coords_lists = [
-            list(interior.coords[:-1]) for interior in geom.interiors
-        ]
-        return Polygon(
-            vertices=exterior_coords,
-            interiors=interior_coords_lists,
-            material=material,
-            depth=depth,
-            z=z,
-            sidewall_angle=sidewall_angle,
-            width_to_z=width_to_z,
+        merged = unary_union(list(group.values()))
+        if merged.geom_type not in ("Polygon", "MultiPolygon"):
+            continue
+        parts = cast(
+            tuple[ShapelyPolygon, ...], tuple(getattr(merged, "geoms", (merged,)))
         )
-
-    if merged.geom_type == "Polygon":
-        poly = _geom_to_polygon(merged)
-        return [poly] if poly else None
-    elif merged.geom_type == "MultiPolygon":
-        polys = []
-        for geom in merged.geoms:
-            poly = _geom_to_polygon(geom)
-            if poly is None:
-                return None
-            polys.append(poly)
-        return polys
-    return None
-
-
-def _merge_groups(material_groups, rings_to_preserve, structures_to_remove):
-    """Merge each material group using Shapely union.
-
-    Returns (new_structures, updated structures_to_remove).
-    """
-    new_structures = []
-    for structure_group in material_groups.values():
-        filtered_group = [s for s in structure_group if s[0] not in rings_to_preserve]
-        if len(filtered_group) <= 1:
-            new_structures.extend([s[0] for s in filtered_group])
-            for s in filtered_group:
-                if s[0] in structures_to_remove:
-                    structures_to_remove.remove(s[0])
+        if any(len(part.exterior.coords) < 4 for part in parts):
             continue
-
-        shapely_polygons = [p[1] for p in filtered_group]
-        material = filtered_group[0][0].material
-        merged = unary_union(shapely_polygons)
-        result = _shapely_to_polygons(merged, material, filtered_group[0][0])
-
-        if result is not None:
-            new_structures.extend(result)
-        else:
-            # Fallback: keep originals
-            new_structures.extend([s[0] for s in structure_group])
-            for s_tuple in structure_group:
-                if s_tuple[0] in structures_to_remove:
-                    structures_to_remove.remove(s_tuple[0])
-
-    return new_structures, structures_to_remove
-
-
-def _rebuild_structure_list(
-    original, structures_to_remove, new_structures, material_groups
-):
-    """Rebuild the structure list, replacing merged groups at their original position."""
-    material_replacements = {}
-    for new_struct in new_structures:
-        if not (hasattr(new_struct, "material") and new_struct.material):
-            continue
-        key = _merge_group_key(new_struct)
-        for mat_key, group in material_groups.items():
-            if len(group) > 1 and mat_key == key:
-                material_replacements.setdefault(mat_key, []).append(new_struct)
-                break
-
-    rebuilt, used = [], set()
-    for structure in original:
-        if structure in structures_to_remove:
-            if not (hasattr(structure, "material") and structure.material):
-                continue
-            key = _merge_group_key(structure)
-            if key not in used and key in material_replacements:
-                rebuilt.extend(material_replacements[key])
-                used.add(key)
-        else:
-            rebuilt.append(structure)
-    return rebuilt
+        first = next(iter(group))
+        source = structures[first]
+        for index in group:
+            result[index] = []
+        result[first] = [
+            Polygon(
+                vertices=part.exterior.coords[:-1],
+                interiors=[ring.coords[:-1] for ring in part.interiors],
+                material=source.material,
+                depth=getattr(source, "depth", 0.0),
+                z=getattr(source, "z", 0.0),
+                sidewall_angle=getattr(source, "sidewall_angle", 0.0),
+                width_to_z=getattr(source, "width_to_z", 0.0),
+            )
+            for part in parts
+        ]
+    return tuple(chain.from_iterable(result))
 
 
 @dataclass(frozen=True, slots=True, eq=False, init=False)
@@ -268,35 +161,20 @@ class Design:
         structures=(),
     ):
         """Create a design domain with specified dimensions and background material."""
-        width_is_default = width is _DEFAULT_DOMAIN_SIZE
-        height_is_default = height is _DEFAULT_DOMAIN_SIZE
-        depth_is_default = depth is _DEFAULT_DOMAIN_SIZE
-        background_arg = background
-        if width_is_default:
-            width = 4 * µm
-        if height_is_default:
-            height = 4 * µm
-        if depth_is_default:
-            depth = 0
-        explicit_size = not (
-            width_is_default and height_is_default and depth_is_default
-        )
-        if (
-            background_arg is not None
-            and material is not None
-            and background_arg is not material
-        ):
-            raise ValueError("Pass only one of background=... or material=....")
-        if background_arg is not None:
-            material = background_arg
+        default = _DEFAULT_DOMAIN_SIZE
+        centered = background is not None and width is height is depth is default
+        if background is not None:
+            if material is not None and background is not material:
+                raise ValueError("Pass only one of background=... or material=....")
+            material = background
         if material is None:
-            material = Material(permittivity=1.0, permeability=1.0, conductivity=0.0)
+            material = Material()
         if not isinstance(material, MaterialProtocol):
             raise TypeError("Design background must satisfy MaterialProtocol.")
 
-        width = float(cast(float, width))
-        height = float(cast(float, height))
-        depth = float(cast(float, depth))
+        width = 4 * µm if width is default else float(cast(float, width))
+        height = 4 * µm if height is default else float(cast(float, height))
+        depth = 0.0 if depth is default else float(cast(float, depth))
         if not np.isfinite(width) or width <= 0:
             raise ValueError("Design width must be finite and positive.")
         if not np.isfinite(height) or height <= 0:
@@ -313,11 +191,7 @@ class Design:
         object.__setattr__(self, "depth", depth)
         object.__setattr__(self, "background", material)
         object.__setattr__(self, "structures", normalized_structures)
-        object.__setattr__(
-            self,
-            "_centered_coordinates",
-            bool(background_arg is not None and not explicit_size),
-        )
+        object.__setattr__(self, "_centered_coordinates", centered)
 
     @staticmethod
     def _validate_structure(structure):
@@ -372,26 +246,15 @@ class Design:
             Any of ``width``, ``height``, ``depth``, ``background``, or
             ``structures`` and their replacement values.
         """
-        unknown = set(changes) - {
-            "width",
-            "height",
-            "depth",
-            "background",
-            "structures",
-        }
-        if unknown:
-            names = ", ".join(sorted(unknown))
-            raise TypeError(f"Unknown Design field(s): {names}.")
+        dimensions = ("width", "height", "depth")
         values = {
-            "width": self.width,
-            "height": self.height,
-            "depth": self.depth,
-            "background": self.background,
-            "structures": self.structures,
+            k: getattr(self, k) for k in (*dimensions, "background", "structures")
         }
-        values.update(changes)
-        result = type(self)(**values)
-        if not ({"width", "height", "depth"} & changes.keys()):
+        unknown = changes.keys() - values.keys()
+        if unknown:
+            raise TypeError(f"Unknown Design field(s): {', '.join(sorted(unknown))}.")
+        result = type(self)(**(values | changes))
+        if changes.keys().isdisjoint(dimensions):
             object.__setattr__(
                 result, "_centered_coordinates", self._centered_coordinates
             )
@@ -399,17 +262,7 @@ class Design:
 
     def unified_polygons(self):
         """Return a design with compatible overlapping polygons merged."""
-        material_groups, structures_to_remove = _group_by_material(self.structures)
-        rings_to_preserve = _find_rings_to_preserve(
-            material_groups, structures_to_remove
-        )
-        new_structures, structures_to_remove = _merge_groups(
-            material_groups, rings_to_preserve, structures_to_remove
-        )
-        structures = _rebuild_structure_list(
-            self.structures, structures_to_remove, new_structures, material_groups
-        )
-        return self.updated_copy(structures=structures)
+        return self.updated_copy(structures=_unify_polygons(self.structures))
 
     def rasterize(
         self,

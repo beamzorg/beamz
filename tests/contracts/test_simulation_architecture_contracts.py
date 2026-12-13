@@ -210,6 +210,26 @@ def test_design_and_geometry_inputs_are_immutable_specs():
     assert box.material is core
 
 
+def test_polygon_union_preserves_painter_order_and_distinct_profiles():
+    core = Material(12.0)
+    left = Rectangle(position=(0, 0), width=2, height=2, depth=1, material=core)
+    right = left.updated_copy(position=(1, 0))
+    upper = left.updated_copy(z=2)
+    tapered = left.updated_copy(sidewall_angle=5)
+    ring = Ring(material=core, depth=1)
+    cover = left.updated_copy(material=Material(2.0))
+    structures = (upper, left, cover, ring, right, tapered, left)
+    design = Design(structures=structures)
+    merged = design.unified_polygons().structures
+
+    assert len(merged) == 5
+    assert merged[0] is upper and merged[2:] == (cover, ring, tapered)
+    assert isinstance(merged[1], Polygon)
+    assert merged[1].material is core and merged[1].depth == 1
+    assert {point[0] for point in merged[1].vertices} >= {0, 3}
+    assert design.structures == structures
+
+
 def test_simulation_replaces_design_functionally():
     sim, _ = _make_2d_sim(plane_2d="xy", steps=5)
     original = sim.design
