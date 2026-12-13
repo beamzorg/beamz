@@ -14,15 +14,12 @@ from beamz._helpers import get_si_scale_and_label
 from beamz.analysis._coordinates import monitor_plane_coordinates_3d
 from beamz.analysis.data import AnalysisData, analysis_inputs, static_fields
 from beamz.devices.visualization import visual_spec_from_device
+from beamz.lattice import _FIELD_COMPONENTS, plane_axes_3d
 from beamz.simulation.observe import source_field_amplitude_normalization
 
 _UM = 1e-6
 _AXIS_INDEX: dict[str, int] = {"z": 0, "y": 1, "x": 2}
-_PLANE_AXES: dict[str, tuple[str, str]] = {
-    "x": ("z", "y"),
-    "y": ("z", "x"),
-    "z": ("y", "x"),
-}
+_PLANE_AXES = {axis: plane_axes_3d(axis) for axis in "xyz"}
 _DESIGN_EXTENT: dict[str, str] = {
     "x": "width",
     "y": "height",
@@ -389,15 +386,12 @@ def plot_field_view(
     y_edges=None,
 ):
     """Plot scalar or complex field data through the shared image primitive."""
-    view = (
-        values
-        if isinstance(values, FieldView)
-        else (
-            _field_view(values, val="real" if val is None else val, vector=vector)
-            if val is not None or vector or np.iscomplexobj(values)
-            else FieldView(np.asarray(values), "scalar", False, False)
-        )
-    )
+    if isinstance(values, FieldView):
+        view = values
+    elif val is not None or vector or np.iscomplexobj(values):
+        view = _field_view(values, val="real" if val is None else val, vector=vector)
+    else:
+        view = FieldView(np.asarray(values), "scalar", False, False)
     array = view.values
     if array.ndim == 1:
         array = array[np.newaxis, :]
@@ -406,6 +400,8 @@ def plot_field_view(
         vmax = scale if np.isfinite(scale) and scale > 0.0 else 1.0
     if vmax is not None and vmin is None:
         vmin = 0.0 if view.magnitude else -float(vmax)
+    aspect = aspect or ("auto" if array.shape[0] == 1 else "equal")
+    colors = dict(cmap=cmap, norm=norm, vmin=vmin, vmax=vmax)
     if (x_edges is None) != (y_edges is None):
         raise ValueError("x_edges and y_edges must be provided together.")
     if x_edges is not None and y_edges is not None:
@@ -419,28 +415,16 @@ def plot_field_view(
                 f"field axis; got field {array.shape}, x {x_edges.shape}, "
                 f"and y {y_edges.shape}."
             )
-        image = ax.pcolormesh(
-            x_edges,
-            y_edges,
-            array,
-            shading="flat",
-            cmap=cmap,
-            norm=norm,
-            vmin=vmin,
-            vmax=vmax,
-        )
-        ax.set_aspect(aspect or ("auto" if array.shape[0] == 1 else "equal"))
+        image = ax.pcolormesh(x_edges, y_edges, array, shading="flat", **colors)
+        ax.set_aspect(aspect)
     else:
         image = ax.imshow(
             array,
             origin="lower",
             extent=extent,
-            cmap=cmap,
-            norm=norm,
-            aspect=aspect or ("auto" if array.shape[0] == 1 else "equal"),
-            vmin=vmin,
-            vmax=vmax,
+            aspect=aspect,
             interpolation=interpolation,
+            **colors,
         )
     return image, view
 
@@ -680,22 +664,16 @@ def _draw_field_eps_overlay(
     rgba = np.zeros((*core.shape, 4), dtype=float)
     rgba[core, :3] = eps_color[core, None]
     rgba[core, 3] = np.clip(float(alpha), 0.0, 1.0)
-    if x_edges is not None and y_edges is not None:
-        overlay = ax.pcolormesh(
-            x_edges,
-            y_edges,
-            rgba,
-            shading="flat",
-        )
-        ax.set_aspect("equal")
-        return overlay
-    return ax.imshow(
+    overlay, _ = plot_field_view(
+        ax,
         rgba,
-        origin="lower",
-        extent=(extent[0], extent[1], extent[2], extent[3]),
+        cmap=None,
+        extent=extent,
         aspect="equal",
-        interpolation="nearest",
+        x_edges=x_edges,
+        y_edges=y_edges,
     )
+    return overlay
 
 
 def _field_display_scale_and_units(field):
@@ -1975,69 +1953,48 @@ def plot_mode_field_components(
     else:
         axes = np.asarray(ax, dtype=object).reshape(shape)
         fig = axes.flat[0].figure
-    component_index = {name: idx for idx, name in enumerate(("Ex", "Ey", "Ez"))}
-    component_index.update({name: idx for idx, name in enumerate(("Hx", "Hy", "Hz"))})
-    grid_edges = getattr(modes, "grid_edges", None)
-    transverse_axes = getattr(modes, "transverse_axes", None)
-    neffs = []
-    for row, mode_index in enumerate(selected_modes):
-        neff = np.asarray(modes.neffs)[f_idx, mode_index]
-        neffs.append(neff)
-        for col, field_name in enumerate(fields):
-            if field_name not in component_index:
-                raise ValueError(f"Unsupported modal field component {field_name!r}.")
-            source = modes.e_fields if field_name.startswith("E") else modes.h_fields
-            values = np.asarray(source)[f_idx, mode_index, component_index[field_name]]
-            default_cmap = (
-                "RdBu"
-                if value_kind in {"real", "imag"}
-                else "twilight"
-                if value_kind == "phase"
-                else "magma"
-            )
-            raw_field = np.asarray(values)
-            field = (
-                raw_field
-                if grid_edges is not None and raw_field.ndim == len(grid_edges)
-                else np.squeeze(raw_field)
-            )
-            plot_edges = None
-            if grid_edges is not None and len(grid_edges) == field.ndim:
-                plot_edges = tuple(
-                    np.asarray(edge, dtype=float) / _UM for edge in grid_edges
+    # All modes in a solve share transverse coordinates and a colormap.
+    if not cmap:
+        cmap = {"real": "RdBu", "imag": "RdBu", "phase": "twilight"}.get(
+            value_kind, "magma"
+        )
+    edges = getattr(modes, "grid_edges", None)
+    if edges is not None:
+        edges = tuple(np.asarray(edge, dtype=float) / _UM for edge in edges)
+    names = getattr(modes, "transverse_axes", None)
+    neffs = np.asarray(modes.neffs)[f_idx, list(selected_modes)]
+    for col, name in enumerate(fields):
+        if name not in _FIELD_COMPONENTS:
+            raise ValueError(f"Unsupported modal field component {name!r}.")
+        source = modes.e_fields if name[0] == "E" else modes.h_fields
+        samples = np.asarray(source)[f_idx, :, "xyz".index(name[1])]
+        for row, mode in enumerate(selected_modes):
+            values = samples[mode]
+            if edges is None or values.ndim != len(edges):
+                values = np.squeeze(values)
+            x_edges = y_edges = None
+            xlabel = ylabel = "grid index"
+            if edges is not None and len(edges) == values.ndim in (1, 2):
+                labels = (
+                    names
+                    if names is not None and len(names) == len(edges)
+                    else ("axis 0", "axis 1")[: len(edges)]
                 )
-            if field.ndim == 2 and plot_edges is not None:
-                y_edges, x_edges = plot_edges
-                y_axis, x_axis = (
-                    tuple(transverse_axes)
-                    if transverse_axes is not None and len(transverse_axes) == 2
-                    else ("axis 0", "axis 1")
-                )
-                xlabel = f"{x_axis} (um)"
-                ylabel = f"{y_axis} (um)"
-            elif field.ndim == 1 and plot_edges is not None:
-                x_edges = plot_edges[0]
-                y_edges = np.asarray([-0.5, 0.5])
-                x_axis = (
-                    str(transverse_axes[0])
-                    if transverse_axes is not None and len(transverse_axes) == 1
-                    else "axis 0"
-                )
-                xlabel = f"{x_axis} (um)"
-                ylabel = ""
-            else:
-                x_edges = y_edges = None
-                xlabel = ylabel = "grid index"
+                x_edges = edges[-1]
+                y_edges = edges[0] if values.ndim == 2 else np.array([-0.5, 0.5])
+                xlabel = f"{labels[-1]} (um)"
+                ylabel = f"{labels[0]} (um)" if values.ndim == 2 else ""
+            axis = axes[row, col]
             plot_field_view(
-                axes[row, col],
-                field,
+                axis,
+                values,
                 val=value_kind,
-                cmap=cmap or default_cmap,
+                cmap=cmap,
                 x_edges=x_edges,
                 y_edges=y_edges,
             )
-            axes[row, col].set(
-                title=f"{field_name} mode {mode_index}, n_eff={np.real(neff):.4g}",
+            axis.set(
+                title=f"{name} mode {mode}, n_eff={np.real(neffs[row]):.4g}",
                 xlabel=xlabel,
                 ylabel=ylabel,
             )
@@ -2045,4 +2002,4 @@ def plot_mode_field_components(
     fig.tight_layout()
     if show:
         plt.show()
-    return fig, axes, np.asarray(neffs)
+    return fig, axes, neffs
