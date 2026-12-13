@@ -11,8 +11,13 @@ from typing import Any, cast
 import numpy as np
 
 from beamz._helpers import get_si_scale_and_label
-from beamz.analysis._coordinates import monitor_plane_coordinates_3d
-from beamz.analysis.data import AnalysisData, analysis_inputs, static_fields
+from beamz.analysis._coordinates import _axis_extent, monitor_plane_coordinates_3d
+from beamz.analysis.data import (
+    AnalysisData,
+    analysis_data,
+    analysis_inputs,
+    static_fields,
+)
 from beamz.devices.visualization import visual_spec_from_device
 from beamz.lattice import _FIELD_COMPONENTS, plane_axes_3d
 from beamz.simulation.observe import source_field_amplitude_normalization
@@ -1308,15 +1313,10 @@ def _coord_extent_um(da, *, sim=None):
         coord = np.asarray(da.coords[dim], dtype=float)
         if coord.size == 0:
             return (0.0, 1.0)
-        values = (coord - float(offset_by_dim.get(dim, 0.0))) / 1e-6
-        if values.size == 1:
-            return (float(values[0] - 0.5), float(values[0] + 0.5))
-        step = float(np.nanmedian(np.diff(values)))
-        return (float(values[0] - 0.5 * step), float(values[-1] + 0.5 * step))
+        values = (coord - float(offset_by_dim.get(dim, 0.0))) / _UM
+        return _axis_extent(values, fallback_step=1.0)
 
-    x0, x1 = axis_extent(x_dim)
-    y0, y1 = axis_extent(y_dim)
-    return (x0, x1, y0, y1), (x_dim, y_dim)
+    return (*axis_extent(x_dim), *axis_extent(y_dim)), (x_dim, y_dim)
 
 
 def _plot_image(
@@ -1391,35 +1391,34 @@ def _monitor_frequency_index(data, frequency):
     return int(np.argmin(np.abs(freqs - float(frequency)))), freqs
 
 
-def _available_dft_component(data, component):
-    try:
-        return np.asarray(data.field(component), dtype=np.complex128)
-    except ValueError:
-        return None
-
-
-def _monitor_dft_values(data, field_name, *, frequency=None, val="real"):
-    field_name = str(field_name or "Ez")
-    idx, freqs = _monitor_frequency_index(data, frequency)
-    if field_name in {"E", "H"}:
-        arrays = [
-            comp_values
-            for comp in (f"{field_name}{axis}" for axis in "xyz")
-            if (comp_values := _available_dft_component(data, comp)) is not None
-        ]
-        if not arrays:
-            raise ValueError(f"No DFT components found for field {field_name!r}.")
-        vector_val = (
-            val if str(val).lower() in {"abs^2", "power", "intensity"} else "abs"
-        )
-        return _field_view(
-            [array[idx] for array in arrays], val=vector_val, vector=True
-        ).values, freqs[idx]
-
-    values = _available_dft_component(data, field_name)
-    if values is None:
-        raise ValueError(f"No DFT component found for field {field_name!r}.")
-    return _field_view(values[idx], val=val).values, freqs[idx]
+def _dft_components(
+    data: AnalysisData, field: str, index: int, shape: tuple[int, ...] = ()
+) -> tuple[list[np.ndarray], bool]:
+    # Convert just the requested frequency bin, even for full 3D sweeps.
+    vector = field in {"E", "H"}
+    names = tuple(field + a for a in "xyz") if vector else (field,)
+    components = []
+    for name in names:
+        if name not in data.fields and (vector or not shape):
+            continue
+        samples = np.asarray(data.field(name)[index], dtype=np.complex128)
+        if shape:
+            expected = int(np.prod(shape))
+            if samples.size != expected:
+                raise ValueError(
+                    f"Recorded DFT plane has {samples.size} samples, but its exact "
+                    f"rectilinear coordinates require shape {shape} ({expected} samples)."
+                )
+            samples = samples.reshape(shape)
+        components.append(samples)
+    if not components:
+        if shape:
+            raise ValueError(
+                f"No DFT data recorded for derived field {field!r}. Expected at least one of: {', '.join(names)}."
+            )
+        label = "components" if vector else "component"
+        raise ValueError(f"No DFT {label} found for field {field!r}.")
+    return components, vector
 
 
 def _monitor_plane_shape_and_coords(simulation, monitor, *, region=None):
@@ -1434,38 +1433,6 @@ def _monitor_plane_shape_and_coords(simulation, monitor, *, region=None):
         coords0 = coords0[: plane_shape[0]]
         coords1 = coords1[: plane_shape[1]]
     return plane_shape, coords0, coords1, region
-
-
-def _reshape_dft_plane(values, f_idx, plane_shape):
-    shape = tuple(int(v) for v in plane_shape)
-    samples = np.asarray(values[f_idx], dtype=np.complex128)
-    expected = int(np.prod(shape))
-    if samples.size != expected:
-        raise ValueError(
-            f"Recorded DFT plane has {samples.size} samples, but its exact "
-            f"rectilinear coordinates require shape {shape} ({expected} samples)."
-        )
-    return samples.reshape(shape)
-
-
-def _dft_plane_components(data, field, frequency_index, plane_shape):
-    """Return one or more reshaped component planes for a DFT field request."""
-    field = str(field)
-    if field not in {"E", "H"}:
-        values = np.asarray(data.field(field), dtype=np.complex128)
-        return [_reshape_dft_plane(values, frequency_index, plane_shape)], False
-    names = tuple(f"{field}{axis}" for axis in "xyz")
-    components = [
-        _reshape_dft_plane(values, frequency_index, plane_shape)
-        for name in names
-        if (values := _available_dft_component(data, name)) is not None
-    ]
-    if not components:
-        raise ValueError(
-            f"No DFT data recorded for derived field {field!r}. "
-            f"Expected at least one of: {', '.join(names)}."
-        )
-    return components, True
 
 
 def _normalize_dft_components(components, normalization, frequency_index, count):
@@ -1694,7 +1661,7 @@ def plot_dft_field(
     plane_shape, target0, target1, sample_region = _monitor_plane_shape_and_coords(
         coordinate_context, monitor, region=sample_region
     )
-    components, vector = _dft_plane_components(data, field_key, f_idx, plane_shape)
+    components, vector = _dft_components(data, field_key, f_idx, plane_shape)
 
     if source_normalize:
         components = _normalize_dft_components(
@@ -1733,33 +1700,33 @@ def plot_dft_field(
             fallback_step=simulation.resolution,
         )
     fig, ax = _figure_axes(ax, figsize=figsize)
+    coordinates: dict[str, Any] = dict(
+        extent=extent, x_edges=plot_x_edges, y_edges=plot_y_edges
+    )
     im, _ = plot_field_view(
         ax,
         view,
-        extent=extent,
         cmap=cmap,
         vmin=vmin,
         vmax=vmax,
         percentile=percentile,
         aspect="equal",
-        x_edges=plot_x_edges,
-        y_edges=plot_y_edges,
+        **coordinates,
     )
+    position = float(getattr(monitor, "plane_position", 0.0))
 
     if overlay_core:
         _overlay_material_slice(
             ax,
             simulation,
             normal=axis,
-            position=float(getattr(monitor, "plane_position", 0.0)),
+            position=position,
             offsets=origin_by_axis,
             reverse=view.magnitude,
             alpha=eps_alpha,
             core_permittivity=core_permittivity,
             region=sample_region,
-            extent=extent,
-            x_edges=plot_x_edges,
-            y_edges=plot_y_edges,
+            **coordinates,
         )
 
     if show_grid and grid is not None:
@@ -1771,7 +1738,7 @@ def plot_dft_field(
 
     ax.set_xlabel(f"{axis1} (um)")
     ax.set_ylabel(f"{axis0} (um)")
-    plane_value = float(getattr(monitor, "plane_position", 0.0)) - origin_by_axis[axis]
+    plane_value = position - origin_by_axis[axis]
     ax.set_title(f"cross section at {axis}={plane_value / _UM:.2f} (um)")
     if xlim is not None:
         ax.set_xlim(*xlim)
@@ -1810,16 +1777,9 @@ def _monitor_extent_um(monitor, values, *, sim=None):
             getattr(sim, "coordinate_offset", (0.0, 0.0, 0.0)), dtype=float
         ).reshape(-1)
         if start.size >= 2 and size.size >= 2:
-            return (
-                (
-                    float((start[0] - offset[0]) / 1e-6),
-                    float((start[0] + size[0] - offset[0]) / 1e-6),
-                    float((start[1] - offset[1]) / 1e-6),
-                    float((start[1] + size[1] - offset[1]) / 1e-6),
-                ),
-                "x",
-                "y",
-            )
+            bounds = np.column_stack((start[:2], start[:2] + size[:2]))
+            extent = (bounds - offset[:2, None]) / _UM
+            return tuple(map(float, extent.flat)), "x", "y"
     return (0.0, float(arr.shape[-1]), 0.0, float(arr.shape[-2])), "sample", "sample"
 
 
@@ -1852,7 +1812,6 @@ def plot_result_field(
     **_kwargs,
 ):
     """Plot saved simulation fields or a monitor DFT field."""
-    inputs = analysis_inputs(results)
     if args:
         first_arg = str(args[0])
         if first_arg in results.monitors or len(args) > 1:
@@ -1878,7 +1837,7 @@ def plot_result_field(
         ylim=ylim,
     )
     if monitor_name is not None:
-        data = inputs[str(monitor_name)]
+        data = analysis_data(results, str(monitor_name))
         monitor = data.monitor_geometry
         if getattr(monitor, "is_3d", False) and data.frequencies.size:
             return plot_dft_field(
@@ -1893,22 +1852,21 @@ def plot_result_field(
                 grid_alpha=grid_alpha,
                 **style,
             )
-        values, freq = _monitor_dft_values(
-            data,
-            field_name or "Ez",
-            frequency=frequency,
-            val=val,
-        )
-        extent, x_dim, y_dim = _monitor_extent_um(
-            monitor,
-            values,
-            sim=data.coordinates,
-        )
+        index, freqs = _monitor_frequency_index(data, frequency)
+        freq = freqs[index]
+        parts, vector = _dft_components(data, str(field_name or "Ez"), index)
+        if vector and str(val).lower() not in {"abs^2", "power", "intensity"}:
+            val = "abs"
+        values = _field_view(
+            parts if vector else parts[0], val=val, vector=vector
+        ).values
+        extent, x_dim, y_dim = _monitor_extent_um(monitor, values, sim=data.coordinates)
         title = f"{field_name or 'field'} at {freq * 1e-12:g} THz"
     else:
         from beamz.analysis.adapters import to_xarray
 
-        fields = to_xarray(results)
+        inputs = analysis_inputs(results)
+        fields = to_xarray(inputs)
         if fields is None or not getattr(fields, "data_vars", None):
             raise RuntimeError("No saved fields are available to plot.")
         name = field_name or next(iter(fields.data_vars))

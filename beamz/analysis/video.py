@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 
 from beamz.analysis._coordinates import (
+    _axis_extent,
     _component_coordinates,
     monitor_plane_coordinates_3d,
 )
@@ -90,21 +91,6 @@ def _select_recording(results, *, monitor_name, field) -> MonitorResults:
             f"Multiple recorders contain {field!r}: {names}; pass monitor_name."
         )
     return matches[0]
-
-
-def _axis_extent(values, *, fallback_step):
-    coordinates = np.asarray(values, dtype=float)
-    if coordinates.size == 0:
-        raise ValueError("Recorded field coordinates are empty.")
-    step = (
-        float(np.nanmedian(np.diff(coordinates)))
-        if coordinates.size > 1
-        else float(fallback_step)
-    )
-    return (
-        float(coordinates[0] - 0.5 * step),
-        float(coordinates[-1] + 0.5 * step),
-    )
 
 
 def _video_data(results, recording, *, field, plane, index):

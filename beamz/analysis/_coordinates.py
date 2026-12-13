@@ -70,4 +70,19 @@ def monitor_plane_coordinates_3d(
     return region, np.asarray(coord0, dtype=float), np.asarray(coord1, dtype=float)
 
 
+def _axis_extent(values: Any, *, fallback_step: float) -> tuple[float, float]:
+    coordinates = np.asarray(values, dtype=float)
+    if coordinates.size == 0:
+        raise ValueError("Recorded field coordinates are empty.")
+    step = (
+        float(np.nanmedian(np.diff(coordinates)))
+        if coordinates.size > 1
+        else float(fallback_step)
+    )
+    return (
+        float(coordinates[0] - 0.5 * step),
+        float(coordinates[-1] + 0.5 * step),
+    )
+
+
 __all__ = ["monitor_plane_coordinates_3d"]
