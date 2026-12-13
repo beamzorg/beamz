@@ -558,26 +558,16 @@ class Simulation:
 
             if not isinstance(raster_options, RasterOptions):
                 raise TypeError("raster_options must be RasterOptions or None.")
-        setup_device_policy, setup_device_resolved = _setup_device_policy(setup_device)
-        uses_realized_grid = spec is not None and spec.is_automatic
-        object.__setattr__(self, "design", design)
-        object.__setattr__(self, "material_grid", material_grid)
-        object.__setattr__(self, "sources", sources)
-        object.__setattr__(self, "monitors", monitors)
-        object.__setattr__(self, "boundaries", boundaries)
-        object.__setattr__(self, "resolution", resolution)
-        object.__setattr__(self, "grid", grid)
-        object.__setattr__(self, "time", time)
-        object.__setattr__(self, "plane_2d", plane_2d)
-        object.__setattr__(self, "polarization", polarization)
-        object.__setattr__(self, "grid_spec", grid_spec)
-        object.__setattr__(self, "run_time", run_time)
-        object.__setattr__(self, "setup_device_policy", setup_device_policy)
-        object.__setattr__(self, "setup_device_resolved", setup_device_resolved)
-        object.__setattr__(self, "normalize_source", normalize_source)
-        object.__setattr__(self, "raster_options", raster_options)
-        object.__setattr__(self, "coordinate_offset", tuple(float(v) for v in offset))
-        object.__setattr__(self, "_uses_realized_grid", uses_realized_grid)
+        # Freeze the resolved fields only. Constructor inputs such as scene and
+        # raster_grid are transient, even when a subclass declares extra fields.
+        resolved = locals().copy()
+        resolved["setup_device_policy"], resolved["setup_device_resolved"] = (
+            _setup_device_policy(setup_device)
+        )
+        resolved["coordinate_offset"] = tuple(map(float, offset))
+        resolved["_uses_realized_grid"] = spec is not None and spec.is_automatic
+        for field in fields(Simulation):
+            object.__setattr__(self, field.name, resolved[field.name])
 
     @property
     def size(self):
@@ -664,13 +654,11 @@ class Simulation:
         }
 
     def __eq__(self, other):
-        # Compare canonical cache tokens so array content, not object identity, defines equality.
         if not isinstance(other, Simulation):
             return NotImplemented
         return cache_token(self.canonical_spec()) == cache_token(other.canonical_spec())
 
     def __hash__(self):
-        # Hash the same canonical specification used by equality to preserve the hash contract.
         return hash(cache_token(self.canonical_spec()))
 
     def updated_copy(self, **changes):
@@ -708,7 +696,8 @@ class Simulation:
         """
         values = self._spec_values()
         del values["grid"]
-        values["setup_device"] = values.pop("setup_device_policy")
+        del values["setup_device_policy"]
+        values["setup_device"] = self.setup_device_policy
         if self.material_grid is not None:
             values["design"] = None
         unknown = changes.keys() - values.keys()
@@ -907,14 +896,9 @@ class Simulation:
             Execution policy. ``auto`` uses the optional CUDA extension when it is
             compatible and otherwise retains the JAX implementation. ``cuda_mstep``
             explicitly selects the experimental two-step CUDA scheduler.
-        schedule : {"auto", "streamed", "mstep"}, optional
-            CUDA execution schedule. The default freezes a deterministic plan
-            from workload, device and memory budget. ``streamed`` forces ordinary
-            execution; ``mstep`` requests temporal execution. Compatibility
-            backend names remain explicit schedule overrides.
-        expected_runs : int, default=1
-            Expected executions reusing an interoperability program. Native CUDA
-            plans are independent of this hint and never execute timing trials.
+        schedule, expected_runs
+            CUDA schedule and reuse hint follow :meth:`compile`. Explicit backend
+            variants override the automatic schedule.
 
         Returns
         -------
@@ -937,17 +921,7 @@ class Simulation:
         Compatible native CUDA runs return detached CUDA field buffers when the
         budget allows, and use CPU snapshots when CUDA checkpoint storage is unavailable.
         """
-        return execute_simulation(
-            self,
-            "step",
-            state=state,
-            num_steps=1,
-            donate_state=donate_state,
-            backend=backend,
-            schedule=schedule,
-            expected_runs=expected_runs,
-            performance=False,
-        )
+        return _execute("step", **locals())
 
     def to_request(
         self,
@@ -1299,14 +1273,9 @@ class Simulation:
             optional CUDA runtime is not installed.
         performance : bool, default=True
             Print JIT- and setup-free runtime and GCUPS after this segment finishes.
-        schedule : {"auto", "streamed", "mstep"}, optional
-            CUDA execution schedule. The default freezes a deterministic plan
-            from workload, device and memory budget. ``streamed`` forces ordinary
-            execution; ``mstep`` requests temporal execution. Compatibility
-            backend names remain explicit schedule overrides.
-        expected_runs : int, default=1
-            Expected executions reusing an interoperability program. Native CUDA
-            plans are independent of this hint and never execute timing trials.
+        schedule, expected_runs
+            CUDA schedule and reuse hint follow :meth:`compile`. Explicit backend
+            variants override the automatic schedule.
         progress_callback : callable, optional
             Called on the host with a :class:`RunProgress` after each completed
             chunk, independently of terminal progress output. Steps are
@@ -1356,21 +1325,7 @@ class Simulation:
         Native CUDA returns detached checkpoints and can reuse its resident buffers
         when continuing immediately from the latest checkpoint.
         """
-        return execute_simulation(
-            self,
-            "advance",
-            state=state,
-            num_steps=num_steps,
-            donate_state=donate_state,
-            progress=bool(progress),
-            store_full_materials=bool(store_full_materials),
-            sharding=sharding,
-            backend=backend,
-            schedule=schedule,
-            expected_runs=expected_runs,
-            performance=bool(performance),
-            progress_callback=progress_callback,
-        )
+        return _execute("advance", **locals())
 
     def run(
         self,
@@ -1407,14 +1362,9 @@ class Simulation:
         performance : bool, default=True
             Print JIT- and setup-free runtime and GCUPS after completion. Set to
             ``False`` to suppress reporting and timing instrumentation.
-        schedule : {"auto", "streamed", "mstep"}, optional
-            CUDA execution schedule. The default freezes a deterministic plan
-            from workload, device and memory budget. ``streamed`` forces ordinary
-            execution; ``mstep`` requests temporal execution. Compatibility
-            backend names remain explicit schedule overrides.
-        expected_runs : int, default=1
-            Expected executions reusing an interoperability program. Native CUDA
-            plans are independent of this hint and never execute timing trials.
+        schedule, expected_runs
+            CUDA schedule and reuse hint follow :meth:`compile`. Explicit backend
+            variants override the automatic schedule.
         progress_callback : callable, optional
             Called on the host with a :class:`RunProgress` after each completed
             chunk, independently of terminal progress output. With automatic
@@ -1462,19 +1412,7 @@ class Simulation:
         final :class:`SimulationState` is required. Use :meth:`step` only for
         state-only single-timestep debugging.
         """
-        return execute_simulation(
-            self,
-            "run",
-            progress=bool(progress),
-            store_full_materials=bool(store_full_materials),
-            sharding=sharding,
-            backend=backend,
-            schedule=schedule,
-            expected_runs=expected_runs,
-            termination=termination,
-            performance=bool(performance),
-            progress_callback=progress_callback,
-        )
+        return _execute("run", **locals())
 
     def plot(self, **kwargs):
         """Create a Matplotlib view of the simulation layout.
@@ -1593,3 +1531,14 @@ class Simulation:
         """
         # Route display through the plotting API while changing only the presentation flag.
         return self.view3d(**kwargs)
+
+
+def _execute(
+    mode: Literal["step", "advance", "run"], *, self: Simulation, **options: Any
+) -> Any:
+    if mode == "step":
+        options.update(num_steps=1, performance=False)
+    else:
+        for name in ("progress", "store_full_materials", "performance"):
+            options[name] = bool(options[name])
+    return execute_simulation(self, mode, **options)
