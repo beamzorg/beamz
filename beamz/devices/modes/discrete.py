@@ -19,6 +19,7 @@ import numpy as np
 from beamz._cache_tokens import cache_token
 from beamz.design.grid import RectilinearGrid
 from beamz.devices._immutable import immutable_snapshot, readonly_array
+from beamz.lattice import component_axis_offsets_3d
 
 from ._cache import _SolveCache
 from ._sampling import collocate_result, launch_samples, plane_material_samples
@@ -52,14 +53,6 @@ _COMPONENTS = ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
 DISCRETE_MODE_CONTRACT = "beamz.devices.modes.DiscreteMode/v1"
 _AXIS_INDEX: dict[AxisName, Literal[0, 1, 2]] = {"x": 0, "y": 1, "z": 2}
 _AXIS_NAMES: tuple[AxisName, AxisName, AxisName] = ("x", "y", "z")
-_YEE_OFFSETS_3D = {
-    "Ex": {"z": 0.0, "y": 0.0, "x": 0.5},
-    "Ey": {"z": 0.0, "y": 0.5, "x": 0.0},
-    "Ez": {"z": 0.5, "y": 0.0, "x": 0.0},
-    "Hx": {"z": 0.5, "y": 0.5, "x": 0.0},
-    "Hy": {"z": 0.5, "y": 0.0, "x": 0.5},
-    "Hz": {"z": 0.0, "y": 0.5, "x": 0.5},
-}
 
 
 class _ModeCandidate(TypedDict):
@@ -657,7 +650,7 @@ def _prepare_solver_fields(spec: ModePlaneSpec, basis: _ResolvedModeBasis):
                 edges_a = _axis_edges(spec, a)
                 coords = (
                     (edges_a[:-1] + edges_a[1:]) / 2
-                    if _YEE_OFFSETS_3D[name][a] == 0.5
+                    if component_axis_offsets_3d(name)[a] == 0.5
                     else edges_a
                 )
                 storage_axis = {"z": 0, "y": 1, "x": 2}[a]
@@ -1225,211 +1218,65 @@ def _dominant_phase(field: np.ndarray) -> float:
     return float(np.angle(flat[int(np.argmax(np.abs(flat)))]))
 
 
+def _launch_plane(spec: ModePlaneSpec, component: str) -> int:
+    """Locate a launch sample on its staggered normal support."""
+    half_cell = component_axis_offsets_3d(component)[spec.axis] == 0.5
+    if spec.axis == "z":
+        # The z launch convention selects a plane per field family and
+        # clips it to the last sample of each compact component support.
+        plane = spec.plane_index if component[0] == "E" else spec.offset_index
+        return int(np.clip(plane, 0, spec.grid_shape[0] - 1 - int(half_cell)))
+    return spec.offset_index if half_cell else spec.plane_index
+
+
 def _build_profiles(
     fields: dict[str, np.ndarray],
     spec: ModePlaneSpec,
 ) -> tuple[dict[str, np.ndarray], dict[str, ComponentIndex], dict[str, float]]:
-    axis = spec.axis
-    if axis == "x":
-        return _build_x_profiles(fields, spec)
-    if axis == "y":
-        return _build_y_profiles(fields, spec)
-    return _build_z_profiles(fields, spec)
+    """Use the same support for the cropped aperture and its injection indices."""
+    column, row = _solver_axes_for_axis(spec.axis)
+    bounds = {}
+    spans: tuple[tuple[AxisName, float], ...] = (
+        (column, spec.width),
+        (row, spec.height),
+    )
+    for axis, extent in spans:
+        bounds[axis] = _padded_bounds(
+            spec.center[_AXIS_INDEX[axis]],
+            extent,
+            spec.resolution,
+            spec.grid_shape["zyx".index(axis)],
+            spec.aperture_pad_cells,
+            edges=_axis_edges(spec, axis),
+        )
 
+    sign = _direction_sign(spec.direction)
+    indices: dict[str, ComponentIndex] = {}
+    profiles = {}
+    for name in _COMPONENTS:
+        values = launch_samples(fields[name], name, spec)
+        offsets = component_axis_offsets_3d(name)
+        slices = []
+        for axis, size in zip((row, column), values.shape, strict=True):
+            start, stop = bounds[axis]
+            if offsets[axis] == 0.5 and stop - start > 1:
+                stop -= 1
+            slices.append(slice(start, min(stop, size)))
+        cropped = values[tuple(slices)]
+        window = _tukey2d(cropped.shape, alpha=spec.aperture_window_alpha)
+        profiles[name] = sign * cropped * window
+        if spec.direction == "-y" and name[0] == "E":
+            profiles[name] = -profiles[name]
 
-def _build_x_profiles(
-    fields: dict[str, np.ndarray],
-    spec: ModePlaneSpec,
-) -> tuple[dict[str, np.ndarray], dict[str, ComponentIndex], dict[str, float]]:
-    ex_s, ey_s, ez_s, hx_s, hy_s, hz_s = (
-        launch_samples(fields[name], name, spec) for name in _COMPONENTS
-    )
-    nz, ny, _nx = spec.grid_shape
-    y_start, y_end = _padded_bounds(
-        spec.center[1],
-        spec.width,
-        spec.resolution,
-        ny,
-        spec.aperture_pad_cells,
-        edges=_axis_edges(spec, "y"),
-    )
-    z_start, z_end = _padded_bounds(
-        spec.center[2],
-        spec.height,
-        spec.resolution,
-        nz,
-        spec.aperture_pad_cells,
-        edges=_axis_edges(spec, "z"),
-    )
-    staggered = {"Ex": ex_s, "Ey": ey_s, "Ez": ez_s, "Hx": hx_s, "Hy": hy_s, "Hz": hz_s}
-    indices: dict[str, ComponentIndex] = {
-        "Ex": (
-            *_support_slices("Ex", "x", z_start, z_end, y_start, y_end, ex_s.shape),
-            spec.offset_index,
-        ),
-        "Ey": (
-            *_support_slices("Ey", "x", z_start, z_end, y_start, y_end, ey_s.shape),
-            spec.plane_index,
-        ),
-        "Ez": (
-            *_support_slices("Ez", "x", z_start, z_end, y_start, y_end, ez_s.shape),
-            spec.plane_index,
-        ),
-        "Hx": (
-            *_support_slices("Hx", "x", z_start, z_end, y_start, y_end, hx_s.shape),
-            spec.plane_index,
-        ),
-        "Hy": (
-            *_support_slices("Hy", "x", z_start, z_end, y_start, y_end, hy_s.shape),
-            spec.offset_index,
-        ),
-        "Hz": (
-            *_support_slices("Hz", "x", z_start, z_end, y_start, y_end, hz_s.shape),
-            spec.offset_index,
-        ),
-    }
-    profiles = _crop_window_all(
-        staggered, z_start, z_end, y_start, y_end, _direction_sign(spec.direction), spec
-    )
+        index: list[slice | int] = list(slices)
+        index.insert("zyx".index(spec.axis), _launch_plane(spec, name))
+        indices[name] = index[0], index[1], index[2]
+
     initial_power = _normalize_profiles(
         profiles,
-        axis="x",
+        axis=spec.axis,
         measure=_profile_integration_weights(spec, profiles, indices),
-        direction_sign=_direction_sign(spec.direction),
-    )
-    return profiles, indices, {"initial_power": initial_power}
-
-
-def _build_y_profiles(
-    fields: dict[str, np.ndarray],
-    spec: ModePlaneSpec,
-) -> tuple[dict[str, np.ndarray], dict[str, ComponentIndex], dict[str, float]]:
-    ex_s, ey_s, ez_s, hx_s, hy_s, hz_s = (
-        launch_samples(fields[name], name, spec) for name in _COMPONENTS
-    )
-    nz, _ny, nx = spec.grid_shape
-    x_start, x_end = _padded_bounds(
-        spec.center[0],
-        spec.width,
-        spec.resolution,
-        nx,
-        spec.aperture_pad_cells,
-        edges=_axis_edges(spec, "x"),
-    )
-    z_start, z_end = _padded_bounds(
-        spec.center[2],
-        spec.height,
-        spec.resolution,
-        nz,
-        spec.aperture_pad_cells,
-        edges=_axis_edges(spec, "z"),
-    )
-    staggered = {"Ex": ex_s, "Ey": ey_s, "Ez": ez_s, "Hx": hx_s, "Hy": hy_s, "Hz": hz_s}
-    indices: dict[str, ComponentIndex] = {
-        "Ex": (
-            *_support_slices("Ex", "y", z_start, z_end, x_start, x_end, ex_s.shape),
-            spec.plane_index,
-        ),
-        "Ey": (
-            *_support_slices("Ey", "y", z_start, z_end, x_start, x_end, ey_s.shape),
-            spec.offset_index,
-        ),
-        "Ez": (
-            *_support_slices("Ez", "y", z_start, z_end, x_start, x_end, ez_s.shape),
-            spec.plane_index,
-        ),
-        "Hx": (
-            *_support_slices("Hx", "y", z_start, z_end, x_start, x_end, hx_s.shape),
-            spec.offset_index,
-        ),
-        "Hy": (
-            *_support_slices("Hy", "y", z_start, z_end, x_start, x_end, hy_s.shape),
-            spec.plane_index,
-        ),
-        "Hz": (
-            *_support_slices("Hz", "y", z_start, z_end, x_start, x_end, hz_s.shape),
-            spec.offset_index,
-        ),
-    }
-    indices = {name: (idx[0], idx[2], idx[1]) for name, idx in indices.items()}
-    profiles = _crop_window_all(
-        staggered, z_start, z_end, x_start, x_end, _direction_sign(spec.direction), spec
-    )
-    if _direction_sign(spec.direction) < 0.0:
-        for component in ("Ex", "Ey", "Ez"):
-            profiles[component] = -profiles[component]
-    initial_power = _normalize_profiles(
-        profiles,
-        axis="y",
-        measure=_profile_integration_weights(spec, profiles, indices),
-        direction_sign=_direction_sign(spec.direction),
-    )
-    return profiles, indices, {"initial_power": initial_power}
-
-
-def _build_z_profiles(
-    fields: dict[str, np.ndarray],
-    spec: ModePlaneSpec,
-) -> tuple[dict[str, np.ndarray], dict[str, ComponentIndex], dict[str, float]]:
-    ex_s, ey_s, ez_s, hx_s, hy_s, hz_s = (
-        launch_samples(fields[name], name, spec) for name in _COMPONENTS
-    )
-    nz, ny, nx = spec.grid_shape
-    x_start, x_end = _padded_bounds(
-        spec.center[0],
-        spec.width,
-        spec.resolution,
-        nx,
-        spec.aperture_pad_cells,
-        edges=_axis_edges(spec, "x"),
-    )
-    y_start, y_end = _padded_bounds(
-        spec.center[1],
-        spec.height,
-        spec.resolution,
-        ny,
-        spec.aperture_pad_cells,
-        edges=_axis_edges(spec, "y"),
-    )
-    e_z_idx = int(np.clip(spec.plane_index, 0, nz - 1))
-    h_z_idx = int(np.clip(spec.offset_index, 0, max(nz - 2, 0)))
-    ez_z_idx = int(np.clip(spec.plane_index, 0, max(nz - 2, 0)))
-    hz_z_idx = int(np.clip(spec.offset_index, 0, nz - 1))
-    staggered = {"Ex": ex_s, "Ey": ey_s, "Ez": ez_s, "Hx": hx_s, "Hy": hy_s, "Hz": hz_s}
-    indices: dict[str, ComponentIndex] = {
-        "Ex": (
-            e_z_idx,
-            *_support_slices("Ex", "z", y_start, y_end, x_start, x_end, ex_s.shape),
-        ),
-        "Ey": (
-            e_z_idx,
-            *_support_slices("Ey", "z", y_start, y_end, x_start, x_end, ey_s.shape),
-        ),
-        "Ez": (
-            ez_z_idx,
-            *_support_slices("Ez", "z", y_start, y_end, x_start, x_end, ez_s.shape),
-        ),
-        "Hx": (
-            h_z_idx,
-            *_support_slices("Hx", "z", y_start, y_end, x_start, x_end, hx_s.shape),
-        ),
-        "Hy": (
-            h_z_idx,
-            *_support_slices("Hy", "z", y_start, y_end, x_start, x_end, hy_s.shape),
-        ),
-        "Hz": (
-            hz_z_idx,
-            *_support_slices("Hz", "z", y_start, y_end, x_start, x_end, hz_s.shape),
-        ),
-    }
-    profiles = _crop_window_all(
-        staggered, y_start, y_end, x_start, x_end, _direction_sign(spec.direction), spec
-    )
-    initial_power = _normalize_profiles(
-        profiles,
-        axis="z",
-        measure=_profile_integration_weights(spec, profiles, indices),
-        direction_sign=_direction_sign(spec.direction),
+        direction_sign=sign,
     )
     return profiles, indices, {"initial_power": initial_power}
 
@@ -1491,62 +1338,6 @@ def _padded_bounds(
     return max(0, center_idx - half), min(int(limit), center_idx + half)
 
 
-def _support_slices(
-    component: str,
-    axis: AxisName,
-    row_start: int,
-    row_stop: int,
-    col_start: int,
-    col_stop: int,
-    field_shape: tuple[int, int],
-) -> tuple[slice, slice]:
-    row_axis, col_axis = {"x": ("z", "y"), "y": ("z", "x"), "z": ("y", "x")}[axis]
-    row_stop = _support_stop_for_offset(
-        row_start, row_stop, _YEE_OFFSETS_3D[component][row_axis]
-    )
-    col_stop = _support_stop_for_offset(
-        col_start, col_stop, _YEE_OFFSETS_3D[component][col_axis]
-    )
-    return (
-        slice(row_start, min(row_stop, int(field_shape[0]))),
-        slice(col_start, min(col_stop, int(field_shape[1]))),
-    )
-
-
-def _support_stop_for_offset(start: int, stop: int, offset: float) -> int:
-    if float(offset) == 0.5 and int(stop) - int(start) > 1:
-        return int(stop) - 1
-    return int(stop)
-
-
-def _crop_window_all(
-    staggered: dict[str, np.ndarray],
-    row_start: int,
-    row_stop: int,
-    col_start: int,
-    col_stop: int,
-    direction_sign: float,
-    spec: ModePlaneSpec,
-) -> dict[str, np.ndarray]:
-    profiles = {}
-    row_axis, col_axis = {"x": ("z", "y"), "y": ("z", "x"), "z": ("y", "x")}[spec.axis]
-    for component, values in staggered.items():
-        comp_row_stop = _support_stop_for_offset(
-            row_start, row_stop, _YEE_OFFSETS_3D[component][row_axis]
-        )
-        comp_col_stop = _support_stop_for_offset(
-            col_start, col_stop, _YEE_OFFSETS_3D[component][col_axis]
-        )
-        row_end = min(comp_row_stop, values.shape[0])
-        col_end = min(comp_col_stop, values.shape[1])
-        cropped = values[row_start:row_end, col_start:col_end]
-        window = _tukey2d(
-            cast(tuple[int, int], cropped.shape), alpha=spec.aperture_window_alpha
-        )
-        profiles[component] = direction_sign * cropped * window
-    return profiles
-
-
 def _component_axis_measure(
     spec: ModePlaneSpec,
     component: str,
@@ -1554,7 +1345,7 @@ def _component_axis_measure(
     selector: slice | int,
 ) -> np.ndarray:
     widths = np.diff(_axis_edges(spec, axis))
-    if _YEE_OFFSETS_3D[component][axis] == 0.5:
+    if component_axis_offsets_3d(component)[axis] == 0.5:
         values = widths
     else:
         values = np.empty(widths.size + 1, dtype=float)
@@ -1573,12 +1364,7 @@ def _profile_integration_weights(
 ) -> dict[str, np.ndarray]:
     """Return component-staggered transverse area weights for modal flux."""
     weights = {}
-    transverse_axes: dict[AxisName, tuple[AxisName, AxisName]] = {
-        "x": ("z", "y"),
-        "y": ("z", "x"),
-        "z": ("y", "x"),
-    }
-    row_axis, col_axis = transverse_axes[spec.axis]
+    col_axis, row_axis = _solver_axes_for_axis(spec.axis)
     axis_pos = {"z": 0, "y": 1, "x": 2}
     for component in _COMPONENTS:
         if component not in profiles or component not in indices:

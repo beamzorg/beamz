@@ -76,16 +76,6 @@ SourceBatchMap = dict[
 CUDA_GRAPH_MAX_STEPS = 256
 
 
-_COMPONENT_OFFSETS_2D = {
-    "Ex": (0.0, 0.5),
-    "Ey": (0.5, 0.0),
-    "Ez": (0.0, 0.0),
-    "Hx": (0.5, 0.0),
-    "Hy": (0.0, 0.5),
-    "Hz": (0.5, 0.5),
-}
-
-
 def _axis_integration_weights(edges, offset: float, count: int) -> np.ndarray:
     """Return control-volume widths for one edge- or center-aligned Yee axis."""
     edges = np.asarray(edges, dtype=np.float64)
@@ -114,19 +104,18 @@ def _component_integration_weights(
     """
     shape = tuple(int(value) for value in getattr(program.grid, component).shape)
     geometry = program.grid.geometry
-    if program.config.is_3d:
-        from beamz.lattice import component_axis_offsets_3d
+    from beamz.lattice import component_axis_offsets_3d
 
-        offsets = component_axis_offsets_3d(component)
-        z = _axis_integration_weights(geometry.z_edges, offsets["z"], shape[0])
-        y = _axis_integration_weights(geometry.y_edges, offsets["y"], shape[1])
-        x = _axis_integration_weights(geometry.x_edges, offsets["x"], shape[2])
-        weights = z[:, None, None] * y[None, :, None] * x[None, None, :]
-    else:
-        y_offset, x_offset = _COMPONENT_OFFSETS_2D[component]
-        y = _axis_integration_weights(geometry.y_edges, y_offset, shape[0])
-        x = _axis_integration_weights(geometry.x_edges, x_offset, shape[1])
-        weights = y[:, None] * x[None, :]
+    offsets = component_axis_offsets_3d(component)
+    widths = [
+        _axis_integration_weights(
+            getattr(geometry, axis + "_edges"), offsets[axis], count
+        )
+        for axis, count in zip("zyx"[-len(shape) :], shape, strict=True)
+    ]
+    weights = widths[0]
+    for width in widths[1:]:
+        weights = weights[..., None] * width
     if target is None:
         return jnp.asarray(weights)
     # Cast on the host exactly as jnp.asarray would, then send each slice.

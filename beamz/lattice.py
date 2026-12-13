@@ -57,9 +57,8 @@ def component_coordinates_3d_um(
     shape = component_shape_3d(component, grid_shape)
     offsets = component_axis_offsets_3d(component)
     return {
-        "z": (np.arange(shape[0], dtype=np.float64) + offsets["z"]) * dx_um,
-        "y": (np.arange(shape[1], dtype=np.float64) + offsets["y"]) * dx_um,
-        "x": (np.arange(shape[2], dtype=np.float64) + offsets["x"]) * dx_um,
+        a: (np.arange(n, dtype=np.float64) + offsets[a]) * dx_um
+        for a, n in zip("zyx", shape, strict=True)
     }
 
 
@@ -84,23 +83,9 @@ def component_coordinates_rectilinear(
     canonical = canonical_component_2d(component, normalized_plane, polarization)
     if canonical is None:
         return {}
-    row_offset, column_offset = {
-        "Ez": (0.0, 0.0),
-        "Hx": (0.5, 0.0),
-        "Hy": (0.0, 0.5),
-        "Ex": (0.0, 0.5),
-        "Ey": (0.5, 0.0),
-        "Hz": (0.5, 0.5),
-    }[canonical]
-    row_axis, column_axis = {
-        "xy": ("y", "x"),
-        "yz": ("z", "y"),
-        "xz": ("z", "x"),
-    }[normalized_plane]
-    return {
-        row_axis: samples("y", row_offset),
-        column_axis: samples("x", column_offset),
-    }
+    offsets = _COMPONENT_AXIS_OFFSETS_3D[canonical]
+    col, row, _ = grid_axes_in_physical_frame_2d(normalized_plane)
+    return {row: samples("y", offsets["y"]), col: samples("x", offsets["x"])}
 
 
 def grid_axes_in_physical_frame_2d(plane: str) -> tuple[str, str, str]:
@@ -859,25 +844,18 @@ def component_index_arrays_3d(
     """Return voxel indices sampled by a 3D Yee component on a cell-centered raster."""
 
     # Stored-shape overrides support padded/cropped views while grid_shape still bounds voxels.
-    shape = (
-        tuple(int(v) for v in stored_shape)
-        if stored_shape is not None
-        else component_shape_3d(component, grid_shape)
-    )
-    offsets = component_axis_offsets_3d(component)
-    axes = ("z", "y", "x")
-    region = region or (slice(None), slice(None), slice(None))
-
-    indices: list[np.ndarray] = []
-    for axis, dim, grid_dim, axis_region in zip(
-        axes, shape, grid_shape, region, strict=False
-    ):
-        coord = np.arange(dim, dtype=np.float64) + offsets[axis]
-        idx = np.floor(coord).astype(np.int32)
-        idx = np.clip(idx, 0, int(grid_dim) - 1)
-        indices.append(idx[axis_region])
-
-    return (indices[0], indices[1], indices[2])
+    if stored_shape is None:
+        shape = component_shape_3d(component, grid_shape)
+    else:
+        component_axis_offsets_3d(component)
+        shape = tuple(map(int, stored_shape))
+    indices = [
+        np.clip(np.arange(n, dtype=np.int32), 0, m - 1)[sl]
+        for n, m, sl in zip(
+            shape, grid_shape, region or (slice(None),) * 3, strict=False
+        )
+    ]
+    return indices[0], indices[1], indices[2]
 
 
 def sample_voxel_grid_at_component_3d(
@@ -890,25 +868,17 @@ def sample_voxel_grid_at_component_3d(
     """Sample a cell-centered 3D raster on a Yee component lattice."""
 
     # Electric interfaces need symmetric averaging; magnetic ownership uses one voxel.
-    if component in {"Ex", "Ey", "Ez"}:
+    if component in ("Ex", "Ey", "Ez"):
         return sample_voxel_grid_at_e_component_3d_centered(
-            grid,
-            component,
-            stored_shape=stored_shape,
-            region=region,
+            grid, component, stored_shape=stored_shape, region=region
         )
-
-    z_idx, y_idx, x_idx = component_index_arrays_3d(
-        component,
-        tuple(int(v) for v in jnp.asarray(grid).shape),
-        stored_shape=stored_shape,
-        region=region,
+    values = jnp.asarray(grid)
+    indices = component_index_arrays_3d(
+        component, values.shape, stored_shape=stored_shape, region=region
     )
-    sampled = jnp.asarray(grid)
-    sampled = jnp.take(sampled, jnp.asarray(z_idx), axis=0)
-    sampled = jnp.take(sampled, jnp.asarray(y_idx), axis=1)
-    sampled = jnp.take(sampled, jnp.asarray(x_idx), axis=2)
-    return sampled
+    for axis, index in enumerate(indices):
+        values = jnp.take(values, index, axis=axis)
+    return values
 
 
 def sample_voxel_grid_at_e_component_3d_centered(
@@ -922,50 +892,29 @@ def sample_voxel_grid_at_e_component_3d_centered(
 
     # 1. Reject H components because magnetic material sampling intentionally follows a
     # different ownership convention from centered electric interpolation.
-    if component not in {"Ex", "Ey", "Ez"}:
+    if component not in ("Ex", "Ey", "Ez"):
         raise ValueError(
             "sample_voxel_grid_at_e_component_3d_centered only supports Ex/Ey/Ez"
         )
-
-    # 2. Resolve the requested stored support, Yee offsets, and optional update region before sampling any axis.
-    grid_shape = tuple(int(v) for v in jnp.asarray(grid).shape)
+    values = jnp.asarray(grid)
     shape = (
-        tuple(int(v) for v in stored_shape)
-        if stored_shape is not None
-        else component_shape_3d(component, grid_shape)
+        component_shape_3d(component, values.shape)
+        if stored_shape is None
+        else tuple(map(int, stored_shape))
     )
-    offsets = component_axis_offsets_3d(component)
-    axes = ("z", "y", "x")
-    region = region or (slice(None), slice(None), slice(None))
-
-    sampled = jnp.asarray(grid)
-
-    # 3. Walk axes in storage order, averaging bracketing cell centers only where the E
-    # site lies between them and using direct ownership on center-aligned axes.
-    for axis_index, (axis, dim, grid_dim, axis_region) in enumerate(
-        zip(axes, shape, grid_shape, region, strict=False)
+    offsets = _COMPONENT_AXIS_OFFSETS_3D[component]
+    # Clip each neighbor independently so a padded upper node samples the last cell twice.
+    for d, (length, sl) in enumerate(
+        zip(shape, region or (slice(None),) * 3, strict=False)
     ):
-        coord = np.arange(dim, dtype=np.float64) + offsets[axis]
-        if offsets[axis] == 0.0:
-            hi = np.floor(coord).astype(np.int32)
-            lo = hi - 1
-            lo = np.clip(lo, 0, int(grid_dim) - 1)
-            hi = np.clip(hi, 0, int(grid_dim) - 1)
-            lo = lo[axis_region]
-            hi = hi[axis_region]
-            sampled_lo = jnp.take(sampled, jnp.asarray(lo), axis=axis_index)
-            sampled_hi = jnp.take(sampled, jnp.asarray(hi), axis=axis_index)
-            sampled = 0.5 * (sampled_lo + sampled_hi)
-        elif offsets[axis] == 0.5:
-            idx = np.floor(coord).astype(np.int32)
-            idx = np.clip(idx, 0, int(grid_dim) - 1)
-            idx = idx[axis_region]
-            sampled = jnp.take(sampled, jnp.asarray(idx), axis=axis_index)
-        else:
-            raise ValueError(f"Unsupported Yee offset {offsets[axis]!r}")
-
-    # 4. The sequential takes preserve the requested component-region shape while retaining the source array's JAX dtype and placement.
-    return sampled
+        index = np.arange(length, dtype=np.int32)[sl]
+        end = values.shape[d] - 1
+        high = jnp.take(values, np.clip(index, 0, end), axis=d)
+        if offsets["zyx"[d]] == 0:
+            low = jnp.take(values, np.clip(index - 1, 0, end), axis=d)
+            high = 0.5 * (low + high)
+        values = high
+    return values
 
 
 def component_shape_2d(
@@ -977,22 +926,12 @@ def component_shape_2d(
     """Return a public component shape on the selected canonical 2D lattice."""
     if len(grid_shape) != 2:
         raise ValueError(f"A 2D grid shape must have two dimensions: {grid_shape!r}")
-    ny, nx = (int(v) for v in grid_shape)
     canonical = canonical_component_2d(component, plane, polarization)
     if canonical is None:
         return (1, 1)
-    return {
-        "tm": {
-            "Ez": (ny + 1, nx + 1),
-            "Hx": (ny, nx + 1),
-            "Hy": (ny + 1, nx),
-        },
-        "te": {
-            "Ex": (ny + 1, nx),
-            "Ey": (ny, nx + 1),
-            "Hz": (ny, nx),
-        },
-    }[normalize_polarization_2d(polarization)][canonical]
+    offsets = _COMPONENT_AXIS_OFFSETS_3D[canonical]
+    ny, nx = map(int, grid_shape)
+    return ny + (offsets["y"] == 0), nx + (offsets["x"] == 0)
 
 
 def component_shapes(
@@ -1000,13 +939,10 @@ def component_shapes(
 ) -> dict[str, tuple[int, ...]]:
     """Return every canonical field support for a material-grid shape."""
     if len(grid_shape) == 3:
-        return {
-            component: component_shape_3d(component, grid_shape)
-            for component in ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
-        }
+        return {c: component_shape_3d(c, grid_shape) for c in _FIELD_COMPONENTS}
     return {
-        component: component_shape_2d(component, grid_shape, "xy", polarization)
-        for component in ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
+        c: component_shape_2d(c, grid_shape, "xy", polarization)
+        for c in _FIELD_COMPONENTS
     }
 
 
@@ -1019,54 +955,43 @@ def normalize_polarization_2d(value: str) -> Literal["tm", "te"]:
     return "tm" if polarization == "tm" else "te"
 
 
+# One axis permutation maps both polarizations. Only the normal component
+# changes sign when the physical frame is left-handed (xz).
+_PLANES_2D = {
+    (pol, plane): {
+        c: c[0] + grid_axes_in_physical_frame_2d(plane)["xyz".index(c[1])]
+        for c in active
+    }
+    for pol, active in (("tm", ("Ez", "Hx", "Hy")), ("te", ("Ex", "Ey", "Hz")))
+    for plane in ("xy", "yz", "xz")
+}
+
+
+_CANONICAL_2D = {k: {v: c for c, v in m.items()} for k, m in _PLANES_2D.items()}
+
+
 def canonical_component_2d(
     component: str, plane: str, polarization: str = "tm"
 ) -> str | None:
     """Map a public plane component to the selected canonical xy lattice."""
-    try:
-        mappings = {
-            "tm": {
-                "xy": {"Ez": "Ez", "Hx": "Hx", "Hy": "Hy"},
-                "yz": {"Ex": "Ez", "Hy": "Hx", "Hz": "Hy"},
-                "xz": {"Ey": "Ez", "Hx": "Hx", "Hz": "Hy"},
-            },
-            "te": {
-                "xy": {"Ex": "Ex", "Ey": "Ey", "Hz": "Hz"},
-                "yz": {"Ey": "Ex", "Ez": "Ey", "Hx": "Hz"},
-                "xz": {"Ex": "Ex", "Ez": "Ey", "Hy": "Hz"},
-            },
-        }
-        return mappings[normalize_polarization_2d(polarization)][
-            str(plane).lower()
-        ].get(component)
-    except KeyError as exc:
-        raise ValueError(f"Unsupported plane {plane!r}") from exc
+    key = normalize_polarization_2d(polarization), str(plane).lower()
+    if key not in _PLANES_2D:
+        raise ValueError(f"Unsupported plane {plane!r}")
+    return _CANONICAL_2D[key].get(component)
 
 
 def public_component_2d(
     component: str, plane: str, polarization: str = "tm"
 ) -> tuple[str, float]:
     """Map a canonical 2D component back to its public label and orientation."""
+    key = normalize_polarization_2d(polarization), str(plane).lower()
     try:
-        mappings = {
-            "tm": {
-                "xy": {"Ez": ("Ez", 1.0), "Hx": ("Hx", 1.0), "Hy": ("Hy", 1.0)},
-                "yz": {"Ez": ("Ex", 1.0), "Hx": ("Hy", 1.0), "Hy": ("Hz", 1.0)},
-                "xz": {"Ez": ("Ey", -1.0), "Hx": ("Hx", 1.0), "Hy": ("Hz", 1.0)},
-            },
-            "te": {
-                "xy": {"Ex": ("Ex", 1.0), "Ey": ("Ey", 1.0), "Hz": ("Hz", 1.0)},
-                "yz": {"Ex": ("Ey", 1.0), "Ey": ("Ez", 1.0), "Hz": ("Hx", 1.0)},
-                "xz": {"Ex": ("Ex", 1.0), "Ey": ("Ez", 1.0), "Hz": ("Hy", -1.0)},
-            },
-        }
-        return mappings[normalize_polarization_2d(polarization)][str(plane).lower()][
-            component
-        ]
+        public = _PLANES_2D[key][component]
     except KeyError as exc:
         raise ValueError(
             f"Component {component!r} is not active in canonical 2D plane {plane!r}"
         ) from exc
+    return public, -1.0 if key[1] == "xz" and component[1] == "z" else 1.0
 
 
 def component_coordinates_2d_um(
@@ -1077,24 +1002,13 @@ def component_coordinates_2d_um(
     polarization: str = "tm",
 ) -> dict[str, np.ndarray]:
     """Return public-axis coordinates for a canonical 2D Yee component."""
-    shape = component_shape_2d(component, grid_shape, plane, polarization)
+    ny, nx = component_shape_2d(component, grid_shape, plane, polarization)
     canonical = canonical_component_2d(component, plane, polarization)
-    row_axis, col_axis = {"xy": ("y", "x"), "yz": ("z", "y"), "xz": ("z", "x")}[plane]
-    offsets = (
-        (0.0, 0.0)
-        if canonical is None
-        else {
-            "Ez": (0.0, 0.0),
-            "Hx": (0.5, 0.0),
-            "Hy": (0.0, 0.5),
-            "Ex": (0.0, 0.5),
-            "Ey": (0.5, 0.0),
-            "Hz": (0.5, 0.5),
-        }[canonical]
-    )
+    offsets = _COMPONENT_AXIS_OFFSETS_3D[canonical or "Ez"]
+    col, row, _ = grid_axes_in_physical_frame_2d(plane)
     return {
-        row_axis: (np.arange(shape[0], dtype=np.float64) + offsets[0]) * dx_um,
-        col_axis: (np.arange(shape[1], dtype=np.float64) + offsets[1]) * dx_um,
+        row: (np.arange(ny, dtype=np.float64) + offsets["y"]) * dx_um,
+        col: (np.arange(nx, dtype=np.float64) + offsets["x"]) * dx_um,
     }
 
 
@@ -1112,31 +1026,14 @@ def sample_voxel_grid_at_component_2d(
     canonical = canonical_component_2d(component, plane, polarization)
     if canonical is None:
         return grid_values[:1, :1]
-    shape = component_shape_2d(
-        component,
-        tuple(int(v) for v in grid_values.shape),
-        plane,
-        polarization,
-    )
-    if stored_shape is not None and tuple(int(v) for v in stored_shape) != shape:
+    shape = component_shape_2d(component, grid_values.shape, plane, polarization)
+    if stored_shape is not None and tuple(map(int, stored_shape)) != shape:
         raise ValueError(f"stored_shape={stored_shape!r} does not match {shape!r}")
-    region = region or (slice(None), slice(None))
-    ny, nx = (int(v) for v in grid_values.shape)
-    y_len, x_len = shape
-    y_offset, x_offset = {
-        "Ez": (0.0, 0.0),
-        "Hx": (0.5, 0.0),
-        "Hy": (0.0, 0.5),
-        "Ex": (0.0, 0.5),
-        "Ey": (0.5, 0.0),
-        "Hz": (0.5, 0.5),
-    }[canonical]
-    y_idx = np.clip(np.floor(np.arange(y_len) + y_offset).astype(np.int32), 0, ny - 1)
-    x_idx = np.clip(np.floor(np.arange(x_len) + x_offset).astype(np.int32), 0, nx - 1)
-    sampled = grid_values
-    sampled = jnp.take(sampled, jnp.asarray(y_idx), axis=0)
-    sampled = jnp.take(sampled, jnp.asarray(x_idx), axis=1)
-    return sampled[region]
+    # Both half-cell and node offsets floor to the current cell.
+    for d, length in enumerate(shape):
+        index = np.clip(np.arange(length, dtype=np.int32), 0, grid_values.shape[d] - 1)
+        grid_values = jnp.take(grid_values, index, axis=d)
+    return grid_values[region] if region else grid_values
 
 
 class MaterialCoefficients:
@@ -1180,92 +1077,10 @@ def _total_conductivity(fields):
     return jnp.maximum(base_sigma, sigma_pml)
 
 
-def _mu_3d(fields):
-    if fields.permeability.ndim == 0:
-        return (fields.permeability,) * 3
-    return tuple(
-        sample_voxel_grid_at_component_3d(
-            fields.permeability,
-            component,
-            stored_shape=tuple(getattr(fields, component).shape),  # fmt: skip
-        )
-        for component in ("Hx", "Hy", "Hz")
-    )
-
-
-def _base_coefficients(total_sigma, e_terms, sigma_m, mu_terms):
-    data = {"total_conductivity": total_sigma}
-    for axis, (eps, sig, region) in zip("xyz", e_terms, strict=True):
-        data[f"eps_{axis}"] = eps
-        data[f"sig_{axis}"] = sig
-        data[f"region_{axis}"] = region
-    data.update(
-        eps_ex=data["eps_x"],
-        eps_ey=data["eps_y"],
-        eps_ez=data["eps_z"],
-        sigma_m_hx=sigma_m[0],
-        sigma_m_hy=sigma_m[1],
-        sigma_m_hz=sigma_m[2],
-        mu_hx=mu_terms[0],
-        mu_hy=mu_terms[1],
-        mu_hz=mu_terms[2],
-    )
-    return data
-
-
-def _material_slice_for_e_3d(permittivity, conductivity, orientation, epsilon=None):
-    """Collocate material values with one staggered 3D electric component."""
-    component = {"x": "Ex", "y": "Ey", "z": "Ez"}[orientation]
-    region = (slice(None), slice(None), slice(None))
-    eps = (
-        sample_voxel_grid_at_e_component_3d_centered(permittivity, component)
-        if epsilon is None
-        else jnp.asarray(epsilon)
-    )
-    sig = (
-        jnp.asarray(conductivity)
-        if jnp.asarray(conductivity).ndim == 0
-        else sample_voxel_grid_at_e_component_3d_centered(conductivity, component)
-    )
-    return eps, sig, region
-
-
-def _magnetic_conductivity_terms_3d(
-    conductivity, permeability, hx_shape, hy_shape, hz_shape
-):
-    """Collocate equivalent magnetic conductivity with the three H supports."""
-    conductivity = jnp.asarray(conductivity)
-    if conductivity.ndim == 0 and float(conductivity) == 0.0:
-        zero = jnp.zeros((), dtype=conductivity.dtype)
-        return zero, zero, zero
-    sigma_base = conductivity * permeability * MU_0 / EPS_0
-    if sigma_base.ndim == 0:
-        return sigma_base, sigma_base, sigma_base
-    return tuple(
-        sample_voxel_grid_at_component_3d(
-            sigma_base,
-            component,
-            stored_shape=shape,
-        )
-        for component, shape in zip(
-            ("Hx", "Hy", "Hz"),
-            (hx_shape, hy_shape, hz_shape),
-            strict=True,
-        )
-    )
-
-
 def _material_conductivities(fields):
-    """Return total electric loss and the electric-equivalent sponge loss.
-
-    Keep this split shared by static compilation and dynamic material binding.
-    Material conductivity is electric-only; only the artificial sponge has a
-    matched magnetic counterpart. CPML damping lives in its auxiliary state.
-    """
+    # Only the artificial sponge contributes matched magnetic loss. CPML
+    # applies its damping through auxiliary fields.
     total_sigma = _total_conductivity(fields)
-    # Only the artificial sponge loss has a matched magnetic counterpart.
-    # Material.conductivity describes electric current, not magnetic loss.
-    # CPML applies its damping through the auxiliary fields instead.
     magnetic_sigma = (
         total_sigma - fields.conductivity
         if fields.has_pml and not fields.has_cpml
@@ -1277,91 +1092,49 @@ def _material_conductivities(fields):
 def build_material_coefficients(fields, *, yee_materials=None):
     """Collocate every material array once before runtime execution."""
 
-    total_sigma, magnetic_sigma = _material_conductivities(fields)
-    if fields.permittivity.ndim == 3:
-        e_terms = tuple(
-            _material_slice_for_e_3d(
-                fields.permittivity,
-                total_sigma,
-                axis,
-                (yee_materials or {}).get("eps_" + axis),
-            )
-            for axis in "xyz"
-        )
-        sigma_m = _magnetic_conductivity_terms_3d(
-            magnetic_sigma,
-            fields.permeability,
-            fields.Hx.shape,
-            fields.Hy.shape,
-            fields.Hz.shape,  # fmt: skip
-        )
-        return MaterialCoefficients(
-            **_base_coefficients(total_sigma, e_terms, sigma_m, _mu_3d(fields))
-        )
-
-    # The runtime schema always contains six components; only one polarization's
-    # three supports carry full arrays in a 2D program.
-    polarization = normalize_polarization_2d(getattr(fields, "polarization_2d", "tm"))
-    inactive_eps = jnp.asarray(fields.permittivity)[:1, :1]
-    inactive_sig = (
-        total_sigma
-        if jnp.asarray(total_sigma).ndim == 0
-        else jnp.asarray(total_sigma)[:1, :1]
+    total, magnetic = _material_conductivities(fields)
+    eps, mu = fields.permittivity, fields.permeability
+    volume = eps.ndim == 3
+    pol = (
+        "tm"
+        if volume
+        else normalize_polarization_2d(getattr(fields, "polarization_2d", "tm"))
     )
-    region = (slice(None), slice(None))
-    active_e = ("Ez",) if polarization == "tm" else ("Ex", "Ey")
-    e_terms = tuple(
-        (
-            sample_voxel_grid_at_component_2d(
-                fields.permittivity, component, "xy", polarization
-            ),
-            (
-                total_sigma
-                if jnp.asarray(total_sigma).ndim == 0
-                else sample_voxel_grid_at_component_2d(
-                    total_sigma, component, "xy", polarization
+    sigma = jnp.asarray(magnetic)
+    if sigma.ndim or float(sigma) != 0.0:
+        sigma = sigma * mu * MU_0 / EPS_0
+    elif volume:
+        sigma = jnp.zeros((), dtype=sigma.dtype)
+    region = (slice(None),) * eps.ndim
+    data = {"total_conductivity": total}
+    direct = (yee_materials or {}) if volume else {}
+    for axis in "xyz":
+        key = "eps_" + axis
+        for prefix, values in (
+            ("eps_", eps),
+            ("sig_", total),
+            ("sigma_m_h", sigma),
+            ("mu_h", mu),
+        ):
+            electric = prefix in ("eps_", "sig_")
+            component = ("E" if electric else "H") + axis
+            if prefix == "eps_" and direct.get(key) is not None:
+                sampled = jnp.asarray(direct[key])
+            elif not jnp.ndim(values):
+                sampled = jnp.asarray(values) if volume and electric else values
+            elif volume:
+                shape = None if electric else getattr(fields, component).shape
+                sampled = sample_voxel_grid_at_component_3d(
+                    values, component, stored_shape=shape
                 )
-            ),
-            region,
-        )
-        if component in active_e
-        else (inactive_eps, inactive_sig, region)
-        for component in ("Ex", "Ey", "Ez")
-    )
-    if jnp.asarray(magnetic_sigma).ndim == 0 and float(magnetic_sigma) == 0.0:
-        sigma_m = (magnetic_sigma,) * 3
-    else:
-        base = (
-            jnp.asarray(magnetic_sigma)
-            * jnp.asarray(fields.permeability)
-            * MU_0
-            / EPS_0
-        )
-        active_h = ("Hx", "Hy") if polarization == "tm" else ("Hz",)
-        if base.ndim == 0:
-            sigma_m = (base,) * 3
-        else:
-            sigma_m = tuple(
-                sample_voxel_grid_at_component_2d(base, component, "xy", polarization)
-                if component in active_h
-                else jnp.asarray(base)[:1, :1]
-                for component in ("Hx", "Hy", "Hz")
-            )
-    mu_terms = (
-        (fields.permeability,) * 3
-        if fields.permeability.ndim == 0
-        else tuple(
-            sample_voxel_grid_at_component_2d(
-                fields.permeability, component, "xy", polarization
-            )
-            if component in (("Hx", "Hy") if polarization == "tm" else ("Hz",))
-            else jnp.asarray(fields.permeability)[:1, :1]
-            for component in ("Hx", "Hy", "Hz")
-        )
-    )
-    return MaterialCoefficients(
-        **_base_coefficients(total_sigma, e_terms, sigma_m, mu_terms)
-    )
+            else:
+                sampled = sample_voxel_grid_at_component_2d(
+                    values, component, "xy", pol
+                )
+            data[prefix + axis] = sampled
+        data["eps_e" + axis] = data[key]
+        data["region_" + axis] = region
+    return MaterialCoefficients(**data)
 
 
 def attach_material_coefficients(fields, materials) -> None:

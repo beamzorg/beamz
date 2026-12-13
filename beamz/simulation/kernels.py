@@ -486,6 +486,7 @@ def fused_update_h_lossy_3d_material_metric(
 
 
 def tm_xy_curl_e_to_h_2d(ez, resolution, hx_shape, hy_shape, metallic_edges):
+    del hx_shape, hy_shape, metallic_edges  # Complete Yee supports determine the curl.
     curls, _ = _yee_curls(
         yee_curl_terms("H", False, "tm"), {"Ez": ez}, resolution=resolution
     )
