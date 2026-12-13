@@ -56,6 +56,18 @@ def check(case, conductivity=0.0):
             assert isinstance(new, jax.Array)
             logical = tuple(slice(0, size) for size in old.shape)
             np.testing.assert_array_equal(new[logical], old)
+
+        # A progress update needs only the clock. Crop once when returning to the caller.
+        options = dict(num_steps=4, backend="jax", sharding=cfg, performance=False)
+        events = []
+        with patch.object(sharding, "crop_state", wraps=sharding.crop_state) as crop:
+            observed = sim.advance(
+                state=seed_state(sim), progress_callback=events.append, **options
+            )
+        assert [event.step for event in events] == [1, 2, 3, 4]
+        assert crop.call_count == 1
+        reference = sim.advance(state=seed_state(sim), **options)
+        assert_state_close(reference.state, observed.state)
         return
 
     sim = (

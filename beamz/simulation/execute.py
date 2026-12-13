@@ -1264,7 +1264,6 @@ class _ProgramStepper:
         self.timed = timed
         self.eager = timed or precompile
         self.state = state
-        self.program = None
         first, *tails = programs.values()
         self._prepare(first)
         for tail in tails:
@@ -1274,31 +1273,31 @@ class _ProgramStepper:
                 )
 
     def _prepare(self, program):
+        self.program = program
         state = runtime_inputs(program, self.state, monitor_steps=self.monitor_steps)
-        if program is self.program:
-            self.state = _place_state(program, state)
-        else:
-            self.program = program
-            self.scan, arguments = _prepare_execution(
-                program, state, donate_state=self.donate_state, eager=self.eager
-            )
-            self.state, *self.inputs = arguments
-        self.needs_placement = False
+        self.scan, arguments = _prepare_execution(
+            program, state, donate_state=self.donate_state, eager=self.eager
+        )
+        self.state, *self.inputs = arguments
 
     def _advance(self, steps, *, snapshot=True):
         program = self.programs[steps]
-        if self.needs_placement or program is not self.program:
+        if program is not self.program:
             self._prepare(program)
+        elif program.sharding.layout.enabled:
+            # Scan results can use a different placement from the inputs.
+            self.state = _place_state(program, self.state)
         started = perf_counter() if self.timed else 0.0
         self.state = self.scan(self.state, *self.inputs)
         self.state.ez.block_until_ready()
         elapsed = (
             max(perf_counter() - started, np.finfo(float).tiny) if self.timed else 0.0
         )
-        self.needs_placement = program.sharding.layout.enabled
-        if self.needs_placement:
-            self.state = sharding_runtime.crop_state(program, self.state)
-        return self.state, elapsed
+        # Observers that need only the clock can reuse the padded device state.
+        state = (
+            sharding_runtime.crop_state(program, self.state) if snapshot else self.state
+        )
+        return state, elapsed
 
 
 def compiled_xla_memory_analysis(
@@ -1570,9 +1569,11 @@ def _advance_interop(
         wall_start=wall_start,
     )
     assert state is not None
+    program = stepper.program
+    del stepper  # Release padded sharded buffers before materializing results.
     results = _run_results(
         simulation,
-        stepper.program,
+        program,
         state,
         steps=contract.steps,
         runtime_s=elapsed if performance else None,
@@ -1583,7 +1584,7 @@ def _advance_interop(
         results,
         "_cuda_plan",
         _execution_report(
-            stepper.program,
+            program,
             donate_state=donate_state,
             reason=dispatch_reason,
             contract=contract,
