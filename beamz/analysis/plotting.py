@@ -1322,83 +1322,6 @@ def _add_field_colorbar(fig, ax, image, **kwargs):
     )
 
 
-def _overlay_material_slice(
-    ax: Any,
-    simulation: AnalysisData,
-    region: Any,
-    coordinates: dict,
-    normal: str,
-    position: float,
-    origin: tuple,
-    *,
-    reverse: bool,
-    alpha: float,
-    core_permittivity: float | None,
-) -> None:
-    materials = simulation.materials
-    if materials is None:
-        return
-    eps = np.asarray(materials.permittivity)
-    if eps.ndim != 3 or not eps.size:
-        return
-    if coordinates["x_edges"] is not None:
-        # Translate the monitor's exact grid intervals into its material crop.
-        selectors = []
-        for axis, offset, count in zip("zyx", materials.origin, eps.shape, strict=True):
-            if axis == normal:
-                plane = region.plane_index - offset
-                if not 0 <= plane < count:
-                    return
-                selectors.append(plane)
-            else:
-                interval = region.axis_interval(axis)
-                if interval is None:
-                    return
-                start, stop = interval.start - offset, interval.stop - offset
-                if not 0 <= start < stop <= count:
-                    return
-                selectors.append(slice(start, stop))
-        values = eps[tuple(selectors)]
-    else:
-        # Uniform snapshots can extend beyond the monitor. Resolve both the
-        # plane and its public extent with the same slicer used for geometry.
-        step = simulation.resolution
-        lengths = {
-            axis: getattr(simulation.coordinates, attr, None)
-            or eps.shape[_AXIS_INDEX[axis]] * step
-            for axis, attr in _DESIGN_EXTENT.items()
-        }
-        try:
-            section = extract_axis_aligned_slice(
-                eps,
-                axis=normal,
-                step=step,
-                position=position,
-                origin=origin,
-                lengths=lengths,
-                unit=_UM,
-            )
-        except (ValueError, TypeError, IndexError, OverflowError):
-            return
-        values = section.values
-        coordinates = {"extent": section.extent}
-
-    values = np.real(values)
-    finite = values[np.isfinite(values)]
-    if not finite.size:
-        return
-    low = float(finite.min())
-    high = float(finite.max() if core_permittivity is None else core_permittivity)
-    core = values >= 0.5 * high
-    if not np.any(core):
-        return
-    shade = np.clip((values[core] - low) / max(high - low, 1e-5), 0.0, 1.0)
-    rgba = np.zeros((*values.shape, 4))
-    rgba[core, :3] = (shade if reverse else 1.0 - shade)[:, None]
-    rgba[core, 3] = np.clip(float(alpha), 0.0, 1.0)
-    plot_field_view(ax, rgba, cmap=None, aspect="equal", **coordinates)
-
-
 def plot_dft_field(
     simulation,
     monitor=None,
@@ -1480,6 +1403,7 @@ def plot_dft_field(
     origin_by_axis = dict(zip("xyz", map(float, origin), strict=True))
     grid = getattr(coordinate_context, "grid", None)
     plot_x_edges = plot_y_edges = None
+    intervals = {}
     if grid is not None:
         edges = []
         for name in (axis1, axis0):
@@ -1488,6 +1412,7 @@ def plot_dft_field(
                 raise ValueError(
                     "A 3D DFT monitor is missing a tangential grid interval."
                 )
+            intervals[name] = interval
             bounds = grid.axis_edges(name)[interval.start : interval.stop + 1]
             edges.append((bounds - origin_by_axis[name]) / _UM)
         x_edges, y_edges = edges
@@ -1526,19 +1451,73 @@ def plot_dft_field(
     )
     position = float(getattr(monitor, "plane_position", 0.0))
 
+    def overlay() -> None:
+        materials = simulation.materials
+        if materials is None:
+            return
+        eps = np.asarray(materials.permittivity)
+        if eps.ndim != 3 or not eps.size:
+            return
+        if plot_x_edges is not None:
+            # Apply the same intervals used for the monitor image to its material crop.
+            selectors = []
+            for name, offset, count in zip(
+                "zyx", materials.origin, eps.shape, strict=True
+            ):
+                if name == axis:
+                    index = sample_region.plane_index - offset
+                    if not 0 <= index < count:
+                        return
+                    selectors.append(index)
+                else:
+                    interval = intervals[name]
+                    start, stop = interval.start - offset, interval.stop - offset
+                    if not 0 <= start < stop <= count:
+                        return
+                    selectors.append(slice(start, stop))
+            values = eps[tuple(selectors)]
+            coords: dict[str, Any] = coordinates
+        else:
+            # Uniform snapshots can extend beyond the monitor. Resolve both the
+            # plane and its public extent with the same slicer used for geometry.
+            step = simulation.resolution
+            lengths = {
+                axis: getattr(simulation.coordinates, attr, None)
+                or eps.shape[_AXIS_INDEX[axis]] * step
+                for axis, attr in _DESIGN_EXTENT.items()
+            }
+            try:
+                section = extract_axis_aligned_slice(
+                    eps,
+                    axis=axis,
+                    step=step,
+                    position=position,
+                    origin=tuple(origin_by_axis.values()),
+                    lengths=lengths,
+                    unit=_UM,
+                )
+            except (ValueError, TypeError, IndexError, OverflowError):
+                return
+            values = section.values
+            coords = {"extent": section.extent}
+
+        values = np.real(values)
+        finite = values[np.isfinite(values)]
+        if not finite.size:
+            return
+        low = float(finite.min())
+        high = float(finite.max() if core_permittivity is None else core_permittivity)
+        core = values >= 0.5 * high
+        if not np.any(core):
+            return
+        shade = np.clip((values[core] - low) / max(high - low, 1e-5), 0.0, 1.0)
+        rgba = np.zeros((*values.shape, 4))
+        rgba[core, :3] = (shade if view.magnitude else 1.0 - shade)[:, None]
+        rgba[core, 3] = np.clip(float(eps_alpha), 0.0, 1.0)
+        plot_field_view(ax, rgba, cmap=None, aspect="equal", **coords)
+
     if overlay_core:
-        _overlay_material_slice(
-            ax,
-            simulation,
-            sample_region,
-            coordinates,
-            axis,
-            position,
-            tuple(origin_by_axis.values()),
-            reverse=view.magnitude,
-            alpha=eps_alpha,
-            core_permittivity=core_permittivity,
-        )
+        overlay()
 
     if show_grid and grid is not None:
         style: dict[str, Any] = dict(
