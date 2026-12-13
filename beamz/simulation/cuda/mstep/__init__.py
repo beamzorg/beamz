@@ -147,31 +147,9 @@ def build_mstep_plan(
             _PLAN_CACHE.move_to_end(key)
             return _PLAN_CACHE[key]
     geometry = _geometry or build_mstep_geometry(field_shapes, cpml, groups)
-    plan = _build_mstep_plan(field_shapes, geometry, monitor_indices)
-    for array in _plan_arrays(plan):
-        array.setflags(write=False)
-    with _PLAN_LOCK:
-        if plan.nbytes <= _PLAN_CACHE_BYTES:
-            _PLAN_CACHE[key] = plan
-            while (
-                len(_PLAN_CACHE) > 2
-                or sum(entry.nbytes for entry in _PLAN_CACHE.values())
-                > _PLAN_CACHE_BYTES
-            ):
-                _PLAN_CACHE.popitem(last=False)
-    return plan
-
-
-def _build_mstep_plan(field_shapes, geometry, monitor_indices):
-    """Build static dependency queues without allocating a volume-sized mask.
-
-    Every second-step edge cell needs first-step E at its positive neighbours;
-    those E values need first-step H at their negative neighbours. A one-cell
-    Chebyshev margin covers both, including curl cross-axis dependencies.
-    Monitors additionally request their sample cells and negative neighbours.
-    Source intersections exclude an entire column quadrant and its two-cell
-    halo, so the tiled kernel never needs to inject a source.
-    """
+    # A one-cell Chebyshev margin supplies first-step E at positive
+    # neighbours and its H inputs at negative neighbours. Monitors request
+    # additional cells, while source columns already exclude their halo.
     from scipy.ndimage import maximum_filter
 
     shape = geometry.shape
@@ -179,10 +157,10 @@ def _build_mstep_plan(field_shapes, geometry, monitor_indices):
     zb, zt = map(int, geometry.bounds)
     masks = geometry.core_masks
     nq_y, nq_x = masks.shape[0] * 2, masks.shape[1] * 2
-    core = np.zeros((nq_y, nq_x), bool)
-    for dy in range(2):
-        for dx in range(2):
-            core[dy::2, dx::2] = (masks & (1 << (2 * dy + dx))) != 0
+    # Split the four quadrant bits into their physical 2x2 arrangement.
+    bits = np.array([[1, 2], [4, 8]], dtype=masks.dtype)
+    quadrants = masks[:, None, :, None] & bits[:, None, :]
+    core = quadrants.reshape(nq_y, nq_x) != 0
     edge_xy = ~np.repeat(np.repeat(core, QUAD_Y, axis=0), QUAD_X, axis=1)[:ny, :nx]
     first_xy = maximum_filter(edge_xy, size=3, mode="constant", cval=1)
     # DFT gathers use E,H order. Map each sample and its three negative
@@ -228,9 +206,10 @@ def _build_mstep_plan(field_shapes, geometry, monitor_indices):
     # Missing intermediate cells map to one initialized spare quadrant. Values
     # from it may feed discarded edge calculations, never an owned result.
     slots[slots < 0] = slot_count
-    if (slot_count + 1) * QUAD_Y * QUAD_X >= np.iinfo(np.int32).max:
+    scratch = (slot_count + 1) * QUAD_Y * QUAD_X
+    if scratch >= np.iinfo(np.int32).max:
         raise CudaBackendUnavailable("cuda_mstep scratch offsets exceed int32")
-    return MstepPlan(
+    plan = MstepPlan(
         shape,
         geometry.bounds,
         masks,
@@ -238,8 +217,20 @@ def _build_mstep_plan(field_shapes, geometry, monitor_indices):
         slots,
         np.concatenate(first),
         np.concatenate(edge),
-        (slot_count + 1) * QUAD_Y * QUAD_X,
+        scratch,
     )
+    for array in _plan_arrays(plan):
+        array.setflags(write=False)
+    with _PLAN_LOCK:
+        if plan.nbytes <= _PLAN_CACHE_BYTES:
+            _PLAN_CACHE[key] = plan
+            while (
+                len(_PLAN_CACHE) > 2
+                or sum(entry.nbytes for entry in _PLAN_CACHE.values())
+                > _PLAN_CACHE_BYTES
+            ):
+                _PLAN_CACHE.popitem(last=False)
+    return plan
 
 
 def run_mstep(
