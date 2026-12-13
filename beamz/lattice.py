@@ -646,10 +646,12 @@ def h_boundary_views(
                 f"Logical boundary size {logical_size} is invalid for shape {array.shape}."
             )
 
-        # Work on the physical span only. Padded 3D shards keep their trailing cells.
-        along = jnp.moveaxis(array, axis, 0)
-        physical = along[:logical_size]
-        low, high = physical[:1], physical[-1:]
+        # Keep the storage order through the curl. Transposing before the
+        # concatenation changes JAX fusion and roundoff near field nulls.
+        prefix = (slice(None),) * (axis % array.ndim)
+        physical = array[(*prefix, slice(logical_size))]
+        low = physical[(*prefix, slice(1))]
+        high = physical[(*prefix, slice(-1, None))]
         periodic = axis in periodic_axes
         if periodic:
             periodic_phase = periodic_phases[axis] if periodic_phases else 1.0
@@ -663,8 +665,8 @@ def h_boundary_views(
                 high = jnp.zeros_like(high)
         parts = (low, physical, high)
         if array.ndim == 3:
-            parts += (along[logical_size:],)
-        views.append(jnp.moveaxis(jnp.concatenate(parts), 0, axis))
+            parts += (array[(*prefix, slice(logical_size, None))],)
+        views.append(jnp.concatenate(parts, axis=axis))
     return tuple(views)
 
 
