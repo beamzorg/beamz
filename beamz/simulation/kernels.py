@@ -419,6 +419,16 @@ def tm_xy_curl_e_to_h_2d_metric(ez, metrics):
     return curls["Hx"], curls["Hy"]
 
 
+def _tm_e_curl(hx, hy, ez_shape, **options):
+    curls, _ = _yee_curls(
+        yee_curl_terms("E", False, "tm"),
+        {"Hx": hx, "Hy": hy},
+        target_shapes={"Ez": ez_shape},
+        **options,
+    )
+    return curls["Ez"]
+
+
 def tm_xy_curl_h_to_e_2d(
     hx,
     hy,
@@ -428,16 +438,7 @@ def tm_xy_curl_h_to_e_2d(
     periodic_axes=frozenset(),
     periodic_phases=(),
 ):
-    curls, _ = _yee_curls(
-        yee_curl_terms("E", False, "tm"),
-        {"Hx": hx, "Hy": hy},
-        resolution=resolution,
-        target_shapes={"Ez": ez_shape},
-        metallic_edges=metallic_edges,
-        periodic_axes=periodic_axes,
-        periodic_phases=periodic_phases,
-    )
-    return curls["Ez"]
+    return _tm_e_curl(**locals())
 
 
 def tm_xy_curl_h_to_e_2d_metric(
@@ -449,16 +450,7 @@ def tm_xy_curl_h_to_e_2d_metric(
     periodic_axes=frozenset(),
     periodic_phases=(),
 ):
-    curls, _ = _yee_curls(
-        yee_curl_terms("E", False, "tm"),
-        {"Hx": hx, "Hy": hy},
-        metrics=metrics,
-        target_shapes={"Ez": ez_shape},
-        metallic_edges=metallic_edges,
-        periodic_axes=periodic_axes,
-        periodic_phases=periodic_phases,
-    )
-    return curls["Ez"]
+    return _tm_e_curl(**locals())
 
 
 def te_xy_curl_e_to_h_2d(ex, ey, resolution, hz_shape):
@@ -572,34 +564,6 @@ class StepUpdateKernel:
     ]
 
 
-def _advance_component(component, field, curl, ctx, coeffs, *, permeable, uniform_cpml):
-    phase, axis = component
-    magnetic = phase == "H"
-    prefix = phase.lower()
-    source = getattr(coeffs, f"{prefix}_source_{axis}")
-    if not ctx.is_3d or permeable:
-        advance = (
-            advance_h_from_coefficients if magnetic else advance_e_from_coefficients
-        )
-        return advance(field, curl, getattr(coeffs, f"{prefix}_decay_{axis}"), source)
-
-    sigma = getattr(coeffs, ("h_sigma_m_" if magnetic else "e_conductivity_") + axis)
-    if uniform_cpml and source.size:
-        if magnetic:
-            return field - source * (curl + sigma * field)
-        return field + material_values(source) * (curl - sigma * field)
-    return _lossy_update(
-        field,
-        curl,
-        sigma,
-        ctx.dt_scalar,
-        cpml=ctx.boundary.cpml.enabled,
-        inverse_permittivity=None
-        if magnetic
-        else reciprocal_material(getattr(coeffs, "e_permittivity_" + axis)),
-    )
-
-
 def phase_materials(coeffs, phase, *, loss="decay"):
     prefix = "he"[phase]
     return tuple(
@@ -639,7 +603,10 @@ def _phase_update(ctx: CompiledStepContext, phase: Literal["H", "E"]):
     terms = yee_curl_terms(phase, is_3d, ctx.config.polarization_2d)
     targets = tuple(dict.fromkeys(term.target for term in terms))
     sources = tuple(dict.fromkeys(term.source for term in terms))
-    memory = f"cpml_psi_{phase.lower()}_terms"
+    prefix = phase.lower()
+    memory = f"cpml_psi_{prefix}_terms"
+    advance = advance_h_from_coefficients if magnetic else advance_e_from_coefficients
+    loss = "h_sigma_m_" if magnetic else "e_conductivity_"
 
     def update(state, context, coeffs):
         boundary = context.boundary
@@ -666,38 +633,59 @@ def _phase_update(ctx: CompiledStepContext, phase: Literal["H", "E"]):
             permeable=permeable,
         )
         if not magnetic and len(targets) > 1 and coeffs.e_inverse_offdiagonal.size:
+
+            def electric(kind: str) -> tuple:
+                return tuple(
+                    getattr(coeffs, "e_" + kind + "_" + name[1]) for name in targets
+                )
+
+            widths = (
+                constitutive_cell_widths(context.metrics)
+                if metric or not is_3d
+                else None
+            )
+            seams = periodic_seams(
+                boundary.periodic_axes, boundary.periodic_phases, 3 if is_3d else 2
+            )
             values = advance_e_centered_tensor(
                 tuple(fields.values()),
                 tuple(curls.values()),
-                tuple(
-                    getattr(coeffs, "e_inverse_diagonal_" + name[1]) for name in targets
-                ),
+                electric("inverse_diagonal"),
                 coeffs.e_inverse_offdiagonal,
                 targets,
                 context.dt_scalar,
-                cell_widths=constitutive_cell_widths(context.metrics)
-                if metric or not is_3d
-                else None,
-                conductivities=tuple(
-                    getattr(coeffs, "e_conductivity_" + name[1]) for name in targets
-                ),
-                seams=periodic_seams(
-                    boundary.periodic_axes, boundary.periodic_phases, 3 if is_3d else 2
-                ),
+                cell_widths=widths,
+                conductivities=electric("conductivity"),
+                seams=seams,
             )
         else:
-            values = tuple(
-                _advance_component(
-                    name,
+
+            def component(name: str):
+                axis, field, curl = name[1], fields[name], curls[name]
+                source = getattr(coeffs, f"{prefix}_source_{axis}")
+                if not is_3d or permeable:
+                    decay = getattr(coeffs, f"{prefix}_decay_{axis}")
+                    return advance(field, curl, decay, source)
+                sigma = getattr(coeffs, loss + axis)
+                if uniform_cpml and source.size:
+                    if magnetic:
+                        return field - source * (curl + sigma * field)
+                    return field + material_values(source) * (curl - sigma * field)
+                inverse = None
+                if not magnetic:
+                    inverse = reciprocal_material(
+                        getattr(coeffs, "e_permittivity_" + axis)
+                    )
+                return _lossy_update(
                     field,
-                    curls[name],
-                    context,
-                    coeffs,
-                    permeable=permeable,
-                    uniform_cpml=uniform_cpml,
+                    curl,
+                    sigma,
+                    context.dt_scalar,
+                    cpml=cpml,
+                    inverse_permittivity=inverse,
                 )
-                for name, field in fields.items()
-            )
+
+            values = tuple(map(component, targets))
         updates = {
             name.lower(): value.astype(fields[name].dtype)
             for name, value in zip(targets, values, strict=True)
