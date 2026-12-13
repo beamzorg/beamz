@@ -15,13 +15,13 @@ from beamz.simulation.kernels import StepUpdateKernel, phase_inputs, replace_pha
 _EDGES = (("front", "back"), ("bottom", "top"), ("left", "right"))
 
 
-def supported(program):
+def supported(program, *, differentiable=False):
     return (
         program.config.backend == "jax"
         and program.config.is_3d
         and program.sharding.layout.enabled
         and program.config.metric_kind == "isotropic_uniform"
-        and program.boundary.cpml.enabled
+        and (program.boundary.cpml.enabled or differentiable)
         and not program.coefficients.e_inverse_offdiagonal.size
     )
 
@@ -30,7 +30,12 @@ def _phase(state, ctx, coeffs, *, phase):
     plan = ctx.sharding_plan
     axis = plan.layout.axis
     shapes = distributed.phase_shapes(plan.layout, phase)
-    loss = "sigma_m" if phase == 0 else "conductivity"
+    native_coefficients = ctx.config.backend != "jax"
+    loss = (
+        "decay"
+        if native_coefficients
+        else ("sigma_m" if phase == 0 else "conductivity")
+    )
     inputs = phase_inputs(state, ctx, coeffs, phase, loss=loss)
     edges = ctx.boundary.cpml.metallic_edges
 
@@ -95,6 +100,9 @@ def _phase(state, ctx, coeffs, *, phase):
                         allowed = allowed | (coordinate == source_stop)
                     derivative = cast(jax.Array, jnp.where(allowed, derivative, 0))
                 term_index = 2 * component + which
+                if not terms:
+                    curl = curl + (1 if which == 0 else -1) * derivative
+                    continue
                 term = terms[term_index]
                 original = memories[term_index]
                 memory = distributed.unpack_psi(original)
@@ -130,8 +138,12 @@ def _phase(state, ctx, coeffs, *, phase):
                     distributed.pack_psi(original, next_memory, term, axis)
                 )
             signed_curl = -curl if phase == 0 else curl
-            next_field = target + materials[3 + component] * (
-                signed_curl - materials[component] * target
+            next_field = (
+                materials[component] * target + materials[3 + component] * signed_curl
+                if native_coefficients
+                else target
+                + materials[3 + component]
+                * (signed_curl - materials[component] * target)
             )
             fields.append(jnp.where(valid & ~constrained, next_field, 0))
         return (*fields, *next_memories)
