@@ -56,8 +56,7 @@ def _encode_diagnostic_material(material, shape=None):
 
 
 def _diagnostic_inputs(program, partition=None, *, tensor=False):
-    from beamz.lattice import component_axis_offsets_3d
-    from beamz.simulation.execute import _axis_integration_weights
+    from beamz.simulation.execute import _axis_integration_weights, _integration_widths
 
     materials, axes = [], []
     def region(shape):
@@ -66,14 +65,17 @@ def _diagnostic_inputs(program, partition=None, *, tensor=False):
         span = partition.interval(shape[axis], owned=not tensor)
         return (slice(None),)*axis + (span,) + (slice(None),)*(2-axis)
 
-    def measure(edges, offset, count, axis, crop):
-        widths = _axis_integration_weights(edges, offset, count)[crop[axis]]
-        if tensor and partition is not None and axis == partition.axis:
-            owned = partition.interval(count, owned=True)
-            widths = np.array(widths, copy=True)
-            widths[:owned.start - partition.lo] = 0
-            widths[owned.stop - partition.lo:] = 0
-        return widths
+    def measure(shape, crop, component=None):
+        axes = _integration_widths(program.grid.geometry, shape, component)
+        widths = [v[sl] for v, sl in zip(axes, crop, strict=True)]
+        if tensor and partition is not None:
+            axis = partition.axis
+            owned = partition.interval(shape[axis], owned=True)
+            local = widths[axis].copy()
+            local[:owned.start - partition.lo] = 0
+            local[owned.stop - partition.lo:] = 0
+            widths[axis] = local
+        return tuple(widths)
 
     for name in _FIELDS:
         component = name.capitalize()
@@ -85,20 +87,13 @@ def _diagnostic_inputs(program, partition=None, *, tensor=False):
                 material = np.broadcast_to(np.asarray(material), shape)
             material = material[crop]
         materials.append(_encode_diagnostic_material(material, shape if partition is None else None))
-        offsets = component_axis_offsets_3d(component)
-        axes.append(tuple(
-            measure(getattr(program.grid.geometry, axis + "_edges"), offsets[axis], count, index, crop)
-            for index, (axis, count) in enumerate(zip("zyx", shape, strict=True))
-        ))
+        axes.append(measure(shape, crop, component))
     if getattr(program.grid.material_grid, "uses_full_permittivity", False):
         if partition is not None and not tensor:
             raise _Unsupported("Native tensor diagnostics require complete local Yee supports")
         nodes = program.grid.material_grid.yee_tensors["eps_node"]
         crop = region(nodes.shape[1:])
-        node_widths = tuple(
-            measure(getattr(program.grid.geometry, axis + "_edges"), 0.0, count, index, crop)
-            for index, (axis, count) in enumerate(zip("zyx", nodes.shape[1:], strict=True))
-        )
+        node_widths = measure(nodes.shape[1:], crop)
         for entry in nodes[3:6]:
             materials.append(_encode_diagnostic_material(np.asarray(entry[crop])))
             axes.append(node_widths)

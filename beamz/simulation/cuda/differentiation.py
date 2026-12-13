@@ -246,12 +246,7 @@ def build_native_step(program, context, update_kernel, split_dft, pack_dft):
             old.current_step,
             out.t,
             context.dt_scalar,
-            out.ex,
-            out.ey,
-            out.ez,
-            out.hx,
-            out.hy,
-            out.hz,
+            *out[:6],
         )
         h_source = any(getattr(coeff_flags, f"h_source_{axis}") for axis in "xyz")
         e_source = any(getattr(coeff_flags, name) for name in _E_SOURCE)
@@ -417,12 +412,7 @@ def build_native_step(program, context, update_kernel, split_dft, pack_dft):
                     initial_step + index,
                     observation_time,
                     ctx.dt_scalar,
-                    primal.ex,
-                    primal.ey,
-                    primal.ez,
-                    primal.hx,
-                    primal.hy,
-                    primal.hz,
+                    *primal[:6],
                 )
 
             # Only vector DFT recorders enter this path; their field Jacobian
