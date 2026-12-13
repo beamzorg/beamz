@@ -10,7 +10,7 @@ from beamz.analysis._coordinates import _component_coordinates
 from beamz.analysis.data import AnalysisData, static_fields
 from beamz.const import LIGHT_SPEED, µm
 from beamz.design.grid import Axis
-from beamz.devices._placement import snap_plane_region_grid
+from beamz.devices._placement import _monitor_plane
 from beamz.lattice import (
     plane_axes_3d,
     yee_plane_coordinates_3d,
@@ -190,9 +190,7 @@ def _monitor_analysis_plane_3d(
     step = sim.resolution
     method = getattr(monitor, "get_analysis_plane_coords_3d", None)
     if grid is not None and grid.metric_kind != "isotropic_uniform":
-        snapped = snap_plane_region_grid(
-            center=monitor.center, size=monitor.size, plane_normal=axis, grid=grid
-        )
+        snapped = _monitor_plane(monitor, grid, step, None, axis)
         a, b = yee_plane_coordinates_3d(
             monitor.center, monitor.size, axis, snapped, grid=grid
         )

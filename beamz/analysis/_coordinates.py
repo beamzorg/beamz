@@ -6,7 +6,7 @@ from typing import Any
 
 import numpy as np
 
-from beamz.devices._placement import SnappedRegion, snap_plane_region_grid
+from beamz.devices._placement import SnappedRegion, _monitor_plane
 from beamz.lattice import (
     common_grid_shape_3d,
     component_coordinates_2d_um,
@@ -49,21 +49,14 @@ def monitor_plane_coordinates_3d(
     """Reconstruct the exact compiled coordinates for a 3D monitor plane."""
     grid = getattr(metadata, "grid", None)
     if region is None:
-        if grid is not None:
-            region = snap_plane_region_grid(
-                center=monitor.center,
-                size=monitor.size,
-                plane_normal=monitor.plane_normal,
-                grid=grid,
-            )
-        else:
-            shape = common_grid_shape_3d(getattr(metadata, "fields", None))
-            step = float(metadata.resolution)
-            region = monitor.get_snapped_region(
-                dx=step, dy=step, dz=step, field_shape=shape
-            )
-            if region is None:
-                raise ValueError("3D analysis plane requires a snapped monitor region.")
+        shape = (
+            common_grid_shape_3d(getattr(metadata, "fields", None))
+            if grid is None
+            else None
+        )
+        region = _monitor_plane(
+            monitor, grid, getattr(metadata, "resolution", None), shape
+        )
     coord0, coord1 = yee_plane_coordinates_3d(
         monitor.center, monitor.size, monitor.plane_normal, region, grid=grid
     )

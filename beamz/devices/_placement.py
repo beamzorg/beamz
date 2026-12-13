@@ -416,6 +416,21 @@ def line_region_points(region: SnappedRegion) -> list[tuple[int, int]]:
     return [(k, i) if vertical else (i, k) for i in range(span.start, span.stop)]
 
 
+def _monitor_plane(
+    monitor, grid, step: float | None, shape: tuple | None, axis: str | None = None
+) -> SnappedRegion:
+    """Resolve the same monitor support in the compiler and detached analysis."""
+    if grid is not None:
+        normal = monitor.plane_normal if axis is None else axis
+        return snap_plane_region_grid(
+            center=monitor.center, size=monitor.size, plane_normal=normal, grid=grid
+        )
+    region = monitor.get_snapped_region(dx=step, dy=step, dz=step, field_shape=shape)
+    if region is None:
+        raise ValueError("3D analysis plane requires a snapped monitor region.")
+    return region
+
+
 def plane_region_slices(
     region: SnappedRegion,
 ) -> tuple[int | slice, int | slice, int | slice]:

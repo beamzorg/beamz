@@ -10,7 +10,6 @@ from beamz.devices._immutable import (
     shifted_center,
 )
 from beamz.devices._placement import (
-    line_region_points,
     plane_region_slices,
     snap_axis_aligned_line_region,
     snap_plane_region,
@@ -157,10 +156,6 @@ class _Monitor:
         dx, dy : float
             Cell spacing along x and y in metres.
         """
-        snapped = self.get_snapped_region(dx=dx, dy=dy)
-        if snapped is not None:
-            return line_region_points(snapped)
-
         start = (round(self.start[0] / dx), round(self.start[1] / dy))
         end = (round(self.end[0] / dx), round(self.end[1] / dy))
         count = 1 + max(abs(b - a) for a, b in zip(start, end, strict=True))
@@ -179,9 +174,7 @@ class _Monitor:
         coords = (
             np.arange(interval.start, interval.stop, dtype=np.float64) + 0.5
         ) * float((dx, dy)[tangent])
-        position = float(self.start[normal])
-        if self.end is not None:
-            position = 0.5 * (position + float(self.end[normal]))
+        position = 0.5 * (self.start[normal] + self.end[normal])
         fixed = np.full_like(coords, position)
         return (fixed, coords) if normal == 0 else (coords, fixed)
 
@@ -223,19 +216,11 @@ class _Monitor:
         field_shape: tuple[int, ...],
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return canonical tangential analysis coordinates in metres."""
-        snapped = self.get_snapped_region(
-            dx=dx,
-            dy=dy,
-            dz=dz,
-            field_shape=field_shape,
-        )
+        snapped = self.get_snapped_region(dx=dx, dy=dy, dz=dz, field_shape=field_shape)
         if snapped is None:
             raise ValueError("3D analysis plane requires a snapped monitor region.")
         return yee_plane_coordinates_3d(
-            self.center,
-            self.size,
-            self.plane_normal,
-            snapped,
+            self.center, self.size, self.plane_normal, snapped
         )
 
     def get_snapped_region(self, *, dx, dy, dz=None, field_shape=None):
@@ -253,23 +238,21 @@ class _Monitor:
         if field_shape is None:
             return None
         shape = tuple(map(int, field_shape))
-        start = tuple(map(float, self.start))
-        end = self.end
-        if len(shape) == 3:
-            if dz is None:
-                return None
-            return snap_plane_region(
-                start=start,
-                end=None if end is None else tuple(map(float, end)),
-                plane_normal=self.plane_normal,
-                size=tuple(map(float, self.size)) if end is None else None,
-                dx=float(dx),
-                dy=float(dy),
-                dz=float(dz),
-                shape=shape,
+        if len(shape) != 3:
+            return snap_axis_aligned_line_region(
+                self.start, self.end, float(dx), float(dy), shape
             )
-        return snap_axis_aligned_line_region(
-            start, tuple(map(float, end)), float(dx), float(dy), shape
+        if dz is None:
+            return None
+        return snap_plane_region(
+            start=self.start,
+            end=self.end,
+            plane_normal=self.plane_normal,
+            size=None,
+            dx=dx,
+            dy=dy,
+            dz=dz,
+            shape=shape,
         )
 
     def get_dft_frequencies(self):
@@ -373,11 +356,8 @@ class FluxMonitor(_FrequencyMonitor):
 
     @property
     def dft_components(self):
-        return {
-            "x": ("Ey", "Ez", "Hy", "Hz"),
-            "y": ("Ex", "Ez", "Hx", "Hz"),
-            "z": ("Ex", "Ey", "Hx", "Hy"),
-        }[self.plane_normal]
+        normal = self.plane_normal
+        return tuple(c for c in _FIELD_COMPONENTS if c[1] != normal)
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)

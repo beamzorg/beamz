@@ -17,9 +17,9 @@ from beamz.analysis.modal_projection.geometry import (
     _monitor_analysis_plane_3d,
 )
 from beamz.devices._placement import (
+    _monitor_plane,
     line_region_points,
     plane_region_slices,
-    snap_plane_region_grid,
 )
 from beamz.devices.modes.discrete import DISCRETE_MODE_CONTRACT
 from beamz.devices.modes.discrete import (
@@ -142,20 +142,12 @@ def _build_discrete_port_projection_3d(
     metric_grid = (
         grid if grid is not None and grid.metric_kind != "isotropic_uniform" else None
     )
+    snapped_region = _monitor_plane(
+        monitor, metric_grid, sim.resolution, full_shape, axis
+    )
     if metric_grid is not None:
-        snapped_region = snap_plane_region_grid(
-            center=monitor.center,
-            size=monitor.size,
-            plane_normal=axis,
-            grid=metric_grid,
-        )
         plane_index = int(snapped_region.plane_index)
     else:
-        dx = float(sim.resolution)
-        snapped_region = monitor.get_snapped_region(
-            dx=dx, dy=dx, dz=dx, field_shape=full_shape
-        )
-        assert snapped_region is not None
         normal = plane_region_slices(snapped_region)[axis_index]
         count = full_shape[axis_index]
         if isinstance(normal, slice):

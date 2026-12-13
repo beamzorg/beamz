@@ -12,9 +12,9 @@ import numpy as np
 
 from beamz.devices._placement import (
     SnappedRegion,
+    _monitor_plane,
     line_region_points,
     snap_axis_aligned_line_region_grid,
-    snap_plane_region_grid,
 )
 from beamz.devices.monitors.monitors import (
     FieldMonitor,
@@ -164,21 +164,6 @@ def dft_sizes(specs):
     )
 
 
-def _monitor_normal_2d(
-    monitor: _Monitor, resolution: float, snapped=None
-) -> tuple[int, float]:
-    snapped = snapped or monitor.get_snapped_region(dx=resolution, dy=resolution)
-    line = _line_normal_2d(
-        getattr(monitor, "start", None), getattr(monitor, "end", None)
-    )
-    axis, sign = line or ("", 1.0)
-    if snapped is not None:
-        normal = str(snapped.normal_axis).lower()
-        if axis != normal:
-            axis, sign = normal, 1.0
-    return {"x": 0, "y": 1}.get(axis, -1), sign
-
-
 def _interpolate_2d(fields, component, resolution, grid, targets):
     plane = fields.plane_2d
     if grid is not None:
@@ -203,28 +188,9 @@ def _interpolate_2d(fields, component, resolution, grid, targets):
     return indices.astype(np.int32), weights
 
 
-def _plane_region(monitor, grid, resolution, shape):
-    if grid is not None:
-        return snap_plane_region_grid(
-            center=monitor.center,
-            size=monitor.size,
-            plane_normal=monitor.plane_normal,
-            grid=grid,
-        )
-    return monitor.get_snapped_region(
-        dx=resolution, dy=resolution, dz=resolution, field_shape=shape
-    )
-
-
-def _span(region: SnappedRegion, axis: str):
-    interval = region.axis_interval(axis)
-    assert interval is not None
-    return slice(interval.start, interval.stop)
-
-
 def _area_targets(monitor, fields, grid, resolution):
     shape = fields.permittivity.shape
-    region = _plane_region(monitor, grid, resolution, (1, *shape))
+    region = _monitor_plane(monitor, grid, resolution, (1, *shape))
     axes = []
     for axis, count in zip(("x", "y"), reversed(shape), strict=True):
         centers = (
@@ -232,30 +198,12 @@ def _area_targets(monitor, fields, grid, resolution):
             if grid is not None
             else (np.arange(count) + 0.5) * resolution
         )
-        axes.append(centers[_span(region, axis)])
+        axes.append(centers[region.intervals[axis].as_slice()])
     columns, rows = np.meshgrid(*axes, indexing="xy")
     return region, (columns.ravel(), rows.ravel())
 
 
-def _line_targets(monitor, grid, resolution, field_shape):
-    region = (
-        snap_axis_aligned_line_region_grid(monitor.start, monitor.end, grid)
-        if grid is not None
-        else None
-    )
-    if region is None:
-        return None, monitor._line_sample_coords_2d(
-            resolution, resolution, field_shape=field_shape
-        )
-    tangent = "y" if region.normal_axis == "x" else "x"
-    assert grid is not None
-    centers = grid.centers(tangent)[_span(region, tangent)]
-    fixed = np.full(centers.shape, float(region.plane_coord))
-    return region, (fixed, centers) if tangent == "y" else (centers, fixed)
-
-
-def _point_plan(points, shape):
-    coordinates = np.asarray(points, dtype=np.int32).reshape(-1, 2)[:, ::-1]
+def _point_plan(coordinates: np.ndarray, shape: tuple):
     valid = np.all((coordinates >= 0) & (coordinates < shape), axis=1)
     indices = np.ravel_multi_index(coordinates.T, shape, mode="clip")
     return np.asarray(indices, dtype=np.int32).reshape(-1, 1), valid[:, None].astype(
@@ -272,7 +220,7 @@ def _compile_sampling(
     resolution = fields.resolution
     if fields.permittivity.ndim == 3:
         shape = common_grid_shape_3d(fields)
-        region = _plane_region(monitor, grid, resolution, shape)
+        region = _monitor_plane(monitor, grid, resolution, shape)
         plane = compile_yee_plane_quadrature_3d(
             center=monitor.center,
             size=monitor.size,
@@ -308,17 +256,35 @@ def _compile_sampling(
         region, targets = _area_targets(monitor, fields, grid, resolution)
         geometry = dict(normal_axis=2, power_scale=1.0)
     else:
-        region, targets = _line_targets(
-            monitor, grid, resolution, fields.permittivity.shape if recorder else None
+        start, end = monitor.start, monitor.end
+        axis, sign = _line_normal_2d(start, end) or ("", 1.0)
+        region = (
+            None
+            if grid is None
+            else snap_axis_aligned_line_region_grid(start, end, grid)
         )
-        axis, sign = _monitor_normal_2d(monitor, resolution, region)
-        tangent = "y" if axis == 0 else "x"
-        geometry = dict(normal_axis=axis, normal_sign=sign, power_scale=resolution)
-        if region is not None:
-            geometry.update(
-                power_scale=1.0,
-                integration_weights=grid.cell_widths(tangent)[_span(region, tangent)],
+        geometry = dict(power_scale=resolution)
+        if region is None:
+            targets = (
+                monitor._line_sample_coords_2d(
+                    resolution, resolution, fields.permittivity.shape
+                )
+                if recorder
+                else None
             )
+        else:
+            assert grid is not None
+            if axis != region.normal_axis:
+                axis, sign = region.normal_axis, 1.0
+            tangent = "y" if axis == "x" else "x"
+            span = region.intervals[tangent].as_slice()
+            centers = grid.centers(tangent)[span]
+            fixed = np.full(centers.shape, float(region.plane_coord))
+            targets = (fixed, centers) if axis == "x" else (centers, fixed)
+            geometry.update(
+                power_scale=1.0, integration_weights=grid.cell_widths(tangent)[span]
+            )
+        geometry.update(normal_axis={"x": 0, "y": 1}.get(axis, -1), normal_sign=sign)
 
     if targets is not None and targets[0].size and fields.plane_2d == "xy":
         count = len(targets[0])
@@ -337,8 +303,9 @@ def _compile_sampling(
             else monitor.get_grid_points_2d(resolution, resolution)
         )
         count = len(points)
+        coordinates = np.asarray(points, dtype=np.int32).reshape(-1, 2)[:, ::-1]
         plans = {
-            name: _point_plan(points, getattr(fields, name).shape)
+            name: _point_plan(coordinates, getattr(fields, name).shape)
             for name in components
         }
     geometry["sample_region"] = None if recorder else _compact_sample_region(region)
