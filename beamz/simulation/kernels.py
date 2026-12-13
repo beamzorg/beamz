@@ -254,30 +254,22 @@ def correct_cpml_term(derivative, psi, term):
 
 
 def precompute_h_update_coefficients(sigma_m, dt):
-    denom = 1.0 + sigma_m * dt / (2.0 * MU_0)
-    decay = (1.0 - sigma_m * dt / (2.0 * MU_0)) / denom
+    loss = sigma_m * dt / (2.0 * MU_0)
+    denom = 1.0 + loss
+    decay = (1.0 - loss) / denom
     source = (dt / MU_0) / denom
     return decay.astype(jnp.float32), source.astype(jnp.float32)
 
 
 def precompute_e_update_coefficients(shape, conductivity, permittivity, dt, region):
-    denom = 1.0 + conductivity * dt / (2.0 * EPS_0 * permittivity)
-    decay = (
-        jnp.ones(shape, dtype=jnp.float32)
-        .at[region]
-        .set(
-            ((1.0 - conductivity * dt / (2.0 * EPS_0 * permittivity)) / denom).astype(
-                jnp.float32
-            )
-        )
+    loss = conductivity * dt / (2.0 * EPS_0 * permittivity)
+    denom = 1.0 + loss
+    decay = ((1.0 - loss) / denom).astype(jnp.float32)
+    source = ((dt / (EPS_0 * permittivity)) / denom).astype(jnp.float32)
+    return (
+        jnp.ones(shape, dtype=jnp.float32).at[region].set(decay),
+        jnp.zeros(shape, dtype=jnp.float32).at[region].set(source),
     )
-    source_value = (dt / (EPS_0 * permittivity)) / denom
-    source = (
-        jnp.zeros(shape, dtype=jnp.float32)
-        .at[region]
-        .set(source_value.astype(jnp.float32))
-    )
-    return decay, source
 
 
 def _derivative(term, field, resolution, metrics, permeable):

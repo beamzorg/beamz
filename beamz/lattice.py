@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import operator
+from collections.abc import Callable
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Literal, Mapping
@@ -891,8 +892,6 @@ def sample_voxel_grid_at_e_component_3d_centered(
 ):
     """Sample a cell-centered 3D raster onto a staggered E site by symmetric averaging."""
 
-    # 1. Reject H components because magnetic material sampling intentionally follows a
-    # different ownership convention from centered electric interpolation.
     if component not in ("Ex", "Ey", "Ez"):
         raise ValueError(
             "sample_voxel_grid_at_e_component_3d_centered only supports Ex/Ey/Ez"
@@ -901,18 +900,26 @@ def sample_voxel_grid_at_e_component_3d_centered(
     shape = (
         component_shape_3d(component, values.shape)
         if stored_shape is None
-        else tuple(map(int, stored_shape))
+        else stored_shape
     )
+    indices = [
+        np.arange(n, dtype=np.int32)[sl]
+        for n, sl in zip(shape, region or (slice(None),) * 3, strict=False)
+    ]
+    return _sample_yee_axes(values, component, indices, jnp)
+
+
+def _sample_yee_axes(
+    values: Any, component: str, indices: list[np.ndarray], xp: Any
+) -> Any:
+    """Apply the same axis-ordered gather to a complete raster or a local tile."""
     offsets = _COMPONENT_AXIS_OFFSETS_3D[component]
-    # Clip each neighbor independently so a padded upper node samples the last cell twice.
-    for d, (length, sl) in enumerate(
-        zip(shape, region or (slice(None),) * 3, strict=False)
-    ):
-        index = np.arange(length, dtype=np.int32)[sl]
+    for d, index in enumerate(indices):
         end = values.shape[d] - 1
-        high = jnp.take(values, np.clip(index, 0, end), axis=d)
-        if offsets["zyx"[d]] == 0:
-            low = jnp.take(values, np.clip(index - 1, 0, end), axis=d)
+        high = xp.take(values, np.clip(index, 0, end), axis=d)
+        # Clip each neighbor independently so a padded upper node samples the last cell twice.
+        if component.startswith("E") and offsets["zyx"[d]] == 0:
+            low = xp.take(values, np.clip(index - 1, 0, end), axis=d)
             high = 0.5 * (low + high)
         values = high
     return values
@@ -1106,34 +1113,35 @@ def build_material_coefficients(fields, *, yee_materials=None):
         sigma = sigma * mu * MU_0 / EPS_0
     elif volume:
         sigma = jnp.zeros((), dtype=sigma.dtype)
-    region = (slice(None),) * eps.ndim
-    data = {"total_conductivity": total}
     direct = (yee_materials or {}) if volume else {}
+
+    def sample(values: Any, component: str, name: str) -> Any:
+        if name.startswith("eps_") and direct.get(name) is not None:
+            return jnp.asarray(direct[name])
+        electric = component.startswith("E")
+        if not jnp.ndim(values):
+            return jnp.asarray(values) if volume and electric else values
+        if not volume:
+            return sample_voxel_grid_at_component_2d(values, component, "xy", pol)
+        shape = None if electric else getattr(fields, component).shape
+        return sample_voxel_grid_at_component_3d(values, component, stored_shape=shape)
+
+    return _assemble_materials(fields, total, sigma, sample)
+
+
+def _assemble_materials(
+    fields: Any, total: Any, magnetic: Any, sample: Callable
+) -> MaterialCoefficients:
+    """Bind the same material supports and aliases for eager and regional grids."""
+    data = {"total_conductivity": total}
+    region = (slice(None),) * fields.permittivity.ndim
     for axis in "xyz":
-        key = "eps_" + axis
-        for prefix, values in (
-            ("eps_", eps),
-            ("sig_", total),
-            ("sigma_m_h", sigma),
-            ("mu_h", mu),
-        ):
-            electric = prefix in ("eps_", "sig_")
-            component = ("E" if electric else "H") + axis
-            if prefix == "eps_" and direct.get(key) is not None:
-                sampled = jnp.asarray(direct[key])
-            elif not jnp.ndim(values):
-                sampled = jnp.asarray(values) if volume and electric else values
-            elif volume:
-                shape = None if electric else getattr(fields, component).shape
-                sampled = sample_voxel_grid_at_component_3d(
-                    values, component, stored_shape=shape
-                )
-            else:
-                sampled = sample_voxel_grid_at_component_2d(
-                    values, component, "xy", pol
-                )
-            data[prefix + axis] = sampled
-        data["eps_e" + axis] = data[key]
+        e, h = "E" + axis, "H" + axis
+        data["eps_" + axis] = sample(fields.permittivity, e, "eps_" + axis)
+        data["sig_" + axis] = sample(total, e, "sig_" + axis)
+        data["sigma_m_h" + axis] = sample(magnetic, h, "sigma_m_h" + axis)
+        data["mu_h" + axis] = sample(fields.permeability, h, "mu_h" + axis)
+        data["eps_e" + axis] = data["eps_" + axis]
         data["region_" + axis] = region
     return MaterialCoefficients(**data)
 

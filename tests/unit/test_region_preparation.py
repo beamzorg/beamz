@@ -28,6 +28,20 @@ def test_sample_matches_global_at_boundaries_and_regions(component):
     )
 
 
+def test_high_padding_reads_the_last_cell_without_a_spurious_lower_neighbor():
+    shape = (5, 4, 3)
+    reads = []
+
+    def read(index):
+        reads.append(index)
+        return np.full((1, 1, 1), 12, dtype=np.float32)
+
+    grid = RegionArray(shape, np.dtype(np.float32), read)
+    recipe = sample_material(grid, "Ex", (8, 7, 3))
+    np.testing.assert_array_equal(recipe[-2:, -2:, -1], np.full((2, 2), 12))
+    assert reads == [(slice(4, 5), slice(3, 4), slice(2, 3))]
+
+
 @pytest.mark.parametrize("lossy", [False, True])
 def test_coefficient_recipe_matches_eager(lossy):
     rng = np.random.default_rng(9)
