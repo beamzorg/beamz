@@ -29,7 +29,7 @@ from ._yee import (
     transverse_grid_metrics,
     validate_x_mode_refinement,
 )
-from .constitutive import require_uniform_normal_spacing
+from .constitutive import _tensor_shape, require_uniform_normal_spacing
 from .fields import (
     _axis_coordinate,
     _axis_index,
@@ -158,24 +158,24 @@ class ModePlaneSpec:
                     f"grid shape {self.grid.shape_zyx} does not match {grid_shape}"
                 )
             expected_profile_shape = tuple(
-                self.grid.shape[{"x": 0, "y": 1, "z": 2}[name]]
-                for name in transverse_axes
+                self.grid.shape["xyz".index(a)] for a in transverse_axes
             )
             if eps.shape != expected_profile_shape:
                 raise ValueError(
                     "scalar_permittivity shape must match the grid's transverse cells"
                 )
 
-        for name, value in (
-            ("component_permittivity", self.component_permittivity),
-            ("component_permeability", self.component_permeability),
-            ("diagonal_permittivity", self.diagonal_permittivity),
-            ("diagonal_permeability", self.diagonal_permeability),
-            ("yee_tensors", self.yee_tensors),
-            ("offdiagonal_permittivity", self.offdiagonal_permittivity),
-            ("magnetic_tensors", self.magnetic_tensors),
-            ("offdiagonal_permeability", self.offdiagonal_permeability),
+        for name in (
+            "component_permittivity",
+            "component_permeability",
+            "diagonal_permittivity",
+            "diagonal_permeability",
+            "yee_tensors",
+            "offdiagonal_permittivity",
+            "magnetic_tensors",
+            "offdiagonal_permeability",
         ):
+            value = getattr(self, name)
             if name.startswith("diagonal_"):
                 unknown = set(value) - {"xx", "yy", "zz"}
                 if unknown:
@@ -222,7 +222,6 @@ class ModePlaneSpec:
 
     def _validate_full_tensor_supports(self, axis) -> None:
         """Check the packed constitutive supports of a full-tensor port."""
-        from beamz.lattice import component_shape_3d
 
         required = {"eps_x", "eps_y", "eps_z", "eps_node"}
         if set(self.yee_tensors) != required:
@@ -254,16 +253,9 @@ class ModePlaneSpec:
             raise ValueError(
                 "Full-tensor modes in magnetic media require packed magnetic tensors"
             )
-        normal = {"z": 1, "y": 2, "x": 3}[self.axis]
+        normal = "zyx".index(axis) + 1
         for name, values in {**self.yee_tensors, **self.magnetic_tensors}.items():
-            if name == "eps_node":
-                expected = tuple(n + 1 for n in self.grid_shape)
-            elif name == "mu_cell":
-                expected = tuple(self.grid_shape)
-            elif name.startswith("mu_h"):
-                expected = component_shape_3d("H" + name[-1], self.grid_shape)
-            else:
-                expected = component_shape_3d("E" + name[-1], self.grid_shape)
+            expected = _tensor_shape(name, self.grid_shape)
             if np.asarray(values).shape != (6, *expected):
                 raise ValueError(
                     f"{name} must cover the complete packed Yee support {(6, *expected)}"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from beamz._region_array import any_nonzero
+from beamz.lattice import _MATERIAL_SUPPORTS, component_shape_3d
 
 
 def require_uniform_normal_spacing(grid, axis):
@@ -16,6 +17,17 @@ def require_uniform_normal_spacing(grid, axis):
         raise ValueError(
             "Full-tensor ports require uniform normal-axis spacing over their constitutive neighborhood"
         )
+
+
+def _tensor_shape(name: str, shape: tuple) -> tuple:
+    """Cell, shared node or staggered support for a packed modal tensor."""
+    if name == "eps_node":
+        return tuple(int(n) + 1 for n in shape)
+    support = _MATERIAL_SUPPORTS.get(name)
+    if support is None or support.cell == "conductivity":
+        return tuple(map(int, shape))
+    padded = (1,) * (3 - len(shape)) + tuple(shape)
+    return component_shape_3d(support.component, padded)[-len(shape) :]
 
 
 def crop_tensor_support(tensors, *, origin, shape):
@@ -36,19 +48,7 @@ def crop_tensor_support(tensors, *, origin, shape):
             raise ValueError(
                 "Modal material context does not contain the required halo"
             )
-        if name == "eps_node":
-            counts = tuple(int(n) + 1 for n in shape)
-        elif name in {"eps_x", "eps_y", "eps_z", "mu_hx", "mu_hy", "mu_hz"}:
-            from beamz.lattice import component_axis_offsets_3d
-
-            axes = ("z", "y", "x")[-len(shape) :]
-            family = "H" if name.startswith("mu_") else "E"
-            offsets = component_axis_offsets_3d(family + name[-1])
-            counts = tuple(
-                int(n) + int(offsets[a] == 0) for a, n in zip(axes, shape, strict=True)
-            )
-        else:
-            counts = tuple(int(n) for n in shape)
+        counts = _tensor_shape(name, shape)
         if any(
             int(start) + count > size
             for start, count, size in zip(origin, counts, array.shape[1:], strict=True)
