@@ -70,8 +70,6 @@ ffi::Error DecodePhase(const ffi::RemainingArgs& args, BeamzLaunch& launch, size
   return Decode(args, launch.metrics, 3, payload);
 }
 
-using Launcher = int (*)(void*, const BeamzLaunch&);
-
 void InitializeTensor(BeamzTensorLaunch* tensor, const BeamzBuffer* inputs,
                       const BeamzBuffer* scratch) {
   tensor->cross = inputs[0];
@@ -82,7 +80,7 @@ void InitializeTensor(BeamzTensorLaunch* tensor, const BeamzBuffer* inputs,
   }
 }
 
-template <Launcher launcher>
+template <bool sharded>
 ffi::Error PhaseHandler(void* stream, ffi::RemainingArgs args, ffi::RemainingRets rets,
                         int32_t abi_version, int32_t cuda_flags, int32_t phase,
                         int32_t nterms, float dt, float resolution,
@@ -97,7 +95,7 @@ ffi::Error PhaseHandler(void* stream, ffi::RemainingArgs args, ffi::RemainingRet
   }
   const size_t payload_count = 13 + 4 * static_cast<size_t>(nterms);
   const size_t output_count = 3 + static_cast<size_t>(nterms);
-  constexpr bool sharded = launcher == BeamzLaunchSharded;
+  constexpr auto launcher = sharded ? BeamzLaunchSharded : BeamzLaunchStreamed;
   const bool tensor = !sharded && phase == 1 &&
                       args.size() == payload_count + 3 + kTensorInputCount;
   if (args.size() != payload_count + 3 + (sharded ? 7 : 0) +
@@ -132,8 +130,8 @@ ffi::Error PhaseHandler(void* stream, ffi::RemainingArgs args, ffi::RemainingRet
                                            std::to_string(error));
 }
 
-constexpr auto StreamedHandler = PhaseHandler<BeamzLaunchStreamed>;
-constexpr auto ShardedHandler = PhaseHandler<BeamzLaunchSharded>;
+constexpr auto StreamedHandler = PhaseHandler<false>;
+constexpr auto ShardedHandler = PhaseHandler<true>;
 
 #ifdef BEAMZ_CUDA_CPU_CONTRACT
 // The test harness executes the same cell arithmetic and typed FFI decoder on
@@ -695,11 +693,6 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(beamz_cuda_streamed, StreamedHandler, PhaseBinding
 #ifdef BEAMZ_CUDA_CPU_CONTRACT
 XLA_FFI_DEFINE_HANDLER_SYMBOL(beamz_cuda_sharded, ShardedHostHandler,
                               ffi::Ffi::Bind()
-#else
-XLA_FFI_DEFINE_HANDLER_SYMBOL(beamz_cuda_sharded, ShardedHandler,
-                              ffi::Ffi::Bind()
-                                  .Ctx<ffi::PlatformStream<void*>>()
-#endif
                                   .RemainingArgs()
                                   .RemainingRets()
                                   .Attr<int32_t>("abi_version")
@@ -711,6 +704,10 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(beamz_cuda_sharded, ShardedHandler,
                                   .Attr<int32_t>("boundary_code")
                                   .Attr<int32_t>("metric_kind"),
                               {ffi::Traits::kCmdBufferCompatible});
+#else
+XLA_FFI_DEFINE_HANDLER_SYMBOL(beamz_cuda_sharded, ShardedHandler, PhaseBinding(),
+                              {ffi::Traits::kCmdBufferCompatible});
+#endif
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(beamz_cuda_program, ProgramHandler<false>, ProgramBinding());
 XLA_FFI_DEFINE_HANDLER_SYMBOL(beamz_cuda_mstep, ProgramHandler<true>, ProgramBinding());
