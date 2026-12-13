@@ -48,6 +48,28 @@ def _support_diagonal(values, axis: int) -> np.ndarray:
     return tensor[0 if tensor.shape[0] == 1 else axis]
 
 
+def _cell_mean(tensor: np.ndarray, family: str, plane: str | None) -> np.ndarray:
+    diagonal = _tensor_diagonal(tensor)
+    if plane is not None:
+        if family + "z" in _ACTIVE_2D[plane]:
+            return diagonal[2, 0]
+        return 0.5 * (diagonal[0, 0] + diagonal[1, 0])
+    if plane_owner(diagonal) is not None:
+        shared = mean_diagonal(diagonal)
+        if shared is not None:
+            return shared
+    # Preserve the three-term reduction on every physical sample.
+    spatial = tuple(
+        slice(0, 1) if stride == 0 else slice(None) for stride in diagonal.strides[1:]
+    )
+    mean = np.mean(diagonal[(slice(None), *spatial)], axis=0)
+    return np.broadcast_to(mean, diagonal.shape[1:])
+
+
+def _has_cross_terms(tensors: Mapping[str, Any]) -> bool:
+    return any(np.any(np.abs(np.asarray(t)[3:]) > 1e-10) for t in tensors.values())
+
+
 def _allclose_bounded(
     values: Any = "", target: Any = "", *, rtol: float = 1e-5, atol: float = 1e-8
 ) -> bool:
@@ -232,7 +254,7 @@ class MaterialGrid:
             }
             object.__setattr__(self, name, MappingProxyType(values))
         shapes = component_shapes(self.shape, self.polarization or "tm")
-        self._validate_dispersion()
+        self._validate_dispersion(shapes)
         smoothing = str(self.smoothing).strip().lower()
         if self.dispersion_interfaces and smoothing != "farjadpour_diagonal":
             raise ValueError(
@@ -330,14 +352,9 @@ class MaterialGrid:
             raise ValueError(
                 "Off-diagonal magnetic coupling requires magnetic_tensors."
             )
+        nodes = tuple(n + 1 for n in self.shape)
         for label, tensors, cell, extra, shape in (
-            (
-                "Yee permittivity",
-                self.yee_tensors,
-                "permittivity",
-                "eps_node",
-                tuple(n + 1 for n in self.shape),
-            ),
+            ("Yee permittivity", self.yee_tensors, "permittivity", "eps_node", nodes),
             ("magnetic", self.magnetic_tensors, "permeability", "mu_cell", self.shape),
         ):
             if not tensors:
@@ -397,10 +414,9 @@ class MaterialGrid:
             entries.append((medium, readonly_array(np.clip(fraction, 0.0, 1.0))))
         object.__setattr__(self, "tensor_dispersion", tuple(entries))
 
-    def _validate_dispersion(self):
+    def _validate_dispersion(self, shapes: dict[str, tuple[int, ...]]) -> None:
         from beamz.design.dispersion import PoleResidue
 
-        shapes = component_shapes(self.shape, self.polarization or "tm")
         dispersion = []
         for medium, supports in self.dispersion:
             if not isinstance(medium, PoleResidue):
@@ -473,7 +489,8 @@ class MaterialGrid:
         if dimensions not in (2, 3):
             raise ValueError("dimensions must be 2 or 3.")
         polarization = normalize_polarization_2d(polarization)
-        supports = _SUPPORTS[None if dimensions == 3 else polarization]
+        plane = None if dimensions == 3 else polarization
+        supports = _SUPPORTS[plane]
         missing = {s.raster for s in supports.values()} - set(support_tensors)
         if missing:
             raise ValueError(
@@ -484,15 +501,15 @@ class MaterialGrid:
             grid.minimum_spacing if resolution is None else float(resolution)
         )
         smoothing = str(getattr(result, "smoothing", "volume"))
-        materials = {
-            k: _support_diagonal(support_tensors[s.raster], s.diagonal)
-            for k, s in supports.items()
-        }
-        yee_tensors = {
-            k: np.asarray(support_tensors[s.raster])
-            for k, s in supports.items()
-            if s.cell == "permittivity"
-        }
+        materials, yee_tensors, mu_supports = {}, {}, {}
+        for name, support in supports.items():
+            tensor = np.asarray(support_tensors[support.raster])
+            diagonal = _support_diagonal(tensor, support.diagonal)
+            materials[name] = diagonal if plane is None else diagonal[0]
+            if support.cell == "permittivity":
+                yee_tensors[name] = tensor
+            elif support.cell == "permeability":
+                mu_supports[name] = tensor
         tensors = dict(getattr(result, "tensors", {}))
         missing_tensors = {"epsilon", "mu", "conductivity"} - set(tensors)
         if missing_tensors:
@@ -516,12 +533,7 @@ class MaterialGrid:
             raise ValueError(
                 "A 2D simulation requires permittivity without xz or yz coupling."
             )
-        has_full_permittivity = dimensions == 3 or polarization == "te"
-        has_full_permittivity = has_full_permittivity and any(
-            np.any(np.abs(np.asarray(values)[3:]) > 1e-10)
-            for values in yee_tensors.values()
-        )
-        if has_full_permittivity:
+        if plane != "tm" and _has_cross_terms(yee_tensors):
             if "epsilon_node" not in support_tensors:
                 raise ValueError(
                     "Full-tensor permittivity requires the node-centered "
@@ -531,11 +543,6 @@ class MaterialGrid:
             yee_tensors["eps_node"] = np.asarray(support_tensors["epsilon_node"])
         else:
             yee_tensors = {}
-        mu_supports = {
-            k: np.asarray(support_tensors[s.raster])
-            for k, s in supports.items()
-            if s.cell == "permeability"
-        }
         unit_mu = all(
             _allclose_bounded(_tensor_diagonal(values), 1.0, rtol=1e-10, atol=1e-12)
             and _allclose_bounded(_tensor_off_diagonal(values), 0.0, rtol=0, atol=1e-12)
@@ -545,41 +552,22 @@ class MaterialGrid:
         if dimensions == 2 and epsilon_tensor.shape[1] != 1:
             raise ValueError("A 2D MaterialGrid requires exactly one z cell.")
 
-        def cell_mean(tensor: np.ndarray, family: str) -> np.ndarray:
-            diagonal = _tensor_diagonal(tensor)
-            if dimensions == 2:
-                if family + "z" in _ACTIVE_2D[polarization]:
-                    return diagonal[2, 0]
-                return 0.5 * (diagonal[0, 0] + diagonal[1, 0])
-            if plane_owner(diagonal) is not None:
-                shared = mean_diagonal(diagonal)
-                if shared is not None:
-                    return shared
-            # Preserve the three-term reduction on every physical sample.
-            spatial = tuple(
-                slice(0, 1) if stride == 0 else slice(None)
-                for stride in diagonal.strides[1:]
-            )
-            mean = np.mean(diagonal[(slice(None), *spatial)], axis=0)
-            return np.broadcast_to(mean, diagonal.shape[1:])
-
-        epsilon = cell_mean(epsilon_tensor, "E")
+        epsilon = _cell_mean(epsilon_tensor, "E", plane)
         if dimensions == 2:
-            materials = {name: value[0] for name, value in materials.items()}
             for fields in (tensors, yee_tensors, magnetic_tensors):
                 for name, value in fields.items():
                     fields[name] = np.asarray(value)[:, 0]
         return cls(
             epsilon,
-            cell_mean(conductivity_tensor, "E"),
-            cell_mean(mu_tensor, "H"),
+            _cell_mean(conductivity_tensor, "E", plane),
+            _cell_mean(mu_tensor, "H", plane),
             representative_resolution,
-            tuple(int(value) for value in epsilon.shape),
+            epsilon.shape,
             materials,
             tensors,
             smoothing,
             grid.origin,
-            polarization if dimensions == 2 else None,
+            plane,
             yee_tensors=yee_tensors,
             grid=grid,
             magnetic_tensors=magnetic_tensors,
@@ -605,33 +593,25 @@ class MaterialGrid:
 
         if not self.yee_materials:
             return False
-        if self.dispersion or self.metric_kind != "isotropic_uniform":
-            return True
-        # Isotropic cells can still have mixed-material native interface samples.
+        # Smoothed isotropic cells may still have mixed-material interface samples.
         if (
-            self.smoothing in {"farjadpour_diagonal", "farjadpour_full"}
+            self.dispersion
+            or self.metric_kind != "isotropic_uniform"
+            or self.smoothing != "volume"
             or self.uses_full_permittivity
         ):
             return True
-        for name in ("epsilon", "mu", "conductivity"):
-            if name not in self.tensors:
-                continue
-            diagonal = _tensor_diagonal(self.tensors[name])
-            if not (
-                _allclose_bounded(diagonal[0], diagonal[1], rtol=1e-10, atol=1e-12)
-                and _allclose_bounded(diagonal[0], diagonal[2], rtol=1e-10, atol=1e-12)
-            ):
-                return True
-        return False
+        return any(
+            not _allclose_bounded(t[0], axis, rtol=1e-10, atol=1e-12)
+            for t in map(np.asarray, self.tensors.values())
+            for axis in t[1:3]
+        )
 
     @property
     def uses_full_permittivity(self) -> bool:
         """Return whether propagation needs off-diagonal electric coupling."""
 
-        return any(
-            np.any(np.abs(np.asarray(values)[3:]) > 1e-10)
-            for values in self.yee_tensors.values()
-        )
+        return _has_cross_terms(self.yee_tensors)
 
     @property
     def uses_magnetic_tensors(self) -> bool:

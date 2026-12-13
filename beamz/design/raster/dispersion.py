@@ -9,7 +9,7 @@ from dataclasses import replace
 
 import numpy as np
 
-from beamz.design.discretization import MaterialGrid
+from beamz.design.discretization import _SUPPORTS, _cell_mean, _support_diagonal
 from beamz.design.dispersion import PoleResidue
 from beamz.design.dispersive_interfaces import DispersiveInterface
 from beamz.design.materials import Material
@@ -17,6 +17,41 @@ from beamz.lattice import component_shapes
 
 from . import _native  # type: ignore[attr-defined]
 from .engine import RasterOptions, rasterize, staircase_materials
+
+
+def _indicators(scene, grid, select, plane, quality, periodic_axes, cache, metals=None):
+    """Read indicator tensors directly. Unit conductivity tracks each medium in painter order."""
+    options = RasterOptions(
+        quality=quality,
+        smoothing="volume",
+        periodic_axes=periodic_axes,
+        components="all" if plane is None else f"two_dimensional_{plane}",
+    )
+    for index, medium in enumerate(scene.materials):
+        if not select(medium):
+            continue
+        indicators = tuple(
+            Material(1.0, conductivity=float(i == index))
+            for i in range(len(scene.materials))
+        )
+        result = rasterize(
+            replace(scene, materials=indicators),
+            grid,
+            options=options,
+            cache_directory=cache,
+            _staircase_materials=metals,
+        )
+        if plane is not None and result.tensors["conductivity"].shape[1] != 1:
+            raise ValueError("A 2D MaterialGrid requires exactly one z cell.")
+        yield medium, result
+
+
+def _indicator_plane(
+    kind: str, polarization: str, resolution: float | None
+) -> str | None:
+    if resolution is not None and (not np.isfinite(resolution) or resolution <= 0):
+        raise ValueError("MaterialGrid resolution must be finite and positive.")
+    return None if kind == "3d" else polarization
 
 
 def rasterize_dispersion(
@@ -89,41 +124,24 @@ def rasterize_dispersion(
                 mask.reshape(-1)[interface.indices] = interface.normal_squared
             normal_weights[component] = mask
     regions = []
-    for index, medium in enumerate(scene.materials):
-        if not isinstance(medium, PoleResidue):
-            continue
-        indicators = tuple(
-            Material(1.0, conductivity=float(i == index))
-            for i in range(len(scene.materials))
-        )
-        result = rasterize(
-            replace(scene, materials=indicators),
-            grid,
-            options=RasterOptions(
-                quality=quality,
-                smoothing="volume",
-                periodic_axes=periodic_axes,
-                components="all" if kind == "3d" else f"two_dimensional_{polarization}",
-            ),
-            cache_directory=cache_directory,
-            _staircase_materials=metals,
-        )
-        material_grid = MaterialGrid.from_raster_result(
-            result,
-            dimensions=3 if kind == "3d" else 2,
-            polarization=polarization,
-            resolution=resolution,
-        )
-        supports = {
-            "E" + axis: np.clip(
-                np.asarray(material_grid.yee_materials["sig_" + axis]), 0.0, 1.0
-            )
-            for axis in "xyz"
-            if "sig_" + axis in material_grid.yee_materials
-        }
-        for component, weight in supports.items():
+    plane = _indicator_plane(kind, polarization, resolution)
+
+    def scalar(medium) -> bool:
+        return isinstance(medium, PoleResidue)
+
+    for medium, result in _indicators(
+        scene, grid, scalar, plane, quality, periodic_axes, cache_directory, metals
+    ):
+        supports = {}
+        for spec in _SUPPORTS[plane].values():
+            if spec.cell != "conductivity":
+                continue
+            diagonal = _support_diagonal(result.yee_tensors[spec.raster], spec.diagonal)
+            weight = np.clip(diagonal if plane is None else diagonal[0], 0.0, 1.0)
+            component = spec.component
             if component in normal_weights:
-                supports[component] = weight * (1 - normal_weights[component])
+                weight = weight * (1 - normal_weights[component])
+            supports[component] = weight
         regions.append((medium, supports))
     return tuple(regions), tuple(interfaces)
 
@@ -146,33 +164,13 @@ def rasterize_tensor_dispersion(
     order is preserved by rasterizing one indicator scene per medium; the
     volume-smoothed indicator is the medium's fraction of each cell.
     """
+    plane = _indicator_plane(kind, polarization, resolution)
     entries = []
-    for index, medium in enumerate(scene.materials):
-        if not _needs_fraction(medium):
-            continue
-        indicators = tuple(
-            Material(1.0, conductivity=float(i == index))
-            for i in range(len(scene.materials))
-        )
-        result = rasterize(
-            replace(scene, materials=indicators),
-            grid,
-            options=RasterOptions(
-                quality=quality,
-                smoothing="volume",
-                periodic_axes=periodic_axes,
-                components="all" if kind == "3d" else f"two_dimensional_{polarization}",
-            ),
-            cache_directory=cache_directory,
-        )
-        indicator_grid = MaterialGrid.from_raster_result(
-            result,
-            dimensions=3 if kind == "3d" else 2,
-            polarization=polarization,
-            resolution=resolution,
-        )
-        fraction = np.clip(np.asarray(indicator_grid.conductivity, dtype=float), 0, 1)
-        entries.append((medium, fraction))
+    for medium, result in _indicators(
+        scene, grid, _needs_fraction, plane, quality, periodic_axes, cache_directory
+    ):
+        fraction = _cell_mean(result.tensors["conductivity"], "E", plane)
+        entries.append((medium, np.clip(np.asarray(fraction, dtype=float), 0, 1)))
     return tuple(entries)
 
 
