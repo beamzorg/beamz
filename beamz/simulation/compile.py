@@ -32,6 +32,7 @@ from beamz.devices.monitors.compiler import compile_monitor_specs
 from beamz.devices.sources.compiler import compile_source_specs
 from beamz.lattice import (
     _FIELD_COMPONENTS,
+    _inverse_distances,
     build_material_coefficients,
     component_shapes,
     sample_voxel_grid_at_component_2d,
@@ -280,38 +281,26 @@ def _compile_derivative_metrics(
     """Precompute O(nx + ny + nz) staggered inverse-distance metrics."""
     kind = material_grid.metric_kind
     empty = jnp.zeros((0,), dtype=jnp.float32)
-    if kind == "isotropic_uniform":
-        return DerivativeMetricPlan(*(empty for _ in range(6)))
-
-    assert material_grid.grid is not None
-    active_axes = ("x", "y", "z") if len(material_grid.shape) == 3 else ("x", "y")
-    forward = {}
-    backward = {}
-    storage_axes = ("z", "y", "x") if len(material_grid.shape) == 3 else ("y", "x")
-    periodic_names = {storage_axes[index] for index in periodic_axes}
-    for axis in active_axes:
-        widths = material_grid.grid.cell_widths(axis)
-        if kind == "axis_uniform":
-            forward[axis] = backward[axis] = jnp.asarray(
-                1.0 / float(widths[0]), dtype=jnp.float32
-            )
-            continue
-        inverse_forward = 1.0 / widths
-        inverse_backward = np.empty(widths.size + 1, dtype=np.float64)
-        inverse_backward[0] = 1.0 / widths[0]
-        inverse_backward[-1] = 1.0 / widths[-1]
-        if widths.size > 1:
-            inverse_backward[1:-1] = 2.0 / (widths[:-1] + widths[1:])
-        if axis in periodic_names:
-            seam_inverse = 2.0 / (widths[-1] + widths[0])
-            inverse_backward[0] = seam_inverse
-            inverse_backward[-1] = seam_inverse
-        forward[axis] = jnp.asarray(inverse_forward, dtype=jnp.float32)
-        backward[axis] = jnp.asarray(inverse_backward, dtype=jnp.float32)
-    return DerivativeMetricPlan(
-        *(forward.get(axis, empty) for axis in ("x", "y", "z")),
-        *(backward.get(axis, empty) for axis in ("x", "y", "z")),
-    )
+    forward, backward = [empty] * 3, [empty] * 3
+    if kind != "isotropic_uniform":
+        assert material_grid.grid is not None
+        ndim = len(material_grid.shape)
+        for i, axis in enumerate("xyz"[:ndim]):
+            widths = material_grid.grid.cell_widths(axis)
+            if kind == "axis_uniform":
+                forward[i] = backward[i] = jnp.asarray(
+                    1.0 / float(widths[0]), dtype=jnp.float32
+                )
+            else:
+                periodic = ndim - i - 1 in periodic_axes
+                forward[i] = jnp.asarray(
+                    _inverse_distances(widths, backward=False), dtype=jnp.float32
+                )
+                backward[i] = jnp.asarray(
+                    _inverse_distances(widths, backward=True, periodic=periodic),
+                    dtype=jnp.float32,
+                )
+    return DerivativeMetricPlan(*forward, *backward)
 
 
 @trace_preparation("cpml_plan")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import operator
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Literal, Mapping
@@ -620,51 +621,53 @@ def curl_e_to_h_3d(ex, ey, ez, resolution):
     )
 
 
-def _rectilinear_inverse_distances(grid, axis: str, *, backward: bool) -> np.ndarray:
-    widths = np.asarray(grid.cell_widths(axis), dtype=np.float64)
+def _inverse_distances(
+    widths: np.ndarray, *, backward: bool, periodic: bool = False
+) -> np.ndarray:
+    """Inverse distances along one primal or dual Yee axis."""
+    widths = np.asarray(widths, dtype=np.float64)
     if not backward:
         return 1.0 / widths
     inverse = np.empty(widths.size + 1, dtype=np.float64)
-    inverse[0], inverse[-1] = 1.0 / widths[0], 1.0 / widths[-1]
-    if widths.size > 1:
-        inverse[1:-1] = 2.0 / (widths[:-1] + widths[1:])
+    inverse[1:-1] = 2.0 / (widths[:-1] + widths[1:])
+    if periodic:
+        inverse[0] = inverse[-1] = 2.0 / (widths[-1] + widths[0])
+    else:
+        inverse[0], inverse[-1] = 1.0 / widths[0], 1.0 / widths[-1]
     return inverse
 
 
 def curl_e_to_h_3d_metric(ex, ey, ez, grid):
     """Differentiate electric fields using exact rectilinear cell widths."""
-    ix = _rectilinear_inverse_distances(grid, "x", backward=False)
-    iy = _rectilinear_inverse_distances(grid, "y", backward=False)
-    iz = _rectilinear_inverse_distances(grid, "z", backward=False)
-    return (
-        metric_adjacent_difference(ez, 1, iy) - metric_adjacent_difference(ey, 0, iz),
-        metric_adjacent_difference(ex, 0, iz) - metric_adjacent_difference(ez, 2, ix),
-        metric_adjacent_difference(ey, 2, ix) - metric_adjacent_difference(ex, 1, iy),
+    fields = ex, ey, ez
+    metrics = [
+        _inverse_distances(grid.cell_widths(axis), backward=False) for axis in "zyx"
+    ]
+
+    def derivative(source: int, axis: int):
+        return metric_adjacent_difference(fields[source], axis, metrics[axis])
+
+    return tuple(
+        derivative(*positive) - derivative(*negative)
+        for positive, negative in CURL_TERMS
     )
 
 
+def _difference(array: Any, axis: int, distance: Any, scale: Any) -> Any:
+    values = jnp.moveaxis(array, axis, 0)
+    distance = jnp.asarray(distance, dtype=values.dtype)
+    if distance.ndim == 1:
+        distance = distance.reshape((-1,) + (1,) * (values.ndim - 1))
+    return jnp.moveaxis(scale(values[1:] - values[:-1], distance), 0, axis)
+
+
 def adjacent_difference(array, axis, resolution):
-    resolution = jnp.asarray(resolution, dtype=array.dtype)
-    moved = jnp.moveaxis(array, axis, 0)
-    if resolution.ndim == 1:
-        resolution = resolution.reshape((resolution.size,) + (1,) * (moved.ndim - 1))
-    return jnp.moveaxis((moved[1:] - moved[:-1]) / resolution, 0, axis)
+    return _difference(array, axis, resolution, operator.truediv)
 
 
 def metric_adjacent_difference(array, axis, inverse_distance):
     """Apply an adjacent difference scaled by a precomputed inverse distance."""
-    values = jnp.asarray(array)
-    inverse_distance = jnp.asarray(inverse_distance, dtype=values.dtype)
-    moved = jnp.moveaxis(values, axis, 0)
-    if inverse_distance.ndim == 1:
-        inverse_distance = inverse_distance.reshape(
-            (inverse_distance.size,) + (1,) * (moved.ndim - 1)
-        )
-    return jnp.moveaxis(
-        (moved[1:] - moved[:-1]) * inverse_distance,
-        0,
-        axis,
-    )
+    return _difference(jnp.asarray(array), axis, inverse_distance, operator.mul)
 
 
 def _pad_with_boundary_ghosts(
@@ -764,6 +767,30 @@ def build_h_boundary_views_for_e_3d(
     }
 
 
+def _curl_h(
+    fields: tuple, shapes: tuple, views: Mapping, difference: Any, spacing: tuple
+) -> tuple:
+    hx, hy, hz = fields
+    ex, ey, ez = shapes
+    expected = (
+        (hz.shape[0], hz.shape[1] + 1, hz.shape[2]) if ex is None else ex,
+        (hx.shape[0] + 1, hx.shape[1], hx.shape[2]) if ey is None else ey,
+        (hy.shape[0], hy.shape[1], hy.shape[2] + 1) if ez is None else ez,
+    )
+
+    def derivative(source: int, axis: int):
+        return difference(views[f"h{'xyz'[source]}_{'zyx'[axis]}"], axis, spacing[axis])
+
+    curls = tuple(
+        derivative(*positive) - derivative(*negative)
+        for positive, negative in CURL_TERMS
+    )
+    actual = tuple(curl.shape for curl in curls)
+    if actual != expected:
+        raise ValueError(f"curl(H) shapes {actual} do not match {expected}")
+    return curls
+
+
 def curl_h_to_e_3d(
     hx,
     hy,
@@ -776,26 +803,13 @@ def curl_h_to_e_3d(
     boundary_views,
 ):
     """Differentiate H onto E sites using explicit boundary ghost views."""
-    if ex_shape is None:
-        ex_shape = (hz.shape[0], hz.shape[1] + 1, hz.shape[2])
-    if ey_shape is None:
-        ey_shape = (hx.shape[0] + 1, hx.shape[1], hx.shape[2])
-    if ez_shape is None:
-        ez_shape = (hy.shape[0], hy.shape[1], hy.shape[2] + 1)
-    curls = (
-        adjacent_difference(boundary_views["hz_y"], 1, resolution)
-        - adjacent_difference(boundary_views["hy_z"], 0, resolution),
-        adjacent_difference(boundary_views["hx_z"], 0, resolution)
-        - adjacent_difference(boundary_views["hz_x"], 2, resolution),
-        adjacent_difference(boundary_views["hy_x"], 2, resolution)
-        - adjacent_difference(boundary_views["hx_y"], 1, resolution),
+    return _curl_h(
+        (hx, hy, hz),
+        (ex_shape, ey_shape, ez_shape),
+        boundary_views,
+        adjacent_difference,
+        (resolution,) * 3,
     )
-    expected = (ex_shape, ey_shape, ez_shape)
-    if any(curl.shape != shape for curl, shape in zip(curls, expected, strict=True)):
-        raise ValueError(
-            f"curl(H) shapes {tuple(curl.shape for curl in curls)} do not match {expected}"
-        )
-    return curls
 
 
 def curl_h_to_e_3d_metric(
@@ -810,29 +824,16 @@ def curl_h_to_e_3d_metric(
     boundary_views,
 ):
     """Differentiate magnetic fields using exact dual-grid distances."""
-    if ex_shape is None:
-        ex_shape = (hz.shape[0], hz.shape[1] + 1, hz.shape[2])
-    if ey_shape is None:
-        ey_shape = (hx.shape[0] + 1, hx.shape[1], hx.shape[2])
-    if ez_shape is None:
-        ez_shape = (hy.shape[0], hy.shape[1], hy.shape[2] + 1)
-    ix = _rectilinear_inverse_distances(grid, "x", backward=True)
-    iy = _rectilinear_inverse_distances(grid, "y", backward=True)
-    iz = _rectilinear_inverse_distances(grid, "z", backward=True)
-    curls = (
-        metric_adjacent_difference(boundary_views["hz_y"], 1, iy)
-        - metric_adjacent_difference(boundary_views["hy_z"], 0, iz),
-        metric_adjacent_difference(boundary_views["hx_z"], 0, iz)
-        - metric_adjacent_difference(boundary_views["hz_x"], 2, ix),
-        metric_adjacent_difference(boundary_views["hy_x"], 2, ix)
-        - metric_adjacent_difference(boundary_views["hx_y"], 1, iy),
+    distances = tuple(
+        _inverse_distances(grid.cell_widths(axis), backward=True) for axis in "zyx"
     )
-    expected = (ex_shape, ey_shape, ez_shape)
-    if any(curl.shape != shape for curl, shape in zip(curls, expected, strict=True)):
-        raise ValueError(
-            f"curl(H) shapes {tuple(curl.shape for curl in curls)} do not match {expected}"
-        )
-    return curls
+    return _curl_h(
+        (hx, hy, hz),
+        (ex_shape, ey_shape, ez_shape),
+        boundary_views,
+        metric_adjacent_difference,
+        distances,
+    )
 
 
 def advance_h_field(field, curl, sigma_m, dt):

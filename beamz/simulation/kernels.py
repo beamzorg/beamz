@@ -20,7 +20,7 @@ from beamz.lattice import (
 from beamz.lattice import (
     build_h_boundary_views_for_e_3d as build_h_boundary_views_for_e_3d,
 )
-from beamz.lattice import h_boundary_views, yee_curl_terms
+from beamz.lattice import h_boundary_views, metric_adjacent_difference, yee_curl_terms
 from beamz.simulation.boundary_masks import AxisMask, compact_mask
 from beamz.simulation.material_blocks import material_values, reciprocal_material
 from beamz.simulation.model import (
@@ -156,20 +156,6 @@ def apply_zero_mask(field, mask):
     return field if mask is None else jnp.where(mask, 0.0, field)
 
 
-def _scale_by_axis_metric(values, inverse_distance, axis):
-    """Multiply one derivative by a scalar or separable 1-D inverse distance."""
-    metric = jnp.asarray(inverse_distance, dtype=values.dtype)
-    if metric.ndim == 0:
-        return values * metric
-    shape = [1] * values.ndim
-    shape[int(axis)] = metric.shape[0]
-    return values * jnp.reshape(metric, shape)
-
-
-def _metric_difference(values, axis, inverse_distance):
-    return _scale_by_axis_metric(jnp.diff(values, axis=axis), inverse_distance, axis)
-
-
 def _axis_region(ndim, axis, start, stop):
     region = [slice(None)] * ndim
     region[axis] = slice(start, stop)
@@ -299,14 +285,14 @@ def _derivative(term, field, resolution, metrics, permeable):
     magnetic = term.target[0] == "H"
     if metrics is not None:
         prefix = "e_to_h_" if magnetic else "h_to_e_"
-        return _metric_difference(
+        return metric_adjacent_difference(
             field, axis, getattr(metrics, prefix + term.direction)
         )
     if field.ndim == 3 and resolution is not None:
         if not magnetic:
             return _adjacent_difference(field, axis, resolution)
         if permeable:
-            return _metric_difference(field, axis, 1 / resolution)
+            return metric_adjacent_difference(field, axis, 1 / resolution)
         return jnp.diff(field, axis=axis) / resolution
     difference = (
         field[_axis_region(field.ndim, axis, 1, None)]
@@ -357,7 +343,7 @@ def _yee_curls(
         and not cpml
         and not permeable
     )
-    contributions = []
+    curls = {}
     next_psi = []
     for index, (term, field) in enumerate(zip(terms, sources, strict=True)):
         target = term.target
@@ -369,11 +355,6 @@ def _yee_curls(
         if cpml_terms is not None:
             value, memory = correct_cpml_term(value, psi[index], cpml_terms[index])
             next_psi.append(memory)
-        contributions.append(value)
-
-    curls = {}
-    for term, value in zip(terms, contributions, strict=True):
-        target = term.target
         if not cpml and term.sign < 0:
             curls[target] = curls[target] - value if target in curls else -value
         else:
