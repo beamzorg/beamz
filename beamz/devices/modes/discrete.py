@@ -1146,12 +1146,16 @@ def _normalize_profiles_by_phase_referenced_flux(
 
 
 def _runtime_oriented_profiles(
-    profiles: dict[str, np.ndarray], axis: AxisName, direction_sign: float
+    profiles: Mapping[str, np.ndarray],
+    axis: AxisName,
+    direction_sign: float,
+    *,
+    canonical_rotation: bool = False,
 ) -> dict[str, np.ndarray]:
     out = {
         key: np.asarray(value, dtype=np.complex128) for key, value in profiles.items()
     }
-    if axis == "y":
+    if axis == "y" and not canonical_rotation:
         for name in ("Ex", "Hz") if direction_sign > 0 else ("Ez", "Hx"):
             if name in out:
                 out[name] = -out[name]

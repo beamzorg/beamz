@@ -116,9 +116,11 @@ ModeLaunchPlan = Mode2DLaunchPlan | Mode3DLaunchPlan
 
 def unit_launch_profiles(mode: DiscreteMode) -> dict[str, np.ndarray]:
     """Orient the unit-power Yee profiles used by source injection."""
-    axis = "x" if mode.diagnostics.get("canonical_axis_rotation", False) else mode.axis
     return _runtime_oriented_profiles(
-        dict(mode.profiles), axis, 1 if mode.direction[0] == "+" else -1
+        mode.profiles,
+        mode.axis,
+        1 if mode.direction.startswith("+") else -1,
+        canonical_rotation=bool(mode.diagnostics.get("canonical_axis_rotation")),
     )
 
 

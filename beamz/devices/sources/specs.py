@@ -225,10 +225,11 @@ class ModeSource(_Source):
             return np.asarray(spectrum, dtype=np.complex128) * np.sqrt(
                 np.maximum(frequency, 0.0) / self.frequency
             )
-        spectrum = getattr(self.source_time, "spectrum", None)
-        if spectrum is None:
+        if not hasattr(self.source_time, "spectrum"):
             return None
-        return np.asarray(spectrum(frequency, normalize=normalize), np.complex128)
+        return np.asarray(
+            self.source_time.spectrum(frequency, normalize=normalize), complex
+        )
 
     def launch_power_normalization_spectrum(self, freqs, *, fields=None, dt=None):
         """Return frequency-dependent launched-power normalization."""
@@ -428,13 +429,14 @@ class GaussianBeamSource(_Source):
             return np.asarray(
                 source_time.dft_normalization_spectrum(frequency), complex
             )
-        spectrum = getattr(source_time, "spectrum", None)
-        if spectrum is None:
+        if not hasattr(source_time, "spectrum"):
             return None
         try:
-            return np.asarray(spectrum(frequency, normalize=normalize), complex)
+            return np.asarray(
+                source_time.spectrum(frequency, normalize=normalize), complex
+            )
         except TypeError:
-            return np.asarray(spectrum(frequency), complex)
+            return np.asarray(source_time.spectrum(frequency), complex)
 
 
 @dataclass(frozen=True, slots=True)

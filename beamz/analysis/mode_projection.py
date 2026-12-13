@@ -8,7 +8,6 @@ from beamz.analysis.modal_projection.diagnostics import (
     _modal_projection_reconstruction_diagnostics_from_matrix,
 )
 from beamz.analysis.modal_projection.geometry import (
-    _clamp_monitor_grid_index,
     _modal_projection_plane_delay_s,
     _mode_components_for_port,
     _monitor_analysis_plane_3d,
@@ -25,7 +24,6 @@ from beamz.devices.modes.fields import (
     _normalize_profiles,
 )
 from beamz.devices.modes.plane import solve_mode_plane_3d, solve_modes
-from beamz.devices.modes.specs import ModeSpec
 from beamz.devices.monitors.monitors import ModeMonitor
 from beamz.lattice import yee_plane_area_weights
 
@@ -36,66 +34,35 @@ def _material_region(sim: AnalysisData):
     return sim.materials
 
 
-def _monitor_profile_slice(sim, monitor, axis, mode_spec=None):
+def _monitor_line(
+    sim: AnalysisData, monitor, axis: str, mode_spec
+) -> line.ModeLineContext:
+    from beamz.devices.modes.constitutive import require_diagonal_support
+
     materials = _material_region(sim)
     if materials is None:
         raise RuntimeError(
             "Detached modal analysis requires a monitor material region or "
             "store_full_materials=True."
         )
-    perm = materials.permittivity
-    origin, full_shape = materials.origin, materials.full_shape
-    if perm.ndim == 3:
-        indices = monitor.get_grid_slice_3d(*([sim.resolution] * 3), full_shape)
-        local = []
-        for idx, limit, offset in zip(indices, full_shape, origin, strict=True):
-            part = _clamp_monitor_grid_index(idx, limit)
-            local.append(
-                slice(part.start - offset, part.stop - offset)
-                if isinstance(part, slice)
-                else part - offset
-            )
-        eps = np.atleast_2d(np.asarray(perm[tuple(local)], dtype=np.complex128))
-        dx = float(sim.resolution)
-        return eps, np.arange(eps.size, dtype=int), dx * dx
-    if perm.ndim != 2:
+    require_diagonal_support(
+        materials.yee_tensors or materials.material_tensors,
+        operation="2D modal extraction",
+    )
+    if materials.permittivity.ndim != 2:
         raise NotImplementedError("Modal extraction supports 2D or 3D only.")
-    grid = sim.coordinates.grid
-    # Older internal callers passed an integer halo here. The shared ModeSpec
-    # now owns padding, including for a Port backed by a plain FieldMonitor.
-    if not isinstance(mode_spec, ModeSpec):
-        mode_spec = getattr(monitor, "mode_spec", ModeSpec())
-    context = line.prepare_mode_line(
-        permittivity=perm,
+    return line.prepare_mode_line(
+        permittivity=materials.permittivity,
         center=monitor.center,
         size=monitor.size,
         axis=axis,
         spec=mode_spec,
         resolution=sim.resolution,
-        grid=grid,
-        origin=origin,
-        full_shape=full_shape,
+        grid=sim.coordinates.grid,
+        origin=materials.origin,
+        full_shape=materials.full_shape,
         permeability=line.cell_permeability(materials),
     )
-    # Acquisition samples retain their own Yee support; they do not redefine
-    # the cell-material eigenproblem or add an independent solve halo.
-    assert context.snapped is not None
-    metric_grid = (
-        grid is not None and grid.metric_kind_for(("x", "y")) != "isotropic_uniform"
-    )
-    points = (
-        _placement.line_region_points(context.snapped)
-        if metric_grid
-        else monitor.get_grid_points_2d(sim.resolution, sim.resolution)
-    )
-    sample_idx = np.asarray([p[1 if axis == "x" else 0] for p in points], dtype=int)
-    local_idx = sample_idx - context.crop.start
-    weights = (
-        float(sim.resolution)
-        if grid is None or not metric_grid
-        else np.asarray(grid.cell_widths(context.transverse_axis))[sample_idx]
-    )
-    return context.eps, local_idx, weights, context
 
 
 def _build_discrete_port_projection_3d(
@@ -267,30 +234,11 @@ def _build_discrete_port_projection_3d(
     return projection
 
 
-def _build_port_projection_2d(sim, *, spec, monitor, frequency, parts, mode_pad_cells):
-    from beamz.devices.modes.constitutive import require_diagonal_support
-
-    if getattr(sim, "materials", None) is not None:
-        require_diagonal_support(
-            sim.materials.yee_tensors or sim.materials.material_tensors,
-            operation="2D modal extraction",
-        )
+def _build_port_projection_2d(sim, *, spec, monitor, frequency, parts):
     mode_spec = replace(
         getattr(monitor, "mode_spec", spec.mode_spec), mode_index=spec.mode_index
     )
-    profile_slice = _monitor_profile_slice(sim, monitor, parts["axis"], mode_spec)
-    eps_profile, local_idx, dl, *prepared = profile_slice
-    if prepared:
-        context = prepared[0]
-    else:
-        context = line.ModeLineContext(
-            np.asarray(eps_profile),
-            slice(0, len(eps_profile)),
-            slice(int(np.min(local_idx)), int(np.max(local_idx)) + 1),
-            np.arange(len(eps_profile) + 1) * sim.resolution,
-            None,
-            "y" if parts["axis"] == "x" else "x",
-        )
+    context = _monitor_line(sim, monitor, parts["axis"], mode_spec)
     neffs, e_fields, h_fields = line.solve_mode_line(
         context,
         spec=mode_spec,
@@ -299,43 +247,42 @@ def _build_port_projection_2d(sim, *, spec, monitor, frequency, parts, mode_pad_
         direction=spec.projection_direction,
         polarization=spec.polarization,
         solver=solve_modes,
-        use_grid_edges=bool(prepared),
     )
     mode_index = int(spec.mode_index)
 
+    # Material eigenmodes live on cell centres. Sample those modes at the
+    # acquisition points without changing the aperture or solver padding.
+    centers = 0.5 * (context.edges[:-1] + context.edges[1:])
+    grid = sim.coordinates.grid
+    if grid is not None and grid.metric_kind_for(("x", "y")) != "isotropic_uniform":
+        # Metric monitors acquire one sample per cell in the unpadded aperture.
+        span = context.aperture
+        targets = centers[span]
+        start = context.crop.start
+        weights = grid.cell_widths(context.transverse_axis)[
+            start + span.start : start + span.stop
+        ]
+        valid = True
+    else:
+        points = monitor.get_grid_points_2d(sim.resolution, sim.resolution)
+        transverse = "xy".index(context.transverse_axis)
+        indices = np.asarray([p[transverse] for p in points], dtype=int)
+        targets = (
+            indices + (0.5 if spec.polarization == "te" else 0.0)
+        ) * sim.resolution
+        count = sim.materials.full_shape[1 - transverse]
+        upper = count if spec.polarization == "tm" else count - 1
+        valid = (indices >= 0) & (indices <= upper)
+        weights = np.asarray(sim.resolution, dtype=float)
+
     def profile(fields: np.ndarray, index: int) -> np.ndarray:
         values = np.asarray(fields[mode_index][index], dtype=complex).squeeze()
-        return values[:, 0] if values.ndim > 1 else values
+        if values.ndim > 1:
+            values = values[:, 0]
+        return np.interp(targets, centers, values) * valid
 
-    profiles = (
-        profile(e_fields, parts["e_mode_index"]),
-        profile(h_fields, parts["h_mode_index"]),
-    )
-    if prepared:
-        edges = context.edges
-        centers = 0.5 * (edges[:-1] + edges[1:])
-        grid = sim.coordinates.grid
-        indices = np.asarray(local_idx) + context.crop.start
-        # Both polarizations use cell centres on rectilinear grids. Uniform
-        # acquisition uses staggered Yee samples with a polarization-specific end.
-        if grid is not None and grid.metric_kind_for(("x", "y")) != "isotropic_uniform":
-            targets = np.asarray(grid.centers(context.transverse_axis))[indices]
-            valid = True
-        else:
-            targets = (
-                indices + (0.5 if spec.polarization == "te" else 0.0)
-            ) * sim.resolution
-            count = sim.materials.full_shape[0 if parts["axis"] == "x" else 1]
-            upper = count if spec.polarization == "tm" else count - 1
-            valid = (indices >= 0) & (indices <= upper)
-        e_profile, h_profile = (
-            np.interp(targets, centers, p) * valid for p in profiles
-        )
-    else:
-        e_profile, h_profile = (p[local_idx] for p in profiles)
-
-    measure = np.asarray(dl, dtype=float)
-    weights = measure if measure.ndim == 0 else measure.reshape(-1)[: e_profile.size]
+    e_profile = profile(e_fields, parts["e_mode_index"])
+    h_profile = profile(h_fields, parts["h_mode_index"])
     power = 0.5 * np.real(
         np.sum(
             weights * parts["signed_flux_sign"] * e_profile * np.conjugate(h_profile)
@@ -390,7 +337,7 @@ def _build_port_projection_2d(sim, *, spec, monitor, frequency, parts, mode_pad_
     return projection
 
 
-def _build_port_projection(sim, spec, monitor, frequency, cache, mode_pad_cells=None):
+def _build_port_projection(sim, spec, monitor, frequency, cache):
     key = (
         spec.name,
         monitor.name,
@@ -417,9 +364,7 @@ def _build_port_projection(sim, spec, monitor, frequency, cache, mode_pad_cells=
             analysis_coords1=coords[1],
         )
     else:
-        projection = _build_port_projection_2d(
-            sim, **inputs, mode_pad_cells=mode_pad_cells
-        )
+        projection = _build_port_projection_2d(sim, **inputs)
 
     cache[key] = projection
     return projection

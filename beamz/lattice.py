@@ -82,13 +82,19 @@ def component_coordinates_rectilinear(
     return {row: samples("y", offsets["y"]), col: samples("x", offsets["x"])}
 
 
+_FRAME_2D = {
+    "xy": ("x", "y", "z"),
+    "xz": ("x", "z", "y"),
+    "yz": ("y", "z", "x"),
+}
+
+
 def grid_axes_in_physical_frame_2d(plane: str) -> tuple[str, str, str]:
     """Map stored rectilinear ``(x, y, z)`` axes to physical axes for a 2D plane."""
-    axes = str(plane).lower()
-    if axes not in ("xy", "xz", "yz"):
-        raise ValueError(f"Unsupported 2D plane {plane!r}.")
-    x, y = axes
-    return x, y, "xyz".replace(x, "").replace(y, "")
+    try:
+        return _FRAME_2D[str(plane).lower()]
+    except KeyError as exc:
+        raise ValueError(f"Unsupported 2D plane {plane!r}.") from exc
 
 
 def grid_vector_to_physical_2d(
@@ -894,12 +900,9 @@ def normalize_polarization_2d(value: str) -> Literal["tm", "te"]:
 # One axis permutation maps both polarizations. Only the normal component
 # changes sign when the physical frame is left-handed (xz).
 _PLANES_2D = {
-    (pol, plane): {
-        c: c[0] + grid_axes_in_physical_frame_2d(plane)["xyz".index(c[1])]
-        for c in active
-    }
+    (pol, plane): {c: c[0] + axes["xyz".index(c[1])] for c in active}
     for pol, active in _ACTIVE_2D.items()
-    for plane in ("xy", "yz", "xz")
+    for plane, axes in _FRAME_2D.items()
 }
 
 
