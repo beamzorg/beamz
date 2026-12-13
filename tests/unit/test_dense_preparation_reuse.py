@@ -109,8 +109,9 @@ def test_changed_physics_does_not_reuse_material_preparation(changed):
     assert other.grid is not original.grid
 
 
+@pytest.mark.parametrize("all_materials", [False, True])
 def test_direct_yee_permittivity_does_not_build_discarded_voxel_interpolants(
-    monkeypatch,
+    monkeypatch, all_materials
 ):
     import beamz.lattice as lattice
     from beamz.lattice import component_shapes
@@ -118,10 +119,14 @@ def test_direct_yee_permittivity_does_not_build_discarded_voxel_interpolants(
     shape = (8, 10, 12)
     supports = component_shapes(shape)
     direct = {"eps_" + a: np.full(supports["E" + a], 2.25, np.float32) for a in "xyz"}
+    if all_materials:
+        for a in "xyz":
+            direct["sig_" + a] = np.full(supports["E" + a], 0.125, np.float32)
+            direct["mu_h" + a] = np.full(supports["H" + a], 1.25, np.float32)
     grid = MaterialGrid(
         np.ones(shape),
-        0.0,
-        1.0,
+        np.linspace(0, 0.25, np.prod(shape)).reshape(shape) if all_materials else 0.0,
+        np.linspace(1.0, 1.5, np.prod(shape)).reshape(shape) if all_materials else 1.0,
         1e-7,
         shape,
         yee_materials=direct,
@@ -129,20 +134,20 @@ def test_direct_yee_permittivity_does_not_build_discarded_voxel_interpolants(
     )
 
     def discarded(*args, **kwargs):
-        pytest.fail("Already-sampled Yee permittivity must not be reinterpolated")
+        pytest.fail("Already-sampled Yee materials must not be reinterpolated")
 
     monkeypatch.setattr(
         lattice, "sample_voxel_grid_at_e_component_3d_centered", discarded
     )
+    if all_materials:
+        monkeypatch.setattr(lattice, "sample_voxel_grid_at_component_3d", discarded)
     import beamz as bz
 
     program = bz.Simulation(material_grid=grid, time=np.arange(3) * 1e-17).compile(
         backend="jax"
     )
-    for a in "xyz":
-        np.testing.assert_array_equal(
-            getattr(program.grid, "eps_" + a), direct["eps_" + a]
-        )
+    for name, value in direct.items():
+        np.testing.assert_array_equal(getattr(program.grid, name), value)
 
 
 @pytest.mark.parametrize("value,dtype", [(0.0, np.float32), (2 + 3j, np.complex64)])

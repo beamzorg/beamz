@@ -73,12 +73,7 @@ def mapped_material(shape, function, *values):
 
 
 def build_region_materials(fields):
-    def sample(grid: Any, component: str, _name: str) -> Any:
-        return sample_material(grid, component, getattr(fields, component).shape)
-
-    return _assemble_materials(
-        fields, fields.conductivity, np.asarray(0, np.float32), sample
-    )
+    return _assemble_materials(fields, {}, regional=sample_material)
 
 
 def lossless_electric_source(epsilon, dt, eps0=EPS_0):

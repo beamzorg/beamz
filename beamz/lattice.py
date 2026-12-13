@@ -1100,7 +1100,24 @@ def _material_conductivities(fields):
 def build_material_coefficients(fields, *, yee_materials=None):
     """Collocate every material array once before runtime execution."""
 
-    total, magnetic = _material_conductivities(fields)
+    # The standalone API accepts pre-sampled 3D permittivity only.
+    direct = {}
+    if fields.permittivity.ndim == 3:
+        for axis in "xyz":
+            name = "eps_" + axis
+            if (value := (yee_materials or {}).get(name)) is not None:
+                direct[name] = jnp.asarray(value)
+    return _assemble_materials(fields, direct)
+
+
+def _assemble_materials(
+    fields: Any,
+    direct: Mapping[str, Any],
+    *,
+    regional: Callable | None = None,
+    seam: Callable | None = None,
+) -> MaterialCoefficients:
+    """Resolve each Yee support once, before binding the electric aliases."""
     eps, mu = fields.permittivity, fields.permeability
     volume = eps.ndim == 3
     pol = (
@@ -1108,16 +1125,20 @@ def build_material_coefficients(fields, *, yee_materials=None):
         if volume
         else normalize_polarization_2d(getattr(fields, "polarization_2d", "tm"))
     )
-    sigma = jnp.asarray(magnetic)
-    if sigma.ndim or float(sigma) != 0.0:
-        sigma = sigma * mu * MU_0 / EPS_0
-    elif volume:
-        sigma = jnp.zeros((), dtype=sigma.dtype)
-    direct = (yee_materials or {}) if volume else {}
+    if regional is None:
+        total, magnetic = _material_conductivities(fields)
+        sigma = jnp.asarray(magnetic)
+        if sigma.ndim or float(sigma) != 0.0:
+            sigma = sigma * mu * MU_0 / EPS_0
+        elif volume:
+            sigma = jnp.zeros((), dtype=sigma.dtype)
+    else:
+        # Regional preparation is restricted to CPML and lossless magnetic updates.
+        total, sigma = fields.conductivity, np.asarray(0, np.float32)
 
-    def sample(values: Any, component: str, name: str) -> Any:
-        if name.startswith("eps_") and direct.get(name) is not None:
-            return jnp.asarray(direct[name])
+    def sample(values: Any, component: str) -> Any:
+        if regional is not None:
+            return regional(values, component, getattr(fields, component).shape)
         electric = component.startswith("E")
         if not jnp.ndim(values):
             return jnp.asarray(values) if volume and electric else values
@@ -1126,21 +1147,26 @@ def build_material_coefficients(fields, *, yee_materials=None):
         shape = None if electric else getattr(fields, component).shape
         return sample_voxel_grid_at_component_3d(values, component, stored_shape=shape)
 
-    return _assemble_materials(fields, total, sigma, sample)
+    def electric(name: str, grid: Any, component: str) -> Any:
+        if name not in direct:
+            value = sample(grid, component)
+        else:
+            value = direct[name]
+            if name.startswith("sig_") and fields.has_pml and not fields.has_cpml:
+                # Add only the sponge contribution to the supplied conductivity.
+                physical = sample(fields.conductivity, component)
+                value = value + sample(total, component) - physical
+        return value if seam is None else seam(value)
 
-
-def _assemble_materials(
-    fields: Any, total: Any, magnetic: Any, sample: Callable
-) -> MaterialCoefficients:
-    """Bind the same material supports and aliases for eager and regional grids."""
     data = {"total_conductivity": total}
-    region = (slice(None),) * fields.permittivity.ndim
+    region = (slice(None),) * eps.ndim
     for axis in "xyz":
         e, h = "E" + axis, "H" + axis
-        data["eps_" + axis] = sample(fields.permittivity, e, "eps_" + axis)
-        data["sig_" + axis] = sample(total, e, "sig_" + axis)
-        data["sigma_m_h" + axis] = sample(magnetic, h, "sigma_m_h" + axis)
-        data["mu_h" + axis] = sample(fields.permeability, h, "mu_h" + axis)
+        data["eps_" + axis] = electric("eps_" + axis, eps, e)
+        data["sig_" + axis] = electric("sig_" + axis, total, e)
+        data["sigma_m_h" + axis] = sample(sigma, h)
+        key = "mu_h" + axis
+        data[key] = direct[key] if key in direct else sample(mu, h)
         data["eps_e" + axis] = data["eps_" + axis]
         data["region_" + axis] = region
     return MaterialCoefficients(**data)

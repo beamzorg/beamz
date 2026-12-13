@@ -16,6 +16,9 @@ _.to_source
 _.selected_mode
 _.world_origin
 gaussian_band_pulse
+# Standalone grid assembly helpers used by kernels and regional preparation tests.
+build_material_coefficients
+build_region_materials
 attach_material_coefficients
 ForwardFieldChunkWriter
 _.finalize

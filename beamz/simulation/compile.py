@@ -19,6 +19,7 @@ import beamz.simulation.kernels as ops
 from beamz._cache_tokens import HashToken, cache_token
 from beamz._region_array import (
     RegionArray,
+    any_nonzero,
     broadcast_base,
     constant_array,
     tiles,
@@ -32,11 +33,9 @@ from beamz.devices.monitors.compiler import compile_monitor_specs
 from beamz.devices.sources.compiler import compile_source_specs
 from beamz.lattice import (
     _FIELD_COMPONENTS,
+    _assemble_materials,
     _inverse_distances,
-    build_material_coefficients,
     component_shapes,
-    sample_voxel_grid_at_component_2d,
-    sample_voxel_grid_at_e_component_3d_centered,
     yee_curl_terms,
 )
 from beamz.simulation.model import (
@@ -55,10 +54,10 @@ from beamz.simulation.model import (
 )
 from beamz.simulation.preparation_trace import preparation_phase, trace_preparation
 from beamz.simulation.region_materials import (
-    build_region_materials,
     electric_coefficients,
     magnetic_coefficients,
     mapped_material,
+    sample_material,
 )
 
 from .backend import _FIELD_PADDING, _CudaOptions, _resolve_run
@@ -135,14 +134,8 @@ def _elide_zero_conductivity_grid(value):
 
     # Zero padding/disabled state explicitly so non-physical cells cannot inject
     # energy.
-    if isinstance(value, RegionArray):
-        for tile in tiles(value.shape, value.dtype):
-            if np.any(value[tile] != 0):
-                return value
-        return jnp.asarray(0, dtype=value.dtype)
-    arr_np = broadcast_base(np.asarray(value))
-    if arr_np.size and not np.any(arr_np):
-        return jnp.asarray(0.0, dtype=getattr(value, "dtype", jnp.float32))
+    if (isinstance(value, RegionArray) or np.size(value)) and not any_nonzero(value):
+        return jnp.asarray(0, dtype=getattr(value, "dtype", jnp.float32))
     return value
 
 
@@ -301,14 +294,13 @@ def _compile_derivative_metrics(
 
 @trace_preparation("cpml_plan")
 def _compile_cpml_plan(
-    fields, *, dt, is_3d, metallic_edges, polarization_2d: str = "tm"
+    fields: CompiledGrid, config: RunConfig, edges: frozenset[str]
 ) -> CpmlPlan:
     """Compile every active derivative into the same packed coefficient record."""
-    data = getattr(fields, "pml_data", None)
-    if data and not is_3d:
-        data = data.get(f"{polarization_2d}_xy_cpml")
-    edges = frozenset(metallic_edges)
-    if not getattr(fields, "has_cpml", False) or not data:
+    data = fields.pml_data
+    if data and not config.is_3d:
+        data = data.get(f"{config.polarization_2d}_xy_cpml")
+    if not fields.has_cpml or not data:
         return CpmlPlan(False, edges, (), ())
 
     def terms_for(phase: Literal["H", "E"]):
@@ -320,10 +312,10 @@ def _compile_cpml_plan(
                 sigma=data[f"{term.profile}_sigma"],
                 kappa=data[f"{term.profile}_kappa"],
                 alpha=data[f"{term.profile}_alpha"],
-                dt=dt,
-                full_shape=getattr(fields, term.target).shape,
+                dt=config.dt,
+                full_shape=fields.component_shapes[term.target],
             )
-            for term in yee_curl_terms(phase, is_3d, polarization_2d)
+            for term in yee_curl_terms(phase, config.is_3d, config.polarization_2d)
         )
 
     return CpmlPlan(True, edges, terms_for("H"), terms_for("E"))
@@ -451,27 +443,12 @@ def _compile_grid(
         "pml_data": immutable_snapshot(profiles),
         **components,
     }
-    assembly = SimpleNamespace(**values)
-    direct = (
-        dict(boundary_data.yee_materials)
-        if material_grid.uses_direct_yee_materials
-        else {}
-    )
-    materials = (
-        build_region_materials(assembly)
-        if region_setup
-        else build_material_coefficients(assembly, yee_materials=direct)
-    )
-    arrays = dict(materials.items())
-    if direct:
+    direct = {}
+    if material_grid.uses_direct_yee_materials:
         from beamz._plane_array import plane_owner
 
-        for source, direct_value in direct.items():
-            value = (
-                direct_value
-                if isinstance(direct_value, RegionArray)
-                else array(direct_value)
-            )
+        for name, raw in boundary_data.yee_materials.items():
+            value = raw if isinstance(raw, RegionArray) else array(raw)
             if (
                 region_setup
                 and value.ndim
@@ -479,67 +456,45 @@ def _compile_grid(
                 and plane_owner(value) is None
             ):
                 value = RegionArray(value.shape, value.dtype, value.__getitem__)
-            if source.startswith("sig_") and assembly.has_pml and not assembly.has_cpml:
-                component = "E" + source[-1]
-                if assembly.conductivity.ndim == 0:
-                    centered = assembly.conductivity
-                elif assembly.permittivity.ndim == 3:
-                    centered = sample_voxel_grid_at_e_component_3d_centered(
-                        assembly.conductivity,
-                        component,
-                    )
-                else:
-                    centered = sample_voxel_grid_at_component_2d(
-                        assembly.conductivity,
-                        component,
-                        "xy",
-                        assembly.polarization_2d,
-                    )
-                value = value + arrays[source] - centered
-            arrays[source] = value
-    if boundary_data.periodic_axes:
-        from beamz.simulation.dispersion import periodic_support_average
+            direct[name] = value
 
-        # Native periodic rasters already have equal complete supports. This
-        # also joins clipped coefficients from the legacy static voxel path.
-        for axis in "xyz":
-            for prefix in ("eps_", "sig_"):
-                key = prefix + axis
-                arrays[key] = jnp.asarray(
-                    periodic_support_average(
-                        arrays[key],
-                        material_grid.shape,
-                        boundary_data.periodic_axes,
-                        material_grid.grid,
-                    )
-                )
-    if direct or boundary_data.periodic_axes:
-        for axis in "xyz":
-            arrays["eps_e" + axis] = arrays["eps_" + axis]
-        materials = type(materials)(**arrays)
-    return CompiledGrid(**values, materials=materials, **arrays)
+    def seam(value: Any) -> Any:
+        from .dispersion import periodic_support_average
+
+        return jnp.asarray(
+            periodic_support_average(
+                value,
+                material_grid.shape,
+                boundary_data.periodic_axes,
+                material_grid.grid,
+            )
+        )
+
+    materials = _assemble_materials(
+        SimpleNamespace(**values),
+        direct,
+        regional=sample_material if region_setup else None,
+        seam=seam if boundary_data.periodic_axes else None,
+    )
+    return CompiledGrid(**values, materials=materials, **dict(materials.items()))
 
 
 def _compile_boundary(
-    fields, cpml, boundary_data, *, is_3d: bool, plane_2d="xy"
+    fields: CompiledGrid, config: RunConfig, boundary: BoundaryData
 ) -> BoundaryPlan:
     """Assemble canonical CPML and metallic values on the logical lattice."""
-    masks = fields.metallic_masks
+    edges = boundary.metallic_edges
     return BoundaryPlan(
-        metallic_edges_2d=(frozenset() if is_3d else boundary_data.metallic_edges),
-        periodic_axes=boundary_data.periodic_axes,
+        metallic_edges_2d=frozenset() if config.is_3d else edges,
+        periodic_axes=boundary.periodic_axes,
         periodic_phases=bloch_storage_phases(
-            fields.boundaries, fields.geometry, is_3d=is_3d, plane_2d=plane_2d
+            fields.boundaries,
+            fields.geometry,
+            is_3d=config.is_3d,
+            plane_2d=config.plane_2d,
         ),
-        cpml=cpml,
-        metallic=MetallicPlan(
-            masks["Ex"],
-            masks["Ey"],
-            masks["Ez"],
-            masks["Hx"],
-            masks["Hy"],
-            masks["Hz"],
-        ),
+        cpml=_compile_cpml_plan(fields, config, edges),
+        metallic=MetallicPlan(*(fields.metallic_masks[c] for c in _FIELD_COMPONENTS)),
         material_shape=tuple(int(value) for value in fields.material_grid.shape),
         logical_component_shapes=fields.component_shapes,
     )
@@ -916,20 +871,7 @@ def compile_simulation(request: SimulationRequest) -> CompiledProgram:
         periodic_axes=boundary_data.periodic_axes,
     )
     e_inverse_offdiagonal = update_coefficients.e_inverse_offdiagonal
-    cpml = _compile_cpml_plan(
-        fields,
-        dt=config.dt,
-        is_3d=bool(request.domain.is_3d),
-        metallic_edges=boundary_data.metallic_edges,
-        polarization_2d=request.domain.polarization_2d,
-    )
-    boundary = _compile_boundary(
-        fields,
-        cpml,
-        boundary_data,
-        is_3d=bool(request.domain.is_3d),
-        plane_2d=request.domain.plane_2d,
-    )
+    boundary = _compile_boundary(fields, config, boundary_data)
     update_coefficients, boundary = lower_compiled_arrays(
         update_coefficients, boundary, sharding_layout
     )
@@ -950,27 +892,23 @@ def compile_simulation(request: SimulationRequest) -> CompiledProgram:
 
             inverse = tuple(
                 _elide_uniform_grid(
-                    getattr(update_coefficients, f"e_inverse_diagonal_{c}")
+                    getattr(update_coefficients, "e_inverse_diagonal_" + a)
                 )
-                for c in "xyz"
+                for a in "xyz"
             )
-            packed_inverse = pack_material_blocks(
+            packed = pack_material_blocks(
                 inverse, max_bytes=0.75 * sum(v.nbytes for v in inverse)
             )
-            changes = {
-                f"e_inverse_diagonal_{c}": value
-                for c, value in zip(
-                    "xyz",
-                    inverse if packed_inverse is None else packed_inverse[0],
+            changes = dict(
+                zip(
+                    ("e_inverse_diagonal_" + a for a in "xyz"),
+                    packed[0] if packed else inverse,
                     strict=True,
                 )
-            }
-            if packed_inverse is not None:
+            )
+            if packed:
                 changes.update(
-                    {
-                        f"e_source_{c}": value
-                        for c, value in zip("xyz", packed_inverse[1], strict=True)
-                    }
+                    zip(("e_source_" + a for a in "xyz"), packed[1], strict=True)
                 )
             update_coefficients = update_coefficients._replace(**changes)
     if (
