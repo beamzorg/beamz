@@ -9,7 +9,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from dataclasses import fields as dataclass_fields
 from types import MappingProxyType, SimpleNamespace
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 import jax
 import jax.numpy as jnp
@@ -31,6 +31,7 @@ from beamz.devices.boundaries import bloch_storage_phases, bloch_wavevector
 from beamz.devices.monitors.compiler import compile_monitor_specs
 from beamz.devices.sources.compiler import compile_source_specs
 from beamz.lattice import (
+    _FIELD_COMPONENTS,
     build_material_coefficients,
     component_shapes,
     sample_voxel_grid_at_component_2d,
@@ -47,7 +48,6 @@ from beamz.simulation.model import (
     MetallicPlan,
     RunConfig,
     RunSpec,
-    ShardingConfig,
     ShardingPlan,
     SimulationRequest,
     UpdateCoefficients,
@@ -344,51 +344,32 @@ def _compile_cpml_plan(
     return CpmlPlan(True, edges, terms_for("H"), terms_for("E"))
 
 
-@dataclass(frozen=True, slots=True)
-class _CompileSetup:
-    """Shape-defining values shared by all compilation phases."""
-
-    sharding: ShardingPlan
-    source_specs: tuple[Any, ...]
-    monitor_specs: tuple[Any, ...]
-    config: RunConfig
+def _wavevector(request: SimulationRequest) -> tuple[float, ...]:
+    return bloch_wavevector(
+        request.boundaries, is_3d=request.domain.is_3d, plane_2d=request.domain.plane_2d
+    )
 
 
 @trace_preparation("sources_monitors_and_layout")
 def _prepare_compilation(
-    request: SimulationRequest, logical_fields: CompiledGrid
-) -> _CompileSetup:
-    """Resolve shapes, devices, sources, monitors, and scalar run configuration."""
-    resolution = float(request.materials.resolution)
-    dt = float(request.run.dt)
-    num_steps = int(request.run.num_steps)
-    sharding_cfg = normalize_sharding_config(request.compiler_sharding)
-    sharding = build_sharding_plan(
-        logical_fields,
-        sharding_cfg,
-        is_3d=bool(request.domain.is_3d),
-        aligned_components=True,
-    )
-    sharding_layout = sharding.layout
-    effective_sharding = (
-        ShardingConfig(
-            enabled=True,
-            axis=cast(Literal["auto", "z", "y", "x"], sharding_layout.axis_name),
-            num_devices=sharding_layout.num_devices,
-            backend=sharding_cfg.backend,
-        )
-        if sharding_layout.enabled
-        else ShardingConfig(
-            enabled=False,
-            axis=sharding_cfg.axis,
-            num_devices=sharding_cfg.num_devices,
-            backend=sharding_cfg.backend,
-        )
-    )
+    request: SimulationRequest,
+    logical_fields: CompiledGrid,
+    sharding: ShardingPlan,
+    vector: tuple[float, ...],
+) -> tuple[RunConfig, tuple, tuple]:
+    """Compile the horizon-dependent parts against the existing material layout."""
     from beamz.devices.sources.specs import PlaneWaveSource
 
-    vector = bloch_wavevector(
-        request.boundaries, is_3d=request.domain.is_3d, plane_2d=request.domain.plane_2d
+    resolution = float(request.materials.resolution)
+    dt, num_steps = float(request.run.dt), int(request.run.num_steps)
+    layout = sharding.layout
+    cfg = normalize_sharding_config(request.compiler_sharding)
+    effective_sharding = (
+        replace(
+            cfg, enabled=True, axis=layout.axis_name, num_devices=layout.num_devices
+        )
+        if layout.enabled
+        else replace(cfg, enabled=False)
     )
     for source in request.sources:
         if isinstance(source, PlaneWaveSource) and not np.allclose(
@@ -411,7 +392,7 @@ def _prepare_compilation(
     monitor_specs = compile_monitor_specs(
         request.monitors,
         logical_fields,
-        sharding_layout.padded_shapes,
+        layout.padded_shapes,
         request.domain.plane_2d,
         host=request._native_preparation,
     )
@@ -436,32 +417,26 @@ def _prepare_compilation(
         cuda_schedule=request.run.cuda_schedule,
         cuda_expected_runs=request.run.cuda_expected_runs,
     )
-    return _CompileSetup(sharding, source_specs, monitor_specs, config)
+    return config, source_specs, monitor_specs
 
 
 @trace_preparation("yee_materials")
 def _compile_grid(
-    request: SimulationRequest, boundary_data: BoundaryData, *, region_setup=False
+    request: SimulationRequest,
+    boundary_data: BoundaryData,
+    *,
+    shapes,
+    complex_fields: bool,
+    region_setup=False,
 ) -> CompiledGrid:
     """Lower cell materials and boundary data into one frozen logical Yee lattice."""
     material_grid = request.materials
     assert material_grid.grid is not None
-    grid_origin = material_grid.grid.origin
-    # Simulation has already shifted devices into solver-local coordinates. Normalize
-    # the realized grid from its own origin so centered-domain offsets are not applied
-    # a second time, while imported grids retain the same local frame.
-    local_geometry = material_grid.grid.translated(
-        (-grid_origin[0], -grid_origin[1], -grid_origin[2])
-    )
-    material_source = boundary_data
+    # Devices already use solver-local coordinates. Translate imported grids once.
+    x, y, z = material_grid.grid.origin
+    local_geometry = material_grid.grid.translated((-x, -y, -z))
     profiles = boundary_data.profiles
-    shapes = MappingProxyType(
-        dict(component_shapes(material_grid.shape, request.domain.polarization_2d))
-    )
-    vector = bloch_wavevector(
-        request.boundaries, is_3d=request.domain.is_3d, plane_2d=request.domain.plane_2d
-    )
-    field_dtype = jnp.complex64 if any(vector) else jnp.float32
+    field_dtype = jnp.complex64 if complex_fields else jnp.float32
     components = {
         component: (
             constant_array(shape, 0, dtype=field_dtype)
@@ -471,17 +446,16 @@ def _compile_grid(
         for component, shape in shapes.items()
     }
     array = np.asarray if region_setup else jnp.asarray
-    pml_data = immutable_snapshot(profiles)
     values = {
         "material_grid": material_grid,
         "geometry": local_geometry,
-        "component_shapes": shapes,
+        "component_shapes": MappingProxyType(dict(shapes)),
         "resolution": material_grid.resolution,
         "plane_2d": "xy" if not request.domain.is_3d else request.domain.plane_2d,
         "polarization_2d": request.domain.polarization_2d,
-        "permittivity": array(material_source.permittivity),
-        "conductivity": array(material_source.conductivity),
-        "permeability": array(material_source.permeability),
+        "permittivity": array(boundary_data.permittivity),
+        "conductivity": array(boundary_data.conductivity),
+        "permeability": array(boundary_data.permeability),
         "metallic_masks": MappingProxyType(dict(boundary_data.masks)),
         "boundaries": tuple(request.boundaries),
         "has_pml": profiles is not None,
@@ -489,7 +463,7 @@ def _compile_grid(
             profiles is not None
             and str(profiles.get("formulation", "sponge")).lower() == "cpml"
         ),
-        "pml_data": pml_data,
+        "pml_data": immutable_snapshot(profiles),
         **components,
     }
     assembly = SimpleNamespace(**values)
@@ -503,10 +477,10 @@ def _compile_grid(
         if region_setup
         else build_material_coefficients(assembly, yee_materials=direct)
     )
+    arrays = dict(materials.items())
     if direct:
         from beamz._plane_array import plane_owner
 
-        values_by_name = dict(materials.items())
         for source, direct_value in direct.items():
             value = (
                 direct_value
@@ -521,7 +495,7 @@ def _compile_grid(
             ):
                 value = RegionArray(value.shape, value.dtype, value.__getitem__)
             if source.startswith("sig_") and assembly.has_pml and not assembly.has_cpml:
-                component = {"sig_x": "Ex", "sig_y": "Ey", "sig_z": "Ez"}[source]
+                component = "E" + source[-1]
                 if assembly.conductivity.ndim == 0:
                     centered = assembly.conductivity
                 elif assembly.permittivity.ndim == 3:
@@ -536,20 +510,13 @@ def _compile_grid(
                         "xy",
                         assembly.polarization_2d,
                     )
-                value = value + values_by_name[source] - centered
-            values_by_name[source] = value
-        values_by_name.update(
-            eps_ex=values_by_name["eps_x"],
-            eps_ey=values_by_name["eps_y"],
-            eps_ez=values_by_name["eps_z"],
-        )
-        materials = type(materials)(**values_by_name)
+                value = value + arrays[source] - centered
+            arrays[source] = value
     if boundary_data.periodic_axes:
         from beamz.simulation.dispersion import periodic_support_average
 
         # Native periodic rasters already have equal complete supports. This
         # also joins clipped coefficients from the legacy static voxel path.
-        arrays = dict(materials.items())
         for axis in "xyz":
             for prefix in ("eps_", "sig_"):
                 key = prefix + axis
@@ -561,13 +528,11 @@ def _compile_grid(
                         material_grid.grid,
                     )
                 )
+    if direct or boundary_data.periodic_axes:
+        for axis in "xyz":
             arrays["eps_e" + axis] = arrays["eps_" + axis]
         materials = type(materials)(**arrays)
-    return CompiledGrid(
-        **values,
-        materials=materials,
-        **dict(materials.items()),
-    )
+    return CompiledGrid(**values, materials=materials, **arrays)
 
 
 def _compile_boundary(
@@ -813,20 +778,22 @@ def _compile_coefficients(
         else ops.precompute_h_update_coefficients
     )
 
-    def magnetic(sigma, mu):
+    data: dict[str, Any] = {}
+    permeability = _magnetic_kernel_permeability(request.materials, fields)
+    for axis, mu in zip("xyz", permeability, strict=True):
+        sigma = getattr(fields, "sigma_m_h" + axis)
         decay = source = empty
         if compute_h:
             decay, source = _permeable_h_coefficients(sigma, mu, dt, precompute_h)
             if config.is_3d:
                 decay = _elide_uniform_grid(decay, compact=native)
                 source = _elide_uniform_grid(source, compact=native)
-        loss = _elide_zero_conductivity_grid(sigma) if use_material_grids else empty
-        return decay, source, loss
+        data["h_decay_" + axis] = decay
+        data["h_source_" + axis] = source
+        data["h_sigma_m_" + axis] = (
+            _elide_zero_conductivity_grid(sigma) if use_material_grids else empty
+        )
 
-    mu_x, mu_y, mu_z = _magnetic_kernel_permeability(request.materials, fields)
-    h_decay_x, h_source_x, h_sigma_m_x = magnetic(fields.sigma_m_hx, mu_x)
-    h_decay_y, h_source_y, h_sigma_m_y = magnetic(fields.sigma_m_hy, mu_y)
-    h_decay_z, h_source_z, h_sigma_m_z = magnetic(fields.sigma_m_hz, mu_z)
     pairs = (
         ((empty, empty),) * 3
         if use_material_grids
@@ -838,20 +805,22 @@ def _compile_coefficients(
             full_tensor=full_tensor,
         )
     )
-    (e_decay_x, e_source_x), (e_decay_y, e_source_y), (e_decay_z, e_source_z) = pairs
-    e_conductivity_x, e_conductivity_y, e_conductivity_z = (
-        map(_elide_zero_conductivity_grid, (fields.sig_x, fields.sig_y, fields.sig_z))
-        if use_material_grids or (full_tensor and not cuda)
-        else (empty,) * 3
-    )
-    e_permittivity_x, e_permittivity_y, e_permittivity_z = (
-        (fields.eps_x, fields.eps_y, fields.eps_z)
-        if use_material_grids
-        else (empty,) * 3
-    )
     empty_inverse = jnp.zeros((0,), dtype=jnp.float32)
-    e_inverse_diagonal_x = e_inverse_diagonal_y = e_inverse_diagonal_z = empty_inverse
-    e_inverse_offdiagonal = empty_inverse
+    data["e_inverse_offdiagonal"] = empty_inverse
+    keep_loss = use_material_grids or (full_tensor and not cuda)
+    for axis, (decay, source) in zip("xyz", pairs, strict=True):
+        data["e_decay_" + axis] = decay
+        data["e_source_" + axis] = source
+        data["e_conductivity_" + axis] = (
+            _elide_zero_conductivity_grid(getattr(fields, "sig_" + axis))
+            if keep_loss
+            else empty
+        )
+        data["e_permittivity_" + axis] = (
+            getattr(fields, "eps_" + axis) if use_material_grids else empty
+        )
+        data["e_inverse_diagonal_" + axis] = empty_inverse
+
     electric_inverse = None
     if full_tensor:
         lossy = any(
@@ -889,48 +858,17 @@ def _compile_coefficients(
         )
         if support_tensors is request.materials.yee_tensors:
             electric_inverse = diagonal, cross
-        e_inverse_diagonal_x, e_inverse_diagonal_y, e_inverse_diagonal_z = (
-            jnp.asarray(diagonal[name]) if name in diagonal else empty_inverse
-            for name in ("Ex", "Ey", "Ez")
-        )
-        e_inverse_offdiagonal = jnp.asarray(cross)
-    coefficients = UpdateCoefficients(
-        h_decay_x=h_decay_x,
-        h_source_x=h_source_x,
-        h_sigma_m_x=h_sigma_m_x,
-        h_decay_y=h_decay_y,
-        h_source_y=h_source_y,
-        h_sigma_m_y=h_sigma_m_y,
-        h_decay_z=h_decay_z,
-        h_source_z=h_source_z,
-        h_sigma_m_z=h_sigma_m_z,
-        e_decay_x=e_decay_x,
-        e_source_x=e_source_x,
-        e_conductivity_x=e_conductivity_x,
-        e_permittivity_x=e_permittivity_x,
-        e_inverse_diagonal_x=e_inverse_diagonal_x,
-        e_decay_y=e_decay_y,
-        e_source_y=e_source_y,
-        e_conductivity_y=e_conductivity_y,
-        e_permittivity_y=e_permittivity_y,
-        e_inverse_diagonal_y=e_inverse_diagonal_y,
-        e_decay_z=e_decay_z,
-        e_source_z=e_source_z,
-        e_conductivity_z=e_conductivity_z,
-        e_permittivity_z=e_permittivity_z,
-        e_inverse_diagonal_z=e_inverse_diagonal_z,
-        e_inverse_offdiagonal=e_inverse_offdiagonal,
-    )
-    return coefficients, electric_inverse
+        for name, value in diagonal.items():
+            data["e_inverse_diagonal_" + name[-1]] = jnp.asarray(value)
+        data["e_inverse_offdiagonal"] = jnp.asarray(cross)
+    return UpdateCoefficients(**data), electric_inverse
 
 
 @trace_preparation("compile_plan")
 def compile_simulation(request: SimulationRequest) -> CompiledProgram:
     """Build an immutable executable plan from a simulation request."""
     _check_magnetic_cfl(request)
-    vector = bloch_wavevector(
-        request.boundaries, is_3d=request.domain.is_3d, plane_2d=request.domain.plane_2d
-    )
+    vector = _wavevector(request)
     full_tensor = request.materials.uses_full_permittivity
     _validate_media(request, bloch=any(vector), full_tensor=full_tensor)
     # Resolve the actual mesh using shape metadata before any volume allocation.
@@ -939,14 +877,14 @@ def compile_simulation(request: SimulationRequest) -> CompiledProgram:
         permittivity=SimpleNamespace(shape=request.materials.shape),
         **{name: SimpleNamespace(shape=shape) for name, shape in shapes.items()},
     )
-    early_sharding = build_sharding_plan(
+    sharding = build_sharding_plan(
         metadata,
         normalize_sharding_config(request.compiler_sharding),
         is_3d=request.domain.is_3d,
         aligned_components=True,
     )
     region_setup = (
-        (early_sharding.layout.enabled or request._native_preparation)
+        (sharding.layout.enabled or request._native_preparation)
         and not jax.config.read("jax_enable_x64")
         and request.domain.is_3d
         and not full_tensor
@@ -964,8 +902,16 @@ def compile_simulation(request: SimulationRequest) -> CompiledProgram:
             region_setup=region_setup,
             plane_2d=request.domain.plane_2d,
         )
-    logical_grid = _compile_grid(request, boundary_data, region_setup=region_setup)
-    setup = _prepare_compilation(request, logical_grid)
+    logical_grid = _compile_grid(
+        request,
+        boundary_data,
+        shapes=shapes,
+        complex_fields=any(vector),
+        region_setup=region_setup,
+    )
+    config, sources, monitors = _prepare_compilation(
+        request, logical_grid, sharding, vector
+    )
     fields = logical_grid
     coefficient_tensors = request.materials.yee_tensors
     if request.materials.tensor_dispersion:
@@ -977,8 +923,7 @@ def compile_simulation(request: SimulationRequest) -> CompiledProgram:
         fields, coefficient_tensors = vacuum_coefficient_grid(
             logical_grid, boundary_data.periodic_axes
         )
-    config = setup.config
-    sharding_layout = setup.sharding.layout
+    sharding_layout = sharding.layout
     update_coefficients, electric_inverse = _compile_coefficients(
         request,
         fields,
@@ -1069,7 +1014,7 @@ def compile_simulation(request: SimulationRequest) -> CompiledProgram:
     if config.backend != "jax" and sharding_layout.enabled:
         from .cuda.runtime.sharding import validate_sharded_config
 
-        validate_sharded_config(config, boundary, setup.sharding)
+        validate_sharded_config(config, boundary, sharding)
     from beamz.simulation.dispersion import compile_dispersion
 
     dispersion = compile_dispersion(
@@ -1086,9 +1031,9 @@ def compile_simulation(request: SimulationRequest) -> CompiledProgram:
         dispersion=dispersion,
         metrics=metrics,
         boundary=boundary,
-        sources=setup.source_specs,
-        monitors=setup.monitor_specs,
-        sharding=setup.sharding,
+        sources=sources,
+        monitors=monitors,
+        sharding=sharding,
     )
 
     if region_setup and not request._native_preparation:
@@ -1188,12 +1133,11 @@ def compile_program(
             # Reuse existing ownership; changing a continuation segment's length
             # must not allocate a second near-capacity coefficient bank.
             with preparation_phase("reuse_material_preparation"):
-                setup = _prepare_compilation(request, reusable.grid)
+                config, sources, monitors = _prepare_compilation(
+                    request, reusable.grid, reusable.sharding, _wavevector(request)
+                )
                 program = replace(
-                    reusable,
-                    config=setup.config,
-                    sources=setup.source_specs,
-                    monitors=setup.monitor_specs,
+                    reusable, config=config, sources=sources, monitors=monitors
                 )
 
     if tuning is not None:
@@ -1211,52 +1155,34 @@ def compile_program(
 
 
 _FIELD_GROUPS = {
-    "yee_fields": ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz"),
+    "yee_fields": _FIELD_COMPONENTS,
     "material_center_grids": (
         "permittivity",
         "conductivity",
         "permeability",
         "total_conductivity",
     ),
-    "component_material_grids": (
-        "eps_x",
-        "eps_y",
-        "eps_z",
-        "sig_x",
-        "sig_y",
-        "sig_z",
-        "sigma_m_hx",
-        "sigma_m_hy",
-        "sigma_m_hz",
+    "component_material_grids": tuple(
+        prefix + axis for prefix in ("eps_", "sig_", "sigma_m_h") for axis in "xyz"
     ),
     "field_masks": (
         "tm_ez_mask",
         "tm_hx_mask",
         "tm_hy_mask",
-        "ex_metal_mask",
-        "ey_metal_mask",
-        "ez_metal_mask",
-        "hx_metal_mask",
-        "hy_metal_mask",
-        "hz_metal_mask",
+        *(c.lower() + "_metal_mask" for c in _FIELD_COMPONENTS),
     ),
 }
 
 _REFERENCED_COEFFICIENTS = {
-    "h_sigma_m_x",
-    "h_sigma_m_y",
-    "h_sigma_m_z",
-    "e_conductivity_x",
-    "e_conductivity_y",
-    "e_conductivity_z",
-    "e_permittivity_x",
-    "e_permittivity_y",
-    "e_permittivity_z",
-    "e_inverse_diagonal_x",
-    "e_inverse_diagonal_y",
-    "e_inverse_diagonal_z",
-    "e_inverse_offdiagonal",
-}
+    prefix + axis
+    for prefix in (
+        "h_sigma_m_",
+        "e_conductivity_",
+        "e_permittivity_",
+        "e_inverse_diagonal_",
+    )
+    for axis in "xyz"
+} | {"e_inverse_offdiagonal"}
 
 
 def _add_memory_arrays(entries, name, value, category, residency="persistent"):
@@ -1316,108 +1242,76 @@ def _compiled_memory_entries(program):
 
     owned, referenced = [], []
     for name, value in program.coefficients._asdict().items():
-        target = (
-            referenced
-            if name in _REFERENCED_COEFFICIENTS
-            and not isinstance(value, MaterialBlocks)
-            else owned
-        )
-        _add_memory_arrays(
-            target,
-            name,
-            value,
-            "compiled_referenced_inputs"
-            if target is referenced
-            else "compiled_update_coefficients",
-            "reference" if target is referenced else "persistent",
-        )
+        if name in _REFERENCED_COEFFICIENTS and not isinstance(value, MaterialBlocks):
+            _add_memory_arrays(
+                referenced, name, value, "compiled_referenced_inputs", "reference"
+            )
+        else:
+            _add_memory_arrays(owned, name, value, "compiled_update_coefficients")
+
+    def add_fields(
+        item: Any, prefix: str, names: tuple[str, ...], category: str
+    ) -> None:
+        for name in names:
+            _add_memory_arrays(owned, f"{prefix}.{name}", getattr(item, name), category)
+
     dispersion = getattr(program, "dispersion", None)
     if dispersion is not None:
-        for index, region in enumerate(dispersion.regions):
-            for name in ("a", "b", "weights"):
+        category = "dispersion_coefficients"
+        interface_fields = (
+            "indices",
+            "fractions",
+            "weight",
+            "epsilon",
+            "a",
+            "b",
+            "response",
+            "harmonic_inf",
+            "harmonic_step",
+            "delta",
+        )
+        for items, prefix, state, names in (
+            (dispersion.regions, "dispersion", "polarization", ("a", "b", "weights")),
+            (
+                dispersion.interfaces,
+                "interface",
+                "interface_polarization",
+                interface_fields,
+            ),
+        ):
+            for index, item in enumerate(items):
+                add_fields(item, f"{prefix}[{index}]", names, category)
+                shape = SimpleNamespace(shape=item.shape, dtype=np.complex64)
                 _add_memory_arrays(
-                    owned,
-                    f"dispersion[{index}].{name}",
-                    getattr(region, name),
-                    "dispersion_coefficients",
+                    owned, f"{state}[{index}]", shape, "polarization_state", "runtime"
                 )
-            _add_memory_arrays(
-                owned,
-                f"polarization[{index}]",
-                SimpleNamespace(shape=region.shape, dtype=np.complex64),
-                "polarization_state",
-                "runtime",
-            )
-        for index, interface in enumerate(dispersion.interfaces):
-            for name in (
-                "indices",
-                "fractions",
-                "weight",
-                "epsilon",
-                "a",
-                "b",
-                "response",
-                "harmonic_inf",
-                "harmonic_step",
-                "delta",
+        for component, *arrays in dispersion.coefficients:
+            for name, value in zip(
+                ("ratio", "inverse", "response"), arrays, strict=True
             ):
                 _add_memory_arrays(
-                    owned,
-                    f"interface[{index}].{name}",
-                    getattr(interface, name),
-                    "dispersion_coefficients",
+                    owned, f"dispersion.{component}.{name}", value, category
                 )
-            _add_memory_arrays(
-                owned,
-                f"interface_polarization[{index}]",
-                SimpleNamespace(shape=interface.shape, dtype=np.complex64),
-                "polarization_state",
-                "runtime",
-            )
-        for component, ratio, inverse, response in dispersion.coefficients:
-            for name, value in (
-                ("ratio", ratio),
-                ("inverse", inverse),
-                ("response", response),
-            ):
-                _add_memory_arrays(
-                    owned,
-                    f"dispersion.{component}.{name}",
-                    value,
-                    "dispersion_coefficients",
-                )
-    for phase, terms in (
-        ("h", program.boundary.cpml.h_terms),
-        ("e", program.boundary.cpml.e_terms),
-    ):
+
+    cpml, metallic = program.boundary.cpml, program.boundary.metallic
+    for phase, terms in (("h", cpml.h_terms), ("e", cpml.e_terms)):
         for index, term in enumerate(terms):
-            for coefficient in ("a", "b", "inv_kappa"):
-                _add_memory_arrays(
-                    owned,
-                    f"cpml_{phase}[{index}].{coefficient}",
-                    getattr(term, coefficient),
-                    "compiled_static_terms",
-                )
-    for field in dataclass_fields(program.boundary.metallic):
+            add_fields(
+                term,
+                f"cpml_{phase}[{index}]",
+                ("a", "b", "inv_kappa"),
+                "compiled_static_terms",
+            )
+    for field in dataclass_fields(metallic):
+        name = field.name.replace("_mask", "_metal_mask")
         _add_memory_arrays(
-            owned,
-            field.name.replace("_mask", "_metal_mask"),
-            getattr(program.boundary.metallic, field.name),
-            "compiled_static_terms",
+            owned, name, getattr(metallic, field.name), "compiled_static_terms"
         )
     for index, source in enumerate(program.sources):
-        for name in ("coeff", "waveform"):
-            _add_memory_arrays(
-                owned, f"sources[{index}].{name}", getattr(source, name), "sources"
-            )
+        add_fields(source, f"sources[{index}]", ("coeff", "waveform"), "sources")
     for index, monitor in enumerate(program.monitors):
-        for field in dataclass_fields(monitor):
-            _add_memory_arrays(
-                owned,
-                f"monitors[{index}].{field.name}",
-                getattr(monitor, field.name),
-                "monitors",
-            )
+        names = tuple(field.name for field in dataclass_fields(monitor))
+        add_fields(monitor, f"monitors[{index}]", names, "monitors")
     return owned, referenced
 
 

@@ -46,6 +46,31 @@ def test_dense_tail_reuses_materials_and_matches_unsegmented_execution():
         np.testing.assert_allclose(observed, expected, rtol=2e-6, atol=1e-10)
 
 
+def test_one_layout_serves_grid_coefficients_and_continuation(monkeypatch):
+    from beamz.simulation import compile as compiler
+
+    simulation = _simulation()
+    simulation.clear_compiled_cache()
+    plans = []
+    build = compiler.build_sharding_plan
+
+    def track(*args, **kwargs):
+        plans.append(build(*args, **kwargs))
+        return plans[-1]
+
+    monkeypatch.setattr(compiler, "build_sharding_plan", track)
+    original = simulation.compile(num_steps=32, backend="jax")
+    tail = simulation.compile(num_steps=9, backend="jax")
+    assert len(plans) == 1
+    assert original.sharding is tail.sharding is plans[0]
+    assert plans[0].layout.logical_shapes == original.grid.component_shapes
+    for axis in "xyz":
+        assert (
+            getattr(original.coefficients, f"e_permittivity_{axis}").shape
+            == getattr(original.grid, f"eps_{axis}").shape
+        )
+
+
 def test_reuse_rebuilds_source_and_monitor_plans():
     simulation = _simulation()
     simulation.clear_compiled_cache()

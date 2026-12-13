@@ -40,6 +40,27 @@ eps_ez
 mu_hx
 mu_hy
 mu_hz
+# CompiledGrid and UpdateCoefficients are populated and read by axis.
+sigma_m_hx
+sigma_m_hy
+sigma_m_hz
+h_decay_x
+h_sigma_m_x
+h_decay_y
+h_source_y
+h_sigma_m_y
+h_decay_z
+h_source_z
+h_sigma_m_z
+e_conductivity_x
+e_permittivity_x
+e_inverse_diagonal_x
+e_conductivity_y
+e_permittivity_y
+e_inverse_diagonal_y
+e_conductivity_z
+e_permittivity_z
+e_inverse_diagonal_z
 _.removed_degenerate_triangles
 _.removed_duplicate_triangles
 _.removed_unreferenced_vertices
