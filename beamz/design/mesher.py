@@ -6,18 +6,27 @@ from dataclasses import dataclass
 
 import numpy as np
 
-
-def _positive_array(values, name: str) -> np.ndarray:
-    array = np.asarray(values, dtype=np.float64)
-    if array.ndim != 1 or array.size == 0:
-        raise ValueError(f"{name} must be a nonempty one-dimensional array.")
-    if not np.all(np.isfinite(array)) or np.any(array <= 0.0):
-        raise ValueError(f"{name} must contain finite positive values.")
-    return array
+_FLAT_SLOPE = 32.0 * np.finfo(float).eps
 
 
-def _cell_count(value: float) -> int:
-    tolerance = 64.0 * np.finfo(float).eps * max(1.0, abs(value))
+def _unique_coordinates(
+    values: list[float], upper: float, lower: float = 0.0
+) -> np.ndarray:
+    """Clip and coalesce nearly coincident points, preserving both endpoints."""
+    tol = 64.0 * np.finfo(float).eps * max(1.0, abs(lower), abs(upper))
+    points = [lower]
+    for point in sorted(values):
+        if point < upper and point - points[-1] > tol:
+            points.append(point)
+    if upper - points[-1] <= tol:
+        points[-1] = upper
+    else:
+        points.append(upper)
+    return np.asarray(points, dtype=np.float64)
+
+
+def _cell_count(value: float, *, ulps: int = 64) -> int:
+    tolerance = ulps * np.finfo(float).eps * max(1.0, abs(value))
     return max(1, int(np.ceil(value - tolerance)))
 
 
@@ -39,40 +48,32 @@ class _SpacingProfile:
         right: float,
         slope: float,
     ) -> _SpacingProfile:
-        candidates = [lower, upper]
+        candidates = []
         if slope > 0.0:
-            candidates.extend(
-                (
-                    lower + (cap - left) / slope,
-                    upper - (cap - right) / slope,
-                    0.5 * (lower + upper + (right - left) / slope),
-                )
-            )
-        tolerance = 64.0 * np.finfo(float).eps * max(1.0, abs(lower), abs(upper))
-        coordinates = []
-        for value in sorted(candidates):
-            clipped = float(np.clip(value, lower, upper))
-            if not coordinates or clipped - coordinates[-1] > tolerance:
-                coordinates.append(clipped)
-        if coordinates[-1] != upper:
-            coordinates[-1] = upper
-        x = np.asarray(coordinates, dtype=np.float64)
+            candidates = [
+                lower + (cap - left) / slope,
+                upper - (cap - right) / slope,
+                0.5 * (lower + upper + (right - left) / slope),
+            ]
+        x = _unique_coordinates(candidates, upper, lower)
         h = np.minimum(
             cap,
             np.minimum(left + slope * (x - lower), right + slope * (upper - x)),
         )
         h = np.maximum(h, np.finfo(float).tiny)
-        density = np.zeros(x.size, dtype=np.float64)
-        for index, (x0, x1, h0, h1) in enumerate(
-            zip(x[:-1], x[1:], h[:-1], h[1:], strict=True), start=1
-        ):
-            delta = x1 - x0
-            gradient = (h1 - h0) / delta
-            if abs(gradient) <= 32.0 * np.finfo(float).eps:
-                integral = delta / h0
-            else:
-                integral = np.log(h1 / h0) / gradient
-            density[index] = density[index - 1] + integral
+        # Integrate 1/h over each linear segment, with the same flat limit
+        # as the inverse mapping in coordinate_at_density.
+        widths = np.diff(x)
+        gradient = np.diff(h) / widths
+        areas = np.divide(
+            np.log(h[1:] / h[:-1]),
+            gradient,
+            out=widths / h[:-1],
+            where=np.abs(gradient) > _FLAT_SLOPE,
+        )
+        density = np.empty_like(x)
+        density[0] = 0.0
+        np.cumsum(areas, out=density[1:])
         return cls(x, h, density)
 
     @property
@@ -94,7 +95,7 @@ class _SpacingProfile:
             h[i] * np.expm1(gradient * local),
             gradient,
             out=np.asarray(local * h[i]),
-            where=np.abs(gradient) > 32.0 * np.finfo(float).eps,
+            where=np.abs(gradient) > _FLAT_SLOPE,
         )
         return np.where(
             values <= 0, x[0], np.where(values >= levels[-1], x[-1], x[i] + offset)
@@ -134,13 +135,9 @@ class _GradedMesher:
     def __post_init__(self) -> None:
         max_scale = float(self.max_scale)
         transition_safety = float(self.transition_safety)
-        if not np.isfinite(max_scale) or max_scale <= 1.0 or max_scale >= 2.0:
+        if not 1.0 < max_scale < 2.0:
             raise ValueError("max_scale must be finite and strictly between 1 and 2.")
-        if (
-            not np.isfinite(transition_safety)
-            or transition_safety <= 0.0
-            or transition_safety > 1.0
-        ):
+        if not 0.0 < transition_safety <= 1.0:
             raise ValueError("transition_safety must be in the interval (0, 1].")
         if int(self.max_refinement_passes) <= 0 or int(self.max_slope_passes) <= 0:
             raise ValueError("Mesher pass limits must be positive integers.")
@@ -226,7 +223,11 @@ class _GradedMesher:
             raise ValueError(
                 "interval_coords must be finite, one-dimensional, and strictly increasing."
             )
-        caps = _positive_array(max_spacings, "max_spacings")
+        caps = np.asarray(max_spacings, dtype=np.float64)
+        if caps.ndim != 1 or not caps.size:
+            raise ValueError("max_spacings must be a nonempty one-dimensional array.")
+        if not np.all(np.isfinite(caps)) or np.any(caps <= 0):
+            raise ValueError("max_spacings must contain finite positive values.")
         if caps.size != coords.size - 1:
             raise ValueError(
                 "max_spacings must contain one value per coordinate interval."

@@ -11,7 +11,7 @@ import numpy as np
 
 from beamz.const import LIGHT_SPEED
 from beamz.design.grid import RectilinearGrid
-from beamz.design.mesher import _GradedMesher
+from beamz.design.mesher import _cell_count, _GradedMesher, _unique_coordinates
 from beamz.design.structures import Polygon
 
 AxisValues = tuple[float, float, float]
@@ -21,13 +21,18 @@ _AXIS_NORMAL_THRESHOLD = 0.2
 _EQUIVALENT_ENVELOPE_RATIO = 1.05
 
 
-def _xyz(values, name: str, *, fill: float) -> tuple[float, float, float]:
-    result = tuple(map(float, values))
-    if len(result) == 2:
-        result = (*result, fill)
-    if len(result) != 3:
+def _xyz(values: Any, name: str, *, fill: float | None = None) -> tuple:
+    """Extend planar overrides and snapping points to three physical axes."""
+    axes = (
+        tuple(map(float, values))
+        if fill is not None
+        else tuple(None if v is None else float(v) for v in values)
+    )
+    if len(axes) == 2:
+        return (*axes, fill)
+    if len(axes) != 3:
         raise ValueError(f"{name} must contain two or three values.")
-    return result
+    return axes
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,19 +56,11 @@ class MeshOverride:
             raise ValueError("MeshOverride center must be finite.")
         if any(np.isnan(value) or value <= 0.0 for value in size):
             raise ValueError("MeshOverride size must contain positive values.")
-        if np.isscalar(self.dl):
-            scalar = float(cast(float, self.dl))
-            spacing: OptionalAxisValues = (scalar, scalar, scalar)
-        else:
-            raw = tuple(cast(tuple[float | None, ...], self.dl))
-            if len(raw) == 2:
-                raw = (*raw, None)
-            if len(raw) != 3:
-                raise ValueError("MeshOverride dl must contain two or three values.")
-            spacing = cast(
-                OptionalAxisValues,
-                tuple(None if value is None else float(value) for value in raw),
-            )
+        spacing = (
+            (float(cast(float, self.dl)),) * 3
+            if np.isscalar(self.dl)
+            else _xyz(self.dl, "MeshOverride dl")
+        )
         if all(value is None for value in spacing) or any(
             value is not None and (not 0.0 < value < np.inf) for value in spacing
         ):
@@ -142,15 +139,15 @@ class GridSpec:
         return self.resolution is None
 
     def __post_init__(self) -> None:
-        positive = {
-            "min_steps_per_wvl": self.min_steps_per_wvl,
-            "courant": self.courant,
-            "max_scale": self.max_scale,
-            "min_steps_per_sim_size": self.min_steps_per_sim_size,
-            "min_feature_cells": self.min_feature_cells,
-        }
-        for name, value in positive.items():
-            if not np.isfinite(value) or float(value) <= 0.0:
+        for name in (
+            "min_steps_per_wvl",
+            "courant",
+            "max_scale",
+            "min_steps_per_sim_size",
+            "min_feature_cells",
+        ):
+            value = getattr(self, name)
+            if not np.isfinite(value) or float(value) <= 0:
                 raise ValueError(f"GridSpec {name} must be finite and positive.")
         if float(self.courant) > 1.0:
             raise ValueError("GridSpec courant cannot exceed one.")
@@ -177,25 +174,13 @@ class GridSpec:
         overrides = tuple(self.overrides)
         if any(not isinstance(value, MeshOverride) for value in overrides):
             raise TypeError("GridSpec overrides must contain MeshOverride values.")
-        points = []
-        for point in self.snapping_points:
-            values = tuple(point)
-            if len(values) == 2:
-                values = (*values, None)
-            if len(values) != 3:
-                raise ValueError(
-                    "GridSpec snapping points must have two or three values."
-                )
-            normalized = tuple(
-                None if value is None else float(value) for value in values
-            )
-            if any(
-                value is not None and not np.isfinite(value) for value in normalized
-            ):
-                raise ValueError("GridSpec snapping points must be finite.")
-            points.append(normalized)
+        points = tuple(
+            _xyz(p, "GridSpec snapping points") for p in self.snapping_points
+        )
+        if any(v is not None and not np.isfinite(v) for point in points for v in point):
+            raise ValueError("GridSpec snapping points must be finite.")
         object.__setattr__(self, "overrides", overrides)
-        object.__setattr__(self, "snapping_points", tuple(points))
+        object.__setattr__(self, "snapping_points", points)
 
     @classmethod
     def auto(
@@ -279,21 +264,10 @@ class GridSpec:
         RectilinearGrid
             Physical grid edges satisfying this policy for ``design``.
         """
+        # Both builders check the grid budget as they realize the axes.
         if self.is_automatic:
-            if self.wavelength is None:
-                raise ValueError("GridSpec.auto requires wavelength.")
-            grid = _realize_graded_grid(design, self)
-        else:
-            grid = _realize_uniform_grid(design, self._target_spacing(), spec=self)
-        dimensions = 3 if float(design.depth) > 0.0 else 2
-        _validate_grid_shape_budget(
-            grid.shape,
-            self,
-            dimensions=dimensions,
-            context="realized grid",
-            minimum_spacing=grid.minimum_spacing,
-        )
-        return grid
+            return _realize_graded_grid(design, self)
+        return _realize_uniform_grid(design, self._target_spacing(), spec=self)
 
     def resolve_time_step(
         self, resolution: float | RectilinearGrid, *, dims: int
@@ -391,22 +365,32 @@ def _design_extents(design: Any) -> tuple[float, float, float]:
 
 
 def _realize_uniform_grid(
-    design: Any, resolution: float, *, spec: GridSpec | None = None
+    design: Any,
+    resolution: float,
+    *,
+    spec: GridSpec | None = None,
+    dimensions: int | None = None,
+    resolution_z: float | None = None,
 ) -> RectilinearGrid:
-    """Cover a design with the exact isotropic spacing used by scalar rasterization."""
+    """Use one edge construction for design rasterization and simulation setup."""
     spacing = float(resolution)
     if not 0.0 < spacing < np.inf:
         raise ValueError("Uniform grid resolution must be positive and finite.")
+    dz = spacing if resolution_z is None else float(resolution_z)
+    if not 0.0 < dz < np.inf:
+        raise ValueError("resolution_z must be finite and positive.")
+    if dimensions is None:
+        dimensions = 3 if float(design.depth) > 0 else 2
+    if dimensions == 3 and not math.isclose(
+        dz, spacing, rel_tol=32 * np.finfo(float).eps
+    ):
+        raise ValueError(
+            "Scalar design rasterization requires the same x, y, and z spacing."
+        )
 
-    def count(extent: float) -> int:
-        ratio = float(extent) / spacing
-        tolerance = 16.0 * np.finfo(float).eps * max(1.0, abs(ratio))
-        return max(1, math.ceil(ratio - tolerance))
-
-    extents = _design_extents(design)
-    nx, ny = count(extents[0]), count(extents[1])
-    dimensions = 3 if float(design.depth) > 0.0 else 2
-    nz = count(extents[2]) if dimensions == 3 else 1
+    nx = _cell_count(float(design.width) / spacing, ulps=16)
+    ny = _cell_count(float(design.height) / spacing, ulps=16)
+    nz = _cell_count(float(design.depth) / dz, ulps=16) if dimensions == 3 else 1
     if spec is not None:
         _validate_grid_shape_budget(
             (nx, ny, nz),
@@ -415,7 +399,7 @@ def _realize_uniform_grid(
             context="uniform spacing preflight",
             minimum_spacing=spacing,
         )
-    upper = nx * spacing, ny * spacing, nz * spacing if dimensions == 3 else 1.0
+    upper = nx * spacing, ny * spacing, nz * dz if dimensions == 3 else 1.0
     return RectilinearGrid.uniform((0.0, 0.0, 0.0), upper, (nx, ny, nz))
 
 
@@ -796,16 +780,6 @@ def _geometry_regions(
     return regions
 
 
-def _unique_coordinates(values: list[float], extent: float) -> np.ndarray:
-    tolerance = 64.0 * np.finfo(float).eps * max(1.0, abs(extent))
-    result = []
-    for value in np.sort(np.clip(np.asarray(values, dtype=float), 0.0, extent)):
-        if not result or value - result[-1] > tolerance:
-            result.append(value)
-    result[0], result[-1] = 0.0, extent
-    return np.asarray(result, dtype=np.float64)
-
-
 def _realize_graded_grid(design: Any, spec: GridSpec) -> RectilinearGrid:
     if spec.wavelength is None:
         raise ValueError("GridSpec.auto requires wavelength.")
@@ -834,7 +808,7 @@ def _realize_graded_grid(design: Any, spec: GridSpec) -> RectilinearGrid:
             if (value := p[axis]) is not None
         ]
         coords = _unique_coordinates(
-            [0.0, extent, *points, *(v for lo, hi, _, _ in spans for v in (lo, hi))],
+            [*points, *(v for lo, hi, _, _ in spans for v in (lo, hi))],
             extent,
         )
         midpoints = 0.5 * (coords[:-1] + coords[1:])
@@ -853,14 +827,17 @@ def _realize_graded_grid(design: Any, spec: GridSpec) -> RectilinearGrid:
             max(1, math.ceil(float(length) / float(limit) - 1e-12))
             for length, limit in zip(np.diff(coords), limits, strict=True)
         )
-    _validate_grid_shape_budget(
-        cast(tuple[int, int, int], tuple(predicted_counts)),
-        spec,
-        dimensions=dimensions,
-        context="graded-spacing lower-bound preflight",
-        minimum_spacing=float(minimum_spacing),
-    )
 
+    def check_budget(context: str) -> None:
+        _validate_grid_shape_budget(
+            cast(tuple[int, int, int], tuple(predicted_counts)),
+            spec,
+            dimensions=dimensions,
+            context=context,
+            minimum_spacing=float(minimum_spacing),
+        )
+
+    check_budget("graded-spacing lower-bound preflight")
     mesher = _GradedMesher(max_scale=spec.max_scale)
     edges = []
     for axis, (coords, limits) in enumerate(constraints):
@@ -869,13 +846,7 @@ def _realize_graded_grid(design: Any, spec: GridSpec) -> RectilinearGrid:
         )
         edges.append(axis_edges)
         predicted_counts[axis] = int(axis_edges.size - 1)
-        _validate_grid_shape_budget(
-            cast(tuple[int, int, int], tuple(predicted_counts)),
-            spec,
-            dimensions=dimensions,
-            context=f"after realizing {'xyz'[axis]} axis",
-            minimum_spacing=float(minimum_spacing),
-        )
+        check_budget(f"after realizing {'xyz'[axis]} axis")
     if dimensions == 2:
         edges.append(np.asarray([0.0, 1.0]))
     return RectilinearGrid(*edges)
