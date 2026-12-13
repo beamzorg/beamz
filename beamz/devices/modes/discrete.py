@@ -22,7 +22,12 @@ from beamz.devices._immutable import immutable_snapshot, readonly_array
 from beamz.lattice import component_axis_offsets_3d
 
 from ._cache import _SolveCache
-from ._sampling import collocate_result, launch_samples, plane_material_samples
+from ._sampling import (
+    _mode_planes,
+    collocate_result,
+    launch_samples,
+    plane_material_samples,
+)
 from ._symmetry import material_symmetric, mirror_closed, project_mode_symmetry
 from ._yee import (
     refine_x_mode_at_fixed_beta,
@@ -325,7 +330,7 @@ class _SolverMode:
 
 def solve_solver_mode(spec: ModePlaneSpec, *, basis_cache=None) -> _SolverMode:
     basis = _shared_mode_basis(spec, basis_cache=basis_cache)
-    selected, fields, diagnostics = _prepare_solver_fields(spec, basis)
+    selected, fields, _, diagnostics = _prepare_solver_fields(spec, basis)
     return _SolverMode(
         neff=complex(selected["neff"]),
         fields=fields,
@@ -339,11 +344,6 @@ def solve_solver_mode(spec: ModePlaneSpec, *, basis_cache=None) -> _SolverMode:
             "full_tensor_operator": bool(
                 spec.offdiagonal_permittivity or spec.offdiagonal_permeability
             ),
-            "mode_index": spec.mode_index,
-            "candidate_count": basis.candidate_count,
-            "selected_neff": complex(selected["neff"]),
-            "aperture_fraction": _aperture_fraction(selected, spec),
-            "solver_info": basis.result.solver_info or {},
         },
     )
 
@@ -455,123 +455,86 @@ def _resolve_mode_basis(
     """Resolve the shared requested family before assigning any output indices."""
     solver_axes = _solver_axes_for_axis(spec.axis)
     # Preserve the uniform solver's micrometre step before multiplying by index.
-    solver_edges = [
-        tuple(
-            map(
-                float,
-                np.arange(spec.grid_shape["zyx".index(a)] + 1)
-                * (spec.resolution / 1e-6)
-                if spec.grid is None
-                else np.asarray(spec.grid.axis_edges(a), dtype=float) / 1e-6,
-            )
+    solver_edges = []
+    for axis in solver_axes:
+        edges = (
+            np.arange(spec.grid_shape["zyx".index(axis)] + 1) * (spec.resolution / 1e-6)
+            if spec.grid is None
+            else spec.grid.axis_edges(axis) / 1e-6
         )
-        for a in solver_axes
-    ]
+        solver_edges.append(tuple(map(float, edges)))
     requested = max(spec.num_modes or 1, spec.mode_index + 1)
+    # A single eigenpair cannot be reordered by polarization.
     mode_count = (
-        spec.num_modes if spec.num_modes is not None else 2 * (spec.mode_index + 1) + 5
+        2 * requested + 5
+        if spec.polarization is not None or spec.num_modes is None
+        else requested
     )
-
-    mode_count = max(mode_count, requested)
-
-    # A single eigenpair cannot be reordered by polarization. Search a shared
-    # candidate pool for all requested modes before selecting the TE/TM family.
-    if spec.polarization is not None:
-        mode_count = max(mode_count, 2 * requested + 5)
 
     # Rotate both tensor indices into the local (tangent, tangent, normal)
     # frame. A diagonal medium uses native staggered material samples instead.
     axes = dict(zip("xyz", (*solver_axes, spec.axis), strict=True))
     coupled = bool(spec.offdiagonal_permittivity or spec.offdiagonal_permeability)
     tensors = {}
-    for prefix, kind, diagonal, cross, components in (
-        (
-            "eps",
-            "E",
-            spec.diagonal_permittivity,
-            spec.offdiagonal_permittivity,
-            spec.component_permittivity,
-        ),
-        (
-            "mu",
-            "H",
-            spec.diagonal_permeability,
-            spec.offdiagonal_permeability,
-            spec.component_permeability,
-        ),
+    for prefix, kind, material in (
+        ("eps_", "E", "permittivity"),
+        ("mu_", "H", "permeability"),
     ):
+        diagonal = getattr(spec, "diagonal_" + material)
+        cross = getattr(spec, "offdiagonal_" + material)
+        components = getattr(spec, "component_" + material)
         fallback = spec.scalar_permittivity if kind == "E" else None
         if coupled and kind == "E":
             fallback = diagonal.get("xx", fallback)
         if not coupled and kind == "H":
             fallback = np.ones_like(spec.scalar_permittivity)
-        for local, axis in axes.items():
-            value = diagonal.get(axis * 2, fallback)
-            if not coupled:
-                value = plane_material_samples(spec, kind + axis, components, value)
-            tensors[prefix + "_" + local * 2] = (
+        for pair in ("xx", "yy", "zz", "xy", "xz", "yz"):
+            first, second = axes[pair[0]], axes[pair[1]]
+            if first == second:
+                value = diagonal.get(first * 2, fallback)
+                if not coupled:
+                    value = plane_material_samples(
+                        spec, kind + first, components, value
+                    )
+            else:
+                value = cross.get("".join(sorted(first + second)))
+            tensors[prefix + pair] = tensors[prefix + pair[::-1]] = (
                 None
                 if value is None
                 else _transpose_between_axes(value, spec.transverse_axes, solver_axes)
             )
-        for first, second in ("xy", "xz", "yz"):
-            value = cross.get("".join(sorted(axes[first] + axes[second])))
-            plane = (
-                None
-                if value is None
-                else _transpose_between_axes(value, spec.transverse_axes, solver_axes)
-            )
-            tensors[prefix + "_" + first + second] = tensors[
-                prefix + "_" + second + first
-            ] = plane
 
-    def solve_candidates(count: int) -> Result:
-        return _solve_candidate_pool(
+    # A dense substrate spectrum can exhaust the initial pool. Expand the
+    # search only for heterogeneous cross sections with a confinement target.
+    limit = min(max(64, mode_count), max(1, 2 * spec.scalar_permittivity.size - 3))
+    search = (
+        spec.min_aperture_fraction is not None
+        and np.ptp(np.real(spec.scalar_permittivity)) > 1e-12
+    )
+    while True:
+        result = _solve_candidate_pool(
             candidate_cache,
             **tensors,
             x_edges=solver_edges[0],
             y_edges=solver_edges[1],
             freqs=[spec.frequency],
             direction="+" if str(spec.solver_direction).startswith("+") else "-",
-            num_modes=count,
+            num_modes=mode_count,
             target_neff=spec.target_neff,
             normal_axis=_AXIS_INDEX[spec.axis],
         )
 
-    result = solve_candidates(mode_count)
-    candidates = _candidate_modes(result, spec)
-    # A dense substrate spectrum can fill the initial search pool without any
-    # mode of the requested port. Expand only for heterogeneous cross sections.
-    search_limit = min(
-        max(64, mode_count), max(1, 2 * spec.scalar_permittivity.size - 3)
-    )
-
-    def confined_count():
-        minimum = spec.min_aperture_fraction
-        if minimum is None:
-            return 0
-        return sum(
-            _aperture_fraction(c, spec) >= minimum
-            and (
-                spec.polarization is None
-                or _polarization_fraction(c["fields"], spec.axis, spec.polarization)
-                >= 0.5
-            )
-            for c in candidates
+        candidates = _candidate_modes(result, spec)
+        ranks = [_mode_rank(c, spec) for c in candidates] if search else None
+        qualifying = (
+            None
+            if ranks is None
+            else sum(pol and bool(confined) for pol, confined, _ in ranks)
         )
-
-    qualifying = None
-    if (
-        spec.min_aperture_fraction is not None
-        and np.ptp(np.real(spec.scalar_permittivity)) > 1e-12
-    ):
-        while confined_count() < requested and mode_count < search_limit:
-            mode_count = min(2 * mode_count, search_limit)
-            result = solve_candidates(mode_count)
-            candidates = _candidate_modes(result, spec)
-        qualifying = confined_count()
-    candidates = _sort_modes(candidates, spec)
-    return _ResolvedModeBasis(result, tuple(candidates), mode_count, qualifying)
+        if qualifying is None or qualifying >= requested or mode_count >= limit:
+            ordered = _sort_modes(candidates, spec, ranks=ranks)
+            return _ResolvedModeBasis(result, tuple(ordered), mode_count, qualifying)
+        mode_count = min(2 * mode_count, limit)
 
 
 def _prepare_solver_fields(spec: ModePlaneSpec, basis: _ResolvedModeBasis):
@@ -590,28 +553,22 @@ def _prepare_solver_fields(spec: ModePlaneSpec, basis: _ResolvedModeBasis):
         spec.axis, spec.polarization, selected["fields"]
     )
     phase_ref = _dominant_phase(selected["fields"][phase_component])
-    aligned = {
-        name: value * np.exp(-1j * phase_ref)
-        for name, value in selected["fields"].items()
-    }
+    rotation = np.exp(-1j * phase_ref)
+    aligned = {name: value * rotation for name, value in selected["fields"].items()}
 
     symmetry_edges = tuple(_axis_edges(spec, a) for a in spec.transverse_axes)
     centers = tuple(0.5 * (edge[:-1] + edge[1:]) for edge in symmetry_edges)
     symmetry_supports = dict.fromkeys(aligned, centers)
     rejected_axes = []
     if spec.force_symmetry:
-        for a, edges_a in zip(spec.transverse_axes, symmetry_edges, strict=True):
+        materials = {**spec.component_permittivity, **spec.component_permeability}
+        for a, edges_a, cells in zip(
+            spec.transverse_axes, symmetry_edges, centers, strict=True
+        ):
             midpoint = spec.center[_AXIS_INDEX[a]]
-            for name, values in {
-                **spec.component_permittivity,
-                **spec.component_permeability,
-            }.items():
-                coords = (
-                    (edges_a[:-1] + edges_a[1:]) / 2
-                    if component_axis_offsets_3d(name)[a] == 0.5
-                    else edges_a
-                )
-                storage_axis = {"z": 0, "y": 1, "x": 2}[a]
+            storage_axis = "zyx".index(a)
+            for name, values in materials.items():
+                coords = cells if component_axis_offsets_3d(name)[a] == 0.5 else edges_a
                 if (
                     values.ndim != 3
                     or values.shape[storage_axis] != len(coords)
@@ -647,8 +604,14 @@ def _prepare_solver_fields(spec: ModePlaneSpec, basis: _ResolvedModeBasis):
     return (
         selected,
         aligned,
+        phase_component,
         {
             **symmetry_diagnostics,
+            "mode_index": spec.mode_index,
+            "candidate_count": basis.candidate_count,
+            "selected_neff": complex(selected["neff"]),
+            "aperture_fraction": _aperture_fraction(selected, spec),
+            "solver_info": basis.result.solver_info or {},
             "edge_intensity_fraction": edge_fraction,
             "fields_decay_at_boundary": edge_fraction <= 0.01,
         },
@@ -659,12 +622,10 @@ def _prepare_discrete_mode(
     spec: ModePlaneSpec, basis: _ResolvedModeBasis
 ) -> DiscreteMode:
     """Prepare one member without modifying the shared candidate fields."""
-    selected, aligned, solver_diagnostics = _prepare_solver_fields(spec, basis)
-    result, mode_count = basis.result, basis.candidate_count
-    solver_axes = _solver_axes_for_axis(spec.axis)
-    phase_component = _select_phase_reference_component(
-        spec.axis, spec.polarization, selected["fields"]
+    selected, aligned, phase_component, solver_diagnostics = _prepare_solver_fields(
+        spec, basis
     )
+    solver_axes = _solver_axes_for_axis(spec.axis)
     profiles, indices, extra = _build_profiles(aligned, spec)
 
     phase_ref_coord = _axis_coordinate(
@@ -805,10 +766,7 @@ def _prepare_discrete_mode(
         "transverse_axes": spec.transverse_axes,
         "solver_axes": solver_axes,
         "solver_direction": spec.solver_direction,
-        "mode_index": spec.mode_index,
         "selected_neff": complex(selected["neff"]),
-        "candidate_count": mode_count,
-        "aperture_fraction": _aperture_fraction(selected, spec),
         "min_aperture_fraction": spec.min_aperture_fraction,
         "phase_reference": "dominant_h_real_positive",
         "time_convention": (
@@ -830,7 +788,6 @@ def _prepare_discrete_mode(
         "yee_initial_frequency_ratio": float(yee_initial_frequency_ratio),
         "power_before_phase_reference": float(extra.get("initial_power", np.nan)),
         "power_after_phase_reference": float(signed_power),
-        "solver_info": result.solver_info or {},
     }
     return DiscreteMode(
         neff=complex(selected["neff"]),
@@ -1029,57 +986,40 @@ def _candidate_modes(result, spec: ModePlaneSpec) -> list[_ModeCandidate]:
         spec.transverse_axes,
         tuple(_axis_edges(spec, axis) / 1e-6 for axis in spec.transverse_axes),
     )
-    candidates = []
-    count = int(result.n_complex.shape[1])
-    for mode_index in range(count):
-        fields = {
-            component: _field_plane(
-                result.field_components[component],
-                spec.axis,
-                spec.transverse_axes,
-                mode_index,
-            )
-            for component in _COMPONENTS
-        }
-        candidates.append(
-            {"neff": complex(result.n_complex.values[0, mode_index]), "fields": fields}
+    fields = _mode_planes(result, spec.axis, spec.transverse_axes)
+    planes = {name: np.asarray(fields[name], dtype=complex) for name in _COMPONENTS}
+    return [
+        _ModeCandidate(
+            neff=complex(neff), fields={name: data[i] for name, data in planes.items()}
         )
-    return candidates
+        for i, neff in enumerate(result.n_complex.values[0])
+    ]
 
 
-def _field_plane(
-    data_array,
-    axis: AxisName,
-    transverse_axes: tuple[AxisName, AxisName],
-    mode_index: int,
-) -> np.ndarray:
-    selected = data_array.isel(f=0, mode_index=mode_index)
-    normal_dim = axis
-    if normal_dim in selected.dims:
-        selected = selected.isel({normal_dim: 0})
-    selected = selected.transpose(*transverse_axes)
-    return np.asarray(selected.values, dtype=np.complex128)
+def _mode_rank(
+    candidate: _ModeCandidate, spec: ModePlaneSpec
+) -> tuple[bool, bool, float]:
+    fraction = _polarization_fraction(candidate["fields"], spec.axis, spec.polarization)
+    minimum = spec.min_aperture_fraction
+    return candidate_rank(
+        candidate["neff"],
+        polarization_matches=fraction >= 0.5,
+        aperture_fraction=_aperture_fraction(candidate, spec)
+        if minimum is not None
+        else 1.0,
+        minimum=minimum,
+    )
 
 
 def _sort_modes(
-    candidates: list[_ModeCandidate], spec: ModePlaneSpec
+    candidates: list[_ModeCandidate],
+    spec: ModePlaneSpec,
+    *,
+    ranks: list[tuple] | None = None,
 ) -> list[_ModeCandidate]:
-    def rank(item):
-        polarization = (
-            spec.polarization is None
-            or _polarization_fraction(item["fields"], spec.axis, spec.polarization)
-            >= 0.5
-        )
-        return candidate_rank(
-            item["neff"],
-            polarization_matches=polarization,
-            aperture_fraction=_aperture_fraction(item, spec)
-            if spec.min_aperture_fraction is not None
-            else 1.0,
-            minimum=spec.min_aperture_fraction,
-        )
-
-    return sorted(candidates, key=rank, reverse=True)
+    keys = ranks if ranks is not None else [_mode_rank(c, spec) for c in candidates]
+    order = sorted(range(len(candidates)), key=keys.__getitem__, reverse=True)
+    return [candidates[i] for i in order]
 
 
 def _aperture_fraction(candidate: _ModeCandidate, spec: ModePlaneSpec) -> float:
@@ -1110,14 +1050,9 @@ def _polarization_fraction(
 ) -> float:
     if polarization is None:
         return 1.0
-    tangential_axes = tuple(idx for idx in range(3) if idx != _AXIS_INDEX[axis])
-    first = fields[f"E{_AXIS_NAMES[tangential_axes[0]]}"]
-    second = fields[f"E{_AXIS_NAMES[tangential_axes[1]]}"]
-    numerator = np.sum(
-        np.abs(first) ** 2 if polarization == "te" else np.abs(second) ** 2
-    )
-    denominator = np.sum(np.abs(first) ** 2 + np.abs(second) ** 2) + 1e-18
-    return float(np.real(numerator / denominator))
+    first, second = (abs(fields["E" + a]) ** 2 for a in _solver_axes_for_axis(axis))
+    numerator = np.sum(first if polarization == "te" else second)
+    return float(numerator / (np.sum(first + second) + 1e-18))
 
 
 def _select_phase_reference_component(
@@ -1125,21 +1060,13 @@ def _select_phase_reference_component(
     polarization: PolarizationName | None,
     fields: dict[str, np.ndarray],
 ) -> str:
-    preferred = {
-        ("x", "tm"): "Hy",
-        ("x", "te"): "Hz",
-        ("y", "tm"): "Hx",
-        ("y", "te"): "Hz",
-        ("z", "tm"): "Hx",
-        ("z", "te"): "Hy",
-    }
-    if polarization is not None and (axis, polarization) in preferred:
-        candidate = preferred[(axis, polarization)]
-        if np.max(np.abs(fields[candidate])) >= 1e-9:
-            return candidate
-    tangential_h = {"x": ("Hy", "Hz"), "y": ("Hx", "Hz"), "z": ("Hx", "Hy")}[axis]
-    strengths = [float(np.max(np.abs(fields[name]))) for name in tangential_h]
-    return tangential_h[int(np.argmax(strengths))]
+    tangential = tuple("H" + a for a in _solver_axes_for_axis(axis))
+    strengths = [float(np.max(np.abs(fields[name]))) for name in tangential]
+    if polarization is not None:
+        preferred = 1 if polarization == "te" else 0
+        if strengths[preferred] >= 1e-9:
+            return tangential[preferred]
+    return tangential[int(np.argmax(strengths))]
 
 
 def _dominant_phase(field: np.ndarray) -> float:

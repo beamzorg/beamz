@@ -22,8 +22,8 @@ from beamz.lattice import (
     sample_voxel_grid_at_component_3d,
 )
 
-from ._sampling import cell_material_samples, collocate_result
-from ._symmetry import project_mode_symmetry
+from ._sampling import _mode_planes, cell_material_samples, collocate_result
+from ._symmetry import _symmetry_report, project_mode_symmetry
 from .constitutive import crop_tensor_support, has_cross_terms, require_diagonal_support
 from .discrete import (
     AxisName,
@@ -214,71 +214,52 @@ def solve_modes(
         solver_axes[: eps_array.ndim],
         tuple(np.asarray(e) for e in edges[: eps_array.ndim]),
     )
-    fields = {
-        name: _mode_planes(data, axis) for name, data in result.field_components.items()
-    }
-    if is_plane:
-        fields = {name: values.swapaxes(-2, -1) for name, values in fields.items()}
+    axes = solver_axes[::-1] if is_plane else solver_axes
+    fields = _mode_planes(result, axis, axes)
     order = _mode_order(result.n_complex.values[0], fields, axis, filter_pol)[: int(m)]
-    neffs = np.asarray(result.n_complex.values[0, order], dtype=np.complex128)
-    electric = np.stack([fields[name][order] for name in ("Ex", "Ey", "Ez")], axis=1)
-    magnetic = np.stack([fields[name][order] for name in ("Hx", "Hy", "Hz")], axis=1)
-    profile_edges = tuple(np.asarray(edge) * 1e-6 for edge in edges)
-    profile_edges = profile_edges[::-1] if is_plane else profile_edges[:1]
-    profile_axes = tuple(name for name in ("z", "y", "x") if name != axis)
-    if not is_plane:
-        profile_axes = (profile_axes[-1] if axis != "z" else "x",)
-    centers = mirror_center or tuple(
-        0.5 * (edge[0] + edge[-1]) for edge in profile_edges
-    )
-    supports = {
-        name: tuple(np.asarray(data.coords[a]) * 1e-6 for a in profile_axes)
-        for name, data in result.field_components.items()
-        if all(a in data.coords for a in profile_axes)
-    }
+    neffs = np.asarray(result.n_complex.values[0, order], dtype=complex)
+    # Advanced indexing gives each selected family private storage. Mirror
+    # projection may update these planes without mutating solver results.
+    selected = {name: values[order] for name, values in fields.items()}
     symmetry_diagnostics = {}
-    for mode_index in range(electric.shape[0]):
-        component_map = dict(
-            zip(
-                ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz"),
-                (*electric[mode_index], *magnetic[mode_index]),
-                strict=True,
+    if len(order) and force_symmetry and is_plane:
+        profile_edges = tuple(np.asarray(edge) * 1e-6 for edge in edges[::-1])
+        centers = mirror_center or tuple(
+            0.5 * (edge[0] + edge[-1]) for edge in profile_edges
+        )
+        supports = {
+            name: tuple(np.asarray(data.coords[a]) * 1e-6 for a in axes)
+            for name, data in result.field_components.items()
+            if all(a in data.coords for a in axes)
+        }
+        materials = [
+            eps_array,
+            *(v for v in (eps_yy, eps_zz, mu_xx, mu_yy, mu_zz) if v is not None),
+        ]
+        for i in range(len(order)):
+            projected, symmetry_diagnostics = project_mode_symmetry(
+                {name: value[i] for name, value in selected.items()},
+                requested=True,
+                edges=profile_edges,
+                axes=axes,
+                center=centers,
+                materials=materials,
+                supports=supports,
             )
-        )
-        if not is_plane:
-            component_map = {
-                name: value[..., 0] for name, value in component_map.items()
-            }
-        component_map, symmetry_diagnostics = project_mode_symmetry(
-            component_map,
-            requested=force_symmetry and is_plane,
-            edges=profile_edges,
-            axes=profile_axes,
-            center=centers,
-            materials=[
-                eps_array,
-                *(v for v in (eps_yy, eps_zz, mu_xx, mu_yy, mu_zz) if v is not None),
-            ],
-            supports=supports,
-        )
-        if not is_plane:
-            component_map = {
-                name: value[..., None] for name, value in component_map.items()
-            }
-        electric[mode_index] = np.stack(
-            [component_map[name] for name in ("Ex", "Ey", "Ez")]
-        )
-        magnetic[mode_index] = np.stack(
-            [component_map[name] for name in ("Hx", "Hy", "Hz")]
-        )
+            for name, plane in projected.items():
+                selected[name][i] = plane
+    elif len(order) and diagnostics is not None:
+        symmetry_diagnostics = _symmetry_report(False, (), {})
     if force_symmetry and not is_plane:
         symmetry_diagnostics.update(
             force_symmetry_requested=True,
             force_symmetry_skipped={
-                a: "line-profile symmetry projection is unsupported"
-                for a in profile_axes
+                axes[0]: "line-profile symmetry projection is unsupported"
             },
         )
+    electric, magnetic = (
+        np.stack([selected[kind + a] for a in "xyz"], axis=1) for kind in "EH"
+    )
     if diagnostics is not None:
         diagnostics.update(symmetry_diagnostics)
         diagnostics["processing_stage"] = (
@@ -304,25 +285,11 @@ def solve_modes(
     return neffs, np.column_stack(vectors)
 
 
-def _mode_planes(data_array, normal_axis: str) -> np.ndarray:
-    selected = data_array.isel(f=0)
-    values = np.take(
-        np.asarray(selected.values),
-        0,
-        axis=selected.dims.index(normal_axis),
-    )
-    return np.moveaxis(values, -1, 0)
-
-
 def _mode_order(neffs, fields, axis, polarization):
     descending = np.argsort(np.real(neffs))[::-1]
     if polarization is None:
         return descending
-    first, second = {
-        "x": ("Ey", "Ez"),
-        "y": ("Ex", "Ez"),
-        "z": ("Ex", "Ey"),
-    }[axis]
+    first, second = ("E" + a for a in "xyz" if a != axis)
     axes = tuple(range(1, fields[first].ndim))
     first_power = np.sum(np.abs(fields[first]) ** 2, axis=axes)
     second_power = np.sum(np.abs(fields[second]) ** 2, axis=axes)

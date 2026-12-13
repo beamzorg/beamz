@@ -6,6 +6,8 @@ import numpy as np
 
 from beamz.lattice import component_axis_offsets_3d
 
+from .result import Result
+
 
 def native_coordinates(component, axes, edges):
     """Native solves omit the final boundary node on node-aligned axes."""
@@ -42,6 +44,18 @@ def collocate_result(result, axes, edges):
         fields[name] = data.copy(data=values).assign_coords(coordinates)
         fields[name].attrs = {**data.attrs, "grid_sampling": "cell_centres"}
     return replace(result, field_components=fields)
+
+
+def _mode_planes(
+    result: Result, normal: str, axes: tuple[str, ...]
+) -> dict[str, np.ndarray]:
+    """Select the frequency and normal plane once per component for all modes."""
+    return {
+        name: data.isel({"f": 0, normal: 0}, missing_dims="ignore")
+        .transpose("mode_index", *axes)
+        .values
+        for name, data in result.field_components.items()
+    }
 
 
 def plane_material_samples(spec, component, values, fallback):
