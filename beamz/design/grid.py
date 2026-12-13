@@ -71,14 +71,23 @@ def _positive_counts(shape) -> tuple[int, int, int]:
     return counts  # type: ignore[return-value]
 
 
-def _readonly_edges(values, name: str) -> np.ndarray:
-    edges = np.array(values, dtype=np.float64, copy=True)
+def _validate_edges(edges: np.ndarray, name: str) -> None:
     if edges.ndim != 1 or edges.size < 2:
         raise ValueError(f"{name} must be a one-dimensional edge array.")
     if not np.all(np.isfinite(edges)) or np.any(np.diff(edges) <= 0.0):
         raise ValueError(f"{name} must be finite and strictly increasing.")
-    edges.setflags(write=False)
-    return edges
+
+
+def _adjacent_ratios(widths):
+    left, right = widths[:-1], widths[1:]
+    return np.maximum(left / right, right / left)
+
+
+def _coordinates(values, name):
+    result = tuple(map(float, values))
+    if len(result) != 3 or not np.all(np.isfinite(result)):
+        raise ValueError(f"Grid {name} must contain three finite coordinates.")
+    return result
 
 
 def _widths_are_equal(widths: np.ndarray, reference: float, edges: np.ndarray) -> bool:
@@ -108,7 +117,10 @@ class RectilinearGrid:
 
     def __post_init__(self) -> None:
         for name in ("x_edges", "y_edges", "z_edges"):
-            object.__setattr__(self, name, _readonly_edges(getattr(self, name), name))
+            edges = np.array(getattr(self, name), dtype=np.float64, copy=True)
+            _validate_edges(edges, name)
+            edges.setflags(write=False)
+            object.__setattr__(self, name, edges)
 
     @classmethod
     def uniform(
@@ -146,9 +158,7 @@ class RectilinearGrid:
         )
         if len(spacings) != 3 or any((not 0.0 < value < np.inf) for value in spacings):
             raise ValueError("Grid spacing must contain three positive finite values.")
-        lower = tuple(map(float, origin))
-        if len(lower) != 3 or not np.all(np.isfinite(lower)):
-            raise ValueError("Grid origin must contain three finite coordinates.")
+        lower = _coordinates(origin, "origin")
         intervals = zip(lower, spacings, counts, strict=True)
         return cls(
             *(lo + step * np.arange(n + 1, dtype=float) for lo, step, n in intervals)
@@ -167,19 +177,14 @@ class RectilinearGrid:
     def axis_quality(self, axis: Axis | int) -> AxisGridQuality:
         """Return spacing and adjacent-cell grading diagnostics for one axis."""
         widths = self.cell_widths(axis)
-        if widths.size < 2:
-            ratio = 1.0
-            worst = None
-        else:
-            ratios = np.maximum(widths[1:] / widths[:-1], widths[:-1] / widths[1:])
-            worst = int(np.argmax(ratios))
-            ratio = float(ratios[worst])
+        ratios = _adjacent_ratios(widths)
+        worst = int(np.argmax(ratios)) if ratios.size else None
         return AxisGridQuality(
             cell_count=int(widths.size),
             minimum_spacing=float(np.min(widths)),
             maximum_spacing=float(np.max(widths)),
             mean_spacing=float(np.mean(widths)),
-            max_adjacent_ratio=ratio,
+            max_adjacent_ratio=float(ratios[worst]) if worst is not None else 1.0,
             worst_pair_index=worst,
         )
 
@@ -199,21 +204,19 @@ class RectilinearGrid:
 
     @property
     def shape_zyx(self) -> tuple[int, int, int]:
-        x, y, z = self.shape
-        return z, y, x
+        nx, ny, nz = self.shape
+        return nz, ny, nx
 
     @property
     def is_axis_uniform(self) -> bool:
-        for edges in self.edges:
-            widths = np.diff(edges)
-            if not _widths_are_equal(widths, widths[0], edges):
-                return False
-        return True
+        return all(
+            _widths_are_equal(np.diff(edges), edges[1] - edges[0], edges)
+            for edges in self.edges
+        )
 
     @property
     def is_uniform(self) -> bool:
-        reference = float(self.cell_widths("x")[0])
-        return all(_widths_are_equal(np.diff(e), reference, e) for e in self.edges)
+        return self.metric_kind == "isotropic_uniform"
 
     @property
     def metric_kind(
@@ -225,7 +228,7 @@ class RectilinearGrid:
         self, active_axes: tuple[Axis, ...]
     ) -> Literal["isotropic_uniform", "axis_uniform", "rectilinear"]:
         """Classify derivative metrics over the axes active in a solver."""
-        edges = [self.axis_edges(_axis_name(a)) for a in active_axes]
+        edges = [self.axis_edges(axis) for axis in active_axes]
         if not edges:
             raise ValueError("Metric classification requires at least one active axis.")
         samples = [(np.diff(e), e) for e in edges]
@@ -264,9 +267,7 @@ class RectilinearGrid:
 
     def translated(self, offset: tuple[float, float, float]) -> RectilinearGrid:
         """Return the same cell widths in a translated coordinate frame."""
-        shift = tuple(map(float, offset))
-        if len(shift) != 3 or not np.all(np.isfinite(shift)):
-            raise ValueError("Grid translation must contain three finite values.")
+        shift = _coordinates(offset, "translation")
         return type(self)(
             *(edges + shift[index] for index, edges in enumerate(self.edges))
         )
@@ -333,11 +334,7 @@ class RectilinearGrid:
         )
 
     def __hash__(self) -> int:
-        return hash(
-            tuple(
-                (array.shape, array.dtype.str, array.tobytes()) for array in self.edges
-            )
-        )
+        return hash(tuple(array.tobytes() for array in self.edges))
 
 
 # The raster API historically exposed this shorter name. It remains an alias so

@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from dataclasses import replace
 
 import numpy as np
@@ -118,16 +119,9 @@ def _build_discrete_port_projection_3d(
     snapped_region = _placement._monitor_plane(
         monitor, metric_grid, sim.resolution, full_shape, axis
     )
-    if metric_grid is not None:
-        plane_index = int(snapped_region.plane_index)
-    else:
-        normal = _placement.plane_region_slices(snapped_region)[axis_index]
-        count = full_shape[axis_index]
-        if isinstance(normal, slice):
-            start = int(normal.start or 0)
-            stop = count if normal.stop is None else int(normal.stop)
-            normal = (start + max(start + 1, stop) - 1) // 2
-        plane_index = int(np.clip(int(normal), 0, count - 1))
+    plane_index = snapped_region.plane_index
+    if metric_grid is None:
+        plane_index = int(np.clip(plane_index, 0, full_shape[axis_index] - 1))
     if direction_sign > 0.0:
         offset_index = max(0, plane_index - 1)
     else:
@@ -135,8 +129,7 @@ def _build_discrete_port_projection_3d(
 
     mode_spec = monitor.mode_spec
     num_modes = max(int(mode_spec.num_modes or 0), int(spec.mode_index) + 1)
-    center = tuple(map(float, monitor.center))
-    size = tuple(map(float, monitor.size_spec))
+    center, size = monitor.center, monitor.size_spec
     width, height = (value for a, value in zip("xyz", size, strict=True) if a != axis)
 
     # The scalar raster alone cannot reproduce smoothed or anisotropic Yee
@@ -160,9 +153,7 @@ def _build_discrete_port_projection_3d(
         offset_index=offset_index,
         direction=spec.projection_direction,
         mode_index=spec.mode_index,
-        polarization=None
-        if spec.polarization is None
-        else str(spec.polarization).lower(),
+        polarization=spec.polarization,
         target_neff=mode_spec.target_neff,
         force_symmetry=mode_spec.force_symmetry,
         min_aperture_fraction=mode_spec.min_aperture_fraction,
@@ -232,7 +223,7 @@ def _build_discrete_port_projection_3d(
         raise RuntimeError(
             f"Discrete mode returned invalid effective index {mode_neff!r}."
         )
-    projection = {
+    return {
         "e_component": parts["e_component"],
         "h_component": parts["h_component"],
         "components": tuple(proj_components),
@@ -252,7 +243,6 @@ def _build_discrete_port_projection_3d(
         "analysis_coords0": np.asarray(analysis_coords0, dtype=np.float64),
         "analysis_coords1": np.asarray(analysis_coords1, dtype=np.float64),
     }
-    return projection
 
 
 def _build_port_projection_2d(sim, *, spec, monitor, frequency, parts):
@@ -323,12 +313,9 @@ def _build_port_projection_2d(sim, *, spec, monitor, frequency, parts):
     # phases have opposite signs; a single phase applied to measured E assumes
     # a forward-only field and invents reflection for a backward wave.
     phase = np.exp(1j * 2.0 * np.pi * float(frequency) * plane_delay)
-    mode_matrix = np.column_stack(
-        [
-            np.concatenate([e_forward / phase, h_forward]),
-            np.concatenate([e_forward * phase, -h_forward]),
-        ]
-    )
+    mode_matrix = np.block(
+        [[e_forward / phase, h_forward], [e_forward * phase, -h_forward]]
+    ).T
     # Lorentz overlaps pair measured E with modal H, and measured H with modal
     # E. These reject power-orthogonal fields; a Euclidean fit dominated by E's
     # SI scale can mix radiation into the extracted TE mode and break reciprocity.
@@ -345,7 +332,7 @@ def _build_port_projection_2d(sim, *, spec, monitor, frequency, parts):
     projection = {
         "e_component": parts["e_component"],
         "h_component": parts["h_component"],
-        "components": (parts["e_component"], parts["h_component"]),
+        "components": parts["projection_components"],
         "mode_matrix": mode_matrix,
         "condition_number": float(np.linalg.cond(mode_matrix)),
         "pinv": np.linalg.pinv(overlap @ basis) @ overlap,
@@ -403,38 +390,51 @@ def _overlap_matrix(
     )
 
 
-def _mode_basis(projections, components) -> list[dict]:
-    basis = []
-    for p in projections:
-        for key in ("mode_components", "mode_components_bwd"):
-            values = p.get(key, {})
-            basis.append(
-                {
-                    k: np.asarray(values.get(k, ()), dtype=np.complex128).ravel()
-                    for k in components
-                }
-            )
-    return basis
+def _coupled_system(projections):
+    """Build the measured basis and its linear Lorentz overlap operator once."""
+    first = projections[0]
+    components = tuple(first.get("components", ()))
+    axis = str(first.get("axis", "")).lower()
+    if not components or axis not in _TANGENTIAL_COMPONENTS:
+        raise ValueError("3D modal group projection is missing components or axis.")
+    for projection in projections[1:]:
+        if tuple(projection.get("components", ())) != components:
+            raise ValueError("Grouped 3D modal projections must share components.")
+        if str(projection.get("axis", "")).lower() != axis:
+            raise ValueError("Grouped 3D modal projections must share an axis.")
 
+    modes = [
+        projection[key]
+        for projection in projections
+        for key in ("mode_components", "mode_components_bwd")
+    ]
+    lengths = [np.size(modes[0][name]) for name in components]
+    bounds = np.cumsum([0, *lengths]).tolist()
+    spans = dict(zip(components, map(slice, bounds[:-1], bounds[1:]), strict=True))
+    basis = np.empty((bounds[-1], len(modes)), dtype=np.complex128)
+    for name, span in spans.items():
+        for column, mode in enumerate(modes):
+            basis[span, column] = np.ravel(mode[name])
 
-def _basis_matrix(basis, components) -> np.ndarray:
-    return np.column_stack(
-        [np.concatenate([mode[c] for c in components]) for mode in basis]
-    )
-
-
-def _overlap_rows(basis, axis: str, measure, direction_sign: float = 1.0) -> dict:
-    """Linear overlap weights for each tangential component of every mode."""
+    measure = first.get("integration_weights", first.get("d_area", 1.0))
+    scale = 0.25 * float(first.get("direction_sign", 1.0))
     e1, e2, h1, h2 = _TANGENTIAL_COMPONENTS[axis]
-    rows = {}
-    for e, h, sign in ((e1, h1, 1), (e2, h2, -1)):
-        weights = np.asarray(
-            measure[e] if isinstance(measure, dict) else measure
-        ).reshape(-1)
-        scale = 0.25 * direction_sign * sign * weights
-        for c, partner in ((e, h), (h, e)):
-            rows[c] = np.stack([scale * np.conj(mode[partner]) for mode in basis])
-    return rows
+    rows = np.zeros_like(basis.T)
+    for electric, magnetic, sign in ((e1, h1, 1), (e2, h2, -1)):
+        if electric not in spans or magnetic not in spans:
+            continue
+        pair = spans[electric], spans[magnetic]
+        count = min(span.stop - span.start for span in pair)
+        area = measure[electric] if isinstance(measure, Mapping) else measure
+        weights = sign * scale * np.ravel(area)[:count]
+        for span, partner in (pair, pair[::-1]):
+            rows[:, span.start : span.start + count] = (
+                weights * basis[partner][:count].T.conj()
+            )
+    system = rows @ basis
+    if not np.isfinite(system).all():
+        raise ValueError("Invalid 3D modal overlap system.")
+    return system, rows, basis, spans
 
 
 def _solve_overlap(system: np.ndarray, rhs: np.ndarray, condition: float) -> np.ndarray:
@@ -449,16 +449,8 @@ def _modal_coefficient_rows_3d(projections):
     Rows multiply concatenated, colocated tangential E/H samples. Keeping this
     reduction explicit lets optimization differentiate the same modal measurement.
     """
-    first = projections[0]
-    components = first["components"]
-    basis = _mode_basis(projections, components)
-    measure = first.get("integration_weights", first["d_area"])
-    rows = _overlap_rows(basis, first["axis"], measure, first["direction_sign"])
-    rhs = np.concatenate([rows[c] for c in components], axis=1)
-    system = rhs @ _basis_matrix(basis, components)
-    if not np.isfinite(system).all():
-        raise ValueError("Invalid 3D modal overlap system.")
-    return _solve_overlap(system, rhs, float(np.linalg.cond(system)))
+    system, rows, _, _ = _coupled_system(projections)
+    return _solve_overlap(system, rows, float(np.linalg.cond(system)))
 
 
 def _project_modal_coefficients_3d_group(field_components, projections):
@@ -466,64 +458,23 @@ def _project_modal_coefficients_3d_group(field_components, projections):
     projections = tuple(projections)
     if not projections:
         return [], np.nan, np.nan, {}
-
-    first = projections[0]
-    components = tuple(first.get("components", ()))
-    axis = str(first.get("axis", "")).lower()
-    d_area = first.get("integration_weights", first.get("d_area", 1.0))
-    direction_sign = float(first.get("direction_sign", 1.0))
-    if len(components) == 0 or axis not in {"x", "y", "z"}:
-        raise ValueError("3D modal group projection is missing components or axis.")
-
-    for proj in projections:
-        if tuple(proj.get("components", ())) != components:
-            raise ValueError("Grouped 3D modal projections must share components.")
-        if str(proj.get("axis", "")).lower() != axis:
-            raise ValueError("Grouped 3D modal projections must share an axis.")
-    basis = _mode_basis(projections, components)
-    rhs = np.asarray(
-        [
-            _modal_overlap(field_components, mode, axis, d_area, direction_sign)
-            for mode in basis
-        ],
-        dtype=np.complex128,
+    system, rows, basis, spans = _coupled_system(projections)
+    field = np.concatenate(
+        [np.ravel(field_components[name]) for name in spans], dtype=np.complex128
     )
-    overlap = _overlap_matrix(basis, axis, d_area, direction_sign)
-    system = overlap.T
-    cond = float(np.linalg.cond(system))
-    if (
-        not np.all(np.isfinite(system))
-        or not np.all(np.isfinite(rhs))
-        or not np.isfinite(cond)
-    ):
+    rhs = rows @ field
+    condition = float(np.linalg.cond(system))
+    if not np.isfinite(rhs).all() or not np.isfinite(condition):
         raise ValueError("Invalid grouped 3D modal overlap system.")
-    coeff = _solve_overlap(system, rhs, cond)
-
-    field_parts = [
-        np.asarray(field_components[name], dtype=np.complex128).reshape(-1)
-        for name in components
-    ]
-    component_slices = []
-    offset = 0
-    for name, part in zip(components, field_parts, strict=True):
-        next_offset = offset + int(part.size)
-        component_slices.append((name, offset, next_offset))
-        offset = next_offset
-    field_vec = np.concatenate(field_parts)
-    mode_matrix = _basis_matrix(basis, components)
+    coeff = _solve_overlap(system, rhs, condition)
     diagnostics = _modal_projection_reconstruction_diagnostics_from_matrix(
-        field_vec, mode_matrix, coeff, component_slices=component_slices
-    )
-    diagnostics["projected_signed_power"] = float(
-        np.real(np.dot(coeff, overlap @ np.conjugate(coeff)))
-    )
-    residual = diagnostics["residual"]
-    return (
-        [
-            (np.complex128(coeff[2 * idx]), np.complex128(coeff[2 * idx + 1]))
-            for idx in range(len(projections))
+        field,
+        basis,
+        coeff,
+        component_slices=[
+            (name, span.start, span.stop) for name, span in spans.items()
         ],
-        residual,
-        cond,
-        diagnostics,
     )
+    diagnostics["projected_signed_power"] = float(np.vdot(coeff, system @ coeff).real)
+    pairs = list(zip(coeff[::2], coeff[1::2], strict=True))
+    return pairs, diagnostics["residual"], condition, diagnostics

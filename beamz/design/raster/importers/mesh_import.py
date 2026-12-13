@@ -7,7 +7,9 @@ from typing import Any
 
 import numpy as np
 
-from ..schema import Material, Mesh, Object, Scene
+from beamz.design.structures import _positive
+
+from ..schema import Material, Mesh, Object, Scene, _validate_integers
 
 
 def _cell_indices(
@@ -20,11 +22,7 @@ def _cell_indices(
     result = np.asarray(values)
     if result.ndim != 2 or result.shape[1] != width:
         raise ValueError(f"{cell_type} cells must have exactly {width} vertex indices.")
-    if np.issubdtype(result.dtype, np.floating):
-        if not np.isfinite(result).all() or np.any(result != np.floor(result)):
-            raise ValueError(f"{cell_type} cell indices must be finite integers.")
-    elif not np.issubdtype(result.dtype, np.integer):
-        raise TypeError(f"{cell_type} cell indices must use an integer numeric dtype.")
+    _validate_integers(result, f"{cell_type} cell indices")
     if np.any(result < 0) or np.any(result >= point_count):
         raise ValueError(f"{cell_type} cell index is out of range.")
     return result.astype(np.uint32, copy=False)
@@ -34,11 +32,7 @@ def _cell_tags(values: Any, *, cell_count: int) -> np.ndarray:
     result = np.asarray(values)
     if result.shape != (cell_count,):
         raise ValueError("Gmsh physical tags must match their cell block length.")
-    if np.issubdtype(result.dtype, np.floating):
-        if not np.isfinite(result).all() or np.any(result != np.floor(result)):
-            raise ValueError("Gmsh physical tags must be finite integers.")
-    elif not np.issubdtype(result.dtype, np.integer):
-        raise TypeError("Gmsh physical tags must use an integer numeric dtype.")
+    _validate_integers(result, "Gmsh physical tags")
     return result
 
 
@@ -50,15 +44,8 @@ def from_mesh_arrays(
     background: Material | None = None,
 ) -> Scene:
     background = Material() if background is None else background
-    mesh = Mesh(
-        np.asarray(vertices, dtype=np.float64),
-        np.asarray(triangles),
-    )
-    return Scene(
-        materials=(background, material),
-        objects=(Object(mesh, material_id=1, id=1),),
-        background_material=0,
-    )
+    mesh = Mesh(np.asarray(vertices, dtype=np.float64), np.asarray(triangles))
+    return Scene((background, material), (Object(mesh, material_id=1, id=1),))
 
 
 _FACES = [[1, 2, 3], [0, 3, 2], [0, 1, 3], [0, 2, 1]]
@@ -126,9 +113,7 @@ def from_mesh(
     """
 
     background = Material() if background is None else background
-    unit_scale = float(unit_scale)
-    if not np.isfinite(unit_scale) or unit_scale <= 0.0:
-        raise ValueError("unit_scale must be finite and positive.")
+    unit_scale = _positive("unit_scale", unit_scale)
     origin = np.asarray(coordinate_origin, dtype=np.float64)
     if origin.shape != (3,) or not np.isfinite(origin).all():
         raise ValueError("coordinate_origin must contain three finite coordinates.")
@@ -177,7 +162,6 @@ def from_mesh(
 
     surfaces: dict[int, list[np.ndarray]] = defaultdict(list)
     volumes: dict[int, list[np.ndarray]] = defaultdict(list)
-    untagged: list[np.ndarray] = []
     physical_data = data.cell_data.get("gmsh:physical", [])
     for index, block in enumerate(data.cells):
         if not len(block.data) or block.type not in ("triangle", "tetra"):
@@ -194,34 +178,24 @@ def from_mesh(
             tags = _cell_tags(physical_data[index], cell_count=len(cells))
             for tag in np.unique(tags):
                 groups[int(tag)].append(cells[tags == tag])
-        elif volume:
-            volumes[0].append(cells)
         else:
-            untagged.append(cells)
-    # Preserve the order of explicitly tagged triangles before untagged ones.
-    if untagged:
-        surfaces[0].extend(untagged)
+            groups[0].append(cells)
 
-    if volumes:
-        if surfaces:
-            # Surface cells in a volume mesh must annotate tetrahedral faces.
-            tetra = np.concatenate([a for group in volumes.values() for a in group])
-            faces = tetra[:, _FACES].reshape(-1, 3)
-            keys = np.unique(np.sort(faces, axis=1), axis=0)
-            surface = np.concatenate([a for group in surfaces.values() for a in group])
-            annotated = np.vstack((keys, np.sort(surface, axis=1)))
-            if len(np.unique(annotated, axis=0)) != len(keys):
-                raise ValueError(
-                    "Surface cells outside the tetrahedral mesh would be lost; import them separately."
-                )
-        regions = {
-            tag: _tetra_boundary(points, np.concatenate(blocks))
-            for tag, blocks in volumes.items()
-        }
-        physical_dimension = 3
-    else:
-        regions = {tag: np.concatenate(blocks) for tag, blocks in surfaces.items()}
-        physical_dimension = 2
+    if volumes and surfaces:
+        # Surface cells in a volume mesh must annotate tetrahedral faces.
+        tetra = np.concatenate([block for group in volumes.values() for block in group])
+        faces = tetra[:, _FACES].reshape(-1, 3)
+        keys = np.unique(np.sort(faces, axis=1), axis=0)
+        surface = np.concatenate(
+            [block for group in surfaces.values() for block in group]
+        )
+        annotated = np.vstack((keys, np.sort(surface, axis=1)))
+        if len(np.unique(annotated, axis=0)) != len(keys):
+            raise ValueError(
+                "Surface cells outside the tetrahedral mesh would be lost; import them separately."
+            )
+    regions = volumes or surfaces
+    physical_dimension = 3 if volumes else 2
 
     if not regions:
         raise ValueError("The mesh contains no triangle or tetrahedral cells.")
@@ -229,10 +203,11 @@ def from_mesh(
     scene_materials = [background]
     objects = []
     known_regions = set(regions)
-    for object_id, (tag, triangles) in enumerate(sorted(regions.items()), start=1):
+    for object_id, (tag, blocks) in enumerate(sorted(regions.items()), start=1):
+        cells = np.concatenate(blocks)
+        triangles = _tetra_boundary(points, cells) if volumes else cells
         name = field_names.get(
-            (tag, physical_dimension),
-            field_names.get((tag, -1), tag),
+            (tag, physical_dimension), field_names.get((tag, -1), tag)
         )
         known_regions.add(name)
         region_material = material_lookup.get(name, material_lookup.get(tag, material))
@@ -244,13 +219,10 @@ def from_mesh(
         # Bounds must describe this physical region, not every region in the
         # source file. Interior tetrahedral nodes are no longer needed either.
         used, remapped = np.unique(triangles, return_inverse=True)
+        mesh = Mesh(points[used], remapped.reshape(triangles.shape).astype(np.uint32))
+        priority = int(priorities.get(name, priorities.get(tag, object_id)))
         objects.append(
-            Object(
-                Mesh(points[used], remapped.reshape(triangles.shape).astype(np.uint32)),
-                material_id=len(scene_materials) - 1,
-                priority=int(priorities.get(name, priorities.get(tag, object_id))),
-                id=object_id,
-            )
+            Object(mesh, material_id=object_id, priority=priority, id=object_id)
         )
     if unknown := priorities.keys() - known_regions:
         raise ValueError(

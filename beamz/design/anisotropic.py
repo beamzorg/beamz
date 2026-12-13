@@ -35,6 +35,8 @@ from beamz.design.materials import (
     _MATRIX_INDEX,
     _PACKED_ENTRIES,
     Material,
+    _frequencies,
+    _frequency_range,
     _packed_from_any,
 )
 
@@ -43,6 +45,13 @@ def packed_to_matrix(packed) -> np.ndarray:
     """Expand packed ``(xx, yy, zz, xy, xz, yz)`` values into a 3x3 matrix."""
 
     return np.asarray(packed)[..., _MATRIX_INDEX]
+
+
+def _needs_fraction(medium) -> bool:
+    """Tensor poles and box-local static tensor terms both need a cell fraction."""
+    return isinstance(medium, AnisotropicMedium) and (
+        medium.is_dispersive or medium.requires_static_correction
+    )
 
 
 def _matrix_from_any(
@@ -86,11 +95,15 @@ def skew_matrix(values) -> np.ndarray:
     return np.array(((0.0, xy, xz), (-xy, 0.0, yz), (-xz, -yz, 0.0)))
 
 
-def _drop_roundoff(matrix: np.ndarray, reference) -> np.ndarray:
-    matrix = np.array(matrix, dtype=np.float64)
-    scale = float(np.abs(np.asarray(reference)).max(initial=0.0))
-    matrix[np.abs(matrix) < 1e-13 * scale] = 0.0
-    return matrix
+def _rotated(tensor, rotation, *, packed=False):
+    if np.array_equal(tensor, tensor[0, 0] * np.eye(3)):
+        return tensor[_PACKED_ENTRIES] if packed else tensor
+    result = rotation @ tensor @ rotation.T
+    if packed:
+        result = _packed_from_any(result, "tensor")
+    # Drop roundoff so grid-aligned rotations keep a compact diagonal tensor.
+    result[np.abs(result) < 1e-13 * np.abs(tensor).max()] = 0.0
+    return result
 
 
 def rotation_matrix(rotation) -> np.ndarray:
@@ -102,10 +115,8 @@ def rotation_matrix(rotation) -> np.ndarray:
 
     array = np.asarray(rotation, dtype=np.float64)
     if array.shape == (3,):
-        alpha, beta, gamma = array
-        ca, sa = np.cos(alpha), np.sin(alpha)
-        cb, sb = np.cos(beta), np.sin(beta)
-        cg, sg = np.cos(gamma), np.sin(gamma)
+        ca, cb, cg = np.cos(array)
+        sa, sb, sg = np.sin(array)
         rx = np.array(((1.0, 0.0, 0.0), (0.0, ca, -sa), (0.0, sa, ca)))
         ry = np.array(((cb, 0.0, sb), (0.0, 1.0, 0.0), (-sb, 0.0, cb)))
         rz = np.array(((cg, -sg, 0.0), (sg, cg, 0.0), (0.0, 0.0, 1.0)))
@@ -120,23 +131,23 @@ def rotation_matrix(rotation) -> np.ndarray:
     return array
 
 
-def _rotate_packed(packed: np.ndarray, rotation: np.ndarray) -> np.ndarray:
-    packed = np.asarray(packed, dtype=np.float64)
-    if np.all(packed[3:] == 0.0) and packed[0] == packed[1] == packed[2]:
-        return packed.copy()  # isotropic tensors are rotation invariant
-    rotated = _packed_from_any(
-        rotation @ packed_to_matrix(packed) @ rotation.T, "tensor"
-    )
-    # Drop roundoff so grid-aligned rotations keep a compact diagonal tensor.
-    rotated[np.abs(rotated) < 1e-13 * np.abs(packed).max(initial=0.0)] = 0.0
-    return rotated
+def _pole_tensor(value, name, *, passive=True):
+    packed = _packed_from_any(value, name)
+    if not np.isfinite(packed).all():
+        raise ValueError(f"{name} must be finite.")
+    if passive:
+        eigenvalues = np.linalg.eigvalsh(packed_to_matrix(packed))
+        tolerance = 64.0 * np.finfo(float).eps * np.abs(eigenvalues).max(initial=1.0)
+        if eigenvalues[0] < -tolerance:
+            raise ValueError(
+                f"{name} must be positive semidefinite for a passive medium."
+            )
+    return packed
 
 
-def _require_semidefinite(packed: np.ndarray, name: str) -> None:
-    eigenvalues = np.linalg.eigvalsh(packed_to_matrix(packed))
-    tolerance = 64.0 * np.finfo(float).eps * max(1.0, float(np.abs(eigenvalues).max()))
-    if np.any(eigenvalues < -tolerance):
-        raise ValueError(f"{name} must be positive semidefinite for a passive medium.")
+def _oscillator(pole, frequencies):
+    omega = (2.0 * np.pi * np.asarray(frequencies, dtype=float))[..., None, None]
+    return omega, pole.resonance**2 - omega**2 - 1j * pole.damping * omega
 
 
 @dataclass(frozen=True, init=False)
@@ -169,19 +180,12 @@ class TensorPole:
             raise ValueError("Pole resonance must be finite and nonnegative.")
         if not np.isfinite(damping) or damping < 0.0:
             raise ValueError("Pole damping must be finite and nonnegative.")
-        packed = _packed_from_any(weight, "Pole weight")
-        if not np.isfinite(packed).all():
-            raise ValueError("Pole weight must be finite.")
-        if edot is None:
-            _require_semidefinite(packed, "Pole weight")
-        else:
-            edot = _packed_from_any(edot, "Pole edot")
-            if not np.isfinite(edot).all():
-                raise ValueError("Pole edot must be finite.")
-            edot = tuple(float(v) for v in edot)
+        packed = _pole_tensor(weight, "Pole weight", passive=edot is None)
+        if edot is not None:
+            edot = tuple(_pole_tensor(edot, "Pole edot", passive=False).tolist())
         object.__setattr__(self, "resonance", resonance)
         object.__setattr__(self, "damping", damping)
-        object.__setattr__(self, "weight", tuple(float(v) for v in packed))
+        object.__setattr__(self, "weight", tuple(packed.tolist()))
         object.__setattr__(self, "edot", edot)
 
     @classmethod
@@ -287,16 +291,16 @@ class TensorPole:
     @property
     def has_edot(self) -> bool:
         """Whether the pole couples to the field's time derivative (``B != 0``)."""
-        return self.edot is not None and any(v != 0.0 for v in self.edot)
+        return self.edot is not None and any(self.edot)
 
     def susceptibility(self, frequencies) -> np.ndarray:
         """Complex 3x3 susceptibility at positive frequencies in Hz."""
 
-        omega = 2.0 * np.pi * np.asarray(frequencies, dtype=np.float64)
-        response = 1.0 / (self.resonance**2 - omega**2 - 1j * self.damping * omega)
-        value = response[..., None, None] * self.weight_matrix
+        omega, denominator = _oscillator(self, frequencies)
+        response = 1.0 / denominator
+        value = response * self.weight_matrix
         if self.edot is not None:
-            value = value - (1j * omega * response)[..., None, None] * self.edot_matrix
+            value -= (1j * omega * response) * self.edot_matrix
         return value
 
     def rotated(self, rotation) -> TensorPole:
@@ -304,8 +308,10 @@ class TensorPole:
         return TensorPole(
             self.resonance,
             self.damping,
-            _rotate_packed(np.asarray(self.weight), matrix),
-            None if self.edot is None else _rotate_packed(self.edot_packed, matrix),
+            _rotated(self.weight_matrix, matrix, packed=True),
+            None
+            if self.edot is None
+            else _rotated(self.edot_matrix, matrix, packed=True),
         )
 
 
@@ -320,11 +326,7 @@ def _orientation_tensor(tensor, orientation) -> np.ndarray:
             raise ValueError("orientation must be a finite nonzero 3-vector.")
         vector = vector / norm
         tensor = np.outer(vector, vector)
-    packed = _packed_from_any(tensor, "tensor")
-    if not np.isfinite(packed).all():
-        raise ValueError("tensor must be finite.")
-    _require_semidefinite(packed, "tensor")
-    return packed
+    return _pole_tensor(tensor, "tensor")
 
 
 def pole_residue_tensor_poles(
@@ -374,7 +376,7 @@ def pole_residue_tensor_poles(
 
 def _cross_matrix(vector) -> np.ndarray:
     x, y, z = vector
-    return np.array(((0.0, -z, y), (z, 0.0, -x), (-y, x, 0.0)))
+    return skew_matrix((-z, y, -x))
 
 
 @dataclass(frozen=True, init=False)
@@ -436,11 +438,8 @@ class GyrotropicPole:
         return self.strength * np.eye(3)
 
     def susceptibility(self, frequencies) -> np.ndarray:
-        omega = 2.0 * np.pi * np.asarray(frequencies, dtype=np.float64)
-        diagonal = self.resonance**2 - omega**2 - 1j * self.damping * omega
-        matrix = diagonal[..., None, None] * np.eye(3) + 1j * omega[
-            ..., None, None
-        ] * _cross_matrix(self.gyration)
+        omega, diagonal = _oscillator(self, frequencies)
+        matrix = diagonal * np.eye(3) + 1j * omega * _cross_matrix(self.gyration)
         return self.strength * np.linalg.inv(matrix)
 
     def rotated(self, rotation) -> GyrotropicPole:
@@ -478,23 +477,24 @@ def _pole_from_spec(spec):
     return TensorPole(*spec)
 
 
-def _finite_matrix(value: Any, name: str) -> np.ndarray:
+def _static_matrix(value: Any, name: str, *, conductive=False) -> np.ndarray:
     matrix = _matrix_from_any(value, name)
     if not np.isfinite(matrix).all():
         raise ValueError(f"{name} must contain finite values.")
-    return matrix
-
-
-def _is_symmetric(matrix: np.ndarray) -> bool:
-    """Whether the antisymmetric part is roundoff relative to the largest entry."""
-    scale = float(np.abs(matrix).max(initial=0.0))
-    return bool(np.all(np.abs(skew_values(matrix)) <= 1e-12 * max(scale, 1e-300)))
-
-
-def _static_matrix(value: Any, name: str) -> np.ndarray:
-    matrix = _finite_matrix(value, name)
-    if _is_symmetric(matrix):
-        return 0.5 * (matrix + matrix.T)
+    symmetric = 0.5 * (matrix + matrix.T)
+    scale = max(float(np.abs(matrix).max()), 1e-300)
+    if (
+        conductive
+        and np.linalg.eigvalsh(symmetric)[0] < -64.0 * np.finfo(float).eps * scale
+    ):
+        raise ValueError(
+            f"{name} must be passive: its symmetric part must be positive "
+            "semidefinite (a negative eigenvalue is gain)."
+        )
+    if np.all(np.abs(skew_values(matrix)) <= 1e-12 * scale):
+        return symmetric
+    if conductive:
+        return matrix
     warnings.warn(
         f"AnisotropicMedium {name} is not symmetric. A real non-symmetric "
         "tensor is non-Hermitian: the medium exchanges energy with the "
@@ -505,19 +505,6 @@ def _static_matrix(value: Any, name: str) -> np.ndarray:
         stacklevel=3,
     )
     return matrix
-
-
-def _conductivity_matrix(value: Any, name: str) -> np.ndarray:
-    matrix = _finite_matrix(value, name)
-    symmetric = 0.5 * (matrix + matrix.T)
-    scale = float(np.abs(matrix).max(initial=0.0))
-    tolerance = 64.0 * np.finfo(float).eps * max(scale, 1e-300)
-    if np.any(np.linalg.eigvalsh(symmetric) < -tolerance):
-        raise ValueError(
-            f"{name} must be passive: its symmetric part must be positive "
-            "semidefinite (a negative eigenvalue is gain)."
-        )
-    return symmetric if _is_symmetric(matrix) else matrix
 
 
 @dataclass(frozen=True, init=False)
@@ -591,8 +578,10 @@ class AnisotropicMedium(Material):
     ) -> None:
         epsilon = _static_matrix(permittivity, "permittivity")
         mu = _static_matrix(permeability, "permeability")
-        sigma = _conductivity_matrix(conductivity, "conductivity")
-        sigma_m = _conductivity_matrix(magnetic_conductivity, "magnetic_conductivity")
+        sigma = _static_matrix(conductivity, "conductivity", conductive=True)
+        sigma_m = _static_matrix(
+            magnetic_conductivity, "magnetic_conductivity", conductive=True
+        )
         super().__init__(
             permittivity=_symmetric_packed(epsilon),
             permeability=_symmetric_packed(mu),
@@ -608,20 +597,18 @@ class AnisotropicMedium(Material):
         ):
             object.__setattr__(self, name, _poles(poles, name))
         if frequency_range is not None:
-            band = tuple(float(f) for f in frequency_range)
-            if (
-                len(band) != 2
-                or not 0 < band[0] < band[1]
-                or not np.isfinite(band).all()
-            ):
-                raise ValueError("frequency_range must contain increasing positive Hz.")
-            frequency_range = band
+            frequency_range = _frequency_range(frequency_range)
         object.__setattr__(self, "frequency_range", frequency_range)
-        if any(
-            getattr(p, "edot", None) is not None
-            for p in (*self.electric_poles, *self.magnetic_poles)
-        ):
+        if any(getattr(pole, "edot", None) is not None for pole in self._all_poles):
             self._require_passive()
+
+    @property
+    def _all_poles(self):
+        return self.electric_poles + self.magnetic_poles
+
+    def _responses(self, frequencies):
+        yield "permittivity", self.permittivity_tensor(frequencies)
+        yield "permeability", self.permeability_tensor(frequencies)
 
     def _require_passive(self) -> None:
         """Sampled passivity of media with CCPR poles, which are not passive per pole.
@@ -631,8 +618,12 @@ class AnisotropicMedium(Material):
         pole's scale (and the declared band); a numerical check, not a proof.
         """
 
-        poles = (*self.electric_poles, *self.magnetic_poles)
-        scales = [s for p in poles for s in _pole_scales(p) if s > 0.0]
+        scales = [
+            value
+            for pole in self._all_poles
+            for value in _pole_scales(pole)
+            if value > 0.0
+        ]
         if not scales:
             return
         frequencies = np.geomspace(min(scales) * 1e-4, max(scales) * 1e4, 8192) / (
@@ -640,10 +631,7 @@ class AnisotropicMedium(Material):
         )
         if self.frequency_range is not None:
             frequencies = np.r_[frequencies, np.linspace(*self.frequency_range, 512)]
-        for name, tensor in (
-            ("permittivity", self.permittivity_tensor(frequencies)),
-            ("permeability", self.permeability_tensor(frequencies)),
-        ):
+        for name, tensor in self._responses(frequencies):
             loss = (tensor - np.conj(np.swapaxes(tensor, -1, -2))) / 2j
             floor = np.linalg.eigvalsh(loss)[..., 0]
             scale = np.maximum(1.0, np.abs(tensor).max(axis=(-2, -1)))
@@ -671,12 +659,13 @@ class AnisotropicMedium(Material):
         models = (x, y, z) if y is not None and z is not None else (x, x, x)
         groups: dict = {}
         for axis, model in enumerate(models):
-            groups.setdefault(model.cache_spec(), (model, []))[1].append(axis)
-        poles = []
-        for model, axes in groups.values():
-            weights = np.zeros(3)
-            weights[axes] = 1.0
-            poles.extend(pole_residue_tensor_poles(model, tensor=weights))
+            _, weights = groups.setdefault(model.cache_spec(), (model, np.zeros(3)))
+            weights[axis] = 1.0
+        poles = [
+            pole
+            for model, weights in groups.values()
+            for pole in pole_residue_tensor_poles(model, tensor=weights)
+        ]
         bands = np.array([m.frequency_range for m in models])
         return cls(
             [m.epsilon_inf for m in models],
@@ -823,14 +812,10 @@ class AnisotropicMedium(Material):
 
     @staticmethod
     def _response(static, poles, frequencies) -> np.ndarray:
-        frequencies = np.asarray(frequencies, dtype=np.float64)
-        if np.any(~np.isfinite(frequencies)) or np.any(frequencies <= 0):
-            raise ValueError("Frequencies must be finite and positive.")
-        value = np.broadcast_to(np.asarray(static), (*frequencies.shape, 3, 3)).astype(
-            complex
-        )
+        frequencies = _frequencies(frequencies)
+        value = np.broadcast_to(static, (*frequencies.shape, 3, 3)).astype(complex)
         for pole in poles:
-            value = value + pole.susceptibility(frequencies)
+            value += pole.susceptibility(frequencies)
         return value
 
     def rotated(self, rotation) -> AnisotropicMedium:
@@ -843,18 +828,13 @@ class AnisotropicMedium(Material):
 
         matrix = rotation_matrix(rotation)
 
-        def rotate(tensor):
-            if np.array_equal(tensor, tensor[0, 0] * np.eye(3)):
-                return tensor  # isotropic tensors are rotation invariant
-            return _drop_roundoff(matrix @ tensor @ matrix.T, tensor)
-
         return AnisotropicMedium(
-            rotate(self.permittivity_matrix),
-            rotate(self.permeability_matrix),
+            _rotated(self.permittivity_matrix, matrix),
+            _rotated(self.permeability_matrix, matrix),
             electric_poles=tuple(p.rotated(matrix) for p in self.electric_poles),
             magnetic_poles=tuple(p.rotated(matrix) for p in self.magnetic_poles),
-            conductivity=rotate(self.conductivity_matrix),
-            magnetic_conductivity=rotate(self.magnetic_conductivity_matrix),
+            conductivity=_rotated(self.conductivity_matrix, matrix),
+            magnetic_conductivity=_rotated(self.magnetic_conductivity_matrix, matrix),
             frequency_range=self.frequency_range,
         )
 
@@ -883,8 +863,8 @@ class AnisotropicMedium(Material):
         if not np.isfinite(target) or target <= 0.0:
             raise ValueError("max_resonance must be finite and positive.")
 
-        def fold(static, poles):
-            static = np.asarray(static, dtype=np.float64).copy()
+        def fold(static, skew, poles):
+            static = np.array(static, dtype=np.float64)
             kept = []
             for pole in poles:
                 if (
@@ -896,24 +876,22 @@ class AnisotropicMedium(Material):
                     continue
                 ratio = target / pole.resonance
                 weight = np.asarray(pole.weight)
-                static = static + weight / pole.resonance**2 * (1.0 - ratio**2)
+                static += weight / pole.resonance**2 * (1.0 - ratio**2)
                 kept.append(TensorPole(target, pole.damping, weight * ratio**4))
-            return static, tuple(kept)
+            return packed_to_matrix(static) + skew_matrix(skew), tuple(kept)
 
-        permittivity, electric = fold(self._epsilon_r, self.electric_poles)
-        permeability, magnetic = fold(self._mu_r, self.magnetic_poles)
+        eps, electric = fold(self._epsilon_r, self._epsilon_skew, self.electric_poles)
+        mu, magnetic = fold(self._mu_r, self._mu_skew, self.magnetic_poles)
         band = self.frequency_range
         if band is not None:
             # The folded response is only faithful well below the new resonance.
             upper = min(band[1], 0.5 * target / (2.0 * np.pi))
             band = (band[0], upper) if upper > band[0] else None
-        return AnisotropicMedium(
-            packed_to_matrix(permittivity) + skew_matrix(self._epsilon_skew),
-            packed_to_matrix(permeability) + skew_matrix(self._mu_skew),
+        return self.updated_copy(
+            permittivity=eps,
+            permeability=mu,
             electric_poles=electric,
             magnetic_poles=magnetic,
-            conductivity=self.conductivity_matrix,
-            magnetic_conductivity=self.magnetic_conductivity_matrix,
             frequency_range=band,
         )
 
@@ -930,21 +908,17 @@ class AnisotropicMedium(Material):
         if self.frequency_range is not None:
             frequencies = np.linspace(*self.frequency_range, 512)
         else:
-            poles = (*self.electric_poles, *self.magnetic_poles)
             scales = [
                 max(*_pole_scales(p), np.linalg.norm(getattr(p, "gyration", 0.0)))
-                for p in poles
+                for p in self._all_poles
             ]
             frequencies = np.geomspace(min(scales) / 1e3, max(scales) * 1e3, 4096) / (
                 2 * np.pi
             )
-        for tensor in (
-            self.permittivity_tensor(frequencies),
-            self.permeability_tensor(frequencies),
-        ):
+        for _, tensor in self._responses(frequencies):
             hermitian = 0.5 * (tensor + np.conj(np.swapaxes(tensor, -1, -2)))
             eigenvalues = np.linalg.eigvalsh(hermitian)
-            if np.any((eigenvalues.min(axis=-1) < 0) & (eigenvalues.max(axis=-1) > 0)):
+            if np.any((eigenvalues[..., 0] < 0) & (eigenvalues[..., -1] > 0)):
                 return True
         return False
 
@@ -954,8 +928,10 @@ class AnisotropicMedium(Material):
         if self.frequency_range is None or not self.is_dispersive:
             return static
         frequencies = np.linspace(*self.frequency_range, 256)
-        eps = np.abs(np.linalg.eigvals(self.permittivity_tensor(frequencies))).max()
-        mu = np.abs(np.linalg.eigvals(self.permeability_tensor(frequencies))).max()
+        eps, mu = (
+            np.abs(np.linalg.eigvals(tensor)).max()
+            for _, tensor in self._responses(frequencies)
+        )
         return max(static, float(eps * mu))
 
     def cache_spec(self):
@@ -975,7 +951,7 @@ class AnisotropicMedium(Material):
         """
 
         sigma = self.conductivity_matrix
-        diagonal = np.array_equal(sigma, np.diag(np.diag(sigma)))
+        diagonal = np.array_equal(sigma, np.diag(sigma.diagonal()))
         eps = self.permittivity_matrix if any(self._epsilon_skew) else self._epsilon_r
         mu = self.permeability_matrix if any(self._mu_skew) else self._mu_r
         spec = {
@@ -984,9 +960,7 @@ class AnisotropicMedium(Material):
             "conductivity": (sigma.diagonal() if diagonal else sigma).tolist(),
             "electric_poles": [_pole_spec(p) for p in self.electric_poles],
             "magnetic_poles": [_pole_spec(p) for p in self.magnetic_poles],
-            "frequency_range": list(self.frequency_range)
-            if self.frequency_range
-            else None,
+            "frequency_range": self.frequency_range and list(self.frequency_range),
         }
         if any(self._sigma_m):
             spec["magnetic_conductivity"] = self.magnetic_conductivity_matrix.tolist()

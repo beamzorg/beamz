@@ -15,7 +15,7 @@ from numpy.typing import NDArray
 from scipy.optimize import least_squares, nnls
 
 from beamz.const import LIGHT_SPEED
-from beamz.design.materials import Material
+from beamz.design.materials import Material, _frequencies, _frequency_range
 
 
 @dataclass(frozen=True, init=False)
@@ -41,25 +41,17 @@ class PoleResidue(Material):
             )
         super().__init__(permittivity=epsilon_inf)
         pairs = tuple((complex(a), complex(c)) for a, c in poles)
-        if not pairs or any(
-            not np.isfinite([a, c]).all() or a.real > 0 for a, c in pairs
-        ):
+        stable = all(pole.real <= 0 for pole, _ in pairs)
+        if not pairs or not stable or not np.isfinite(pairs).all():
             raise ValueError("Poles must be finite, nonempty, and have real part <= 0.")
-        band = tuple(float(f) for f in frequency_range)
-        if len(band) != 2 or not 0 < band[0] < band[1] or not np.isfinite(band).all():
-            raise ValueError("frequency_range must contain increasing positive Hz.")
+        band = _frequency_range(frequency_range)
         object.__setattr__(self, "poles", pairs)
         object.__setattr__(self, "frequency_range", band)
         # Check beyond the fit band as well: a fitted medium must not turn into
         # an amplifier in the pulse tails. Zero-frequency poles are evaluated
         # using a positive limiting frequency.
-        frequencies = np.unique(
-            np.r_[
-                np.linspace(*band, 4096),
-                np.geomspace(band[0] * 1e-4, band[1] * 1e4, 4096),
-            ]
-        )
-        eps = self.eps_model(frequencies)
+        tails = np.geomspace(band[0] * 1e-4, band[1] * 1e4, 4096)
+        eps = self.eps_model(np.unique(np.r_[np.linspace(*band, 4096), tails]))
         if not np.isfinite(eps).all() or np.any(
             eps.imag < -1e-7 * np.maximum(1.0, abs(eps))
         ):
@@ -73,9 +65,7 @@ class PoleResidue(Material):
 
     def eps_model(self, frequencies) -> NDArray[np.complex128]:
         """Complex relative permittivity at positive frequencies in Hz."""
-        freq = np.asarray(frequencies, dtype=float)
-        if np.any(~np.isfinite(freq)) or np.any(freq <= 0):
-            raise ValueError("Frequencies must be finite and positive.")
+        freq = _frequencies(frequencies)
         s = -2j * np.pi * freq
         eps = np.full(freq.shape, self.epsilon_inf, dtype=complex)
         for a, c in self.poles:
@@ -85,12 +75,8 @@ class PoleResidue(Material):
     @property
     def max_permittivity(self):
         # abs(n)**2 also accounts for metal extinction when choosing a mesh.
-        return max(
-            float(self.epsilon_inf),
-            float(
-                np.max(abs(self.eps_model(np.linspace(*self.frequency_range, 2048))))
-            ),
-        )
+        samples = self.eps_model(np.linspace(*self.frequency_range, 2048))
+        return max(float(self.epsilon_inf), float(np.max(abs(samples))))
 
     def cache_spec(self):
         return super().cache_spec(), self.poles, self.frequency_range
@@ -162,12 +148,7 @@ def _optical_samples(
     )
     if wl.ndim != 1 or wl.size < 4 or not wl.shape == n.shape == k.shape:
         raise ValueError(error)
-    if (
-        not np.isfinite([wl, n, k]).all()
-        or wl.min() <= 0
-        or n.min() <= 0
-        or k.min() < 0
-    ):
+    if not np.isfinite([wl, n, k]).all() or min(wl.min(), n.min()) <= 0 or k.min() < 0:
         raise ValueError(error)
     index = n + 1j * k
     if ordered:
@@ -206,9 +187,8 @@ def fit_nk(wavelengths, n, k, *, num_poles=9, weights=(1.0, 1.0), max_nfev=300):
     if num_poles < 1 or len(weights) != 2 or min(weights) <= 0:
         raise ValueError("Require positive pole count and residual weights.")
     target = index**2
-    resonances = np.linspace(w.min() * 0.8, w.max() * 1.3, num_poles)
-    if num_poles == 1:
-        resonances[:] = w.max() * 1.3
+    stop = w.max() * 1.3
+    resonances = np.linspace(stop if num_poles == 1 else w.min() * 0.8, stop, num_poles)
     dampings = np.full(num_poles, (w.max() - w.min()) / num_poles * 1.5)
 
     omega = w[:, None]

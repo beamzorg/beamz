@@ -10,12 +10,19 @@ from typing import Any, Literal
 import numpy as np
 
 from beamz._helpers import env_bool
-from beamz.design.discretization import MaterialGrid
+from beamz.design.discretization import MaterialGrid, _has_cross_terms
+from beamz.design.dispersion import PoleResidue
 from beamz.design.grid import RectilinearGrid
 from beamz.design.grid_spec import _realize_uniform_grid
 from beamz.lattice import normalize_polarization_2d
 
-from .engine import RasterOptions, rasterize
+from .dispersion import (
+    has_tensor_dispersion,
+    rasterize_dispersion,
+    rasterize_tensor_dispersion,
+)
+from .engine import RasterOptions, compile_scene
+from .engine import rasterize as rasterize
 from .importers._beamz import from_beamz
 from .schema import Grid, Scene
 
@@ -65,10 +72,10 @@ def _rasterize_design(
         if any(native_grid.origin):
             raise ValueError("Design raster grids must start at the design origin.")
         lengths = (design.width, design.height, design.depth)
-        for axis in range(dimensions):
-            actual, required = native_grid.extent[axis], float(lengths[axis])
+        extent = native_grid.extent
+        for axis, required in enumerate(map(float, lengths[:dimensions])):
             tolerance = 64.0 * np.finfo(float).eps * max(1.0, abs(required))
-            padding = actual - required
+            padding = extent[axis] - required
             maximum_padding = float(np.max(native_grid.cell_widths(axis)))
             if padding < -tolerance or padding >= maximum_padding + tolerance:
                 raise ValueError(
@@ -97,17 +104,14 @@ def _rasterize_design(
         print(
             f"Rasterizing structures ({len(design.structures)}) with native Rust engine"
         )
-    if cache_directory is None and env_bool("BEAMZ_RASTER_CACHE", False):
+    if force_recompute:
+        cache_directory = None
+    elif cache_directory is None and env_bool("BEAMZ_RASTER_CACHE", False):
         cache_directory = (
             Path(os.getenv("BEAMZ_RASTER_CACHE_DIR", ".beamz_cache/raster")) / "native"
         )
-    if force_recompute:
-        cache_directory = None
 
     polarization = normalize_polarization_2d(polarization)
-    from beamz.design.dispersion import PoleResidue
-
-    from .dispersion import has_tensor_dispersion
 
     if _mode_window is not None:
         axis, start, stop = _mode_window
@@ -171,56 +175,41 @@ def _rasterize_solver_grid(
     cache_directory: str | Path | None = None,
 ) -> MaterialGrid:
     """Lower a design or imported scene, including its dispersive coefficients."""
-    from beamz.design.dispersion import PoleResidue
-
-    from .dispersion import (
-        has_tensor_dispersion,
-        rasterize_dispersion,
-        rasterize_tensor_dispersion,
-    )
-
+    compiled = compile_scene(scene)
     components = "all" if dimensions == 3 else f"two_dimensional_{polarization}"
-    result = rasterize(
-        scene,
+    result = compiled.rasterize(
         grid,
         options=replace(options, components=components),
         cache_directory=cache_directory,
         _for_solver=True,
     )
-    material_grid = MaterialGrid.from_raster_result(
-        result,
-        dimensions=dimensions,
-        polarization=polarization,
-        resolution=resolution,
-        _owned_raster_arrays=True,
-    )
+    fields = MaterialGrid._raster_fields(result, dimensions, polarization, resolution)
+    del result
     dispersion_options = dict(
         kind=f"{dimensions}d",
         polarization=polarization,
         quality=options.quality,
-        resolution=material_grid.resolution,
+        resolution=fields["resolution"],
         cache_directory=cache_directory,
         periodic_axes=options.periodic_axes,
     )
     if any(isinstance(m, PoleResidue) for m in scene.materials):
         # Design rasterization supplies a representative resolution. Imported
         # scenes retain their own background and infer spacing from the grid.
-        if resolution is not None and material_grid.uses_full_permittivity:
+        if resolution is not None and _has_cross_terms(fields["yee_tensors"].values()):
             raise ValueError(
                 "Dispersive media currently require scalar/diagonal background materials."
             )
-        regions, interfaces = rasterize_dispersion(
-            scene,
+        fields["dispersion"], fields["dispersion_interfaces"] = rasterize_dispersion(
+            compiled,
             grid,
             **dispersion_options,
             smoothing=options.smoothing,
             metal_smoothing=options.metal_smoothing,
             reference_frequency=options.reference_frequency,
         )
-        material_grid = replace(
-            material_grid, dispersion=regions, dispersion_interfaces=interfaces
-        )
     if has_tensor_dispersion(scene):
-        tensor = rasterize_tensor_dispersion(scene, grid, **dispersion_options)
-        material_grid = replace(material_grid, tensor_dispersion=tensor)
-    return material_grid
+        fields["tensor_dispersion"] = rasterize_tensor_dispersion(
+            scene, grid, **dispersion_options
+        )
+    return MaterialGrid(**fields, _owned_raster_arrays=True)

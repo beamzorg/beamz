@@ -18,6 +18,32 @@ from beamz.simulation.cuda.engine._contracts import _FIELDS
 from .material_blocks import _pool_indices
 
 
+def _field_indices(
+    flat, shape, axis, *, computed=None, owned=None, rotate=False, xp=np
+):
+    """Split C-order addresses at an axis, optionally cropping or cycling its slab.
+
+    Computed cells set the local stride. Ownership filters contributions without
+    changing their addresses. A cyclic transpose exchanges the two flat factors.
+    """
+    stride = math.prod(shape[axis + 1 :])
+    planes = math.prod(shape[:axis])
+    size = shape[axis]
+    if xp is np and math.prod(shape) > np.iinfo(np.int32).max:
+        flat = np.asarray(flat, np.int64)
+    if not size or not stride:
+        return xp.full_like(flat, -1)
+    outer, offset = xp.divmod(flat, size * stride)
+    valid = (outer >= 0) & (outer < planes)
+    if computed is not None:
+        span = computed if owned is None else owned
+        valid &= (offset >= span.start * stride) & (offset < span.stop * stride)
+        offset -= computed.start * stride
+        size = computed.stop - computed.start
+    local = offset * planes + outer if rotate else outer * (size * stride) + offset
+    return xp.where(valid, local, -1)
+
+
 class _Rotation:
     """Right-handed storage order shared by planning, full graphs and local phases."""
 
@@ -122,19 +148,12 @@ class _Rotation:
 
     def monitor_indices(self, indices, shapes, xp):
         """Map E,H monitor lanes against H,E field banks, retaining invalid sentinels."""
-        rows = []
-        for old in self.lanes:
-            shape = shapes[(old + 3) % 6]
-            flat = indices[:, old]
-            coords = (
-                flat // (shape[1] * shape[2]),
-                (flat // shape[2]) % shape[1],
-                flat % shape[2],
+        rows = [
+            _field_indices(
+                indices[:, old], shapes[(old + 3) % 6], self.axes[0], rotate=True, xp=xp
             )
-            plane, row, column = self.spatial(coords)
-            _, height, width = self.spatial(shape)
-            remapped = (plane * height + row) * width + column
-            rows.append(xp.where((flat >= 0) & (flat < math.prod(shape)), remapped, -1))
+            for old in self.lanes
+        ]
         return xp.stack(rows, axis=1)
 
     def state(self, state, counts):

@@ -1,10 +1,10 @@
 """Normal and oblique TF/SF sheets on physical Yee supports."""
 
-import jax.numpy as jnp
 import numpy as np
 
 from beamz.const import EPS_0, LIGHT_SPEED, MU_0
-from beamz.lattice import component_axis_offsets_3d, component_material_at
+from beamz.lattice import component_axis_offsets_3d
+from beamz.lattice import component_material_at as component_material_at
 
 
 def lower_bloch_plane_wave(source, ctx):
@@ -13,12 +13,10 @@ def lower_bloch_plane_wave(source, ctx):
     from .compiler import (
         _BEAM_BASIS,
         CompiledInjectionPlan,
-        TemporalWaveform,
-        _injection_entry,
         _parse_direction,
+        _sample_axis,
         _validate_plane_wave_background,
     )
-    from .time import sample_source_waveforms
 
     oblique = any(source.transverse_wavevector)
     grid = ctx.grid
@@ -80,7 +78,7 @@ def lower_bloch_plane_wave(source, ctx):
         currents_e = np.cos(source.pol_angle) * t1 + np.sin(source.pol_angle) * t2
         currents_h = np.cross(sign * normal, currents_e)
         cosine = 1.0
-    edges = np.asarray(grid.axis_edges("xyz"[normal_id]))
+    edges = np.asarray(grid.axis_edges(normal_axis))
     k = int(np.argmin(abs(edges - source.center[normal_id])))
     if not 1 <= k < len(edges) - 1:
         name = "Plane-wave injection sheet" if oblique else "PlaneWaveSource"
@@ -108,63 +106,50 @@ def lower_bloch_plane_wave(source, ctx):
             if oblique
             else sign * distance * source.background_index / LIGHT_SPEED
         )
-        signal, quadrature = sample_source_waveforms(
+        waveform = ctx.waveform(
             pulse,
-            t0=ctx.t0,
-            dt=ctx.dt,
-            num_steps=ctx.num_steps,
-            total_steps=ctx.total_steps,
-            offset_fn=lambda t, dt, shift=offset - delay: t + shift,
+            offset - delay,
+            analytic=oblique,
+            dtype=None if oblique else np.float32,
         )
-        waveform = (
-            TemporalWaveform(signal, quadrature)
-            if oblique
-            else TemporalWaveform(jnp.asarray(signal, dtype=jnp.float32))
-        )
+        support = [slice(None)] * 3
+        support[array_axis] = slice(plane, plane + 1)
+        index = tuple(support)
         for i, factor in enumerate(current):
             if abs(factor) < 1e-14:
                 continue
             component = kind + "xyz"[i]
-            target = getattr(ctx.fields, component)
-            index = [slice(None)] * 3
-            index[array_axis] = slice(plane, plane + 1)
-            index = tuple(index)
-            material = np.asarray(component_material_at(ctx.fields, component, index))
-            _validate_plane_wave_background(source, ctx, component, index)
+            target_shape = getattr(ctx.fields, component)[index].shape
+            material = _validate_plane_wave_background(source, ctx, component, index)
             coefficient = (
                 amplitude * ctx.dt / (MU_0 * spacing)
                 if kind == "H"
                 else amplitude * ctx.dt / (impedance * EPS_0 * material * spacing)
             )
+            value = factor * coefficient
             if oblique:
                 # E currents sample incident H, and H currents sample incident E.
                 # Their transverse offsets coincide for each tangential component.
-                phase = np.zeros(target[index].shape)
+                phase = np.zeros(target_shape)
                 offsets = component_axis_offsets_3d(component)
                 for ti in transverse:
                     axis = "xyz"[ti]
-                    coordinates = (
-                        grid.centers(axis)
-                        if offsets[axis] == 0.5
-                        else grid.axis_edges(axis)
+                    coordinates = _sample_axis(
+                        grid, axis, offsets[axis], slice(None), ctx.resolution
                     )
-                    shape = [1] * 3
-                    shape[2 - ti] = len(coordinates)
+                    points = np.moveaxis(coordinates[:, None, None], 0, 2 - ti)
                     phase += source.transverse_wavevector[ti] * (
-                        coordinates.reshape(shape) - source.center[ti]
+                        points - source.center[ti]
                     )
-                values = factor * coefficient * np.exp(1j * phase)
-            else:
-                values = np.broadcast_to(factor * coefficient, target[index].shape)
+                value = value * np.exp(1j * phase)
             entries.append(
-                _injection_entry(
+                ctx.entry(
                     component,
                     kind.lower(),
                     index,
-                    values,
+                    np.broadcast_to(value, target_shape),
                     waveform,
-                    tuple(target.shape),
-                    float(source.power),
+                    power=float(source.power),
                 )
             )
     return CompiledInjectionPlan(tuple(entries))

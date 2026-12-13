@@ -5,7 +5,7 @@ from typing import Any
 
 import numpy as np
 
-from ..schema import Mesh, MeshInspection, inspect_mesh
+from ..schema import Mesh, MeshInspection, _mesh_arrays, inspect_mesh
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,30 +60,8 @@ def _repair_tolerance(vertices: np.ndarray, requested: float | None) -> float:
     return max(extent * 1e-12, 32.0 * np.finfo(np.float64).eps * coordinate_scale)
 
 
-def _remaining_issues(
-    report: MeshInspection | None, error: str | None
-) -> tuple[str, ...]:
-    if report is None:
-        return (error or "native mesh inspection failed",)
-    issues = []
-    for name in (
-        "boundary_edges",
-        "nonmanifold_edges",
-        "inconsistent_edges",
-        "degenerate_triangles",
-        "self_intersections",
-    ):
-        count = getattr(report, name)
-        if count:
-            issues.append(f"{name}={count}")
-    if report.topology_is_valid and not report.valid_for_rasterization:
-        issues.append("zero enclosed volume")
-    return tuple(issues)
-
-
 def _nondegenerate_faces(mesh: Any, tolerance: float) -> np.ndarray:
-    faces = np.asarray(mesh.faces)
-    points = np.asarray(mesh.vertices)[faces]
+    points = np.asarray(mesh.vertices)[mesh.faces]
     first, second = points[:, 1] - points[:, 0], points[:, 2] - points[:, 0]
     third = points[:, 2] - points[:, 1]
     longest = np.sqrt(
@@ -91,14 +69,7 @@ def _nondegenerate_faces(mesh: Any, tolerance: float) -> np.ndarray:
             tuple(np.einsum("ij,ij->i", edge, edge) for edge in (first, second, third))
         )
     )
-    distinct = (
-        (faces[:, 0] != faces[:, 1])
-        & (faces[:, 1] != faces[:, 2])
-        & (faces[:, 2] != faces[:, 0])
-    )
-    return distinct & (
-        np.linalg.norm(np.cross(first, second), axis=1) > tolerance * longest
-    )
+    return np.linalg.norm(np.cross(first, second), axis=1) > tolerance * longest
 
 
 def repair_mesh(
@@ -117,8 +88,7 @@ def repair_mesh(
     """
 
     options = MeshRepairOptions() if options is None else options
-    source = Mesh(np.asarray(vertices, dtype=np.float64), np.asarray(triangles))
-    source_vertices, source_triangles = source.validated_arrays()
+    source_vertices, source_triangles = _mesh_arrays(vertices, triangles)
     before = inspect_mesh(source_vertices, source_triangles)
     tolerance = _repair_tolerance(source_vertices, options.tolerance)
     try:
@@ -137,11 +107,8 @@ def repair_mesh(
         validate=False,
     )
 
-    removed_unreferenced = 0
     if options.remove_unreferenced_vertices:
-        original = len(repaired.vertices)
         repaired.remove_unreferenced_vertices()
-        removed_unreferenced = original - len(repaired.vertices)
 
     merged_vertices = 0
     if options.merge_vertices:
@@ -168,10 +135,12 @@ def repair_mesh(
         if count:
             repaired.update_faces(mask)
             actions.append(f"removed {count} {kind} triangles")
+    removed_unreferenced = 0
     if options.remove_unreferenced_vertices:
-        original = len(repaired.vertices)
         repaired.remove_unreferenced_vertices()
-        removed_unreferenced += original - len(repaired.vertices)
+        removed_unreferenced = (
+            len(source_vertices) - len(repaired.vertices) - merged_vertices
+        )
         if removed_unreferenced:
             actions.append(f"removed {removed_unreferenced} unreferenced vertices")
 
@@ -203,14 +172,14 @@ def repair_mesh(
     repaired_triangles.setflags(write=False)
     mesh = Mesh(repaired_vertices, repaired_triangles)
 
-    after = None
-    inspection_error = None
     try:
         after = inspect_mesh(repaired_vertices, repaired_triangles)
+        issues = after._issues()
+        if not issues and not after.valid_for_rasterization:
+            issues = ("zero enclosed volume",)
     except ValueError as exc:
-        inspection_error = str(exc)
-    valid = after is not None and after.valid_for_rasterization
-    remaining = _remaining_issues(after, inspection_error) + tuple(warnings)
+        after = None
+        issues = (str(exc) or "native mesh inspection failed",)
     report = MeshRepairReport(
         before=before,
         after=after,
@@ -221,8 +190,8 @@ def repair_mesh(
         removed_unreferenced_vertices=removed_unreferenced,
         filled_triangles=filled_triangles,
         winding_or_normals_fixed=normals_fixed,
-        valid_for_rasterization=valid,
+        valid_for_rasterization=after is not None and after.valid_for_rasterization,
         actions=tuple(actions),
-        remaining_issues=remaining,
+        remaining_issues=issues + tuple(warnings),
     )
     return MeshRepairResult(mesh, report)

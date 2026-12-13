@@ -15,12 +15,14 @@ from beamz.design.grid import RectilinearGrid
 from beamz.devices import _placement
 from beamz.lattice import (
     _TENSOR,
+    _YeeWindow,
     component_shapes,
     plane_axes_3d,
     sample_voxel_grid_at_component_3d,
 )
 
-from ._sampling import _mode_planes, cell_material_samples, collocate_result
+from ._sampling import _mode_planes, collocate_result, solver_materials
+from ._sampling import cell_material_samples as cell_material_samples
 from ._symmetry import _symmetry_report, project_mode_symmetry
 from .constitutive import crop_tensor_support, has_cross_terms, require_diagonal_support
 from .discrete import (
@@ -31,6 +33,8 @@ from .discrete import (
     solve_beamz_mode,
     solve_solver_mode,
 )
+from .fields import SIGNED_AXES, solver_axes
+from .fields import DirectionName as SignedAxis
 from .policy import solve_interval
 from .solver import solve_grid
 
@@ -38,8 +42,19 @@ _AXIS_POS_3D = {"z": 0, "y": 1, "x": 2}
 MODE_PLANE_APERTURE_PAD_CELLS = 2
 TENSOR_MODE_NORMAL_HALO = 2
 MODE_PLANE_APERTURE_WINDOW_ALPHA = 0.0
-SignedAxis = Literal["+x", "-x", "+y", "-y", "+z", "-z"]
-_SIGNED_AXES = frozenset({"+x", "-x", "+y", "-y", "+z", "-z"})
+
+
+def _profile_edges(shape, spacing, edges):
+    if edges is None:
+        return tuple(
+            np.arange(size + 1, dtype=float) * float(spacing) for size in shape
+        )
+    edges = tuple(np.asarray(values, float) for values in edges)
+    if len(edges) != len(shape):
+        raise ValueError("grid_edges must provide one edge array per profile axis")
+    if tuple(edge.size - 1 for edge in edges) != shape:
+        raise ValueError("grid_edges lengths must match the permittivity profile")
+    return edges
 
 
 @overload
@@ -131,76 +146,36 @@ def solve_modes(
         raise ValueError("filter_pol must be 'te', 'tm', or None")
 
     signed_axis = str(direction).lower()
-    if signed_axis not in _SIGNED_AXES:
+    if signed_axis not in SIGNED_AXES:
         raise ValueError(
             "direction must be one of '+x', '-x', '+y', '-y', '+z', or '-z'"
         )
     axis = signed_axis[1]
-    axis_index = {"x": 0, "y": 1, "z": 2}[axis]
+    axis_index = "xyz".index(axis)
 
     is_plane = eps_array.ndim == 2
-    # BeamZ stores 3D arrays in (z, y, x) order, so a normal slice retains the
-    # reverse of the solver's Cartesian tangential-axis order.
-    plane = eps_array[:, None] if not is_plane else eps_array.T
-    if grid_edges is None:
-        edges = tuple(
-            tuple(np.arange(size + 1, dtype=float) * float(dL) / 1e-6)
-            for size in plane.shape
-        )
-    else:
-        supplied = tuple(np.asarray(values, dtype=float) for values in grid_edges)
-        if len(supplied) != eps_array.ndim:
-            raise ValueError("grid_edges must provide one edge array per profile axis")
-        supplied = supplied if not is_plane else supplied[::-1]
-        if not is_plane:
-            supplied = (*supplied, np.asarray([0.0, float(dL)]))
-        if any(
-            values.size != size + 1
-            for values, size in zip(supplied, plane.shape, strict=True)
-        ):
-            raise ValueError("grid_edges lengths must match the permittivity profile")
-        edges = tuple(tuple(values / 1e-6) for values in supplied)
+    tangents = solver_axes(axis)
+    axes = tangents[::-1] if is_plane else tangents
+    profile_edges = _profile_edges(eps_array.shape, dL, grid_edges)
+    edges = tuple(values / 1e-6 for values in profile_edges[::-1])
+    if not is_plane:
+        edges += (np.asarray([0.0, float(dL) / 1e-6]),)
 
-    def solver_plane(value):
-        if value is None:
-            return None
-        array = np.asarray(value, dtype=np.complex128)
-        if array.shape != eps_array.shape:
-            raise ValueError(
-                f"tensor material component has shape {array.shape}, expected {eps_array.shape}"
-            )
-        return array[:, None] if not is_plane else array.T
+    def diagonal(values):
+        return {
+            name + name: value
+            for name, value in zip("xyz", values, strict=True)
+            if value is not None
+        }
 
-    # solve_grid takes local (tangent, tangent, normal) tensors; normal_axis
-    # labels its output fields but does not rotate input material components.
-    order = tuple(i for i in range(3) if i != axis_index) + (axis_index,)
-    epsilon = (
-        plane,
-        solver_plane(eps if eps_yy is None else eps_yy),
-        solver_plane(eps if eps_zz is None else eps_zz),
-    )
-    permeability = tuple(solver_plane(v) for v in (mu_xx, mu_yy, mu_zz))
-    # Line solves need the same cell-to-Yee material sampling as planes.
-    solver_axes = tuple(a for a in "xyz" if a != axis)
-    epsilon = tuple(
-        cell_material_samples(value, "E" + a, solver_axes)
-        for a, value in zip("xyz", epsilon, strict=True)
-    )
-    permeability = tuple(
-        None if value is None else cell_material_samples(value, "H" + a, solver_axes)
-        for a, value in zip("xyz", permeability, strict=True)
-    )
+    epsilon = diagonal((eps_array, eps_yy, eps_zz))
+    mu = diagonal((mu_xx, mu_yy, mu_zz))
     result = solve_grid(
-        eps_xx=cast(np.ndarray, epsilon[order[0]]),
-        eps_yy=epsilon[order[1]],
-        eps_zz=epsilon[order[2]],
-        mu_xx=permeability[order[0]],
-        mu_yy=permeability[order[1]],
-        mu_zz=permeability[order[2]],
-        x_edges=edges[0],
-        y_edges=edges[1],
+        **solver_materials(axis, axes, epsilon, mu),
+        x_edges=tuple(edges[0]),
+        y_edges=tuple(edges[1]),
         freqs=[float(omega) / (2.0 * np.pi)],
-        direction="+" if signed_axis[0] == "+" else "-",
+        direction=cast(Literal["+", "-"], signed_axis[0]),
         num_modes=2 * int(m) + 5,
         target_neff=target_neff,
         pml=(int(npml), int(npml)),
@@ -209,10 +184,9 @@ def solve_modes(
     # A line's invariant singleton axis has no PEC wall to collocate against.
     result = collocate_result(
         result,
-        solver_axes[: eps_array.ndim],
-        tuple(map(np.asarray, edges[: eps_array.ndim])),
+        tangents[: eps_array.ndim],
+        edges[: eps_array.ndim],
     )
-    axes = solver_axes[::-1] if is_plane else solver_axes
     fields = _mode_planes(result, axis, axes)
     order = _mode_order(result.n_complex.values[0], fields, axis, filter_pol)[: int(m)]
     neffs = np.asarray(result.n_complex.values[0, order], dtype=complex)
@@ -221,7 +195,6 @@ def solve_modes(
     selected = {name: values[order] for name, values in fields.items()}
     symmetry_diagnostics = {}
     if len(order) and force_symmetry and is_plane:
-        profile_edges = tuple(np.asarray(edge) * 1e-6 for edge in edges[::-1])
         centers = mirror_center or tuple(
             0.5 * (edge[0] + edge[-1]) for edge in profile_edges
         )
@@ -230,10 +203,7 @@ def solve_modes(
             for name, data in result.field_components.items()
             if all(a in data.coords for a in axes)
         }
-        materials = [
-            eps_array,
-            *(v for v in (eps_yy, eps_zz, mu_xx, mu_yy, mu_zz) if v is not None),
-        ]
+        materials = [*epsilon.values(), *mu.values()]
         for i in range(len(order)):
             projected, symmetry_diagnostics = project_mode_symmetry(
                 {name: value[i] for name, value in selected.items()},
@@ -274,20 +244,16 @@ def solve_modes(
     if return_fields:
         return neffs, electric, magnetic, axis_index
 
-    dominant = np.argmax(
-        np.linalg.norm(electric.reshape(len(order), 3, -1), axis=2), axis=1
-    )
-    vectors = [
-        np.ravel(electric[index, component]) for index, component in enumerate(dominant)
-    ]
-    return neffs, np.column_stack(vectors)
+    vectors = electric.reshape(len(order), 3, -1)
+    dominant = np.argmax(np.linalg.norm(vectors, axis=2), axis=1)
+    return neffs, vectors[np.arange(len(order)), dominant].T
 
 
 def _mode_order(neffs, fields, axis, polarization):
     descending = np.argsort(np.real(neffs))[::-1]
     if polarization is None:
         return descending
-    first, second = ("E" + a for a in "xyz" if a != axis)
+    first, second = ("E" + tangent for tangent in solver_axes(axis))
     axes = tuple(range(1, fields[first].ndim))
     first_power = np.sum(np.abs(fields[first]) ** 2, axis=axes)
     second_power = np.sum(np.abs(fields[second]) ** 2, axis=axes)
@@ -301,7 +267,7 @@ def _mode_order(neffs, fields, axis, polarization):
 def _plane_extent_by_axis(axis, width, height):
     if axis not in _AXIS_POS_3D:
         raise ValueError(f"Unsupported mode-plane axis {axis!r}")
-    horizontal, vertical = plane_axes_3d(axis)[::-1]
+    horizontal, vertical = solver_axes(axis)
     return {
         horizontal: float(width),
         vertical: float(width if height is None else height),
@@ -390,31 +356,31 @@ def _local_mode_plane_spec(
             interval.start, interval.stop, counts[name], max(0, int(pads[name]))
         )
 
-    origin = {a: start for a, (start, _) in spans.items()}
-    sizes = {a: stop - start for a, (start, stop) in spans.items()}
-    relative = {
-        a: origin[a] - int(offset)
-        for a, offset in zip("zyx", material_origin_zyx, strict=True)
-    }
-    crop = tuple(slice(relative[a], relative[a] + sizes[a]) for a in transverse)
+    window = _YeeWindow.from_bounds(spans[name] for name in "zyx")
+    shift = tuple(-int(value) for value in material_origin_zyx)
+    local = _YeeWindow(_shift_3d_index(window.cells, shift))
+    crop = tuple(local.cells["zyx".index(name)] for name in transverse)
     if grid is None:
-        offsets = {a: origin[a] * float(resolution) for a in "xyz"}
-        lengths = {a: sizes[a] * resolution for a in transverse}
+        origin = tuple(index * float(resolution) for index in window.origin[::-1])
+        lengths_xyz = tuple(count * resolution for count in window.shape[::-1])
     else:
-        edges = {a: grid.axis_edges(a)[origin[a] : spans[a][1] + 1] for a in "xyz"}
-        offsets = {a: float(x[0]) for a, x in edges.items()}
-        grid = RectilinearGrid(*(x - x[0] for x in edges.values()))
-        lengths = {a: grid.axis_edges(cast(AxisName, a))[-1] for a in transverse}
+        edges = window.edges(grid)
+        origin = tuple(float(edge[0]) for edge in edges)
+        grid = RectilinearGrid(*(edge - edge[0] for edge in edges))
+        lengths_xyz = grid.extent
+    offsets = dict(zip("xyz", origin, strict=True))
+    lengths = dict(zip("xyz", lengths_xyz, strict=True))
     x, y, z = (centers[a] - offsets[a] for a in "xyz")
+    normal_start = spans[axis][0]
     return _PlaneWindow(
-        origin_zyx=tuple(origin[a] for a in "zyx"),
-        material_start=tuple(relative.values()),
+        origin_zyx=window.origin,
+        material_start=local.origin,
         crop_slices=crop,
-        grid_shape=(sizes["z"], sizes["y"], sizes["x"]),
+        grid_shape=window.shape,
         grid=grid,
         center=(x, y, z),
-        plane_index=int(plane_index) - origin[axis],
-        offset_index=int(offset_index) - origin[axis],
+        plane_index=int(plane_index) - normal_start,
+        offset_index=int(offset_index) - normal_start,
         axis_origins=offsets,
         solver_bounds={
             a: (offsets[a], float(offsets[a] + lengths[a])) for a in transverse
@@ -430,10 +396,8 @@ def solve_mode_plane_3d(
     **kwargs,
 ) -> DiscreteMode:
     """Solve a finite 3D plane and return globally indexed launch fields."""
-    return cast(
-        DiscreteMode,
-        _solve_mode_plane_3d(permittivity, permeability, solver=solver, **kwargs),
-    )
+    mode = _solve_mode_plane_3d(permittivity, permeability, solver=solver, **kwargs)
+    return cast(DiscreteMode, mode)
 
 
 def solve_solver_plane_3d(
@@ -444,13 +408,17 @@ def solve_solver_plane_3d(
     **kwargs,
 ) -> _SolverMode:
     """Solve the same finite material plane before launch preparation."""
-    return cast(
-        _SolverMode,
-        _solve_mode_plane_3d(permittivity, permeability, solver=solver, **kwargs),
-    )
+    mode = _solve_mode_plane_3d(permittivity, permeability, solver=solver, **kwargs)
+    return cast(_SolverMode, mode)
 
 
-def _solve_mode_plane_3d(
+def _solve_mode_plane_3d(permittivity, permeability, *, mode_index, **kwargs):
+    """Solve one finite 3D mode plane and return globally indexed fields."""
+    solve = _prepare_mode_plane_3d(permittivity, permeability, **kwargs)
+    return solve(mode_index)
+
+
+def _prepare_mode_plane_3d(
     permittivity,
     permeability,
     *,
@@ -466,7 +434,6 @@ def _solve_mode_plane_3d(
     height,
     resolution,
     snapped_region,
-    mode_index,
     polarization,
     target_neff,
     num_modes,
@@ -477,8 +444,8 @@ def _solve_mode_plane_3d(
     min_aperture_fraction: float | None = None,
     solver_padding_cells: int | tuple[int, int] | None = None,
     **geometry: Any,
-) -> DiscreteMode | _SolverMode:
-    """Solve one finite 3D mode plane and return globally indexed fields."""
+):
+    """Extract the material window once for all requested indices of a frequency."""
     axis_index = _AXIS_POS_3D[axis]
     window = _local_mode_plane_spec(
         axis=axis,
@@ -558,54 +525,56 @@ def _solve_mode_plane_3d(
         section = np.moveaxis(packed[3:], axis_index + 1, 0)[window.plane_index]
         return dict(zip(("xy", "xz", "yz"), section, strict=True))
 
-    mode = solver(
-        ModePlaneSpec(
-            scalar_permittivity=eps,
-            frequency=frequency,
-            resolution=resolution,
-            dt=dt,
-            axis=axis,
-            direction=direction,
-            solver_direction=solver_direction or direction,
-            transverse_axes=cast(tuple[AxisName, AxisName], plane_axes_3d(axis)),
-            grid_shape=window.grid_shape,
-            component_permittivity=epsilon,
-            component_permeability=mu,
-            diagonal_permittivity=diagonal_permittivity,
-            yee_tensors=local_tensors,
-            offdiagonal_permittivity=cross_profiles("epsilon"),
-            diagonal_permeability=diagonal_permeability,
-            magnetic_tensors=local_magnetic,
-            offdiagonal_permeability=(cross_profiles("mu") if local_magnetic else {}),
-            center=window.center,
-            width=float(width),
-            height=float(height),
-            plane_index=window.plane_index,
-            offset_index=window.offset_index,
-            mode_index=int(mode_index),
-            polarization=polarization,
-            target_neff=target_neff,
-            num_modes=int(num_modes),
-            force_symmetry=force_symmetry,
-            min_aperture_fraction=min_aperture_fraction,
-            aperture_pad_cells=MODE_PLANE_APERTURE_PAD_CELLS,
-            aperture_window_alpha=MODE_PLANE_APERTURE_WINDOW_ALPHA,
-            grid=window.grid,
+    request = ModePlaneSpec(
+        scalar_permittivity=eps,
+        frequency=frequency,
+        resolution=resolution,
+        dt=dt,
+        axis=axis,
+        direction=direction,
+        solver_direction=solver_direction or direction,
+        transverse_axes=cast(tuple[AxisName, AxisName], plane_axes_3d(axis)),
+        grid_shape=window.grid_shape,
+        component_permittivity=epsilon,
+        component_permeability=mu,
+        diagonal_permittivity=diagonal_permittivity,
+        yee_tensors=local_tensors,
+        offdiagonal_permittivity=cross_profiles("epsilon"),
+        diagonal_permeability=diagonal_permeability,
+        magnetic_tensors=local_magnetic,
+        offdiagonal_permeability=(cross_profiles("mu") if local_magnetic else {}),
+        center=window.center,
+        width=float(width),
+        height=float(height),
+        plane_index=window.plane_index,
+        offset_index=window.offset_index,
+        polarization=polarization,
+        target_neff=target_neff,
+        num_modes=int(num_modes),
+        force_symmetry=force_symmetry,
+        min_aperture_fraction=min_aperture_fraction,
+        aperture_pad_cells=MODE_PLANE_APERTURE_PAD_CELLS,
+        aperture_window_alpha=MODE_PLANE_APERTURE_WINDOW_ALPHA,
+        grid=window.grid,
+    )
+
+    def solve(mode_index):
+        mode = solver(request._at_index(mode_index))
+        origins = window.axis_origins
+        diagnostics = dict(
+            mode.diagnostics,
+            solver_padding_cells=solver_padding_cells,
+            solver_bounds=window.solver_bounds,
         )
-    )
-    origins = window.axis_origins
-    diagnostics = dict(
-        mode.diagnostics,
-        solver_padding_cells=solver_padding_cells,
-        solver_bounds=window.solver_bounds,
-    )
-    if isinstance(mode, _SolverMode):
-        axes = zip(mode.transverse_axes, mode.grid_edges, strict=True)
-        edges = tuple(values + origins[name] for name, values in axes)
-        return replace(mode, grid_edges=edges, diagnostics=diagnostics)
-    return _shift_discrete_mode_to_global(
-        mode, window=window, axis=axis, diagnostics=diagnostics
-    )
+        if isinstance(mode, _SolverMode):
+            axes = zip(mode.transverse_axes, mode.grid_edges, strict=True)
+            edges = tuple(values + origins[name] for name, values in axes)
+            return replace(mode, grid_edges=edges, diagnostics=diagnostics)
+        return _shift_discrete_mode_to_global(
+            mode, window=window, axis=axis, diagnostics=diagnostics
+        )
+
+    return solve
 
 
 def _diagonal_electric_support(component_permittivity, grid_shape):
@@ -655,11 +624,11 @@ def _local_component_materials(
 ):
     """Sample local voxel materials on the six Yee component lattices."""
 
-    def crop(values: Any, shape: tuple) -> np.ndarray:
-        starts = zip(window.material_start, shape, strict=True)
-        return np.asarray(values)[tuple(slice(i, i + n) for i, n in starts)]
-
     shape = window.grid_shape
+    support = _YeeWindow.from_bounds(
+        (start, start + size)
+        for start, size in zip(window.material_start, shape, strict=True)
+    )
     samples: dict[str, dict[str, np.ndarray]] = {"E": {}, "H": {}}
     shapes = component_shapes(shape)
     cells = {}
@@ -670,15 +639,15 @@ def _local_component_materials(
                 f"Mode plane is missing Yee materials: {', '.join(sorted(missing))}."
             )
     else:
-        cells["E"] = crop(permittivity, shape)
+        cells["E"] = np.asarray(permittivity)[support.cells]
         if not magnetic:
             mu = np.broadcast_to(permeability, np.shape(permittivity))
-            cells["H"] = crop(mu, shape)
+            cells["H"] = mu[support.cells]
 
     for c, extent in shapes.items():
         name, family = _TENSOR[c], c[0]
         if yee_materials:
-            value = crop(yee_materials[name], extent)
+            value = np.asarray(yee_materials[name])[support.component(c)]
             if value.shape != extent:
                 raise ValueError(
                     f"Local {name} crop has shape {value.shape}, expected {extent}."

@@ -19,6 +19,15 @@ struct Tiles {
   Box boxes[6]{};
   int first[7]{}, nx[6]{}, ny[6]{}, count = 0;
   int size() const { return first[count]; }
+  void Add(Box box,int y_height) {
+    if (box.lo[0]>=box.hi[0] || box.lo[1]>=box.hi[1] || box.lo[2]>=box.hi[2]) return;
+    const int index=count++;
+    boxes[index]=box;
+    nx[index]=1+(box.hi[2]-box.lo[2]-1)/24;
+    ny[index]=1+(box.hi[1]-box.lo[1]-1)/y_height;
+    const int nz=1+(box.hi[0]-box.lo[0]-1)/ZPlanes;
+    first[index+1]=first[index]+nx[index]*ny[index]*nz;
+  }
 };
 struct TileTrace { unsigned flags; float electric[3]; };
 struct Band {
@@ -66,14 +75,10 @@ inline std::vector<Band> ClipZ(const Band& band, int low, int high) {
           piece.end = band.end;
         }
         auto& group = shell ? pieces.back().shell : pieces.back().core;
-        const int k = group.count++;
-        group.boxes[k] = original;
-        group.boxes[k].lo[0] = z;
-        group.boxes[k].hi[0] = end;
-        group.nx[k] = tiles.nx[i];
-        group.ny[k] = tiles.ny[i];
-        group.first[k + 1] = group.first[k] + group.nx[k] * group.ny[k] *
-            (1 + (end - z - 1) / ZPlanes);
+        Box clipped = original;
+        clipped.lo[0] = z;
+        clipped.hi[0] = end;
+        group.Add(clipped, shell ? 16 : 24);
         z = end;
       }
     }
@@ -101,13 +106,7 @@ inline Plan MakePlan(std::array<int,3> physical, int band,
     b.first=first; b.end=first+std::min(band,domain.hi[0]-first); b.offset=plan.mask_bytes;
     auto add=[&](Tiles& tiles, Box box, int y_height) {
       box.lo[0]=std::max(box.lo[0],b.first); box.hi[0]=std::min(box.hi[0],b.end);
-      if (box.lo[0]>=box.hi[0] || box.lo[1]>=box.hi[1] || box.lo[2]>=box.hi[2]) return;
-      const int i=tiles.count++;
-      tiles.boxes[i]=box;
-      tiles.nx[i]=1+(box.hi[2]-box.lo[2]-1)/24;
-      tiles.ny[i]=1+(box.hi[1]-box.lo[1]-1)/y_height;
-      const int nz=1+(box.hi[0]-box.lo[0]-1)/ZPlanes;
-      tiles.first[i+1]=tiles.first[i]+tiles.nx[i]*tiles.ny[i]*nz;
+      tiles.Add(box,y_height);
     };
     add(b.core,center,24);
     // Mutually exclusive slabs cover corners and edges as well as flat faces.
@@ -151,13 +150,10 @@ __device__ __forceinline__ Tile Locate(const Tiles& tiles,int id) {
   return {tiles.boxes[k],i%nx,i/nx%ny,i/(nx*ny)};
 }
 
-template<bool Shell> __device__ void ClassifyEffects(const Parameters& p,
-    const Tiles& tiles,TileTrace* mask,int2 source_z) {
+template<bool Shell> __device__ void ClassifyEffects(const Parameters& p,const Box& box,
+    const int* base,const int* end,TileTrace& entry,int2 source_z) {
   constexpr int Y=Shell?24:32;
-  const auto t=Locate(tiles,blockIdx.x);
-  const int base[]={t.box.lo[0]+t.z*ZPlanes,t.box.lo[1]+t.y*(Y-2*Steps),t.box.lo[2]+t.x*24};
   const int begin[]={base[0]-Steps,base[1]-Steps,base[2]-Steps};
-  const int end[]={min(base[0]+ZPlanes,t.box.hi[0])+Steps,base[1]+Y-Steps,base[2]+32-Steps};
   const int span_size[]={native::BZ,native::BY,native::BX}, counts[]={p.nz,p.ny,p.nx};
   int lo[3],span[3]; unsigned flags=Mixed|(p.volumes?Volume:0);
   #pragma unroll
@@ -179,9 +175,9 @@ template<bool Shell> __device__ void ClassifyEffects(const Parameters& p,
   }
   if(p.observation_tiles) {
     const int z0=max(base[0],p.observation_origin[0]),y0=max(base[1]/8,p.observation_origin[1]),x0=max(base[2]/16,p.observation_origin[2]);
-    const int nz=min(min(base[0]+ZPlanes,t.box.hi[0]),p.observation_origin[0]+p.observation_nz)-z0;
-    const int ny=min((min(base[1]+Y-2*Steps,t.box.hi[1])+7)/8,p.observation_origin[1]+p.observation_ny)-y0;
-    const int nx=min((min(base[2]+24,t.box.hi[2])+15)/16,p.observation_origin[2]+p.observation_nx)-x0;
+    const int nz=min(end[0]-Steps,p.observation_origin[0]+p.observation_nz)-z0;
+    const int ny=min((min(base[1]+Y-2*Steps,box.hi[1])+7)/8,p.observation_origin[1]+p.observation_ny)-y0;
+    const int nx=min((min(base[2]+24,box.hi[2])+15)/16,p.observation_origin[2]+p.observation_nx)-x0;
     for(int i=threadIdx.x;i<max(0,nz)*max(0,ny)*max(0,nx);i+=32) {
       int z=z0+i/(ny*nx)-p.observation_origin[0],y=y0+i/nx%ny-p.observation_origin[1],x=x0+i%nx-p.observation_origin[2];
       if(p.observation_tiles[(z*p.observation_ny+y)*p.observation_nx+x]>=0) flags|=Observation;
@@ -197,29 +193,19 @@ template<bool Shell> __device__ void ClassifyEffects(const Parameters& p,
       if(first>=end[0] || source_z.y<=base[0]-2*Steps)flags&=~Source;
       else flags|=((unsigned(first)&SourceResidueMask)<<SourceStartShift)|((width+1)<<SourceWidthShift);
     }
-    mask[blockIdx.x].flags=flags;
+    entry.flags=flags;
   }
 }
 
 // Prove a material triplet over the complete staggered read footprint. This
 // certifies any constant region, including regions different from the scene mode.
-template<bool Shell>
-__device__ void TraceMaterial(const Parameters& p,const Tiles& tiles,TileTrace* trace) {
-  auto& entry=trace[blockIdx.x];
-  const auto t=Locate(tiles,blockIdx.x);
-  constexpr int yout=Shell?16:24;
-  const int origin[]={t.box.lo[0]+t.z*ZPlanes,t.box.lo[1]+t.y*yout,t.box.lo[2]+t.x*24};
+__device__ void TraceMaterial(const Parameters& p,const int* origin,const int* end,TileTrace& entry) {
   const int low[]={max(0,origin[0]-2*Steps),max(0,origin[1]-Steps),max(0,origin[2]-Steps)};
-  const int end[]={min(t.box.hi[0],origin[0]+ZPlanes)+Steps,origin[1]+yout+Steps,origin[2]+24+Steps};
   for(int c=0;c<3;++c){
     const auto& field=native::FinalField(p,c+3);const auto& phase=p.phase[1];
     const int z1=min(end[0],field.z),y1=min(end[1],field.y),x1=min(end[2],field.x);
-    const auto value=[&]__device__(int linear){
-      const int h=__ldg(reinterpret_cast<const int*>(phase.codes[c])+(linear>>5));
-      return __ldg(phase.tables[c]+(h<0?~h:h+(linear&31)));
-    };
     if(z1<=low[0]||y1<=low[1]||x1<=low[2])return;
-    const float first=value((low[0]*field.y+low[1])*field.x+low[2]);
+    const float first=trace_native::BlockCoefficient(phase.tables[c],phase.codes[c],(low[0]*field.y+low[1])*field.x+low[2]);
     bool mismatch=false;
     // Each warp checks the 32-aligned coefficient groups intersecting one row.
     // A repeat header proves the complete group from one value comparison.
@@ -241,19 +227,14 @@ __device__ void TraceMaterial(const Parameters& p,const Tiles& tiles,TileTrace* 
 }
 // Check both symmetries over the complete staggered dependency footprint.
 // Each proof is independent and compares the exact IEEE bits of every component.
-__device__ void TraceMaterialAxes(const Parameters& p,const Tiles& tiles,TileTrace* entries){
-  auto& entry=entries[blockIdx.x];
+__device__ void TraceMaterialAxes(const Parameters& p,const int* origin,int end,TileTrace& entry){
   if(!(entry.flags&Mixed)||entry.flags&(Source|Observation))return;
-  const auto tile=Locate(tiles,blockIdx.x);
-  const int y0=tile.box.lo[1]+tile.y*24-Steps,x0=tile.box.lo[2]+tile.x*24-Steps;
-  const int start=tile.box.lo[0]+tile.z*ZPlanes,first=start-2*Steps;
-  const int end=min(tile.box.hi[0],start+ZPlanes)+Steps;
+  const int first=origin[0]-2*Steps,y0=origin[1]-Steps,x0=origin[2]-Steps;
   bool columns=true,planes=true;
   for(int c=0;c<3&&(columns||planes);++c){
     const auto& field=native::FinalField(p,c+3);const auto& ph=p.phase[1];
-    const auto value=[&]__device__(int j){
-      const int h=__ldg(reinterpret_cast<const int*>(ph.codes[c])+(j>>5));
-      return __float_as_uint(__ldg(ph.tables[c]+(h<0?~h:h+(j&31))));
+    const auto value=[&]__device__(int linear){
+      return __float_as_uint(trace_native::BlockCoefficient(ph.tables[c],ph.codes[c],linear));
     };
     bool varying_z=false,varying_xy=false;
     const int pitch=field.x*field.y,anchor=min(y0,p.physical_n[1]-1)*field.x+min(x0,p.physical_n[2]-1);
@@ -271,13 +252,18 @@ __device__ void TraceMaterialAxes(const Parameters& p,const Tiles& tiles,TileTra
 }
 template<bool Shell> __global__ void Classify(const __grid_constant__ Parameters p,
     const __grid_constant__ Tiles tiles,TileTrace* trace,int2 source_z){
-  if(threadIdx.x<32)ClassifyEffects<Shell>(p,tiles,trace,source_z);
+  const auto tile=Locate(tiles,blockIdx.x);
+  constexpr int yout=Shell?16:24;
+  const int origin[]={tile.box.lo[0]+tile.z*ZPlanes,tile.box.lo[1]+tile.y*yout,tile.box.lo[2]+tile.x*24};
+  const int end[]={min(tile.box.hi[0],origin[0]+ZPlanes)+Steps,origin[1]+yout+Steps,origin[2]+24+Steps};
+  auto& entry=trace[blockIdx.x];
+  if(threadIdx.x<32)ClassifyEffects<Shell>(p,tile.box,origin,end,entry,source_z);
   __syncthreads();
-  TraceMaterial<Shell>(p,tiles,trace);
-  if constexpr(!Shell){__syncthreads();TraceMaterialAxes(p,tiles,trace);}
+  TraceMaterial(p,origin,end,entry);
+  if constexpr(!Shell){__syncthreads();TraceMaterialAxes(p,origin,end[0],entry);}
 }
 
-struct Three { float v[3]; };
+using native::Three;
 // Each active derivative axis owns two histories per field family. On an
 // edge the third axis stays in the ordinary curl and consumes no history slots.
 template<int Axes> inline constexpr int ActiveAxes =
@@ -291,7 +277,6 @@ template<int Axes,bool Core,bool Effects,bool Uniform>
 struct WindowEnv : native::Environment<native::KernelFacts<2,true>,false,true,5,false,Axes,true> {
   using Base=native::Environment<native::KernelFacts<2,true>,false,true,5,false,Axes,true>;
   using IO=native::Environment<native::KernelFacts<2,true>,true,true,4,false,0,false,false,true>;
-  static constexpr bool Packed=false;
   bool common; const float* electric; float* history; int sample_y,sample_x;
   __device__ __forceinline__ static int Key(int slot) {
     if constexpr(Axes<=0) return slot;
@@ -299,13 +284,6 @@ struct WindowEnv : native::Environment<native::KernelFacts<2,true>,false,true,5,
     #pragma unroll
     for(int t=0;t<6;++t) if(t<slot%6 && (Axes&(1<<yee::CpmlAxis(t)))) ++n;
     return n;
-  }
-  __device__ __forceinline__ bool Valid(int field,int z,int y,int x) const {
-    return Core || (native::NativeSupportMask<Axes>(this->p,z,y,x)&(1u<<field));
-  }
-  __device__ __forceinline__ bool LocalActive(int j,int z,int y,int x) const {
-    if constexpr(Axes==0) return false;
-    return Base::LocalActive(j,z,y,x);
   }
   __device__ __forceinline__ float LoadLocal(int j,int,int,int)const{return history[Key(j)];}
   __device__ __forceinline__ void StoreLocal(int j,int,int,int,float v)const{history[Key(j)]=v;}
@@ -336,24 +314,7 @@ __device__ __forceinline__ Three Phase(Env& env,Three own,Three f,Three z_neighb
     if(dx) return c==1?xy:xz;
     return f.v[c];
   };
-  if constexpr(Env::Packed) {
-    // The interior has no CPML, sources or observations. The generated term
-    // ordering and shared FP32 primitives are identical to the ordinary curl.
-    const auto difference=[&]__device__(yee::CurlTerm term) {
-      int c=term.source_component,a=term.derivative_axis;
-      float next=read((H?3:0)+c,0,(a==0)*D,(a==1)*D,(a==2)*D);
-      return yee::ScaleYeeDifference(H?__fsub_rn(next,f.v[c]):__fsub_rn(f.v[c],next),env.inv[family]);
-    };
-    Three out;
-    #pragma unroll
-    for(int c=0;c<3;++c) {
-      float curl=__fsub_rn(difference(yee::FirstCurlTerm(c)),difference(yee::SecondCurlTerm(c)));
-      out.v[c]=yee::AdvanceYeeField<true>(family,own.v[c],1.f,H?env.h:env.e.v[c],curl);
-    }
-    return out;
-  } else return {{trace_native::AdvanceNativeCell<family,0,Support,true>(env,read,time,z,y,x),
-           trace_native::AdvanceNativeCell<family,1,Support,true>(env,read,time,z,y,x),
-           trace_native::AdvanceNativeCell<family,2,Support,true>(env,read,time,z,y,x)}};
+  return native::AdvanceThree<family,Support>(env,read,time,z,y,x);
 }
 
 struct VolumeClock {
@@ -379,8 +340,8 @@ __host__ __device__ inline VolumeClock MakeVolumeClock(const Parameters& p,int p
 struct BulkGeometry {
  VolumeClock clock;
  const float* input[6];float* output[6];
- const float* table[3];const int* code[3];
- float common[3],hscale,hm,em;int nx,ny;
+ const float* table[3];const uint32_t* code[3];
+ float hscale,hm,em;int nx,ny;
 };
 inline bool CompactLayout(const Parameters&p,BulkGeometry&g){
  g.nx=p.physical_n[2];g.ny=p.physical_n[1];g.hm=p.phase[0].inv;g.em=p.phase[1].inv;g.hscale=p.h_source;
@@ -388,7 +349,7 @@ inline bool CompactLayout(const Parameters&p,BulkGeometry&g){
   const auto&in=native::InitialField(p,c);const auto&out=native::FinalField(p,c);
   if(in.row!=in.x||in.plane!=in.y*in.x||out.row!=in.row||out.plane!=in.plane)return false;
   g.input[c]=in.data;g.output[c]=out.data;
-  if(c<3){g.table[c]=p.phase[1].tables[c];g.code[c]=reinterpret_cast<const int*>(p.phase[1].codes[c]);g.common[c]=p.common_e[c];}
+  if(c<3){g.table[c]=p.phase[1].tables[c];g.code[c]=p.phase[1].codes[c];}
  }
  return true;
 }
@@ -405,11 +366,22 @@ struct NativeIndices {
  }
 };
 struct InteriorCoefficients {
- static constexpr bool Packed=true;
+ static constexpr bool UnitDecay=true;
  float h,inv[2]; Three e;
+ __device__ __forceinline__ bool LocalActive(int,int,int,int)const{return false;}
+ __device__ __forceinline__ float LoadLocal(int,int,int,int)const{return 0.f;}
+ __device__ __forceinline__ void StoreLocal(int,int,int,int,float)const{}
+ __device__ __forceinline__ float PreElectric(int,int,int,int,int,float value)const{return value;}
+ __device__ __forceinline__ float Finish(int,int,int,int,int,float value)const{return value;}
+ __device__ __forceinline__ float Coefficient(int kind,int field,int,int,int)const{
+  return kind!=1?1.f:field<3?h:e.v[field-3];
+ }
+ __device__ __forceinline__ float Difference(int family,int,int,int,int,int,float center,float adjacent)const{
+  return yee::ScaleYeeDifference(family?__fsub_rn(center,adjacent):__fsub_rn(adjacent,center),inv[family]);
+ }
 };
 template<int C>__device__ __forceinline__ float material(const BulkGeometry&g,const NativeIndices&i){
- const int j=i.template field<C+3>(),h=__ldg(g.code[C]+(j>>5));return __ldg(g.table[C]+(h<0?~h:h+(j&31)));
+ return trace_native::BlockCoefficient(g.table[C],g.code[C],i.template field<C+3>());
 }
 
 template<int Y,int Axes,bool Core,bool Effects,bool Uniform,bool Planar=false,class Fields>
@@ -463,14 +435,8 @@ __device__ __forceinline__ void Window(const Fields&p,Tile t,unsigned flags,int 
       hn={{p.input[0][i.template field<0>()],p.input[1][i.template field<1>()],p.input[2][i.template field<2>()]}};
       en={{p.input[3][i.template field<3>()],p.input[4][i.template field<4>()],p.input[5][i.template field<5>()]}};
     } else {
-      #pragma unroll
-      for(int c=0;c<6;++c) {
-        const auto& f=native::InitialField(p,c);
-        float val;
-        if constexpr(Core) val=__ldcg(f.data+z*f.plane+sy*f.row+sx);
-        else val=native::Initial<Axes>(p,c,z,y,x);
-        if(c<3) hn.v[c]=val; else en.v[c-3]=val;
-      }
+      const auto packet=native::LoadPacket<Axes,Core>(p,z,sy,sx);
+      hn=packet.magnetic;en=packet.electric;
     }
     if constexpr(Axes!=0) {
       #pragma unroll
@@ -525,13 +491,7 @@ __device__ __forceinline__ void Window(const Fields&p,Tile t,unsigned flags,int 
         const auto i=NativeIndices::at(target,sy,sx,p.ny,p.nx);
         p.output[0][i.template field<0>()]=hn.v[0]; p.output[1][i.template field<1>()]=hn.v[1]; p.output[2][i.template field<2>()]=hn.v[2];
         p.output[3][i.template field<3>()]=en.v[0]; p.output[4][i.template field<4>()]=en.v[1]; p.output[5][i.template field<5>()]=en.v[2];
-      } else {
-        #pragma unroll
-        for(int c=0;c<6;++c) {
-          const auto& f=native::FinalField(p,c);
-          if(Core || native::Contains<Axes>(f,target,y,x)) f.data[target*f.plane+y*f.row+x]=c<3?hn.v[c]:en.v[c-3];
-        }
-      }
+      } else native::StorePacket<Axes,Core>(p,target,y,x,0,hn,en);
       if constexpr(Axes!=0) {
         #pragma unroll
         for(int j=0;j<12;++j) if(env.Valid(j/2,target,y,x)&&env.LocalActive(j,target,y,x))
@@ -555,17 +515,12 @@ __global__ __launch_bounds__(32*Y,1) void Advance(const __grid_constant__ Parame
   t.y=t.y*split+blockIdx.x%split;
   if(t.y*(Y-2*Steps)>=t.box.hi[1]-t.box.lo[1]) return;
   __shared__ float frame[2][2*Y*32];
-  if constexpr(Core) Window<Y,0,true,Effects,Uniform>(p,t,flags,phase,frame,nullptr,nullptr,electric);
-  else {
+  if constexpr(Core) {
+    Window<Y,0,true,Effects,Uniform>(p,t,flags,phase,frame,nullptr,nullptr,electric);
+  } else {
     __shared__ float profiles[864],histories[(Multi?4:2)*Steps*Y*32];
     if(axes) {
-      for(int i=threadIdx.x;i<864;i+=32*Y) {
-        int u=i/24,slot=u/3,kind=u%3;
-        if(axes&(1<<yee::CpmlAxis(slot%6))) {
-          const auto& psi=p.phase[slot/6].psi[slot%6];
-          profiles[i]=__ldg((kind==0?psi.a:kind==1?psi.b:psi.inv)+i%24);
-        }
-      }
+      native::StageIndependentCpmlProfiles<32*Y>(p,profiles,axes);
       __syncthreads();
     }
     if constexpr(Multi) {
@@ -575,12 +530,13 @@ __global__ __launch_bounds__(32*Y,1) void Advance(const __grid_constant__ Parame
         case 6: Window<Y,6,false,Effects,false>(p,t,flags,phase,frame,profiles,histories,electric);break;
         default: Window<Y,-1,false,Effects,false>(p,t,flags,phase,frame,profiles,histories,electric);break;
       }
-    }
-    else switch(axes) {
-      case 0: Window<Y,0,false,Effects,false>(p,t,flags,phase,frame,profiles,histories,electric);break;
-      case 1: Window<Y,1,false,Effects,false>(p,t,flags,phase,frame,profiles,histories,electric);break;
-      case 2: Window<Y,2,false,Effects,false>(p,t,flags,phase,frame,profiles,histories,electric);break;
-      default: Window<Y,4,false,Effects,false>(p,t,flags,phase,frame,profiles,histories,electric);break;
+    } else {
+      switch(axes) {
+        case 0: Window<Y,0,false,Effects,false>(p,t,flags,phase,frame,profiles,histories,electric);break;
+        case 1: Window<Y,1,false,Effects,false>(p,t,flags,phase,frame,profiles,histories,electric);break;
+        case 2: Window<Y,2,false,Effects,false>(p,t,flags,phase,frame,profiles,histories,electric);break;
+        default: Window<Y,4,false,Effects,false>(p,t,flags,phase,frame,profiles,histories,electric);break;
+      }
     }
   }
 }

@@ -14,6 +14,7 @@ import numpy as np
 
 from beamz.const import LIGHT_SPEED
 from beamz.devices._immutable import readonly_array
+from beamz.devices.modes.fields import _TANGENTIAL_COMPONENTS
 from beamz.devices.monitors.compiler import dft_sizes
 from beamz.devices.monitors.monitors import _line_integral_scale_2d, _line_normal_2d
 from beamz.devices.sources.specs import GaussianBeamSource, GaussianSource, ModeSource
@@ -113,33 +114,29 @@ def _sampled_source_spectrum(source, freqs, *, time, dt=None, is_3d=True):
     if time.size == 0:
         return None
     taper = source.band_taper if isinstance(source, ModeSource) else None
+    sampled_dt = float(np.median(np.diff(time))) if time.size > 1 else 0.0
     if taper is not None:
         from beamz.devices.sources.time import sample_tapered_mode_waveform
 
-        if dt is None:
-            dt = float(np.median(np.diff(time))) if time.size > 1 else 0.0
         times, signal, quadrature = sample_tapered_mode_waveform(
             source.source_time,
             taper,
             t0=time[0],
-            dt=dt,
+            dt=sampled_dt if dt is None else dt,
             num_steps=time.size,
             half_step=not is_3d,
         )
         return _signal_dft_spectrum(signal, times, freqs, quadrature=quadrature)
-    sampled_dt = float(np.median(np.diff(time))) if time.size > 1 else 0.0
     if isinstance(source, GaussianSource):
-        signal = np.asarray(source.signal, dtype=float).reshape(-1)
-        sample_times = time[: signal.size]
+        signal = source.signal
     elif isinstance(source, (ModeSource, GaussianBeamSource)) and sampled_dt > 0.0:
         times = float(time[0]) + np.arange(time.size, dtype=np.float64) * sampled_dt
         signal, _ = source.source_time.sample(times)
         sample_dtype = np.float64 if jax.config.read("jax_enable_x64") else np.float32
         signal = np.asarray(signal, dtype=sample_dtype).reshape(-1)
-        sample_times = time[: signal.size]
     else:
         return None
-    return _signal_dft_spectrum(signal, sample_times, freqs)
+    return _signal_dft_spectrum(signal, time, freqs)
 
 
 def source_normalization(
@@ -218,22 +215,6 @@ def monitor_dft_component(monitor, component):
     return (getattr(monitor, "dft_amplitude_scale", 2.0) / weights) * values
 
 
-def _flux_component(monitor, component):
-    values = monitor_dft_component(monitor, component)
-    if component.startswith("H") and monitor.dft_base_dt:
-        phase = np.exp(-1j * np.pi * monitor_frequencies(monitor) * monitor.dft_base_dt)
-        values = values * phase[:, None]
-    return values
-
-
-def _optional_flux_component(monitor, component):
-    if component in monitor.dft_fields:
-        return _flux_component(monitor, component)
-    for available in monitor.dft_fields:
-        return np.zeros_like(_flux_component(monitor, available))
-    raise ValueError(f"Monitor '{monitor.name}' has no recorded DFT fields.")
-
-
 def monitor_dft_flux(monitor):
     dx = float(monitor.resolution or 1.0)
     config = monitor.monitor
@@ -244,21 +225,22 @@ def monitor_dft_flux(monitor):
         normal = _line_normal_2d(config.start, config.end)
         axis, sign = normal or (config.plane_normal, 1.0)
 
-    def field(name):
-        return _optional_flux_component(monitor, name)
+    fields = monitor.dft_fields
+    if not fields:
+        raise ValueError(f"Monitor '{monitor.name}' has no recorded DFT fields.")
+    phase = None
+    if monitor.dft_base_dt:
+        angle = -1j * np.pi * monitor_frequencies(monitor) * monitor.dft_base_dt
+        phase = np.exp(angle)[:, None]
 
-    if axis == "x":
-        component = field("Ey") * np.conjugate(field("Hz")) - field(
-            "Ez"
-        ) * np.conjugate(field("Hy"))
-    elif axis == "y":
-        component = field("Ez") * np.conjugate(field("Hx")) - field(
-            "Ex"
-        ) * np.conjugate(field("Hz"))
-    else:
-        component = field("Ex") * np.conjugate(field("Hy")) - field(
-            "Ey"
-        ) * np.conjugate(field("Hx"))
+    def field(name):
+        if name not in fields:
+            return np.zeros_like(monitor_dft_component(monitor, next(iter(fields))))
+        samples = monitor_dft_component(monitor, name)
+        return samples * phase if name[0] == "H" and phase is not None else samples
+
+    electric, other, magnetic, dual = map(field, _TANGENTIAL_COMPONENTS[axis])
+    component = electric * np.conjugate(magnetic) - other * np.conjugate(dual)
 
     integration_weights = np.asarray(
         getattr(monitor, "integration_weights", ()), float

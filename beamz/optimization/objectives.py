@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from functools import partial
 from numbers import Real
 
 import jax.numpy as jnp
@@ -11,12 +12,39 @@ from jax.scipy.special import logsumexp
 
 from beamz.analysis.data import analysis_data
 from beamz.analysis.modal_projection import geometry
-from beamz.analysis.mode_projection import _build_port_projection, _monitor_ports
+from beamz.analysis.mode_projection import _monitor_ports
+from beamz.analysis.sparameters import _projection_frame, _projection_group
 from beamz.devices.monitors import ModeMonitor
 from beamz.lattice import _FIELD_COMPONENTS
 from beamz.simulation.observe import normalization_from_result
 
 from .modes import _coupled_rows
+
+
+def _coordinate_indices(name, coordinates, requested, *, monitor=None):
+    indices = []
+    for value in requested:
+        matches = np.flatnonzero(
+            np.isclose(coordinates, value, rtol=1e-10, atol=0)
+            if name == "f"
+            else coordinates == value
+        )
+        if matches.size != 1:
+            if monitor is not None:
+                raise ValueError(
+                    f"Monitor '{monitor}' must record frequency {value:g} Hz exactly once."
+                )
+            raise KeyError(f"Coordinate {name}={value!r} is not recorded exactly once.")
+        indices.append(int(matches[0]))
+    return indices
+
+
+def _transmission(power, incident):
+    return power / jnp.where(incident > 1e-12, incident, jnp.nan)
+
+
+def _weighted_sum(weights, objectives, state):
+    return jnp.sum(weights * jnp.stack([objective(state) for objective in objectives]))
 
 
 class ModalObjective:
@@ -97,12 +125,12 @@ class ModePower(ModalObjective):
     reference_direction: str = "+"
 
     def __post_init__(self):
-        if not isinstance(self.monitor, str) or not self.monitor:
-            raise ValueError("ModePower.monitor must be a nonempty name.")
-        if self.reference_monitor is not None and (
-            not isinstance(self.reference_monitor, str) or not self.reference_monitor
-        ):
-            raise ValueError("ModePower.reference_monitor must be a nonempty name.")
+        for name in ("monitor", "reference_monitor"):
+            monitor = getattr(self, name)
+            if monitor is None and name == "reference_monitor":
+                continue
+            if not isinstance(monitor, str) or not monitor:
+                raise ValueError(f"ModePower.{name} must be a nonempty name.")
         for name in ("direction", "reference_direction"):
             if getattr(self, name) not in {"+", "-"}:
                 raise ValueError(f"ModePower.{name} must be '+' or '-'.")
@@ -129,7 +157,7 @@ class ModePower(ModalObjective):
                 raise ValueError(
                     "frequencies must be a nonempty sequence of distinct positive finite values in Hz."
                 )
-            object.__setattr__(self, "frequencies", tuple(float(f) for f in values))
+            object.__setattr__(self, "frequencies", tuple(map(float, values)))
 
     @property
     def terms(self):
@@ -140,11 +168,7 @@ class ModePower(ModalObjective):
         return (1.0,)
 
     def __call__(self, data):
-        frequencies = (
-            data[self.monitor].amps.coords["f"]
-            if self.frequencies is None
-            else self.frequencies
-        )
+        frequencies = self.frequencies or data[self.monitor].amps.coords["f"]
 
         def power(name, direction, mode_index):
             amps = data[name].amps.sel(
@@ -159,7 +183,7 @@ class ModePower(ModalObjective):
                 self.reference_direction,
                 self.reference_mode_index,
             )
-            values = values / jnp.where(incident > 1e-12, incident, jnp.nan)
+            values = _transmission(values, incident)
         else:
             values = values / data[self.monitor].source_power
         return self._reduce(values)
@@ -174,9 +198,8 @@ class ModePower(ModalObjective):
     def bind_spectrum(self, results, program, cache=None):
         """Bind per-frequency powers; retain requested order when selecting a band."""
         cache = {} if cache is None else cache
-        target = analysis_data(results, self.monitor)
-        frequencies = (
-            tuple(target.frequencies) if self.frequencies is None else self.frequencies
+        frequencies = self.frequencies or tuple(
+            results[self.monitor].get_dft_frequencies()
         )
         power = self._bind_power(results, program, frequencies, cache)
         if self.reference_monitor is None:
@@ -189,11 +212,7 @@ class ModePower(ModalObjective):
             reference_monitor=None,
         )._bind_power(results, program, frequencies, cache)
 
-        def transmission(state):
-            incident = reference(state)
-            return power(state) / jnp.where(incident > 1e-12, incident, jnp.nan)
-
-        return transmission
+        return lambda state: _transmission(power(state), reference(state))
 
     def _bind_power(self, results, program, frequencies, cache):
         amplitude = self._bind_amplitude(results, program, frequencies, cache)
@@ -210,95 +229,77 @@ class ModePower(ModalObjective):
         key = ("amplitude", self.monitor, self.mode_index, self.direction, frequencies)
         if key in cache:
             return cache[key]
-        data = analysis_data(results, self.monitor)
-        monitor = data.monitor_geometry
+        name = self.monitor
+        record = results[name]
+        monitor = record.monitor
         if not isinstance(monitor, ModeMonitor):
             raise ValueError("ModePower requires a ModeMonitor.")
         if self.mode_index >= monitor.mode_spec.num_modes:
             raise ValueError("ModePower.mode_index exceeds the monitor's num_modes.")
-        selected = []
-        for frequency in frequencies:
-            matches = np.flatnonzero(
-                np.isclose(data.frequencies, frequency, rtol=1e-10, atol=0)
-            )
-            if matches.size != 1:
-                raise ValueError(
-                    f"Monitor '{self.monitor}' must record frequency {frequency:g} Hz exactly once."
-                )
-            selected.append(int(matches[0]))
+        selected = _coordinate_indices(
+            "f", record.get_dft_frequencies(), frequencies, monitor=name
+        )
         if not selected:
             raise ValueError("ModePower requires at least one recorded frequency.")
         # Reuse the port family for every direction and selected frequency.
-        port_key = ("ports", self.monitor)
-        if port_key not in cache:
-            pol = None if program.config.is_3d else program.config.polarization_2d
-            cache[port_key] = _monitor_ports(
-                monitor, self.monitor, monitor.mode_spec, pol
+        plan = ("monitor", name)
+        if plan not in cache:
+            data = analysis_data(results, name)
+            pol = None if data.is_3d else program.config.polarization_2d
+            ports = _monitor_ports(monitor, name, monitor.mode_spec, pol)
+            spec = next(mon for mon in program.monitors if mon.name == name)
+            spectra = cache.setdefault("source_spectra", {})
+            normalization = normalization_from_result(
+                results, record, source=0, spectra=spectra
             )
-        ports = cache[port_key]
-        monitor_index = list(results.monitors).index(self.monitor)
-        spec = next(
-            item for item in program.monitors if item.monitor_index == monitor_index
-        )
-        normalization = normalization_from_result(
-            results,
-            results[self.monitor],
-            source=0,
-            spectra=cache.setdefault("source_spectra", {}),
-        )
-        if normalization is None:
-            raise ValueError(
-                "The source has no usable spectrum at the objective frequency."
-            )
-        norm = np.asarray(normalization.field_amplitude_norm)[selected]
+            if normalization is None:
+                raise ValueError(
+                    "The source has no usable spectrum at the objective frequency."
+                )
+            norm = np.asarray(normalization.field_amplitude_norm)
+            cache[plan] = data, ports, spec, norm, {}
+        data, ports, spec, norm, mode_cache = cache[plan]
+        norm = norm[selected]
         if not np.isfinite(norm).all() or np.any(abs(norm) < 1e-12):
             raise ValueError(
                 "The source spectrum is too small at an objective frequency."
             )
-        incident_power = float(results.sources[0].power)
-        if not np.isfinite(incident_power) or incident_power <= 0:
+        if not 0 < float(results.sources[0].power) < np.inf:
             raise ValueError("The incident source power must be positive.")
         rows, phase_rows = [], []
         # Share physical mode bases across objectives, directions, and modes.
         # This cache belongs to one fixed simulation; it never follows updates.
-        mode_cache = cache.setdefault(("mode_projections", self.monitor), {})
         lane = int(self.direction == "-")
+        port = ports[self.mode_index]
         for frequency in np.asarray(data.frequencies)[selected]:
             freq = float(frequency)
-            if program.config.is_3d:
+            if data.is_3d:
                 projections, coefficients = _coupled_rows(
                     data, ports, freq, spec.dft_point_count, mode_cache
                 )
                 projection = projections[self.mode_index]
                 row = coefficients[self.mode_index, lane]
             else:
-                projection = _build_port_projection(
-                    data, ports[self.mode_index], monitor, freq, mode_cache
-                )
+                (projection,) = _projection_group(data, (port,), freq, mode_cache)
                 pinv = projection["pinv"][lane]
                 row = pinv * projection.get("projection_weights", 1.0)
             rows.append(row)
-            components = projection["components"]
-            delay = projection.get("modal_plane_delay_s", 0.0)
-            phase_rows.append(
-                [
-                    geometry._monitor_projection_phase(c, [frequency], data.dt)[0]
-                    * geometry._modal_projection_spatial_phase(c, [frequency], delay)[0]
-                    for c in components
-                ]
+            aligned = partial(
+                geometry._monitor_projection_phase, frequencies=freq, dt=data.dt
             )
-        indices = jnp.asarray([_FIELD_COMPONENTS.index(c) for c in components])
+            frame = _projection_frame(projection, freq, aligned)
+            phase_rows.append([phase[0] for phase in frame.values()])
+        indices = jnp.asarray([_FIELD_COMPONENTS.index(name) for name in frame])
         rows = jnp.asarray(np.stack(rows))
         phases = jnp.asarray(phase_rows)[:, :, None]
         norm = jnp.asarray(norm)[:, None, None]
         selected = jnp.asarray(selected)
 
         def amplitude_spectrum(state):
-            fields = spec.complex_dft(state)
+            fields = spec.complex_dft(state)[indices, selected[:, None]]
             window_sum = jnp.maximum(
                 state.dft_weight_sum[spec.dft_weight_offset + selected], 1e-18
             )
-            fields = fields[indices][:, selected, :].transpose(1, 0, 2)
             vector = (fields * phases * (2 / window_sum[:, None, None]) / norm).reshape(
                 len(frequencies), -1
             )
@@ -367,9 +368,7 @@ class WeightedObjective(ModalObjective):
         return self._weights
 
     def __call__(self, data):
-        return jnp.sum(
-            jnp.asarray(self.weights) * jnp.stack([term(data) for term in self.terms])
-        )
+        return _weighted_sum(jnp.asarray(self.weights), self.terms, data)
 
     def canonical_spec(self):
         return self.terms, self.weights
@@ -377,7 +376,4 @@ class WeightedObjective(ModalObjective):
     def bind(self, results, program, cache=None):
         cache = {} if cache is None else cache
         objectives = [term.bind(results, program, cache) for term in self.terms]
-        weights = jnp.asarray(self.weights)
-        return lambda state: jnp.sum(
-            weights * jnp.stack([objective(state) for objective in objectives])
-        )
+        return partial(_weighted_sum, jnp.asarray(self.weights), objectives)

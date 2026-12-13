@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import operator
 from dataclasses import dataclass
+from functools import reduce
 from typing import Any, Callable, Literal
 
 import jax.numpy as jnp
@@ -15,12 +16,19 @@ from beamz.constitutive import advance_e_tensor_dense, periodic_seams
 from beamz.constitutive import collocate_yee_component as collocate_yee_component
 from beamz.constitutive import fit_array_to_shape as fit_array_to_shape
 from beamz.lattice import (
+    _ACTIVE_2D,
+    _FIELD_COMPONENTS,
+    _raw_difference,
+    h_boundary_views,
+    metric_adjacent_difference,
+    yee_curl_terms,
+)
+from beamz.lattice import (
     adjacent_difference as _adjacent_difference,
 )
 from beamz.lattice import (
     build_h_boundary_views_for_e_3d as build_h_boundary_views_for_e_3d,
 )
-from beamz.lattice import h_boundary_views, metric_adjacent_difference, yee_curl_terms
 from beamz.simulation.boundary_masks import AxisMask, compact_mask
 from beamz.simulation.material_blocks import material_values, reciprocal_material
 from beamz.simulation.model import (
@@ -31,7 +39,7 @@ from beamz.simulation.model import (
     SimulationState,
     UpdateCoefficients,
 )
-from beamz.simulation.tensor_regions import TensorRegion
+from beamz.simulation.tensor_regions import TensorRegion, _cell_support
 
 # Logical shapes describe physics while storage shapes may contain device padding. Every
 # phase must preserve this distinction so padded cells never reach results or monitors.
@@ -79,11 +87,7 @@ def advance_e_centered_tensor(
     # Extend the active nodes by one zero halo, then use the same Yee sites
     # and shared-node averaging as a local dispersive region.
     region = inverse_offdiagonal
-    cells, padding = [], []
-    for (a, b), size in zip(region.bounds, region.node_shape, strict=True):
-        low, high = int(a > 0), int(b < size)
-        cells.append(slice(a - low, b + high - 1))
-        padding.append((low, high))
+    cells, padding = _cell_support(region.bounds, region.node_shape)
     values = jnp.pad(region.values, (*padding, (0, 0)))
     if cell_widths is not None:
         widths = list(cell_widths)
@@ -93,7 +97,7 @@ def advance_e_centered_tensor(
                 widths[index] = w[part]
         cell_widths = tuple(widths)
 
-    box = _yee_box("E", components, tuple(cells), cell_widths, seams)
+    box = _yee_box("E", components, cells, cell_widths, seams)
     local = tuple(curl[s] for curl, s in zip(curls, box.slices, strict=True))
 
     def entry(row: int, col: int):
@@ -149,59 +153,44 @@ def apply_zero_mask(field, mask):
     if isinstance(mask, SeparableMask):
         mask = compact_mask(mask)
     if isinstance(mask, AxisMask):
-        combined = jnp.asarray(False)
-        for profile in mask.profiles:
-            combined = combined | jnp.asarray(profile)
-        return jnp.where(combined, 0.0, field)
+        mask = reduce(operator.or_, mask.profiles, jnp.asarray(False))
     return field if mask is None else jnp.where(mask, 0.0, field)
-
-
-def _axis_region(ndim, axis, start, stop):
-    region = [slice(None)] * ndim
-    region[axis] = slice(start, stop)
-    return tuple(region)
 
 
 def _pack_cpml_slab(arr, slab):
     """Gather the active low/high edge regions of one derivative."""
-    xp = np if isinstance(arr, np.ndarray) else jnp
-    axis, low, high = int(slab.axis), int(slab.low), int(slab.high)
-    if low <= 0 and high <= 0:
-        return xp.zeros(slab.shape, dtype=arr.dtype)
-    parts = []
-    if low:
-        parts.append(arr[_axis_region(arr.ndim, axis, 0, low)])
-    logical_stop = (
-        int(arr.shape[axis]) if int(slab.logical_stop) < 0 else int(slab.logical_stop)
-    )
-    if high:
-        parts.append(
-            arr[_axis_region(arr.ndim, axis, logical_stop - high, logical_stop)]
-        )
-    return parts[0] if len(parts) == 1 else xp.concatenate(parts, axis=axis)
+    return _slab_parts(arr, slab)
 
 
 def _unpack_cpml_slab(base, packed, slab):
     """Rebuild a derivative with its packed low/high CPML corrections."""
+    return _slab_parts(base, slab, packed)
+
+
+def _slab_parts(base, slab, packed=None):
+    """Use the same logical edge intervals for extraction and replacement."""
     axis, low, high = int(slab.axis), int(slab.low), int(slab.high)
+    xp = np if packed is None and isinstance(base, np.ndarray) else jnp
     if not low and not high:
-        return base
-    logical_stop = (
-        int(base.shape[axis]) if int(slab.logical_stop) < 0 else int(slab.logical_stop)
-    )
-    parts = []
-    if low:
-        parts.append(packed[_axis_region(packed.ndim, axis, 0, low)])
-    middle_stop = logical_stop - high
-    if middle_stop > low:
-        parts.append(base[_axis_region(base.ndim, axis, low, middle_stop)])
-    if high:
-        parts.append(packed[_axis_region(packed.ndim, axis, low, low + high)])
-    if logical_stop < int(base.shape[axis]):
-        parts.append(
-            base[_axis_region(base.ndim, axis, logical_stop, int(base.shape[axis]))]
+        return xp.zeros(slab.shape, base.dtype) if packed is None else base
+    size = base.shape[axis]
+    stop = size if slab.logical_stop < 0 else int(slab.logical_stop)
+    if packed is None:
+        spans = ((base, 0, low), (base, stop - high, stop))
+    else:
+        spans = (
+            (packed, 0, low),
+            (base, low, stop - high),
+            (packed, low, low + high),
+            (base, stop, size),
         )
-    return parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=axis)
+    leading = (slice(None),) * (axis % base.ndim)
+    parts = [
+        values[(*leading, slice(start, end))]
+        for values, start, end in spans
+        if start < end
+    ]
+    return parts[0] if len(parts) == 1 else xp.concatenate(parts, axis=axis)
 
 
 def _active_slab_counts(a, inv_kappa, axis):
@@ -209,31 +198,25 @@ def _active_slab_counts(a, inv_kappa, axis):
         np.abs(np.asarray(inv_kappa) - 1.0) > 1e-7
     )
     transverse = tuple(index for index in range(active.ndim) if index != axis)
-    active = np.any(active, axis=transverse) if transverse else active
-    low = next((i for i, value in enumerate(active) if not value), active.size)
-    tail = active[low:][::-1]
-    high = next((i for i, value in enumerate(tail) if not value), tail.size)
-    return int(low), int(high)
+    active = np.any(active, axis=transverse)
+    interior = np.flatnonzero(~active)
+    if not interior.size:
+        return active.size, 0
+    return int(interior[0]), active.size - int(interior[-1]) - 1
 
 
 def compile_cpml_term(*, component, axis, sign, sigma, kappa, alpha, dt, full_shape):
     """Precompute and pack one dimension-independent CPML recurrence."""
-    a, b, inv_kappa = cpml_coefficients(sigma, kappa, alpha, dt)
-    low, high = _active_slab_counts(a, inv_kappa, int(axis))
+    axis = int(axis)
+    drive, decay, inverse = cpml_coefficients(sigma, kappa, alpha, dt)
+    low, high = _active_slab_counts(drive, inverse, axis)
     shape = list(full_shape)
-    shape[int(axis)] = low + high
-    slab = CpmlPackedSlabSpec(
-        int(axis), low, high, tuple(shape), int(full_shape[int(axis)])
+    shape[axis] = low + high
+    slab = CpmlPackedSlabSpec(axis, low, high, tuple(shape), int(full_shape[axis]))
+    drive, decay, inverse = (
+        _pack_cpml_slab(value, slab) for value in (drive, decay, inverse)
     )
-    return CpmlTerm(
-        str(component),
-        int(axis),
-        float(sign),
-        _pack_cpml_slab(a, slab),
-        _pack_cpml_slab(b, slab),
-        _pack_cpml_slab(inv_kappa, slab),
-        slab,
-    )
+    return CpmlTerm(str(component), axis, float(sign), drive, decay, inverse, slab)
 
 
 def correct_cpml_term(derivative, psi, term):
@@ -253,19 +236,20 @@ def correct_cpml_term(derivative, psi, term):
     )
 
 
-def precompute_h_update_coefficients(sigma_m, dt):
-    loss = sigma_m * dt / (2.0 * MU_0)
+def _update_coefficients(loss, drive):
     denom = 1.0 + loss
     decay = (1.0 - loss) / denom
-    source = (dt / MU_0) / denom
+    source = drive / denom
     return decay.astype(jnp.float32), source.astype(jnp.float32)
+
+
+def precompute_h_update_coefficients(sigma_m, dt):
+    return _update_coefficients(sigma_m * dt / (2.0 * MU_0), dt / MU_0)
 
 
 def precompute_e_update_coefficients(shape, conductivity, permittivity, dt, region):
     loss = conductivity * dt / (2.0 * EPS_0 * permittivity)
-    denom = 1.0 + loss
-    decay = ((1.0 - loss) / denom).astype(jnp.float32)
-    source = ((dt / (EPS_0 * permittivity)) / denom).astype(jnp.float32)
+    decay, source = _update_coefficients(loss, dt / (EPS_0 * permittivity))
     return (
         jnp.ones(shape, dtype=jnp.float32).at[region].set(decay),
         jnp.zeros(shape, dtype=jnp.float32).at[region].set(source),
@@ -286,10 +270,7 @@ def _derivative(term, field, resolution, metrics, permeable):
         if permeable:
             return metric_adjacent_difference(field, axis, 1 / resolution)
         return jnp.diff(field, axis=axis) / resolution
-    difference = (
-        field[_axis_region(field.ndim, axis, 1, None)]
-        - field[_axis_region(field.ndim, axis, None, -1)]
-    )
+    difference = _raw_difference(field, axis)
     if resolution is None:
         return difference
     return difference / jnp.asarray(resolution, dtype=field.dtype)
@@ -609,8 +590,8 @@ def _phase_update(ctx: CompiledStepContext, phase: Literal["H", "E"]):
     cpml = ctx.boundary.cpml.enabled
     uniform_cpml = is_3d and cpml and not metric
     terms = yee_curl_terms(phase, is_3d, ctx.config.polarization_2d)
-    targets = tuple(dict.fromkeys(term.target for term in terms))
-    sources = tuple(dict.fromkeys(term.source for term in terms))
+    components = _FIELD_COMPONENTS if is_3d else _ACTIVE_2D[ctx.config.polarization_2d]
+    targets = tuple(name for name in components if name[0] == phase)
     prefix = phase.lower()
     memory = f"cpml_psi_{prefix}_terms"
     advance = advance_h_from_coefficients if magnetic else advance_e_from_coefficients
@@ -618,34 +599,30 @@ def _phase_update(ctx: CompiledStepContext, phase: Literal["H", "E"]):
 
     def update(state, context, coeffs):
         boundary = context.boundary
-        fields = {name: getattr(state, name.lower()) for name in targets}
+        fields = {name: getattr(state, name.lower()) for name in components}
         permeable = (
             is_3d and magnetic and not uniform_cpml and bool(coeffs.h_source_x.size)
         )
         curls, next_psi = _yee_curls(
             terms,
-            {name: getattr(state, name.lower()) for name in sources},
+            fields,
             resolution=context.resolution,
             metrics=context.metrics if metric else None,
-            target_shapes={name: field.shape for name, field in fields.items()},
+            target_shapes={name: fields[name].shape for name in targets},
             metallic_edges=boundary.cpml.metallic_edges
             if is_3d
             else boundary.metallic_edges_2d,
             logical_shapes=boundary.logical_component_shapes if is_3d else None,
             periodic_axes=boundary.periodic_axes,
             periodic_phases=boundary.periodic_phases,
-            cpml_terms=(boundary.cpml.h_terms if magnetic else boundary.cpml.e_terms)
-            if cpml
-            else None,
+            cpml_terms=getattr(boundary.cpml, prefix + "_terms") if cpml else None,
             psi=getattr(state, memory) if cpml else (),
             permeable=permeable,
         )
         if not magnetic and len(targets) > 1 and coeffs.e_inverse_offdiagonal.size:
 
             def electric(kind: str) -> tuple:
-                return tuple(
-                    getattr(coeffs, "e_" + kind + "_" + name[1]) for name in targets
-                )
+                return tuple(getattr(coeffs, f"e_{kind}_{name[1]}") for name in targets)
 
             widths = (
                 constitutive_cell_widths(context.metrics)
@@ -656,7 +633,7 @@ def _phase_update(ctx: CompiledStepContext, phase: Literal["H", "E"]):
                 boundary.periodic_axes, boundary.periodic_phases, 3 if is_3d else 2
             )
             values = advance_e_centered_tensor(
-                tuple(fields.values()),
+                tuple(fields[name] for name in targets),
                 tuple(curls.values()),
                 electric("inverse_diagonal"),
                 coeffs.e_inverse_offdiagonal,
@@ -681,9 +658,8 @@ def _phase_update(ctx: CompiledStepContext, phase: Literal["H", "E"]):
                     return field + material_values(source) * (curl - sigma * field)
                 inverse = None
                 if not magnetic:
-                    inverse = reciprocal_material(
-                        getattr(coeffs, "e_permittivity_" + axis)
-                    )
+                    epsilon = getattr(coeffs, "e_permittivity_" + axis)
+                    inverse = reciprocal_material(epsilon)
                 return _lossy_update(
                     field,
                     curl,

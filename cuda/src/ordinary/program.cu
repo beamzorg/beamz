@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <utility>
 
 #include "abi_layout.h"
@@ -64,18 +65,14 @@ bool UniformCpml(const BeamzProgramLaunch& program) {
                                             program.e_ba.uniform_cpml_thickness == width));
 }
 
-int64_t MagneticExtent(const BeamzLaunch& magnetic, int axis) {
-  return std::min({magnetic.outputs[0].dims[axis], magnetic.outputs[1].dims[axis],
-                   magnetic.outputs[2].dims[axis]});
-}
+using beamz::cuda::dispatch::MagneticExtent;
+using beamz::cuda::dispatch::SameShape;
 
 bool CombinedCpmlCoreSupported(const BeamzProgramLaunch& program, int margin = 0) {
   if (!UniformCpml(program)) return false;
   const auto valid = [](const BeamzLaunch& magnetic, const BeamzLaunch& electric) {
-    if (magnetic.metric_kind != 0 || electric.metric_kind != 0) return false;
-    for (int material = 6; material < 12; ++material)
-      if (magnetic.inputs[material].rank != 0) return false;
-    return true;
+    return magnetic.metric_kind == 0 && electric.metric_kind == 0 &&
+           beamz::cuda::dispatch::ScalarMaterial(magnetic);
   };
   if (!valid(program.h_ab, program.e_ab) ||
       (program.field_bank_count >= 2 && !valid(program.h_ba, program.e_ba))) return false;
@@ -175,13 +172,8 @@ cudaError_t ValidateProgram(const BeamzProgramLaunch& program) {
       const auto& reference =
           c < 3 ? program.h_ab.inputs[c] : program.e_ab.inputs[c - 3];
       const auto& scratch = program.pair_fields[c];
-      if (scratch.rank != 3 || scratch.element_type != kBeamzF32 ||
-          !scratch.data || BeamzCheckedElements(scratch) < 0 ||
-          scratch.data == reference.data)
-        return cudaErrorInvalidValue;
-      for (int axis = 0; axis < 3; ++axis)
-        if (scratch.dims[axis] != reference.dims[axis])
-          return cudaErrorInvalidValue;
+      if (!ValidBuffer(scratch, kBeamzF32, 3) || scratch.data == reference.data ||
+          !SameShape(scratch, reference)) return cudaErrorInvalidValue;
     }
   }
   if (const auto error = ValidateMonitors(program.monitors); error != cudaSuccess) return error;
@@ -287,6 +279,12 @@ struct YeeStep {
   }
 };
 
+cudaError_t ProgramGraph(cudaStream_t stream, const BeamzProgramLaunch& program,
+                         const std::string& key, const std::function<cudaError_t()>& enqueue) {
+  return BeamzLaunchGraph(stream, key, FlagEnabled(program.h_ab, kBeamzGraphCache),
+                          program.graph_cache_capacity, enqueue);
+}
+
 int LaunchInPlaceProgram(void* raw_stream, const BeamzProgramLaunch& program,
                          const BeamzNativeStepEffects* effects = nullptr) {
   const auto stream = static_cast<cudaStream_t>(raw_stream);
@@ -308,48 +306,25 @@ int LaunchInPlaceProgram(void* raw_stream, const BeamzProgramLaunch& program,
     }
     return cudaSuccess;
   };
-  return BeamzLaunchGraph(stream, key, FlagEnabled(program.h_ab, kBeamzGraphCache),
-                          program.graph_cache_capacity, enqueue);
+  return ProgramGraph(stream, program, key, enqueue);
 }
 
-int LaunchTemporalYeeProgram(void* raw_stream,
-                             const BeamzProgramLaunch& program) {
-  const BeamzLaunch& h_ab = program.h_ab;
-  const BeamzLaunch& e_ab = program.e_ab;
-  const BeamzLaunch& h_ba = program.h_ba;
-  const BeamzLaunch& e_ba = program.e_ba;
-  auto stream = reinterpret_cast<cudaStream_t>(raw_stream);
-
-  BeamzLaunch h_tail = h_ab;
-  BeamzLaunch e_tail = e_ab;
-  for (int component = 0; component < 3; ++component) {
-    h_tail.outputs[component] = h_ba.outputs[component];
-    e_tail.inputs[3 + component] = h_tail.outputs[component];
-    e_tail.outputs[component] = e_ba.outputs[component];
-  }
-
-  const std::string graph_key =
-      BeamzGraphKey("temporal-yee", raw_stream, program);
-  const bool cache_enabled = FlagEnabled(h_ab, kBeamzGraphCache);
-  auto enqueue = [&]() {
-    cudaError_t error = cudaSuccess;
-    for (int32_t pair = 0; pair < program.nsteps / 2; ++pair) {
-      error = BeamzEnqueueFusedFullStep(stream, h_ab, e_ab);
-      if (error != cudaSuccess) return error;
-      error = BeamzEnqueueFusedFullStep(stream, h_ba, e_ba);
+int LaunchTemporalYeeProgram(void* raw_stream, const BeamzProgramLaunch& program) {
+  const auto stream = static_cast<cudaStream_t>(raw_stream);
+  return ProgramGraph(stream, program, BeamzGraphKey("temporal-yee", raw_stream, program), [&]() {
+    for (int step = 0; step < program.nsteps / 2 * 2; ++step) {
+      const auto error = BeamzEnqueueFusedFullStep(stream, step & 1 ? program.h_ba : program.h_ab,
+                                                  step & 1 ? program.e_ba : program.e_ab);
       if (error != cudaSuccess) return error;
     }
-    for (int32_t step = 2 * (program.nsteps / 2); step < program.nsteps;
-         ++step) {
-      error = BeamzEnqueuePhase(raw_stream, h_tail);
-      if (error != cudaSuccess) return error;
-      error = BeamzEnqueuePhase(raw_stream, e_tail);
-      if (error != cudaSuccess) return error;
-    }
-    return error;
-  };
-  return BeamzLaunchGraph(stream, graph_key, cache_enabled,
-                          program.graph_cache_capacity, enqueue);
+    if (!(program.nsteps & 1)) return cudaSuccess;
+    auto magnetic = program.h_ab, electric = program.e_ab;
+    std::copy_n(program.h_ba.outputs, 3, magnetic.outputs);
+    std::copy_n(program.h_ba.outputs, 3, electric.inputs + 3);
+    std::copy_n(program.e_ba.outputs, 3, electric.outputs);
+    const auto error = BeamzEnqueuePhase(stream, magnetic);
+    return error == cudaSuccess ? BeamzEnqueuePhase(stream, electric) : error;
+  });
 }
 
 // The ring kernel is tuned on GA102. Keep the established phase queue for
@@ -358,13 +333,11 @@ int LaunchTemporalYeeProgram(void* raw_stream,
 // tile tails and shell intersections without allocating multi-million-cell
 // grids.
 bool FuseCpmlCore(const BeamzProgramLaunch &program) {
-  if (!ScheduleFlagEnabled(program, kNativeScheduleCombinedCpmlCore))
-    return false;
-  const char *override = std::getenv("BEAMZ_CUDA_CPML_CORE_FUSION");
-  if (override != nullptr && std::strcmp(override, "0") == 0)
-    return false;
-  if (override != nullptr && std::strcmp(override, "1") == 0)
-    return true;
+  if (!ScheduleFlagEnabled(program, kNativeScheduleCombinedCpmlCore)) return false;
+  if (const char* choice = std::getenv("BEAMZ_CUDA_CPML_CORE_FUSION")) {
+    if (!std::strcmp(choice, "0")) return false;
+    if (!std::strcmp(choice, "1")) return true;
+  }
   int64_t shape[3];
   for (int axis = 0; axis < 3; ++axis) shape[axis] = MagneticExtent(program.h_ab, axis);
   if (shape[2] < kCpmlFusionMinWidth ||
@@ -408,34 +381,30 @@ cudaError_t EnqueueTemporalPairProgram(cudaStream_t stream,
     BeamzBindFields(h1, e1, input, intermediate);
     BeamzBindFields(h2, e2, intermediate, output);
     auto error = cudaSuccess;
-    if (cpml_pair) {
-      const auto &hp = (pair & 1) ? program.h_ba : program.h_ab;
-      const auto &ep = (pair & 1) ? program.e_ba : program.e_ab;
-      for (int t=0;t<6;++t) {
-        h1.inputs[31+t]=hp.inputs[31+t]; h1.outputs[3+t]=hp.outputs[3+t];
-        e1.inputs[31+t]=ep.inputs[31+t]; e1.outputs[3+t]=ep.outputs[3+t];
+    const int step = 2 * pair;
+    if (cpml_pair && (pair & 1)) {
+      for (int term = 0; term < kCpmlTermCount; ++term) {
+        h1.inputs[31 + term] = program.h_ba.inputs[31 + term];
+        h1.outputs[3 + term] = program.h_ba.outputs[3 + term];
+        e1.inputs[31 + term] = program.e_ba.inputs[31 + term];
+        e1.outputs[3 + term] = program.e_ba.outputs[3 + term];
       }
-      error = BeamzEnqueueTemporalCpml(stream,h1,e1,output,program.source_groups,
-                                      2*pair,program.pair_publication,cpml_tile);
+    }
+    if (cpml_pair || rolling) {
+      const auto enqueue = cpml_pair ? BeamzEnqueueTemporalCpml : BeamzEnqueueCpmlPairCore;
+      error = enqueue(stream, h1, e1, output, program.source_groups, step,
+                      program.pair_publication, cpml_pair ? cpml_tile : pair_tile);
       if (error != cudaSuccess) return error;
-    } else if (rolling) {
-      error = BeamzEnqueueCpmlPairCore(stream, h1, e1, output,
-                                       program.source_groups, 2 * pair,
-                                       program.pair_publication, pair_tile);
-      if (error != cudaSuccess)
-        return error;
     }
     if (!cpml_pair) {
-      error = sequence.Temporal(2 * pair, h1, e1, route, tile, spatial, StepEnd::BeforeObservation);
+      error = sequence.Temporal(step, h1, e1, route, tile, spatial, StepEnd::BeforeObservation);
       if (error != cudaSuccess) return error;
-      error = sequence.Temporal(2 * pair + 1, h2, e2, route, tile, spatial, StepEnd::BeforeObservation);
+      error = sequence.Temporal(step + 1, h2, e2, route, tile, spatial, StepEnd::BeforeObservation);
       if (error != cudaSuccess) return error;
     }
     if (program.monitors) {
-      error = BeamzEnqueueDftPair(stream, h1, e1, h2, e2, *program.monitors,
-                                  2 * pair);
-      if (error != cudaSuccess)
-        return error;
+      error = BeamzEnqueueDftPair(stream, h1, e1, h2, e2, *program.monitors, step);
+      if (error != cudaSuccess) return error;
     }
   }
   if (program.nsteps & 1) {
@@ -448,24 +417,25 @@ cudaError_t EnqueueTemporalPairProgram(cudaStream_t stream,
   return cudaSuccess;
 }
 
-int LaunchTemporalCpmlProgram(void *raw_stream,
-                              const BeamzProgramLaunch &program) {
-  const BeamzLaunch &h_ab = program.h_ab;
-  const BeamzLaunch &e_ab = program.e_ab;
-  const BeamzLaunch &h_ba = program.h_ba;
-  const BeamzLaunch &e_ba = program.e_ba;
-  auto stream = reinterpret_cast<cudaStream_t>(raw_stream);
+int TileChoice(const char* name, std::initializer_list<const char*> choices, bool allow_auto = false) {
+  const auto* value = std::getenv(name);
+  if (!value || (allow_auto && !std::strcmp(value, "auto"))) return 0;
+  const auto found = std::find_if(choices.begin(), choices.end(),
+                                  [&](const char* choice) { return !std::strcmp(value, choice); });
+  return found == choices.end() ? -1 : int(found - choices.begin());
+}
+
+int LaunchTemporalCpmlProgram(void* raw_stream, const BeamzProgramLaunch& program) {
+  const auto& h_ab = program.h_ab;
+  const auto& e_ab = program.e_ab;
+  const auto stream = static_cast<cudaStream_t>(raw_stream);
   const bool fused_core = FuseCpmlCore(program);
-  int tile = 0;
-  if (const char *value = std::getenv("BEAMZ_CUDA_CPML_TILE")) {
-    if (std::strcmp(value, "64x4x8") == 0)
-      tile = 1;
-    else if (std::strcmp(value, "32x4x8") == 0)
-      tile = 2;
-    else if (std::strcmp(value, "32x8x8") != 0 &&
-             std::strcmp(value, "auto") != 0)
-      return cudaErrorInvalidValue;
-  }
+  const int tile = TileChoice("BEAMZ_CUDA_CPML_TILE", {"32x8x8", "64x4x8", "32x4x8"}, true);
+  const int pair_tile = program.field_bank_count != 3 ? 0 :
+      TileChoice("BEAMZ_CUDA_PAIR_TILE", {"16x8x16", "32x4x16", "32x8x16", "single"});
+  const int cpml_tile = !FlagEnabled(h_ab, kBeamzCpmlPair) ? 0 :
+      TileChoice("BEAMZ_CUDA_CPML_PAIR_TILE", {"16x8x16", "16x8x4", "oriented"});
+  if (tile < 0 || pair_tile < 0 || cpml_tile < 0) return cudaErrorInvalidValue;
   // Source batching regressed the large unfused graph by 3.5% on GA102.
   // Preserve its established launch sequence; small and fused runs benefit.
   const auto &shape = h_ab.outputs[0].dims;
@@ -474,30 +444,8 @@ int LaunchTemporalCpmlProgram(void *raw_stream,
   std::string graph_key =
       BeamzGraphKey(fused_core ? "temporal-cpml-fused-core" : "temporal-cpml",
                     raw_stream, program);
-  graph_key.append(reinterpret_cast<const char *>(&tile), sizeof(tile));
-  int pair_tile = 0;
-  if (program.field_bank_count == 3) {
-    const char *choice = std::getenv("BEAMZ_CUDA_PAIR_TILE");
-    if (choice && std::strcmp(choice, "32x4x16") == 0)
-      pair_tile = 1;
-    else if (choice && std::strcmp(choice, "32x8x16") == 0)
-      pair_tile = 2;
-    else if (choice && std::strcmp(choice, "single") == 0)
-      pair_tile = 3;
-    else if (choice && std::strcmp(choice, "16x8x16") != 0)
-      return cudaErrorInvalidValue;
-  }
-  graph_key.append(reinterpret_cast<const char *>(&pair_tile),
-                   sizeof(pair_tile));
-  int cpml_tile=0;
-  if (FlagEnabled(h_ab,kBeamzCpmlPair)) {
-    if (const char *choice=std::getenv("BEAMZ_CUDA_CPML_PAIR_TILE")) {
-      if (std::strcmp(choice,"16x8x4")==0) cpml_tile=1;
-      else if (std::strcmp(choice,"oriented")==0) cpml_tile=2;
-      else if (std::strcmp(choice,"16x8x16")!=0) return cudaErrorInvalidValue;
-    }
-  }
-  graph_key.append(reinterpret_cast<const char *>(&cpml_tile),sizeof(cpml_tile));
+  for (int selected : {tile, pair_tile, cpml_tile})
+    graph_key.append(reinterpret_cast<const char*>(&selected), sizeof(selected));
   const char *spatial_choice=std::getenv("BEAMZ_CUDA_CPML_SPATIAL");
   bool spatial=spatial_choice && std::strcmp(spatial_choice,"1")==0 &&
       CombinedCpmlCoreSupported(program) && !FlagEnabled(h_ab,kBeamzCpmlPair);
@@ -506,7 +454,6 @@ int LaunchTemporalCpmlProgram(void *raw_stream,
     spatial &= h_ab.inputs[31+t].element_type==psi_type &&
                e_ab.inputs[31+t].element_type==psi_type;
   graph_key.append(reinterpret_cast<const char *>(&spatial),sizeof(spatial));
-  const bool cache_enabled = FlagEnabled(h_ab, kBeamzGraphCache);
 
   auto enqueue = [&]() {
     if (program.field_bank_count == 3)
@@ -516,15 +463,14 @@ int LaunchTemporalCpmlProgram(void *raw_stream,
     const auto route = fused_core ? SourceRoute::FusedCore
                                   : batch_sources ? SourceRoute::Batch : SourceRoute::Separate;
     for (int step = 0; step < program.nsteps; ++step) {
-      const auto& magnetic = (step & 1) ? h_ba : h_ab;
-      const auto& electric = (step & 1) ? e_ba : e_ab;
+      const auto& magnetic = (step & 1) ? program.h_ba : h_ab;
+      const auto& electric = (step & 1) ? program.e_ba : e_ab;
       const auto error = sequence.Temporal(step, magnetic, electric, route, tile, spatial);
       if (error != cudaSuccess) return error;
     }
     return cudaSuccess;
   };
-  return BeamzLaunchGraph(stream, graph_key, cache_enabled,
-                          program.graph_cache_capacity, enqueue);
+  return ProgramGraph(stream, program, graph_key, enqueue);
 }
 
 }  // namespace
@@ -553,17 +499,17 @@ int BeamzLaunchProgramEffects(void* stream, const BeamzProgramLaunch& program,
 }
 
 namespace {
-bool ValidReplayTape(const BeamzBuffer& tape, const BeamzBuffer& field,
-                     int32_t steps) {
-  if (tape.rank != 4 || tape.element_type != kBeamzF32 ||
-      field.rank != 3 || field.element_type != kBeamzF32 ||
-      tape.dims[0] != steps || field.compact_slots ||
-      field.row_stride != field.dims[2] ||
-      field.plane_stride != field.dims[1] * field.dims[2]) return false;
-  for (int axis = 0; axis < 3; ++axis) {
-    if (field.dims[axis] != tape.dims[axis + 1]) return false;
-  }
-  return field.dims[0] * field.plane_stride == 0 || (tape.data && field.data);
+bool CanonicalField(const BeamzBuffer& field) {
+  return field.rank == 3 && field.element_type == kBeamzF32 && !field.compact_slots &&
+         field.row_stride == field.dims[2] && field.plane_stride == field.dims[1] * field.dims[2];
+}
+
+bool AppendTape(std::string& key, const BeamzBuffer& tape, const BeamzBuffer& field, int steps) {
+  if (!CanonicalField(field) || tape.rank != 4 || tape.element_type != kBeamzF32 ||
+      tape.dims[0] != steps || !std::equal(field.dims, field.dims + 3, tape.dims + 1) ||
+      (field.dims[0] * field.plane_stride != 0 && (!tape.data || !field.data))) return false;
+  BeamzAppendBufferKey(&key, tape);
+  return true;
 }
 
 BeamzBuffer ReplayFrame(const BeamzBuffer& tape, BeamzBuffer field, int step) {
@@ -594,19 +540,13 @@ int BeamzLaunchReplayTape(void* raw_stream, const BeamzProgramLaunch& program,
   if (auto error = ValidateProgram(program); error != cudaSuccess) return error;
   const auto stream = reinterpret_cast<cudaStream_t>(raw_stream);
   auto key = BeamzGraphKey("adjoint-replay-tape", raw_stream, program);
-  for (int component = 0; component < 3; ++component) {
-    if (!ValidReplayTape(magnetic_tape[component], program.h_ab.inputs[component],
-                         program.nsteps))
+  for (int component = 0; component < 3; ++component)
+    if (!AppendTape(key, magnetic_tape[component], program.h_ab.inputs[component], program.nsteps))
       return cudaErrorInvalidValue;
-    BeamzAppendBufferKey(&key, magnetic_tape[component]);
-  }
   constexpr int psi_input = 13 + 3 * kCpmlTermCount;
-  for (int term = 0; term < program.e_ab.nterms; ++term) {
-    if (!ValidReplayTape(electric_psi_tape[term], program.e_ab.inputs[psi_input + term],
-                         program.nsteps))
+  for (int term = 0; term < program.e_ab.nterms; ++term)
+    if (!AppendTape(key, electric_psi_tape[term], program.e_ab.inputs[psi_input + term], program.nsteps))
       return cudaErrorInvalidValue;
-    BeamzAppendBufferKey(&key, electric_psi_tape[term]);
-  }
   const bool split_cpml = ScheduleFlagEnabled(program, kNativeScheduleCombinedCpmlCore);
   const auto enqueue = [&]() {
     auto current = program;
@@ -643,8 +583,7 @@ int BeamzLaunchReplayTape(void* raw_stream, const BeamzProgramLaunch& program,
     }
     return cudaSuccess;
   };
-  return BeamzLaunchGraph(stream, key, FlagEnabled(program.h_ab, kBeamzGraphCache),
-                          program.graph_cache_capacity, enqueue);
+  return ProgramGraph(stream, program, key, enqueue);
 }
 
 int BeamzLaunchCurlTape(void *raw_stream, const BeamzProgramLaunch &program,
@@ -657,16 +596,11 @@ int BeamzLaunchCurlTape(void *raw_stream, const BeamzProgramLaunch &program,
   const auto &h = program.h_ab;
   const auto &e = program.e_ab;
   auto key = BeamzGraphKey("adjoint-electric-curl-tape", raw_stream, program);
-  for (int c = 0; c < 3; ++c) {
-    if (!ValidReplayTape(curls[c], e.outputs[c], program.nsteps) ||
-        e.inputs[9 + c].element_type != kBeamzF32)
-      return cudaErrorInvalidValue;
-    BeamzAppendBufferKey(&key, curls[c]);
-    if (old_e) {
-      if (!ValidReplayTape(old_e[c], e.outputs[c], program.nsteps))
-        return cudaErrorInvalidValue;
-      BeamzAppendBufferKey(&key, old_e[c]);
-    }
+  for (int component = 0; component < 3; ++component) {
+    const auto& field = e.outputs[component];
+    if (e.inputs[9 + component].element_type != kBeamzF32 ||
+        !AppendTape(key, curls[component], field, program.nsteps) ||
+        (old_e && !AppendTape(key, old_e[component], field, program.nsteps))) return cudaErrorInvalidValue;
   }
   const bool split_cpml =
       ScheduleFlagEnabled(program, kNativeScheduleCombinedCpmlCore);
@@ -690,8 +624,7 @@ int BeamzLaunchCurlTape(void *raw_stream, const BeamzProgramLaunch &program,
     }
     return cudaSuccess;
   };
-  return BeamzLaunchGraph(stream, key, FlagEnabled(h, kBeamzGraphCache),
-                          program.graph_cache_capacity, enqueue);
+  return ProgramGraph(stream, program, key, enqueue);
 }
 
 int BeamzLaunchMstep(void *raw_stream, const BeamzMstepLaunch &launch) {
@@ -710,76 +643,52 @@ int BeamzLaunchMstep(void *raw_stream, const BeamzMstepLaunch &launch) {
   if (program.h_ab.metric_kind != 0 || program.field_bank_count != 1 ||
       program.source_group_count != 9)
     return cudaErrorInvalidValue;
-  int extent[3] = {};
-  for (int c = 0; c < 6; ++c) {
-    const auto &reference =
-        c < 3 ? program.h_ab.outputs[c] : program.e_ab.outputs[c - 3];
-    const auto &final = launch.final_fields[c];
-    const auto &scratch = launch.scratch_fields[c];
-    if (final.rank != 3 || final.element_type != kBeamzF32 || !final.data ||
-        scratch.rank != 1 || scratch.element_type != kBeamzF32 ||
-        !scratch.data || scratch.dims[0] < 128 || scratch.dims[0] % 128 ||
-        BeamzCheckedElements(final) < 0 || BeamzCheckedElements(scratch) < 0 ||
-        final.data == reference.data || scratch.data == reference.data ||
-        scratch.data == final.data)
-      return cudaErrorInvalidValue;
-    // The core bypasses compact/padded addressing for full field banks.
-    for (const auto &field : {reference, final})
-      if (field.compact_slots || field.row_stride != field.dims[2] ||
-          field.plane_stride != field.dims[1] * field.dims[2])
-        return cudaErrorInvalidValue;
-    for (int a = 0; a < 3; ++a) {
-      if (final.dims[a] != reference.dims[a])
-        return cudaErrorInvalidValue;
-      extent[a] = std::max(extent[a], static_cast<int>(reference.dims[a]));
-    }
-    if (scratch.dims[0] != launch.scratch_fields[0].dims[0])
-      return cudaErrorInvalidValue;
-  }
-  const BeamzBuffer buffers[] = {launch.bounds, launch.core_masks, launch.slots,
-                                 launch.first_cells, launch.edge_cells};
-  for (const auto &b : buffers)
-    if (b.element_type != kBeamzS32 || !b.data || BeamzCheckedElements(b) < 0)
-      return cudaErrorInvalidValue;
-  const int qy = ((extent[1] + 15) / 16) * 2, qx = ((extent[2] + 31) / 32) * 2;
-  if (launch.bounds.rank != 1 || launch.bounds.dims[0] != 2 ||
-      launch.core_masks.rank != 2 || launch.core_masks.dims[0] != qy / 2 ||
-      launch.core_masks.dims[1] != qx / 2 || launch.slots.rank != 3 ||
-      launch.slots.dims[0] != extent[0] || launch.slots.dims[1] != qy ||
-      launch.slots.dims[2] != qx || launch.first_cells.rank != 1 ||
-      launch.edge_cells.rank != 1 ||
-      launch.first_cells.dims[0] >
-          static_cast<int64_t>(extent[0]) * extent[1] * extent[2] ||
-      launch.edge_cells.dims[0] > launch.first_cells.dims[0])
-    return cudaErrorInvalidValue;
   BeamzBuffer original[6], scratch[6];
-  for (int c = 0; c < 6; ++c) {
-    original[c] = c < 3 ? program.h_ab.outputs[c] : program.e_ab.outputs[c - 3];
-    scratch[c] = original[c];
-    scratch[c].data = launch.scratch_fields[c].data;
-    scratch[c].compact_slots = static_cast<const int *>(launch.slots.data);
-    scratch[c].compact_ny = qy;
-    scratch[c].compact_nx = qx;
+  std::copy_n(program.h_ab.outputs, 3, original);
+  std::copy_n(program.e_ab.outputs, 3, original + 3);
+  const auto geometry = beamz::cuda::dispatch::Geometry(original, 6);
+  const int nx = geometry.max_x, ny = geometry.max_y, nz = geometry.max_z;
+  const int qy = ((ny + 15) / 16) * 2, qx = ((nx + 31) / 32) * 2;
+  for (int field = 0; field < 6; ++field) {
+    const auto& reference = original[field];
+    const auto& final = launch.final_fields[field];
+    const auto& compact = launch.scratch_fields[field];
+    // The core bypasses compact/padded addressing for full field banks.
+    if (!ValidBuffer(final, kBeamzF32, 3) || !ValidBuffer(compact, kBeamzF32, 1) ||
+        !CanonicalField(reference) || !CanonicalField(final) || !SameShape(final, reference) ||
+        compact.dims[0] < 128 || compact.dims[0] % 128 || compact.dims[0] != launch.scratch_fields[0].dims[0] ||
+        final.data == reference.data || compact.data == reference.data || compact.data == final.data)
+      return cudaErrorInvalidValue;
+    scratch[field] = reference;
+    scratch[field].data = compact.data;
+    scratch[field].compact_slots = static_cast<const int*>(launch.slots.data);
+    scratch[field].compact_ny = qy;
+    scratch[field].compact_nx = qx;
   }
+  if (!ValidBuffer(launch.bounds, kBeamzS32, 1) || launch.bounds.dims[0] != 2 ||
+      !ValidBuffer(launch.core_masks, kBeamzS32, 2) || launch.core_masks.dims[0] != qy / 2 ||
+      launch.core_masks.dims[1] != qx / 2 || !ValidBuffer(launch.slots, kBeamzS32, 3) ||
+      launch.slots.dims[0] != nz || launch.slots.dims[1] != qy || launch.slots.dims[2] != qx ||
+      !ValidBuffer(launch.first_cells, kBeamzS32, 1) || !ValidBuffer(launch.edge_cells, kBeamzS32, 1) ||
+      launch.first_cells.dims[0] > int64_t(nz) * ny * nx || launch.edge_cells.dims[0] > launch.first_cells.dims[0])
+    return cudaErrorInvalidValue;
   auto phases = [&](const BeamzBuffer *old, const BeamzBuffer *next) {
     auto h = program.h_ab, e = program.e_ab;
     BeamzBindFields(h, e, old, next);
     return std::pair<BeamzLaunch, BeamzLaunch>(h, e);
   };
   auto stream = reinterpret_cast<cudaStream_t>(raw_stream);
-  const bool use_full_intermediates = BEAMZ_CUDA_MSTEP_FULL_INTERMEDIATES;
-  const bool use_inplace_edges =
+  constexpr bool use_full_intermediates = BEAMZ_CUDA_MSTEP_FULL_INTERMEDIATES;
+  bool use_inplace_edges = use_full_intermediates;
 #if BEAMZ_CUDA_MSTEP_INPLACE_EDGES
-      use_full_intermediates || BeamzMstepCanPublish(program.h_ab, program.e_ab);
-#else
-      use_full_intermediates;
+  use_inplace_edges = use_inplace_edges || BeamzMstepCanPublish(program.h_ab, program.e_ab);
 #endif
   std::string key = BeamzGraphKey(
       use_full_intermediates ? "mstep-full-intermediates-k2" :
       (use_inplace_edges ? "mstep-inplace-edges-k2" : "mstep-column-k2"),
       raw_stream, program);
-  for (const auto &b : buffers)
-    BeamzAppendBufferKey(&key, b);
+  for (const auto* buffer : {&launch.bounds, &launch.core_masks, &launch.slots, &launch.first_cells, &launch.edge_cells})
+    BeamzAppendBufferKey(&key, *buffer);
   for (int c = 0; c < 6; ++c) {
     BeamzAppendBufferKey(&key, launch.final_fields[c]);
     BeamzAppendBufferKey(&key, launch.scratch_fields[c]);
@@ -788,74 +697,45 @@ int BeamzLaunchMstep(void *raw_stream, const BeamzMstepLaunch &launch) {
     const BeamzBuffer *current = original;
     const BeamzBuffer *dest = launch.final_fields;
     const YeeStep sequence{stream, program};
-    auto enqueue_core = [&](const auto &p, const BeamzBuffer *next) {
+    const auto enqueue_core = [&]() {
+      const auto core = phases(current, current);
 #if BEAMZ_CUDA_MSTEP_INPLACE_EDGES
       if (use_inplace_edges && !use_full_intermediates)
-        return BeamzEnqueueMstepCorePublish(
-            stream, p.first, p.second, next, launch.scratch_fields,
-            launch.slots, launch.core_masks, launch.bounds);
+        return BeamzEnqueueMstepCorePublish(stream, core.first, core.second, dest,
+            launch.scratch_fields, launch.slots, launch.core_masks, launch.bounds);
 #endif
-      return BeamzEnqueueMstepCore(stream, p.first, p.second, next,
-                                    launch.core_masks, launch.bounds);
+      return BeamzEnqueueMstepCore(stream, core.first, core.second, dest, launch.core_masks, launch.bounds);
     };
-    auto first_edge = [&](const BeamzLaunch &phase) {
-#if BEAMZ_CUDA_MSTEP_FULL_INTERMEDIATES
-      if (use_full_intermediates)
-        return BeamzEnqueueMstepEdgeFull(
-            stream, phase, launch.first_cells, extent[1], extent[2]);
-#endif
-#if BEAMZ_CUDA_MSTEP_INPLACE_EDGES
-      if (use_inplace_edges)
-        return BeamzEnqueueMstepEdgeAndPublish(
-            stream, phase, launch.first_cells, launch.scratch_fields,
-            launch.slots, launch.core_masks, launch.bounds, extent[1], extent[2]);
-#endif
-      return BeamzEnqueueMstepEdge(
-          stream, phase, launch.first_cells, extent[1], extent[2]);
-    };
-    auto second_edge = [&](const BeamzLaunch &phase) {
-#if BEAMZ_CUDA_MSTEP_INPLACE_EDGES || BEAMZ_CUDA_MSTEP_FULL_INTERMEDIATES
-      if (use_inplace_edges)
-        return BeamzEnqueueMstepEdgeFull(
-            stream, phase, launch.edge_cells, extent[1], extent[2]);
-#endif
-      return BeamzEnqueueMstepEdge(
-          stream, phase, launch.edge_cells, extent[1], extent[2]);
-    };
-    for (int step = 0; step + 1 < program.nsteps; step += 2) {
-      const auto advance_first = [&](const BeamzLaunch& phase) {
-        if (phase.phase == 0) {
-          const auto error = enqueue_core(phases(current, current), dest);
-          if (error != cudaSuccess) return error;
-        }
-        return first_edge(phase);
-      };
+    for (int step = 0; step < program.nsteps; ++step) {
+      const bool first = !(step & 1), tail = first && step + 1 == program.nsteps;
       // All frozen-input core reads finish before first_cells updates A. The
       // publication variant copies core H1/E1; FULL_INTERMEDIATES recomputes
       // all S=first_cells directly. The latter only promises correct values
       // at actual second-step/observation dependencies, not discarded halos.
-      const BeamzBuffer *first_fields = use_inplace_edges ? current : scratch;
-      auto first = phases(current, first_fields);
-      if (auto error = sequence.Enqueue(step, first.first, first.second, advance_first);
-          error != cudaSuccess) return error;
+      const auto advance = [&](const BeamzLaunch& phase) {
+        if (tail) return BeamzEnqueuePhase(stream, phase);
+        if (first && phase.phase == 0) {
+          if (auto error = enqueue_core(); error != cudaSuccess) return error;
+        }
+        const auto& cells = first ? launch.first_cells : launch.edge_cells;
+#if BEAMZ_CUDA_MSTEP_INPLACE_EDGES
+        if (first && use_inplace_edges && !use_full_intermediates)
+          return BeamzEnqueueMstepEdgeAndPublish(stream, phase, cells, launch.scratch_fields,
+              launch.slots, launch.core_masks, launch.bounds, ny, nx);
+#endif
+#if BEAMZ_CUDA_MSTEP_INPLACE_EDGES || BEAMZ_CUDA_MSTEP_FULL_INTERMEDIATES
+        if (use_inplace_edges) return BeamzEnqueueMstepEdgeFull(stream, phase, cells, ny, nx);
+#endif
+        return BeamzEnqueueMstepEdge(stream, phase, cells, ny, nx);
+      };
       // E2 must read H2 from the complete destination bank, not from the
       // partially advanced input bank. phases(A,B) preserves that distinction.
-      auto second = phases(first_fields, dest);
-      if (auto error = sequence.Enqueue(step + 1, second.first, second.second, second_edge);
-          error != cudaSuccess) return error;
-      current = dest;
-      dest = current == original ? launch.final_fields : original;
-    }
-    if (program.nsteps % 2) {
-      const int step = program.nsteps - 1;
-      auto tail = phases(current, current);
-      return sequence.Enqueue(step, tail.first, tail.second, [&](const BeamzLaunch& phase) {
-        return BeamzEnqueuePhase(stream, phase);
-      });
+      const auto* intermediate = use_inplace_edges || tail ? current : scratch;
+      const auto pair = first ? phases(current, intermediate) : phases(intermediate, dest);
+      if (auto error = sequence.Enqueue(step, pair.first, pair.second, advance); error != cudaSuccess) return error;
+      if (!first) std::swap(current, dest);
     }
     return cudaSuccess;
   };
-  return BeamzLaunchGraph(stream, key,
-                          FlagEnabled(program.h_ab, kBeamzGraphCache),
-                          program.graph_cache_capacity, enqueue);
+  return ProgramGraph(stream, program, key, enqueue);
 }

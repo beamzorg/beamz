@@ -42,6 +42,26 @@ def cuda_memory_policy_from_env() -> str:
     return policy
 
 
+def _tensor_workspace(coefficients):
+    """Count corrected curls, halo-padded cross terms and scaled diagonals."""
+    from .tensor_regions import TensorRegion, _cell_support
+
+    cross = coefficients.e_inverse_offdiagonal
+    if isinstance(cross, TensorRegion):
+        cells, _ = _cell_support(cross.bounds, cross.node_shape)
+        shape = tuple(region.stop - region.start + 1 for region in cells)
+    else:
+        shape = cross.shape[:3]
+    curls = sum(
+        math.prod(size - (axis == component) for axis, size in enumerate(shape))
+        for component in range(3)
+    )
+    diagonal = sum(
+        getattr(coefficients, f"e_inverse_diagonal_{axis}").size for axis in "xyz"
+    )
+    return 4 * (curls + 3 * math.prod(shape) + diagonal)
+
+
 def cuda_workspace_estimate(
     program, *, donate_state: bool, mstep_plan=None, mstep=False, low_memory=False
 ) -> int:
@@ -53,7 +73,8 @@ def cuda_workspace_estimate(
     With mstep=True and no plan, count only unavoidable mstep allocations. This
     is a lower bound for early rejection, not permission to skip the full check.
     """
-    layout = program.sharding.layout
+    layout, cfg = program.sharding.layout, program.config
+    coefficients, cpml = program.coefficients, program.boundary.cpml
     count = layout.num_devices if layout.enabled else 1
     fields = (
         sum(math.prod(shape) * 4 for shape in layout.padded_shapes.values()) // count
@@ -62,20 +83,13 @@ def cuda_workspace_estimate(
         math.prod(term.slab.shape)
         * 4
         // (count if layout.enabled and term.axis != layout.axis else 1)
-        for term in (*program.boundary.cpml.h_terms, *program.boundary.cpml.e_terms)
+        for term in (*cpml.h_terms, *cpml.e_terms)
     )
     state = fields + psi
-    # Frozen-input streamed graphs may use an alternate bank even without the
-    # temporal-pair flag. Pair graphs can use a third bank. Count those possible
-    # banks conservatively; capacity mode uses only the in-place output state.
-    bank_count = (
-        1
-        if low_memory
-        else 3
-        if program.config.cuda_flags & abi.CUDA_TEMPORAL_PAIR
-        else 2
-    )
-    if mstep or mstep_plan is not None:
+    tensor = coefficients.e_inverse_offdiagonal.size and not layout.enabled
+    if tensor and cfg.backend == "cuda_streamed":
+        workspace = state + _tensor_workspace(coefficients)
+    elif mstep or mstep_plan is not None:
         # Output state, alternate bank, compact intermediate fields and static
         # dependency arrays. Retained caller state is accounted for below.
         workspace = state + fields
@@ -87,46 +101,17 @@ def cuda_workspace_estimate(
             for m in program.monitors
         )
     else:
-        workspace = bank_count * state
-    cross = program.coefficients.e_inverse_offdiagonal
-    if cross.size and not layout.enabled and program.config.backend == "cuda_streamed":
-        from beamz.simulation.tensor_regions import TensorRegion
-
-        shape = (
-            tuple(
-                min(n, hi + 1) - max(0, lo - 1)
-                for (lo, hi), n in zip(cross.bounds, cross.node_shape, strict=True)
-            )
-            if isinstance(cross, TensorRegion)
-            else cross.shape[:3]
+        # Frozen-input streamed graphs may use an alternate bank even without the
+        # temporal-pair flag. Pair graphs can use a third bank. Count those possible
+        # banks conservatively; capacity mode uses only the in-place output state.
+        banks = 3 if cfg.cuda_flags & abi.CUDA_TEMPORAL_PAIR else 2
+        workspace = state if low_memory else banks * state
+    if (layout.enabled and layout.axis == 2) or cfg.cuda_storage_axes != (0, 1, 2):
+        materials = sum(value.size * value.dtype.itemsize for value in coefficients)
+        workspace += (
+            2 * state + materials // count + _rotated_block_workspace_bytes(program)
         )
-        # The tensor graph is in-place. Include its local corrected curls,
-        # padded cross coefficients, and pre-scaled inverse diagonal arrays.
-        workspace = state + 4 * (
-            sum(
-                math.prod(n - int(a == c) for a, n in enumerate(shape))
-                for c in range(3)
-            )
-            + 3 * math.prod(shape)
-            + sum(
-                getattr(program.coefficients, f"e_inverse_diagonal_{c}").size
-                for c in "xyz"
-            )
-        )
-    if (layout.enabled and layout.axis == 2) or program.config.cuda_storage_axes != (
-        0,
-        1,
-        2,
-    ):
-        materials = (
-            sum(value.size * value.dtype.itemsize for value in program.coefficients)
-            // count
-        )
-        workspace += 2 * state + materials
-        workspace += _rotated_block_workspace_bytes(program)
-    if not donate_state:
-        workspace += state
-    return workspace
+    return workspace if donate_state else workspace + state
 
 
 def _cuda_working_set(
@@ -182,15 +167,9 @@ def cuda_capacity_schedule(program, *, donate_state: bool) -> bool:
     if program.config.backend != "cuda_streamed":
         return False
     policy = program.config.cuda_memory_policy
+    _cuda_working_set(program, donate_state=donate_state, enforce=True)
     if policy != "auto":
-        _cuda_working_set(
-            program,
-            donate_state=donate_state,
-            low_memory=policy == "capacity",
-            enforce=True,
-        )
         return policy == "capacity"
-    _cuda_working_set(program, donate_state=donate_state, low_memory=True, enforce=True)
     available = cuda_available_bytes(program)
     # CPU contract tests and older backends may not expose allocator statistics.
     # Explicit capacity mode is available without querying or initializing a GPU.
@@ -218,7 +197,7 @@ def cuda_available_bytes(program) -> int | None:
         workspace = cuda_workspace_estimate(program, donate_state=False)
         static_and_reserve = _cuda_working_set(program, donate_state=False) - workspace
         budgets.append(max(0, budget - static_and_reserve))
-    return min(budgets) if budgets else None
+    return min(budgets, default=None)
 
 
 def check_mstep_workspace(program, plan, *, donate_state):

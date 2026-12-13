@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from functools import partial
 
 import numpy as np
 
+from beamz.devices._placement import SnappedRegion, _snap_launch
+from beamz.devices._placement import snap_mode_source_region as snap_mode_source_region
 from beamz.devices._placement import (
-    SnappedRegion,
-    snap_mode_source_region,
-    snap_mode_source_region_grid,
+    snap_mode_source_region_grid as snap_mode_source_region_grid,
 )
 
-from .policy import candidate_rank, solve_interval
+from .policy import candidate_counts, ranked_candidates, requested_modes, solve_interval
+from .policy import candidate_rank as candidate_rank
 
 
 @dataclass(frozen=True)
@@ -37,6 +38,12 @@ def cell_permeability(material_grid):
     if tensors is None:
         tensors = getattr(material_grid, "material_tensors", {})
     return np.asarray(tensors["mu"]) if "mu" in tensors else None
+
+
+def metric_grid(grid):
+    if grid is not None and grid.metric_kind_for(("x", "y")) != "isotropic_uniform":
+        return grid
+    return None
 
 
 def prepare_mode_line(
@@ -67,21 +74,16 @@ def prepare_mode_line(
     transverse = "xy"[normal_dim]
     width = size[normal_dim]
     if snapped is None:
-        kwargs: dict[str, Any] = dict(
+        snapped = _snap_launch(
             center=center,
             width=width,
             height=None,
             axis=axis,
             direction_sign=1.0,
             is_3d=False,
-        )
-        snapped = (
-            snap_mode_source_region_grid(**kwargs, grid=grid)
-            if grid is not None
-            and grid.metric_kind_for(("x", "y")) != "isotropic_uniform"
-            else snap_mode_source_region(
-                **kwargs, grid_shape=shape, resolution=resolution
-            )
+            grid=metric_grid(grid),
+            grid_shape=shape,
+            resolution=resolution,
         )
     interval = snapped.axis_interval(transverse)
     if interval is None:
@@ -127,6 +129,19 @@ def prepare_mode_line(
     )
 
 
+def profile_solver(solver, spec, resolution, direction, polarization):
+    """Apply one spectral solve policy to raw lines and material planes."""
+    return partial(
+        solver,
+        dL=resolution,
+        direction=direction,
+        filter_pol=polarization,
+        target_neff=spec.target_neff,
+        force_symmetry=spec.force_symmetry,
+        return_fields=True,
+    )
+
+
 def solve_mode_line(
     context,
     *,
@@ -140,65 +155,37 @@ def solve_mode_line(
     use_grid_edges=True,
 ):
     """Use a common search target, candidate count, ordering and confinement policy."""
-    requested = max(spec.num_modes, spec.mode_index + 1)
-    count = requested
+    requested = requested_modes(spec)
     minimum = spec.min_aperture_fraction
-    limit = max(count, min(64, max(1, 2 * context.eps.size - 3)))
     weights = np.diff(context.edges)
-    tangential = [1, 2] if direction[-1] == "x" else [0, 2]
-    permeability: dict[str, np.ndarray] = (
-        {}
-        if context.mu is None
-        else dict(zip(("mu_xx", "mu_yy", "mu_zz"), context.mu, strict=True))
-    )
-    qualifying = requested
-    while True:
-        neffs, electric, magnetic, _ = solver(
+    transverse = "xyz".index(context.transverse_axis)
+    solve = profile_solver(solver, spec, resolution, direction, polarization)
+    permeability = {}
+    if context.mu is not None:
+        permeability = dict(zip(("mu_xx", "mu_yy", "mu_zz"), context.mu, strict=True))
+    for count in candidate_counts(requested, context.eps.size, minimum is not None):
+        neffs, electric, magnetic, _ = solve(
             eps=context.eps,
             omega=2 * np.pi * frequency,
-            dL=resolution,
             m=count,
-            direction=direction,
-            filter_pol=polarization,
-            target_neff=spec.target_neff,
-            force_symmetry=spec.force_symmetry,
-            return_fields=True,
             grid_edges=(context.edges,) if use_grid_edges else None,
             **permeability,
         )
         electric, magnetic = np.asarray(electric), np.asarray(magnetic)
-        # Reuse squared tangential E for both polarization and confinement.
-        intensity = np.abs(electric[:, tangential]) ** 2
-        weighted = intensity.sum(axis=1) * weights
-        fractions = weighted[:, context.aperture].sum(axis=1) / np.maximum(
-            weighted.sum(axis=1), np.finfo(float).tiny
+        order, fractions, qualifying = ranked_candidates(
+            zip(neffs, electric[:, transverse], electric[:, 2], strict=True),
+            polarization,
+            weights,
+            context.aperture,
+            minimum,
         )
-        if polarization is None:
-            matches = np.ones(len(neffs), dtype=bool)
-        else:
-            first, second = intensity.sum(axis=2).T
-            matches = first >= second if polarization == "te" else second > first
-        if minimum is None:
+        if minimum is None or qualifying >= requested:
             break
-        qualifying = np.count_nonzero(matches & (fractions >= minimum))
-        if qualifying >= requested or count >= limit:
-            break
-        count = min(2 * count, limit)
-    order = sorted(
-        range(len(neffs)),
-        key=lambda i: candidate_rank(
-            neffs[i],
-            polarization_matches=matches[i],
-            aperture_fraction=fractions[i],
-            minimum=minimum,
-        ),
-        reverse=True,
-    )
     if spec.mode_index >= len(order):
         raise ValueError(
             f"Requested mode_index={spec.mode_index}, but only {len(order)} modes are available"
         )
-    if qualifying < requested:
+    if minimum is not None and qualifying < requested:
         raise ValueError(
             "No requested mode meets min_aperture_fraction in the candidate pool"
         )
@@ -209,7 +196,7 @@ def solve_mode_line(
             solver_padding_cells=spec.solver_padding_cells,
             candidate_count=count,
             target_neff=spec.target_neff,
-            aperture_fractions=tuple(float(fractions[i]) for i in order),
+            aperture_fractions=fractions[:requested],
             field_representation="solver",
             processing_stage="solver_fields_before_yee_conversion",
         )

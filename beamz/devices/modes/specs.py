@@ -9,10 +9,9 @@ from typing import Any
 
 import numpy as np
 
-from beamz.devices._immutable import (
-    immutable_snapshot,
-    readonly_array,
-)
+from beamz.devices._immutable import _convert, immutable_snapshot, readonly_array
+
+from .policy import validate_selection
 
 
 @dataclass(frozen=True)
@@ -97,13 +96,7 @@ class ModeSpec:
         if any(value < 0 for value in values):
             raise ValueError("solver_padding_cells must be nonnegative")
         object.__setattr__(self, "solver_padding_cells", tuple(map(int, values)))
-        fraction = self.min_aperture_fraction
-        if fraction is not None and not 0 <= fraction <= 1:
-            raise ValueError(
-                "min_aperture_fraction must be between zero and one or None"
-            )
-        if not isinstance(self.force_symmetry, bool):
-            raise TypeError("force_symmetry must be a bool")
+        validate_selection(self)
         object.__setattr__(self, "num_modes", max(1, int(self.num_modes)))
         object.__setattr__(self, "mode_index", max(0, int(self.mode_index)))
         if self.num_freqs is not None:
@@ -190,17 +183,11 @@ class ModeData:
     )
 
     def __post_init__(self) -> None:
-        object.__setattr__(
-            self, "frequencies", readonly_array(self.frequencies, dtype=float)
-        )
-        for name in ("neffs", "e_fields", "h_fields"):
-            object.__setattr__(
-                self, name, readonly_array(getattr(self, name), dtype=np.complex128)
-            )
-        for name in ("eps_profiles", "eps_profile_fulls"):
-            values = getattr(self, name)
-            if name == "eps_profiles" or values is not None:
-                object.__setattr__(self, name, readonly_array(values))
+        _convert(self, readonly_array, "frequencies", dtype=float)
+        _convert(self, readonly_array, "neffs", "e_fields", "h_fields", dtype=complex)
+        _convert(self, readonly_array, "eps_profiles")
+        if self.eps_profile_fulls is not None:
+            _convert(self, readonly_array, "eps_profile_fulls")
         if self.grid_edges is not None:
             edges = tuple(
                 readonly_array(values, dtype=float) for values in self.grid_edges

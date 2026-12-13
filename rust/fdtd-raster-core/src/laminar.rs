@@ -5,7 +5,9 @@
 //! permits exact clipping plus one ownership query per slab, including painter
 //! order, without assuming that separate mesh regions are disjoint.
 
-use crate::geometry::{InterfaceAssessment, PlanarPatch, cross, dot3 as dot, sub};
+use crate::geometry::{
+    InterfaceAssessment, PlanarPatch, clip_face, cross, dot3 as dot, sub, triangles, unit,
+};
 use crate::{Aabb, Scene, Vec3};
 
 /// Only integration needs distinct planes. The normal-only query can stop
@@ -186,28 +188,18 @@ fn clip(faces: Vec<Vec<Vec3>>, normal: Vec3, offset: f64) -> Vec<Vec<Vec3>> {
     let mut output = Vec::new();
     let mut cap = Vec::new();
     for face in faces {
-        let mut polygon = Vec::new();
-        let mut previous = *face.last().unwrap();
-        let mut previous_distance = dot(normal, previous) - offset;
-        for current in face {
-            let distance = dot(normal, current) - offset;
-            if (distance <= 0.0) != (previous_distance <= 0.0) {
-                let fraction = previous_distance / (previous_distance - distance);
-                let intersection = std::array::from_fn(|axis| {
-                    previous[axis] + fraction * (current[axis] - previous[axis])
-                });
-                polygon.push(intersection);
+        let polygon = clip_face(
+            &face,
+            |point| dot(normal, point) - offset,
+            |distance| distance <= 0.0,
+            |previous, current| previous / (previous - current),
+            |intersection| {
                 // The same edge is visited from both of its incident faces.
                 if !cap.contains(&intersection) {
                     cap.push(intersection);
                 }
-            }
-            if distance <= 0.0 {
-                polygon.push(current);
-            }
-            previous = current;
-            previous_distance = distance;
-        }
+            },
+        );
         if polygon.len() >= 3 {
             output.push(polygon);
         }
@@ -238,16 +230,9 @@ fn measure(faces: &[Vec<Vec3>]) -> Option<(f64, Vec3)> {
     // A positive convex combination of the vertices lies inside every slab.
     let center = mean(faces.iter().flatten().copied());
     let mut volume = 0.0;
-    for face in faces {
-        let a = sub(face[0], center);
-        for index in 1..face.len() - 1 {
-            volume += dot(
-                a,
-                cross(sub(face[index], center), sub(face[index + 1], center)),
-            )
-            .abs()
-                / 6.0;
-        }
+    for triangle in faces.iter().flat_map(|face| triangles(face)) {
+        let [origin, second, third] = triangle.map(|point| sub(point, center));
+        volume += dot(origin, cross(second, third)).abs() / 6.0;
     }
     Some((volume, center))
 }
@@ -266,10 +251,6 @@ fn mean(points: impl Iterator<Item = Vec3>) -> Vec3 {
 
 fn length(value: Vec3) -> f64 {
     dot(value, value).sqrt()
-}
-fn unit(value: Vec3) -> Option<Vec3> {
-    let norm = length(value);
-    (norm.is_finite() && norm > 0.0).then(|| value.map(|v| v / norm))
 }
 
 #[cfg(test)]

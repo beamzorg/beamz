@@ -19,37 +19,34 @@ from scipy.sparse import linalg as spla
 from beamz import constitutive
 from beamz.const import EPS_0, LIGHT_SPEED, MU_0
 
-from ._yee import _E_COMPONENTS, _H_COMPONENTS, _mode_fields, _yee_curl_operators
-from ._yee import transverse_grid_metrics as transverse_metrics
+from ._yee import (
+    _E_COMPONENTS,
+    _H_COMPONENTS,
+    _adjacent_nodes,
+    _component_vector,
+    _discrete_frequency,
+    _mode_fields,
+    _overlaps,
+    _yee_curl_operators,
+)
+from ._yee import (
+    transverse_grid_metrics as transverse_metrics,
+)
+from .fields import _dominant_phase
 
 
 def _average(count):
-    columns = np.arange(count - 1)
-    return sparse.csc_matrix(
-        (
-            np.full(2 * columns.size, 0.5),
-            (np.tile(columns, 2), np.concatenate((columns, columns + 1))),
-        ),
-        shape=(count - 1, count),
-    )
+    return _adjacent_nodes(sparse, count, 0.5, 0.5)
 
 
 def _extend(count, weights=None):
     """Cell-to-node averaging with the same edge extension as the timestep."""
-    if weights is not None:
+    if weights is None:
+        left, right = np.full((2, count), 0.5)
+        left[-1] = right[0] = 1.0
+    else:
         left, right = weights
-        columns = np.arange(count - 1)
-        return sparse.csc_matrix(
-            (
-                np.concatenate((right[:-1], left[1:])),
-                (np.concatenate((columns, columns + 1)), np.tile(columns, 2)),
-            ),
-            shape=(count, count - 1),
-        )
-    avg = _average(count).T.tolil()
-    avg[0, 0] = 1.0
-    avg[-1, -1] = 1.0
-    return avg.tocsc()
+    return _adjacent_nodes(sparse, count, right[:-1], left[1:]).T.tocsc()
 
 
 def _inverse_family(profiles, indices, tensors, grid, *, magnetic: bool):
@@ -149,8 +146,8 @@ def refine_tensor_mode(
     (packed ``mu_hx``, ``mu_hy``, ``mu_hz`` and ``mu_cell``) adds the inverse
     permeability of the propagation; without it the medium is nonmagnetic.
     """
-    seed = np.concatenate([profiles[k].reshape(-1) for k in _E_COMPONENTS])
-    omega_d = 2 * np.sin(0.5 * omega * dt) / dt
+    seed = _component_vector(profiles, _E_COMPONENTS)
+    omega_d = _discrete_frequency(omega, dt)
     target = (omega_d / LIGHT_SPEED) ** 2
     sign = float(direction_sign)
     metrics = None if grid is None else transverse_metrics(indices, grid)[0]
@@ -164,11 +161,7 @@ def refine_tensor_mode(
         if magnetic_tensors
         else None
     )
-    vacuum = (
-        None
-        if mu
-        else sparse.eye(sum(np.size(profiles[n]) for n in _H_COMPONENTS), format="csc")
-    )
+    vacuum = None if mu else sparse.eye(base_e.shape[0], format="csc")
 
     def solve(k, initial):
         delta = -2j * sign * np.sin(0.5 * k * spacing) / spacing
@@ -176,19 +169,17 @@ def refine_tensor_mode(
         inv = epsilon(k, spacing)
         inv_mu = mu(k, spacing) if mu else vacuum
         op = inv @ ch @ inv_mu @ ce
-        count = min(6, op.shape[0] - 2)
         values, vectors = cast(
             tuple[np.ndarray, np.ndarray],
             spla.eigs(
                 op / target,
-                k=count,
+                k=min(6, op.shape[0] - 2),
                 sigma=1.00001,
                 v0=initial,
                 tol=1e-10,  # pyright: ignore[reportArgumentType] -- SciPy's untyped default.
-                return_eigenvectors=True,
             ),
         )
-        overlaps = np.abs(initial.conj() @ vectors) / np.linalg.norm(vectors, axis=0)
+        overlaps = _overlaps(initial, vectors)
         # The curl-curl operator has a large static nullspace. Its longitudinal
         # vectors may overlap a continuum seed but cannot represent a mode at
         # the requested nonzero frequency. Never track one as a port branch.
@@ -216,10 +207,8 @@ def refine_tensor_mode(
             break
         if previous is None:
             probe = k * 1.001
-            probe_error, *_ = solve(probe, electric)
-            slope = (probe_error - error) / (probe - k)
-        else:
-            slope = (error - previous[1]) / (k - previous[0])
+            previous = probe, solve(probe, electric)[0]
+        slope = (error - previous[1]) / (k - previous[0])
         if not np.isfinite(slope) or abs(slope * k) < 1e-9:
             raise ValueError(
                 "Tensor mode propagation-constant solve has a singular slope"
@@ -236,30 +225,26 @@ def refine_tensor_mode(
             f"Tensor mode frequency mismatch did not converge: {error:.3g}"
         )
     magnetic = 1j * (inv_mu @ (ce @ electric)) / (MU_0 * omega_d)
-    phase = np.angle(magnetic[np.argmax(np.abs(magnetic))])
-    electric *= np.exp(-1j * phase)
-    magnetic *= np.exp(-1j * phase)
+    rotation = np.exp(-1j * _dominant_phase(magnetic))
+    electric *= rotation
+    magnetic *= rotation
     out = _mode_fields(profiles, electric, magnetic)
     # Both first-order equations, rather than only a second-order eigen-residual.
-    faraday = inv_mu @ (ce @ electric) + 1j * MU_0 * omega_d * magnetic
-    ampere = inv @ (ch @ magnetic) - 1j * EPS_0 * omega_d * electric
+    faraday = inv_mu @ (ce @ electric)
+    ampere = 1j * EPS_0 * omega_d * electric
+    faraday_error = np.linalg.norm(
+        faraday + 1j * MU_0 * omega_d * magnetic
+    ) / np.linalg.norm(faraday)
+    ampere_error = np.linalg.norm(inv @ (ch @ magnetic) - ampere) / np.linalg.norm(
+        ampere
+    )
     diagnostics = {
         "tensor_frequency_error": abs(error),
         "tensor_iterations": _iteration + 1,
-        "tensor_faraday_residual": float(
-            np.linalg.norm(faraday) / np.linalg.norm(inv_mu @ (ce @ electric))
-        ),
-        "tensor_ampere_residual": float(
-            np.linalg.norm(ampere) / (EPS_0 * omega_d * np.linalg.norm(electric))
-        ),
+        "tensor_faraday_residual": float(faraday_error),
+        "tensor_ampere_residual": float(ampere_error),
     }
-    if (
-        max(
-            diagnostics["tensor_faraday_residual"],
-            diagnostics["tensor_ampere_residual"],
-        )
-        > 1e-7
-    ):
+    if max(faraday_error, ampere_error) > 1e-7:
         raise ValueError(
             f"Tensor mode failed first-order Maxwell validation: {diagnostics}"
         )

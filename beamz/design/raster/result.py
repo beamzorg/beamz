@@ -11,19 +11,18 @@ from typing import Any
 
 import numpy as np
 
+from beamz.design.discretization import _TENSORS, _checked_tensor
 from beamz.lattice import _MATERIAL_SUPPORTS, component_shapes
 
 from .schema import _CACHE_SCHEMA_VERSION, _ENGINE_VERSION
 
-_TENSORS = ("epsilon", "mu", "conductivity")
+_EDGE_KEYS = ("grid_x_edges", "grid_y_edges", "grid_z_edges")
 _METADATA = {
     "cache_schema",
     "engine_version",
     "scene_hash",
     "diagnostics_json",
-    "grid_x_edges",
-    "grid_y_edges",
-    "grid_z_edges",
+    *_EDGE_KEYS,
     *(f"tensor_{name}" for name in _TENSORS),
 }
 
@@ -64,15 +63,7 @@ class RasterResult:
         diagnostics = json.loads(str(payload.pop("diagnostics_json")))
         scene_hash = str(payload.pop("scene_hash"))
         tensors = {name: payload.pop(f"tensor_{name}") for name in _TENSORS}
-        self._assign(
-            grid_edges,
-            smoothing,
-            payload,
-            tensors,
-            diagnostics,
-            scene_hash,
-            cache_hit=False,
-        )
+        self._assign(grid_edges, smoothing, payload, tensors, diagnostics, scene_hash)
 
     def _assign(
         self,
@@ -83,7 +74,7 @@ class RasterResult:
         diagnostics: Mapping[str, Any],
         scene_hash: str,
         *,
-        cache_hit: bool,
+        cache_hit: bool = False,
     ) -> None:
         assign = object.__setattr__
         edges = tuple(_readonly(values, copy=True) for values in grid_edges)
@@ -95,17 +86,14 @@ class RasterResult:
                 f"Native raster output has unknown fields: {sorted(unknown)}"
             )
 
-        def checked(label: str, values: Any, shape: tuple[int, ...]) -> np.ndarray:
-            array = _readonly(values)
-            if array.shape[:1] not in ((1,), (3,), (6,)) or array.shape[1:] != shape:
-                raise ValueError(
-                    f"{label} has shape {array.shape}; expected compact "
-                    f"(1|3|6, {', '.join(map(str, shape))})."
-                )
-            return array
-
-        yee = {k: checked(k, v, shapes[k]) for k, v in yee_tensors.items()}
-        cells = {k: checked(f"{k} tensor", tensors[k], cell_shape) for k in _TENSORS}
+        yee = {
+            name: _readonly(_checked_tensor(name, value, shapes[name]))
+            for name, value in yee_tensors.items()
+        }
+        cells = {
+            name: _readonly(_checked_tensor(name, tensors[name], cell_shape))
+            for name in _TENSORS
+        }
         assign(self, "grid_edges", edges)
         assign(self, "smoothing", str(smoothing))
         assign(self, "yee_tensors", MappingProxyType(yee))
@@ -115,27 +103,10 @@ class RasterResult:
         assign(self, "cache_hit", bool(cache_hit))
 
     @classmethod
-    def _from_arrays(
-        cls,
-        *,
-        grid_edges: tuple[np.ndarray, np.ndarray, np.ndarray],
-        smoothing: str,
-        yee_tensors: Mapping[str, Any],
-        tensors: Mapping[str, Any],
-        diagnostics: Mapping[str, Any],
-        scene_hash: str,
-    ) -> RasterResult:
+    def _from_arrays(cls, **fields) -> RasterResult:
         """Validate and freeze fields assembled outside the native raster call."""
         result = cls.__new__(cls)
-        result._assign(
-            grid_edges,
-            smoothing,
-            yee_tensors,
-            tensors,
-            diagnostics,
-            scene_hash,
-            cache_hit=False,
-        )
+        result._assign(**fields)
         return result
 
     @property
@@ -146,25 +117,15 @@ class RasterResult:
         )
 
     def _cache_payload(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
+        return {
             "cache_schema": np.asarray(_CACHE_SCHEMA_VERSION),
             "engine_version": np.asarray(_ENGINE_VERSION),
             "scene_hash": np.asarray(self.scene_hash),
             "diagnostics_json": np.asarray(json.dumps(dict(self.diagnostics))),
+            **dict(zip(_EDGE_KEYS, self.grid_edges, strict=True)),
+            **{f"tensor_{name}": values for name, values in self.tensors.items()},
+            **{f"yee__{name}": values for name, values in self.yee_tensors.items()},
         }
-        payload.update(
-            {f"tensor_{name}": values for name, values in self.tensors.items()}
-        )
-        payload.update(
-            {
-                f"grid_{axis}_edges": edges
-                for axis, edges in zip(("x", "y", "z"), self.grid_edges, strict=True)
-            }
-        )
-        payload.update(
-            {f"yee__{name}": values for name, values in self.yee_tensors.items()}
-        )
-        return payload
 
     @classmethod
     def _from_cache(
@@ -182,33 +143,24 @@ class RasterResult:
                 or str(values["scene_hash"]) != scene_hash
             ):
                 raise ValueError("Raster cache identity does not match.")
-            cached_edges = tuple(
-                values[f"grid_{axis}_edges"].copy() for axis in ("x", "y", "z")
-            )
+            cached_edges = tuple(values[key] for key in _EDGE_KEYS)
             if any(
                 not np.array_equal(actual, expected)
                 for actual, expected in zip(cached_edges, grid_edges, strict=True)
             ):
                 raise ValueError("Raster cache grid does not match.")
-            unknown = {
-                name
-                for name in values.files
-                if name not in _METADATA and not name.startswith("yee__")
-            }
+            yee_keys = [name for name in values.files if name.startswith("yee__")]
+            unknown = set(values.files) - _METADATA - set(yee_keys)
             if unknown:
                 raise ValueError(f"Raster cache has unknown fields: {sorted(unknown)}")
-            result = cls.__new__(cls)
-            result._assign(
-                cached_edges,  # type: ignore[arg-type]
-                smoothing,
-                {
-                    name.removeprefix("yee__"): values[name].copy()
-                    for name in values.files
-                    if name.startswith("yee__")
+            return cls._from_arrays(
+                grid_edges=cached_edges,
+                smoothing=smoothing,
+                yee_tensors={
+                    key.removeprefix("yee__"): values[key] for key in yee_keys
                 },
-                {name: values[f"tensor_{name}"].copy() for name in _TENSORS},
-                json.loads(str(values["diagnostics_json"])),
-                scene_hash,
+                tensors={name: values[f"tensor_{name}"] for name in _TENSORS},
+                diagnostics=json.loads(str(values["diagnostics_json"])),
+                scene_hash=scene_hash,
                 cache_hit=True,
             )
-            return result

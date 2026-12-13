@@ -4,12 +4,14 @@
 #include "kernels.h"
 #include "launch.h"
 #include "yee_primitives.cuh"
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cuda_pipeline.h>
 #include <limits>
 #include <type_traits>
+#include <utility>
 #ifndef BEAMZ_CUDA_MSTEP_TRACED_CELL
 #define BEAMZ_CUDA_MSTEP_TRACED_CELL 0
 #endif
@@ -19,76 +21,75 @@
 
 namespace {
 
+namespace yee = beamz::cuda::yee;
+using namespace beamz::cuda::dispatch;
+
 constexpr int kTileX = 32;
 constexpr int kTileY = 4;
 constexpr int kTileZ = 2;
 constexpr int kPressureTileZ = 1;
-constexpr int kFusedCoreX = 32;
-constexpr int kFusedCoreY = 16;
-constexpr int kFusedCoreZ = 2;
-constexpr int kFusedSharedX = kFusedCoreX + 1;
-constexpr int kFusedSharedY = kFusedCoreY + 1;
-constexpr int kFusedSharedZ = kFusedCoreZ + 1;
-constexpr int kFusedVolume = kFusedSharedX * kFusedSharedY * kFusedSharedZ;
-constexpr size_t kFusedSharedBytes = 3 * kFusedVolume * sizeof(float);
 
-template <int X_, int Y_, int Z_>
-struct CpmlTile {
+template <int X_, int Y_, int Z_, int Planes>
+struct FusedTile {
   static constexpr int X = X_, Y = Y_, Z = Z_;
   static constexpr int SharedX = X + 1, SharedY = Y + 1;
-  static constexpr int Volume = 2 * SharedX * SharedY;
+  static constexpr int Plane = SharedX * SharedY, Volume = Planes * Plane;
   static constexpr size_t SharedBytes = 3 * Volume * sizeof(float);
   __device__ static int Offset(int z, int y, int x) {
     return (z * SharedY + y) * SharedX + x;
   }
 };
 
-// The temporal Yee kernel needs only the phase payload, not the full ABI
-// descriptor (versioning, CPML slots, or unused result slots).
-struct FusedYeePhase {
-  float inv_resolution;
-  BeamzBuffer inputs[12];
-  BeamzBuffer metrics[3];
-  BeamzBuffer outputs[3];
+using PecTile = FusedTile<32, 16, 2, 3>;
+template <int Width, int Height, int Depth>
+using CpmlTile = FusedTile<Width, Height, Depth, 2>;
+
+template <bool Streamed>
+struct YeePhase {
+  float inv_resolution, dt_over_eps;
+  int nterms, metallic_edges, uniform_cpml_thickness;
+  const float* metrics[3];
+  BeamzBuffer inputs[Streamed ? 37 : 12];
+  BeamzBuffer outputs[Streamed ? 9 : 3];
+
+  YeePhase() = default;
+  explicit YeePhase(const BeamzLaunch& launch)
+      : inv_resolution(launch.inv_resolution), dt_over_eps(launch.dt_over_eps),
+        nterms(launch.nterms), metallic_edges(launch.metallic_edges),
+        uniform_cpml_thickness(launch.uniform_cpml_thickness) {
+    for (int axis = 0; axis < 3; ++axis)
+      metrics[axis] = static_cast<const float*>(launch.metrics[axis].data);
+    std::copy_n(launch.inputs, std::size(inputs), inputs);
+    std::copy_n(launch.outputs, std::size(outputs), outputs);
+  }
 };
 
-FusedYeePhase MakeFusedYeePhase(const BeamzLaunch& launch) {
-  FusedYeePhase phase{};
-  phase.inv_resolution = launch.inv_resolution;
-  for (int index = 0; index < 12; ++index) {
-    phase.inputs[index] = launch.inputs[index];
+using FusedYeePhase = YeePhase<false>;
+using StreamedYeePhase = YeePhase<true>;
+static_assert(sizeof(StreamedYeePhase) + sizeof(BeamzTensorLaunch) <= 4096);
+
+bool ValidField(const BeamzBuffer& value) {
+  return value.element_type == kBeamzF32 && value.rank == 3 && value.data &&
+         BeamzCheckedElements(value) > 0;
+}
+
+bool ValidMaterial(const BeamzLaunch& launch, int component, bool packed) {
+  const auto& decay = launch.inputs[6 + component];
+  const auto& source = launch.inputs[9 + component];
+  const auto& target = launch.outputs[component];
+  if (!decay.data || !source.data || decay.element_type != kBeamzF32 ||
+      BeamzCheckedElements(decay) <= 0 || BeamzCheckedElements(source) <= 0) return false;
+  if (packed) {
+    const int64_t cells = BeamzCheckedElements(target);
+    if (source.rank == 1) return source.dims[0] >= (cells + 3) / 4;
+    return source.dims[0] == 1 && source.dims[1] == (cells + 31) / 32;
   }
-  for (int axis = 0; axis < 3; ++axis) {
-    phase.metrics[axis] = launch.metrics[axis];
-    phase.outputs[axis] = launch.outputs[axis];
-  }
-  return phase;
-}
-
-bool HasType(const BeamzBuffer& value, BeamzElementType type) {
-  return value.element_type == type;
-}
-
-bool SameShape(const BeamzBuffer& left, const BeamzBuffer& right) {
-  if (left.rank != right.rank) return false;
-  for (int axis = 0; axis < left.rank; ++axis) {
-    if (left.dims[axis] != right.dims[axis]) return false;
-  }
-  return true;
-}
-
-bool IsPositive3D(const BeamzBuffer& value) {
-  return value.rank == 3 && value.dims[0] > 0 && value.dims[1] > 0 &&
-         value.dims[2] > 0 && value.data != nullptr;
-}
-
-bool BroadcastsTo(const BeamzBuffer& value, const BeamzBuffer& target) {
-  if (value.rank == 0) return value.data != nullptr;
-  if (value.rank != 3 || value.data == nullptr) return false;
-  for (int axis = 0; axis < 3; ++axis) {
-    if (value.dims[axis] != 1 && value.dims[axis] != target.dims[axis]) {
-      return false;
-    }
+  if (source.element_type != kBeamzF32) return false;
+  for (const auto* value : {&decay, &source}) {
+    if (value->rank == 0) continue;
+    if (value->rank != 3) return false;
+    for (int axis = 0; axis < 3; ++axis)
+      if (value->dims[axis] != 1 && value->dims[axis] != target.dims[axis]) return false;
   }
   return true;
 }
@@ -98,55 +99,27 @@ bool BroadcastsTo(const BeamzBuffer& value, const BeamzBuffer& target) {
 // one extra cell on their derivative axis; backward E curls use one fewer.
 // Requiring this exact relationship catches mismatched FFI buffers before any
 // kernel computes a flat address from a foreign shape.
-bool IsCompatibleCurlInput(const BeamzBuffer& output,
-                           const BeamzBuffer& source, int axis,
-                           int phase) {
-  if (!IsPositive3D(source)) return false;
+bool CompatibleCurlInput(const BeamzLaunch& launch, const BeamzBuffer& output, yee::CurlTerm term) {
+  const auto& source = launch.inputs[3 + term.source_component];
+  const int axis = term.derivative_axis;
+  // Only transverse components take a derivative along this axis.
+  if (launch.metric_kind == 2 && launch.metrics[axis].dims[0] < output.dims[axis]) return false;
   for (int dimension = 0; dimension < 3; ++dimension) {
-    const int64_t expected =
-        output.dims[dimension] + (dimension == axis ? (phase == 0 ? 1 : -1) : 0);
-    if (expected <= 0 || source.dims[dimension] != expected) return false;
+    const int shift = dimension == axis ? (launch.phase == 0 ? 1 : -1) : 0;
+    if (source.dims[dimension] != output.dims[dimension] + shift) return false;
   }
   return true;
 }
 
-int RequiredMetricExtent(const BeamzLaunch &launch, int axis) {
-  int extent = 0;
-  for (int component = 0; component < 3; ++component) {
-    // Only transverse components take a derivative along this axis.
-    if (axis == 2 - component)
-      continue;
-    const int value = static_cast<int>(launch.outputs[component].dims[axis]);
-    extent = value > extent ? value : extent;
-  }
-  return extent;
-}
-
-bool IsCpmlProfile(const BeamzBuffer &value, const BeamzBuffer &target,
-                   int axis) {
-  if (!HasType(value, kBeamzF32) || value.rank != 3 || value.dims[axis] < 0 ||
-      (value.dims[axis] > 0 && value.data == nullptr))
-    return false;
-  for (int dimension = 0; dimension < 3; ++dimension) {
-    if (dimension != axis && value.dims[dimension] != 1 &&
-        !(value.dims[axis] == 0 &&
-          value.dims[dimension] == target.dims[dimension]))
-      return false;
-  }
-  return true;
-}
-
-bool IsCpmlPsi(const BeamzBuffer& value, const BeamzBuffer& target, int axis) {
+bool ValidSlab(const BeamzBuffer& value, const BeamzBuffer& target, int axis, bool profile) {
   // An inactive CPML axis has an empty packed slab.  It needs no allocation;
   // CorrectCpml bypasses it before reading either the profile or psi buffer.
-  if (value.rank != 3 || value.dims[axis] < 0 ||
-      value.dims[axis] > target.dims[axis] ||
-      (value.dims[axis] > 0 && value.data == nullptr))
-    return false;
+  if (value.rank != 3 || value.element_type != kBeamzF32 || BeamzCheckedElements(value) < 0) return false;
+  const auto thickness = value.dims[axis];
+  if (thickness > target.dims[axis] || (thickness && !value.data)) return false;
   for (int dimension = 0; dimension < 3; ++dimension) {
-    if (dimension != axis && value.dims[dimension] != target.dims[dimension]) {
-      return false;
-    }
+    if (dimension == axis || (profile && value.dims[dimension] == 1)) continue;
+    if ((profile && thickness) || value.dims[dimension] != target.dims[dimension]) return false;
   }
   return true;
 }
@@ -162,86 +135,45 @@ cudaError_t ValidatePhase(const BeamzLaunch& launch) {
       (launch.nterms == 0 && launch.uniform_cpml_thickness != 0)) {
     return cudaErrorInvalidValue;
   }
-  const int input_count = launch.nterms == 0 ? 12 : 13 + 4 * launch.nterms;
-  const int output_count = 3 + launch.nterms;
-  for (int index = 0; index < input_count; ++index) {
-    if (BeamzCheckedElements(launch.inputs[index]) < 0) return cudaErrorInvalidValue;
-  }
-  for (int index = 0; index < output_count; ++index) {
-    if (BeamzCheckedElements(launch.outputs[index]) < 0) return cudaErrorInvalidValue;
-  }
-  for (int component = 0; component < 6; ++component) {
-    if (!HasType(launch.inputs[component], kBeamzF32) ||
-        !IsPositive3D(launch.inputs[component])) {
+  for (const auto& metric : launch.metrics) {
+    if (BeamzCheckedElements(metric) < 0 || metric.element_type != kBeamzF32 ||
+        (launch.metric_kind && (metric.rank != launch.metric_kind - 1 || !metric.data)))
       return cudaErrorInvalidValue;
-    }
   }
+  const bool packed = launch.phase == 1 && BeamzHasPackedTables(launch);
+  for (int component = 0; component < 6; ++component)
+    if (!ValidField(launch.inputs[component])) return cudaErrorInvalidValue;
   for (int component = 0; component < 3; ++component) {
-    if (!HasType(launch.outputs[component], kBeamzF32) ||
-        !IsPositive3D(launch.outputs[component]) ||
-        !SameShape(launch.inputs[component], launch.outputs[component])) {
-      return cudaErrorInvalidValue;
-    }
+    const auto& output = launch.outputs[component];
+    if (!output.data || output.element_type != kBeamzF32 || !SameShape(launch.inputs[component], output) ||
+        !CompatibleCurlInput(launch, output, yee::FirstCurlTerm(component)) ||
+        !CompatibleCurlInput(launch, output, yee::SecondCurlTerm(component)) ||
+        !ValidMaterial(launch, component, packed)) return cudaErrorInvalidValue;
   }
   if (launch.tensor) {
     const auto& t = *launch.tensor;
     if (launch.phase != 1 || t.cross.rank != 4 || t.cross.dims[3] != 3 ||
-        !HasType(t.cross, kBeamzF32) || !t.cross.data || BeamzCheckedElements(t.cross) < 0 ||
+        t.cross.element_type != kBeamzF32 || !t.cross.data || BeamzCheckedElements(t.cross) < 0 ||
         t.origin.rank != 1 || t.origin.dims[0] != 3 ||
-        !HasType(t.origin, kBeamzS32) || !t.origin.data)
+        t.origin.element_type != kBeamzS32 || !t.origin.data)
       return cudaErrorInvalidValue;
     for (int axis = 0; axis < 3; ++axis) {
       const auto& width = t.widths[axis];
-      if (t.cross.dims[axis] < 2 || !HasType(width, kBeamzF32) || !width.data ||
+      if (t.cross.dims[axis] < 2 || width.element_type != kBeamzF32 || !width.data ||
           !(width.rank == 0 || (width.rank == 1 &&
             width.dims[0] == launch.outputs[2 - axis].dims[axis])))
         return cudaErrorInvalidValue;
     }
     for (int c = 0; c < 3; ++c) {
-      if (!HasType(t.curls[c], kBeamzF32) || !IsPositive3D(t.curls[c]) ||
-          BeamzCheckedElements(t.curls[c]) < 0) return cudaErrorInvalidValue;
+      if (!ValidField(t.curls[c])) return cudaErrorInvalidValue;
       for (int axis = 0; axis < 3; ++axis)
         if (t.curls[c].dims[axis] != t.cross.dims[axis] - (axis == 2 - c))
           return cudaErrorInvalidValue;
     }
   }
-  for (int component = 0; component < 3; ++component) {
-    const BeamzBuffer& output = launch.outputs[component];
-    const auto first = beamz::cuda::yee::FirstCurlTerm(component);
-    const auto second = beamz::cuda::yee::SecondCurlTerm(component);
-    if (!IsCompatibleCurlInput(output,
-                               launch.inputs[3 + first.source_component],
-                               first.derivative_axis, launch.phase) ||
-        !IsCompatibleCurlInput(output,
-                               launch.inputs[3 + second.source_component],
-                               second.derivative_axis, launch.phase)) {
-      return cudaErrorInvalidValue;
-    }
-  }
-  const bool packed_material =
-      launch.phase == 1 &&
-      HasType(launch.inputs[9], kBeamzS32) &&
-      HasType(launch.inputs[10], kBeamzS32) &&
-      HasType(launch.inputs[11], kBeamzS32);
-  for (int component = 0; component < 3; ++component) {
-    const BeamzBuffer& decay = launch.inputs[6 + component];
-    const BeamzBuffer& source = launch.inputs[9 + component];
-    const bool ordinary_material =
-        HasType(decay, kBeamzF32) && HasType(source, kBeamzF32) &&
-        BroadcastsTo(decay, launch.outputs[component]) &&
-        BroadcastsTo(source, launch.outputs[component]);
-    const bool packed_component =
-        packed_material && HasType(decay, kBeamzF32) && decay.rank == 1 &&
-        decay.data != nullptr && source.data != nullptr && decay.dims[0] > 0 &&
-        ((source.rank == 1 &&
-          BeamzCheckedElements(source) >= (BeamzCheckedElements(launch.outputs[component]) + 3) / 4) ||
-         (source.rank == 2 && source.dims[0] == 1 &&
-          source.dims[1] == (BeamzCheckedElements(launch.outputs[component]) + 31) / 32));
-    if (!ordinary_material && !packed_component) return cudaErrorInvalidValue;
-  }
   if (launch.nterms != 0) {
     const BeamzBuffer& metadata = launch.inputs[12];
-    if (!HasType(metadata, kBeamzS32) || metadata.rank != 2 ||
+    if (metadata.element_type != kBeamzS32 || metadata.rank != 2 ||
         metadata.dims[0] != 6 || metadata.dims[1] != 5 ||
         metadata.data == nullptr) {
       return cudaErrorInvalidValue;
@@ -251,65 +183,26 @@ cudaError_t ValidatePhase(const BeamzLaunch& launch) {
       const BeamzBuffer& input = launch.inputs[psi_input_base + term];
       const BeamzBuffer& output = launch.outputs[3 + term];
       const BeamzBuffer& target = launch.outputs[term / 2];
-      if (!HasType(input, kBeamzF32) || input.element_type != output.element_type ||
-          !IsCpmlPsi(input, target, beamz::cuda::yee::CpmlAxis(term)) ||
-          !IsCpmlPsi(output, target, beamz::cuda::yee::CpmlAxis(term)) ||
-          !SameShape(input, output)) {
+      const int axis = yee::CpmlAxis(term);
+      if (!ValidSlab(input, target, axis, false) || input.element_type != output.element_type ||
+          !SameShape(input, output) ||
+          (output.dims[axis] > 0 && !output.data))
         return cudaErrorInvalidValue;
-      }
+      if (launch.uniform_cpml_thickness > 0 && input.dims[axis] != 2LL * launch.uniform_cpml_thickness)
+        return cudaErrorInvalidValue;
       for (int coefficient = 0; coefficient < 3; ++coefficient) {
-        const BeamzBuffer& profile = launch.inputs[13 + 3 * term + coefficient];
-        const int axis = beamz::cuda::yee::CpmlAxis(term);
-        if (!IsCpmlProfile(profile, target, axis) ||
-            profile.dims[axis] != input.dims[axis]) {
+        const auto& profile = launch.inputs[13 + 3 * term + coefficient];
+        if (!ValidSlab(profile, target, axis, true) || profile.dims[axis] != input.dims[axis])
           return cudaErrorInvalidValue;
-        }
       }
-      if (launch.uniform_cpml_thickness > 0) {
-        const int64_t packed_extent =
-            2 * static_cast<int64_t>(launch.uniform_cpml_thickness);
-        if (packed_extent > target.dims[beamz::cuda::yee::CpmlAxis(term)] ||
-            input.dims[beamz::cuda::yee::CpmlAxis(term)] != packed_extent) {
-          return cudaErrorInvalidValue;
-        }
-        for (int coefficient = 0; coefficient < 3; ++coefficient) {
-          if (launch.inputs[13 + 3 * term + coefficient]
-                  .dims[beamz::cuda::yee::CpmlAxis(term)] != packed_extent) {
-            return cudaErrorInvalidValue;
-          }
-        }
-      }
-    }
-  }
-  for (int axis = 0; axis < 3; ++axis) {
-    const BeamzBuffer& metric = launch.metrics[axis];
-    if (BeamzCheckedElements(metric) < 0 || !HasType(metric, kBeamzF32) ||
-        (launch.metric_kind == 1 &&
-         (metric.rank != 0 || metric.data == nullptr)) ||
-        (launch.metric_kind == 2 &&
-         (metric.rank != 1 ||
-          metric.dims[0] < RequiredMetricExtent(launch, axis) ||
-          metric.data == nullptr))) {
-      return cudaErrorInvalidValue;
     }
   }
   return cudaSuccess;
 }
 
-template <bool Compact = false>
-__device__ __forceinline__ int Offset(const BeamzBuffer& value, int z, int y,
-                                      int x) {
-  if (value.rank == 0) return 0;
-  const int iz = value.dims[0] == 1 ? 0 : z;
-  const int iy = value.dims[1] == 1 ? 0 : y;
-  const int ix = value.dims[2] == 1 ? 0 : x;
-  return BeamzOffset3D<Compact>(value, iz, iy, ix);
-}
-
-template <bool Compact = false>
-__device__ __forceinline__ float Read(const BeamzBuffer& value, int z, int y,
-                                      int x) {
-  return static_cast<const float*>(value.data)[Offset<Compact>(value, z, y, x)];
+__device__ __forceinline__ bool BufferContains(const BeamzBuffer& value, int z, int y, int x) {
+  return z >= 0 && y >= 0 && x >= 0 && z < value.dims[0] &&
+         y < value.dims[1] && x < value.dims[2];
 }
 
 template <bool Compact = false>
@@ -319,123 +212,76 @@ __device__ __forceinline__ float Read3D(const BeamzBuffer& value, int z, int y,
   return static_cast<const float*>(value.data)[offset];
 }
 
-template <int MetricKind, typename Launch>
-__device__ __forceinline__ float MetricScale(const Launch& launch, int axis,
-                                             int coordinate) {
-  if constexpr (MetricKind == 0) {
-    return launch.inv_resolution;
-  } else if constexpr (MetricKind == 1) {
-    return static_cast<const float*>(launch.metrics[axis].data)[0];
+template <bool Compact = false>
+struct FieldReader {
+  const BeamzBuffer* inputs;
+  int z, y, x;
+
+  __device__ __forceinline__ float operator()(int component, int dz, int dy, int dx) const {
+    return Read3D<Compact>(inputs[3 + component], z + dz, y + dy, x + dx);
+  }
+};
+
+template <bool Compact = false>
+__device__ __forceinline__ void Store3D(const BeamzBuffer& field, int z, int y, int x,
+                                       float value) {
+  static_cast<float*>(field.data)[BeamzOffset3D<Compact>(field, z, y, x)] = value;
+}
+
+__device__ __forceinline__ int LogicalIndex(const BeamzBuffer& field, int z, int y, int x) {
+  return (z * int(field.dims[1]) + y) * int(field.dims[2]) + x;
+}
+
+template <int Phase, bool Packed, int Layout = 0, bool Compact = false, class Launch>
+__device__ __forceinline__ float MaterialUpdate(const Launch& launch, int component,
+                                                int z, int y, int x, float old, float curl) {
+  const auto& decay = launch.inputs[6 + component];
+  const auto& source = launch.inputs[9 + component];
+  if constexpr (Packed) {
+    const int linear = LogicalIndex(launch.outputs[component], z, y, x);
+    const float coefficient = yee::PackedMaterialSource<Layout>(
+        static_cast<const float*>(decay.data), decay.dims[0],
+        static_cast<const uint32_t*>(source.data), linear, source.rank);
+    return yee::AdvanceYeeField(Phase, old, 1.f, coefficient, curl);
   } else {
-    return static_cast<const float*>(launch.metrics[axis].data)[coordinate];
+    auto coefficient = [&](const BeamzBuffer& field) {
+      if (Layout == -1 || field.rank == 0) return *static_cast<const float*>(field.data);
+      return Read3D<Compact>(field, field.dims[0] == 1 ? 0 : z,
+                            field.dims[1] == 1 ? 0 : y, field.dims[2] == 1 ? 0 : x);
+    };
+    return yee::AdvanceYeeField(Phase, old, coefficient(decay), coefficient(source), curl);
   }
-}
-
-template <int MetricKind, bool Compact = false, typename Launch>
-__device__ __forceinline__ float ForwardDifference(const BeamzBuffer& value,
-                                                   int axis, int z, int y,
-                                                   int x,
-                                                   const Launch& launch) {
-  const int coordinate = axis == 0 ? z : (axis == 1 ? y : x);
-  if (coordinate + 1 >= value.dims[axis]) return 0.0f;
-  const float next = Read3D<Compact>(
-      value, z + (axis == 0), y + (axis == 1), x + (axis == 2));
-  return beamz::cuda::yee::ScaleYeeDifference(
-      next - Read3D<Compact>(value, z, y, x),
-      MetricScale<MetricKind>(launch, axis, coordinate));
-}
-
-template <int MetricKind, bool HasMetallicEdges = true, bool Compact = false>
-__device__ __forceinline__ float BoundaryDifference(const BeamzBuffer& value,
-                                                    int axis, int z, int y,
-                                                    int x, int edge_mask,
-                                                    const BeamzLaunch& launch) {
-  const int coordinate = axis == 0 ? z : (axis == 1 ? y : x);
-  const float inv_dx = MetricScale<MetricKind>(launch, axis, coordinate);
-  const int size = static_cast<int>(value.dims[axis]);
-  if (coordinate == 0) {
-    if constexpr (!HasMetallicEdges) return 0.0f;
-    const bool metallic = edge_mask & (1 << (2 * axis));
-    return metallic ? beamz::cuda::yee::ScaleYeeDifference(
-                          Read3D<Compact>(value, z, y, x), inv_dx) : 0.0f;
-  }
-  if (coordinate == size) {
-    if constexpr (!HasMetallicEdges) return 0.0f;
-    int last_z = z, last_y = y, last_x = x;
-    if (axis == 0) last_z = size - 1;
-    if (axis == 1) last_y = size - 1;
-    if (axis == 2) last_x = size - 1;
-    const bool metallic = edge_mask & (1 << (2 * axis + 1));
-    return metallic ? beamz::cuda::yee::ScaleYeeDifference(
-                          -Read3D<Compact>(value, last_z, last_y, last_x), inv_dx) : 0.0f;
-  }
-  int low_z = z, low_y = y, low_x = x;
-  if (axis == 0) --low_z;
-  if (axis == 1) --low_y;
-  if (axis == 2) --low_x;
-  return beamz::cuda::yee::ScaleYeeDifference(
-      Read3D<Compact>(value, z, y, x) - Read3D<Compact>(value, low_z, low_y, low_x), inv_dx);
 }
 
 template <int Term, bool UniformCpml, int ActiveAxes>
 __device__ __forceinline__ float CorrectCpml(float derivative, int z, int y,
-                                             int x, const BeamzLaunch& launch) {
+                                             int x, const StreamedYeePhase& launch) {
   // The 3D compiler emits the six curl terms in this fixed derivative order.
   // CPML coefficient buffers are 1D profiles along their derivative axis.
-  constexpr int axis = beamz::cuda::yee::CpmlAxis(Term);
-  constexpr float sign = beamz::cuda::yee::CpmlSign(Term);
+  constexpr int axis = yee::CpmlAxis(Term);
+  constexpr float sign = yee::CpmlSign(Term);
   if constexpr (ActiveAxes >= 0 && !(ActiveAxes & (1 << axis)))
     return sign * derivative;
-  int low;
-  int high;
-  if constexpr (UniformCpml) {
-    low = high = launch.uniform_cpml_thickness;
-  } else {
-    const auto* descriptor =
-        static_cast<const int32_t*>(launch.inputs[12].data);
-    low = descriptor[Term * 5 + 2];
-    high = descriptor[Term * 5 + 3];
-  }
-  const BeamzBuffer& target = launch.outputs[Term / 2];
-  const int coordinate = axis == 0 ? z : (axis == 1 ? y : x);
-  const int axis_size = static_cast<int>(target.dims[axis]);
-  int packed = -1;
-  if (!beamz::cuda::yee::CpmlPackedCoordinate(coordinate, axis_size, low, high,
-                                               &packed)) {
+  const auto* descriptor = static_cast<const int32_t*>(launch.inputs[12].data);
+  const int low = UniformCpml ? launch.uniform_cpml_thickness : descriptor[5 * Term + 2];
+  const int high = UniformCpml ? low : descriptor[5 * Term + 3];
+  const int size = int(launch.outputs[Term / 2].dims[axis]);
+  int point[3] = {z, y, x};
+  int packed;
+  if (!yee::CpmlPackedCoordinate(point[axis], size, low, high, &packed)) {
     // Metadata arrives in a device buffer, so the host cannot inspect its
     // values without synchronizing every launch. Invalid foreign metadata is a
     // no-op recurrence rather than an out-of-bounds packed-slab access.
     return sign * derivative;
   }
 
-  int pz = z, py = y, px = x;
-  if (axis == 0) pz = packed;
-  if (axis == 1) py = packed;
-  if (axis == 2) px = packed;
-  const int coefficient_base = 13 + 3 * Term;
-  const int psi_base = 13 + 3 * launch.nterms;
-  const BeamzBuffer& psi_input = launch.inputs[psi_base + Term];
-  const BeamzBuffer& psi_output = launch.outputs[3 + Term];
-  const BeamzBuffer& a = launch.inputs[coefficient_base];
-  const BeamzBuffer& b = launch.inputs[coefficient_base + 1];
-  const BeamzBuffer& inv_kappa = launch.inputs[coefficient_base + 2];
-  if (pz < 0 || pz >= psi_output.dims[0] || py < 0 ||
-      py >= psi_output.dims[1] || px < 0 || px >= psi_output.dims[2] ||
-      packed >= a.dims[axis] || packed >= b.dims[axis] ||
-      packed >= inv_kappa.dims[axis]) {
-    return sign * derivative;
-  }
-  const int psi_offset = (pz * static_cast<int>(psi_output.dims[1]) + py) *
-                             static_cast<int>(psi_output.dims[2]) +
-                         px;
-  const float old_psi = static_cast<const float*>(psi_input.data)[psi_offset];
-  const float next_psi = beamz::cuda::yee::AdvanceCpmlPsi(
-      static_cast<const float*>(b.data)[packed], old_psi,
-      static_cast<const float*>(a.data)[packed], derivative);
-  static_cast<float*>(psi_output.data)[psi_offset] = next_psi;
-  return beamz::cuda::yee::CorrectCpmlDerivative(
-      sign, derivative, static_cast<const float*>(inv_kappa.data)[packed],
-      next_psi);
+  point[axis] = packed;
+  const auto& psi = launch.outputs[3 + Term];
+  if (!BufferContains(psi, point[0], point[1], point[2])) return sign * derivative;
+  for (int profile = 0; profile < 3; ++profile)
+    if (packed >= launch.inputs[13 + 3 * Term + profile].dims[axis]) return sign * derivative;
+  const int offset = LogicalIndex(psi, point[0], point[1], point[2]);
+  return yee::CpmlView(launch, Term).Correct(packed, offset, sign, derivative);
 }
 
 struct CurlTape {
@@ -452,7 +298,7 @@ template <int Phase, bool Cpml, int MetricKind, bool PackedLosslessMaterial,
 struct YeeUpdate {
   template <typename Capture = std::nullptr_t>
   static __device__ __forceinline__ void Apply(
-      const BeamzLaunch& launch, int z, int y, int x,
+      const StreamedYeePhase& launch, int z, int y, int x,
       const Capture& capture = nullptr) {
     Write<0>(launch, z, y, x, capture);
     Write<1>(launch, z, y, x, capture);
@@ -462,7 +308,7 @@ struct YeeUpdate {
  private:
   template <int Component, typename Capture>
   static __device__ __forceinline__ void Write(
-      const BeamzLaunch& launch, int z, int y, int x, const Capture& capture) {
+      const StreamedYeePhase& launch, int z, int y, int x, const Capture& capture) {
     constexpr bool Tensor = std::is_same_v<Capture, BeamzTensorLaunch>;
     constexpr bool RecordCurl = std::is_same_v<Capture, CurlTape>;
     static_assert(std::is_same_v<Capture, std::nullptr_t> ||
@@ -470,48 +316,31 @@ struct YeeUpdate {
     const BeamzBuffer& input = launch.inputs[Component];
     const BeamzBuffer& output = launch.outputs[Component];
     if (z >= output.dims[0] || y >= output.dims[1] || x >= output.dims[2]) return;
-    const int linear =
-        (z * static_cast<int>(output.dims[1]) + y) * static_cast<int>(output.dims[2]) +
-        x;
-    bool zero_on_wall = false;
-    if constexpr (HasMetallicEdges) {
-      zero_on_wall = beamz::cuda::yee::PecConstrained(output, Phase, Component,
-                                                      launch.metallic_edges, z, y, x);
-    }
+    const bool zero_on_wall = HasMetallicEdges &&
+        yee::PecConstrained(output, Phase, Component, launch.metallic_edges, z, y, x);
     if constexpr (!Cpml && !Tensor && !RecordCurl) {
-      if (zero_on_wall) {
-        static_cast<float*>(output.data)[BeamzOffset3D<Compact>(output, z, y, x)] =
-            0.0f;
-        return;
-      }
+      if (zero_on_wall) return Store3D<Compact>(output, z, y, x, 0.f);
     }
-    constexpr auto first_term = beamz::cuda::yee::FirstCurlTerm(Component);
-    constexpr auto second_term = beamz::cuda::yee::SecondCurlTerm(Component);
-    const BeamzBuffer& first = launch.inputs[3 + first_term.source_component];
-    const BeamzBuffer& second = launch.inputs[3 + second_term.source_component];
-    float derivative0;
-    float derivative1;
-    if constexpr (Phase == 0) {
-      derivative0 = ForwardDifference<MetricKind, Compact>(
-          first, first_term.derivative_axis, z, y, x, launch);
-      derivative1 = ForwardDifference<MetricKind, Compact>(
-          second, second_term.derivative_axis, z, y, x, launch);
-    } else {
-      derivative0 = BoundaryDifference<MetricKind, HasMetallicEdges, Compact>(
-          first, first_term.derivative_axis, z, y, x, launch.metallic_edges, launch);
-      derivative1 = BoundaryDifference<MetricKind, HasMetallicEdges, Compact>(
-          second, second_term.derivative_axis, z, y, x, launch.metallic_edges, launch);
-    }
+    const FieldReader<Compact> read{launch.inputs, z, y, x};
+    auto difference = [&](yee::CurlTerm term) {
+      const int axis = term.derivative_axis;
+      const int coordinate = axis == 0 ? z : axis == 1 ? y : x;
+      const int size = int(launch.inputs[3 + term.source_component].dims[axis]);
+      const float scale = yee::MetricScale<MetricKind>(launch.metrics, launch.inv_resolution, axis, coordinate);
+      return yee::Difference<Phase, true>(term, read, scale, coordinate, size,
+                                         HasMetallicEdges ? launch.metallic_edges : 0);
+    };
+    const float first = difference(yee::FirstCurlTerm(Component));
+    const float second = difference(yee::SecondCurlTerm(Component));
     float curl;
     if constexpr (Cpml) {
-      curl = CorrectCpml<2 * Component, UniformCpml, ActiveAxes>(derivative0, z, y, x,
-                                                                 launch) +
-             CorrectCpml<2 * Component + 1, UniformCpml, ActiveAxes>(derivative1, z, y,
-                                                                     x, launch);
+      curl = CorrectCpml<2 * Component, UniformCpml, ActiveAxes>(first, z, y, x, launch) +
+             CorrectCpml<2 * Component + 1, UniformCpml, ActiveAxes>(second, z, y, x, launch);
     } else {
-      curl = derivative0 - derivative1;
+      curl = first - second;
     }
     if constexpr (RecordCurl) {
+      const int linear = LogicalIndex(output, z, y, x);
       capture.curl[Component][linear] = curl;
       if (capture.old_e[Component])
         capture.old_e[Component][linear] =
@@ -522,396 +351,153 @@ struct YeeUpdate {
       const auto* origin = static_cast<const int32_t*>(capture.origin.data);
       const int tz = z - origin[0], ty = y - origin[1], tx = x - origin[2];
       const auto& scratch = capture.curls[Component];
-      if (tz >= 0 && ty >= 0 && tx >= 0 && tz < scratch.dims[0] &&
-          ty < scratch.dims[1] && tx < scratch.dims[2])
-        static_cast<float*>(scratch.data)[BeamzOffset3D(scratch, tz, ty, tx)] = curl;
+      if (BufferContains(scratch, tz, ty, tx)) Store3D<true>(scratch, tz, ty, tx, curl);
     }
     if (zero_on_wall) {
       // CPML memory still evolves where an absorbing face intersects a PEC face;
       // only the constrained field value is masked after the recurrence update.
-      static_cast<float*>(output.data)[BeamzOffset3D<Compact>(output, z, y, x)] = 0.0f;
-      return;
+      return Store3D<Compact>(output, z, y, x, 0.f);
     }
-
-    const float old_field =
-        static_cast<const float*>(input.data)[BeamzOffset3D<Compact>(input, z, y, x)];
-    float decay;
-    float source;
-    if constexpr (PackedLosslessMaterial) {
-      decay = 1.0f;
-      if constexpr (CoefficientLayout == 1) {
-        const auto& table = launch.inputs[6 + Component];
-        const auto* words =
-            static_cast<const uint32_t*>(launch.inputs[9 + Component].data);
-        const uint32_t code = (words[linear >> 2] >> (8 * (linear & 3))) & 255u;
-        source = code < static_cast<uint32_t>(table.dims[0])
-                     ? static_cast<const float*>(table.data)[code]
-                     : 0.0f;
-      } else if constexpr (CoefficientLayout == 2) {
-        const auto* headers =
-            static_cast<const int32_t*>(launch.inputs[9 + Component].data);
-        const int header = headers[linear >> 5];
-        const int index = header < 0 ? ~header : header + (linear & 31);
-        source = static_cast<const float*>(launch.inputs[6 + Component].data)[index];
-      } else {
-        source = beamz::cuda::yee::PackedMaterialSource(
-            launch.inputs[6 + Component], launch.inputs[9 + Component], linear);
-      }
-    } else if constexpr (CoefficientLayout == -1) {
-      decay = *static_cast<const float*>(launch.inputs[6 + Component].data);
-      source = *static_cast<const float*>(launch.inputs[9 + Component].data);
-    } else {
-      decay = Read<Compact>(launch.inputs[6 + Component], z, y, x);
-      source = Read<Compact>(launch.inputs[9 + Component], z, y, x);
-    }
-    static_cast<float*>(output.data)[BeamzOffset3D<Compact>(output, z, y, x)] =
-        beamz::cuda::yee::AdvanceYeeField(Phase, old_field, decay, source, curl);
+    const float old = Read3D<Compact>(input, z, y, x);
+    Store3D<Compact>(output, z, y, x,
+        MaterialUpdate<Phase, PackedLosslessMaterial, CoefficientLayout, Compact>(
+            launch, Component, z, y, x, old, curl));
   }
 };
+
+template <int Phase, bool Packed, class Function>
+void WithUpdate(const BeamzLaunch& launch, Function submit) {
+  WithBoundary(launch, [&](auto metric, auto treatment) {
+    WithFlag(launch.metallic_edges != 0, [&](auto metallic) {
+      constexpr int cpml = decltype(treatment)::value;
+      submit(YeeUpdate<Phase, cpml != 0, decltype(metric)::value, Packed,
+                       decltype(metallic)::value, cpml == 2>{});
+    });
+  });
+}
+
+template <class Update, class Capture>
+__global__ void UpdateFusedComponents(const __grid_constant__ StreamedYeePhase launch,
+                                      const __grid_constant__ Capture capture) {
+  Update::Apply(launch, blockIdx.z * blockDim.z + threadIdx.z,
+                blockIdx.y * blockDim.y + threadIdx.y, blockIdx.x * blockDim.x + threadIdx.x, capture);
+}
 
 #include "tensor/tensor.cuh"
 
-template <int Phase, bool Cpml, int MetricKind, bool HasMetallicEdges = true,
-          bool UniformCpml = false,
-          bool PackedLosslessMaterial = false>
-__global__ void UpdateFusedComponents(BeamzLaunch launch) {
-  const int x = blockIdx.x * blockDim.x + threadIdx.x;
-  const int y = blockIdx.y * blockDim.y + threadIdx.y;
-  const int z = blockIdx.z * blockDim.z + threadIdx.z;
-  YeeUpdate<Phase, Cpml, MetricKind, PackedLosslessMaterial, HasMetallicEdges,
-            UniformCpml>::Apply(launch, z, y, x);
+template <class Function>
+__device__ __forceinline__ void ForComponents(Function apply) {
+  apply(std::integral_constant<int, 0>{});
+  apply(std::integral_constant<int, 1>{});
+  apply(std::integral_constant<int, 2>{});
 }
 
-template <bool Cpml, int MetricKind, bool HasMetallicEdges, bool UniformCpml>
-__global__ void RecordElectricCurl(const __grid_constant__ BeamzLaunch launch,
-                                   float *curl_x, float *curl_y, float *curl_z,
-                                   float *old_x, float *old_y, float *old_z,
-                                   bool last_step) {
-  const int x = blockIdx.x * blockDim.x + threadIdx.x;
-  const int y = blockIdx.y * blockDim.y + threadIdx.y;
-  const int z = blockIdx.z * blockDim.z + threadIdx.z;
-  const CurlTape tape{{curl_x, curl_y, curl_z}, {old_x, old_y, old_z}, last_step};
-  YeeUpdate<1, Cpml, MetricKind, false, HasMetallicEdges, UniformCpml>::Apply(
-      launch, z, y, x, tape);
-}
-
-template <int MetricKind, bool HasMetallicEdges>
-void LaunchElectricCurl(cudaStream_t stream, const BeamzLaunch &launch,
-                        dim3 blocks, dim3 threads, const BeamzBuffer *curls,
-                        const BeamzBuffer *old_e, bool last_step) {
-  auto *x = static_cast<float *>(curls[0].data);
-  auto *y = static_cast<float *>(curls[1].data);
-  auto *z = static_cast<float *>(curls[2].data);
-  auto *old_x = old_e ? static_cast<float *>(old_e[0].data) : nullptr;
-  auto *old_y = old_e ? static_cast<float *>(old_e[1].data) : nullptr;
-  auto *old_z = old_e ? static_cast<float *>(old_e[2].data) : nullptr;
-  if (!launch.nterms)
-    RecordElectricCurl<false, MetricKind, HasMetallicEdges, false>
-        <<<blocks, threads, 0, stream>>>(launch, x, y, z, old_x, old_y, old_z,
-                                         last_step);
-  else if (launch.uniform_cpml_thickness)
-    RecordElectricCurl<true, MetricKind, HasMetallicEdges, true>
-        <<<blocks, threads, 0, stream>>>(launch, x, y, z, old_x, old_y, old_z,
-                                         last_step);
-  else
-    RecordElectricCurl<true, MetricKind, HasMetallicEdges, false>
-        <<<blocks, threads, 0, stream>>>(launch, x, y, z, old_x, old_y, old_z,
-                                         last_step);
+template <int Phase, bool Scalar, int Metric, class Launch, class ReadField>
+__device__ __forceinline__ float FullPecValue(const Launch& launch, int component,
+                                              int z, int y, int x, ReadField read) {
+  const auto& output = launch.outputs[component];
+  if (yee::PecConstrained(output, Phase, component, 63, z, y, x)) return 0.f;
+  auto difference = [&](yee::CurlTerm term) {
+    const int axis = term.derivative_axis;
+    const int coordinate = axis == 0 ? z : axis == 1 ? y : x;
+    const float scale = yee::MetricScale<Metric>(launch.metrics, launch.inv_resolution, axis, coordinate);
+    return yee::Difference<Phase>(term, read, scale);
+  };
+  const float curl = difference(yee::FirstCurlTerm(component)) -
+                     difference(yee::SecondCurlTerm(component));
+  auto material = [&](int base) {
+    const auto& value = launch.inputs[base + component];
+    return Scalar ? *static_cast<const float*>(value.data) : Read3D(value, z, y, x);
+  };
+  const float old = Read3D(launch.inputs[component], z, y, x);
+  const float decay = material(6), source = material(9);
+  return Phase == 0 ? decay * old - source * curl : decay * old + source * curl;
 }
 
 template <int Phase>
-__device__ __forceinline__ float UncheckedDifference(
-    const BeamzBuffer& value, int axis, int z, int y, int x, float inv_dx) {
-  int neighbor_z = z, neighbor_y = y, neighbor_x = x;
-  if (axis == 0) neighbor_z += Phase == 0 ? 1 : -1;
-  if (axis == 1) neighbor_y += Phase == 0 ? 1 : -1;
-  if (axis == 2) neighbor_x += Phase == 0 ? 1 : -1;
-  const float center = Read3D(value, z, y, x);
-  const float neighbor = Read3D(value, neighbor_z, neighbor_y, neighbor_x);
-  return beamz::cuda::yee::ScaleYeeDifference(
-      Phase == 0 ? neighbor - center : center - neighbor, inv_dx);
-}
-
-template <int Phase, int Component>
-__device__ __forceinline__ void UpdateFullPecScalarComponent(
-    const BeamzLaunch& launch, int z, int y, int x) {
-  const BeamzBuffer& input = launch.inputs[Component];
-  const BeamzBuffer& output = launch.outputs[Component];
-  if (z >= output.dims[0] || y >= output.dims[1] || x >= output.dims[2]) return;
-  constexpr int normal_axis = 2 - Component;
-  if constexpr (Phase == 0) {
-    const int coordinate = normal_axis == 0 ? z : (normal_axis == 1 ? y : x);
-    if (coordinate == 0 || coordinate == output.dims[normal_axis] - 1) {
-      static_cast<float*>(output.data)[BeamzOffset3D<false>(output, z, y, x)] = 0.0f;
-      return;
-    }
-  } else {
-    for (int axis = 0; axis < 3; ++axis) {
-      if (axis == normal_axis) continue;
-      const int coordinate = axis == 0 ? z : (axis == 1 ? y : x);
-      if (coordinate == 0 || coordinate == output.dims[axis] - 1) {
-        static_cast<float*>(output.data)[BeamzOffset3D<false>(output, z, y, x)] = 0.0f;
-        return;
-      }
-    }
-  }
-
-  constexpr auto a = beamz::cuda::yee::FirstCurlTerm(Component);
-  constexpr auto b = beamz::cuda::yee::SecondCurlTerm(Component);
-  const float derivative0 = UncheckedDifference<Phase>(
-      launch.inputs[3 + a.source_component], a.derivative_axis, z, y, x, launch.inv_resolution);
-  const float derivative1 = UncheckedDifference<Phase>(
-      launch.inputs[3 + b.source_component], b.derivative_axis, z, y, x, launch.inv_resolution);
-  const float old_field =
-      static_cast<const float*>(input.data)[BeamzOffset3D<false>(input, z, y, x)];
-  const float decay =
-      static_cast<const float*>(launch.inputs[6 + Component].data)[0];
-  const float source =
-      static_cast<const float*>(launch.inputs[9 + Component].data)[0];
-  const float curl = derivative0 - derivative1;
-  static_cast<float*>(output.data)[BeamzOffset3D<false>(output, z, y, x)] =
-      Phase == 0 ? decay * old_field - source * curl
-                 : decay * old_field + source * curl;
-}
-
-template <int Phase>
-__global__ void UpdateFusedFullPecScalarComponents(BeamzLaunch launch) {
+__global__ void UpdateFusedFullPecScalarComponents(FusedYeePhase launch) {
   const int x = blockIdx.x * blockDim.x + threadIdx.x;
   const int y = blockIdx.y * blockDim.y + threadIdx.y;
   const int z = blockIdx.z * blockDim.z + threadIdx.z;
-  UpdateFullPecScalarComponent<Phase, 0>(launch, z, y, x);
-  UpdateFullPecScalarComponent<Phase, 1>(launch, z, y, x);
-  UpdateFullPecScalarComponent<Phase, 2>(launch, z, y, x);
-}
-
-
-__device__ __forceinline__ int FusedOffset(int z, int y, int x) {
-  return (z * kFusedSharedY + y) * kFusedSharedX + x;
-}
-
-__device__ __forceinline__ bool BufferContains(const BeamzBuffer& value, int z,
-                                                int y, int x) {
-  return z >= 0 && y >= 0 && x >= 0 && z < value.dims[0] &&
-         y < value.dims[1] && x < value.dims[2];
-}
-
-__host__ __device__ __forceinline__ int Min3(int a, int b, int c) {
-  return a < b ? (a < c ? a : c) : (b < c ? b : c);
-}
-
-struct PhaseGeometry {
-  int max_z;
-  int max_y;
-  int max_x;
-};
-
-PhaseGeometry MakePhaseGeometry(const BeamzLaunch& launch) {
-  PhaseGeometry geometry{};
-  for (int component = 0; component < 3; ++component) {
-    const BeamzBuffer& output = launch.outputs[component];
-    geometry.max_z =
-        output.dims[0] > geometry.max_z ? output.dims[0] : geometry.max_z;
-    geometry.max_y =
-        output.dims[1] > geometry.max_y ? output.dims[1] : geometry.max_y;
-    geometry.max_x =
-        output.dims[2] > geometry.max_x ? output.dims[2] : geometry.max_x;
-  }
-  return geometry;
+  const FieldReader<> read{launch.inputs, z, y, x};
+  ForComponents([&](auto tag) {
+    constexpr int component = decltype(tag)::value;
+    const auto& output = launch.outputs[component];
+    if (z < output.dims[0] && y < output.dims[1] && x < output.dims[2])
+      Store3D(output, z, y, x, FullPecValue<Phase, true, 0>(launch, component, z, y, x, read));
+  });
 }
 
 struct CpmlGeometry {
   PhaseGeometry field;
-  int low;
-  int high_z;
-  int high_y;
-  int high_x;
+  int low, high_z, high_y, high_x;
+
+  PhaseGeometry Interior(int margin = 0) const {
+    return {high_z - low - margin, high_y - low - margin, high_x - low - margin};
+  }
 };
 
 CpmlGeometry MakeCpmlGeometry(const BeamzLaunch& launch) {
-  CpmlGeometry geometry{};
-  geometry.field = MakePhaseGeometry(launch);
-  geometry.low = launch.uniform_cpml_thickness;
-  geometry.high_z =
-      Min3(static_cast<int>(launch.outputs[0].dims[0]),
-           static_cast<int>(launch.outputs[1].dims[0]),
-           static_cast<int>(launch.outputs[2].dims[0])) -
-      geometry.low;
-  geometry.high_y =
-      Min3(static_cast<int>(launch.outputs[0].dims[1]),
-           static_cast<int>(launch.outputs[1].dims[1]),
-           static_cast<int>(launch.outputs[2].dims[1])) -
-      geometry.low;
-  geometry.high_x =
-      Min3(static_cast<int>(launch.outputs[0].dims[2]),
-           static_cast<int>(launch.outputs[1].dims[2]),
-           static_cast<int>(launch.outputs[2].dims[2])) -
-      geometry.low;
-  return geometry;
-}
-
-template <bool Scalar, int Component>
-__device__ __forceinline__ float FusedMaterialValue(
-    const FusedYeePhase& launch, int index, int z, int y, int x) {
-  const auto& value = launch.inputs[index + Component];
-  return Scalar ? static_cast<const float*>(value.data)[0] : Read3D(value, z, y, x);
-}
-
-template <bool ScalarCoefficients, int MetricKind, int Component>
-__device__ __forceinline__ float FusedHValue(const FusedYeePhase& launch,
-                                             int z, int y, int x) {
-  const BeamzBuffer& output = launch.outputs[Component];
-  if (!BufferContains(output, z, y, x)) return 0.0f;
-  constexpr int normal_axis = 2 - Component;
-  const int coordinate = normal_axis == 0 ? z : (normal_axis == 1 ? y : x);
-  if (coordinate == 0 || coordinate == output.dims[normal_axis] - 1) {
-    return 0.0f;
-  }
-  constexpr auto a = beamz::cuda::yee::FirstCurlTerm(Component);
-  constexpr auto b = beamz::cuda::yee::SecondCurlTerm(Component);
-  const float derivative0 = ForwardDifference<MetricKind>(
-      launch.inputs[3 + a.source_component], a.derivative_axis, z, y, x, launch);
-  const float derivative1 = ForwardDifference<MetricKind>(
-      launch.inputs[3 + b.source_component], b.derivative_axis, z, y, x, launch);
-  const float old_field = Read3D(launch.inputs[Component], z, y, x);
-  const float decay = FusedMaterialValue<ScalarCoefficients, Component>(launch, 6, z, y, x);
-  const float source = FusedMaterialValue<ScalarCoefficients, Component>(launch, 9, z, y, x);
-  return decay * old_field - source * (derivative0 - derivative1);
-}
-
-template <bool ScalarCoefficients, int MetricKind, int Component>
-__device__ __forceinline__ float FusedEValue(const FusedYeePhase& launch,
-                                             const float* h_fields,
-                                             int local_z, int local_y,
-                                             int local_x, int z, int y, int x) {
-  const BeamzBuffer& output = launch.outputs[Component];
-  if (!BufferContains(output, z, y, x)) return 0.0f;
-  constexpr int normal_axis = 2 - Component;
-  const int coordinates[3] = {z, y, x};
-  for (int axis = 0; axis < 3; ++axis) {
-    if (axis != normal_axis &&
-        (coordinates[axis] == 0 ||
-         coordinates[axis] == output.dims[axis] - 1)) {
-      return 0.0f;
-    }
-  }
-  auto difference = [&](int source_component, int axis) {
-    int neighbor_z = local_z;
-    int neighbor_y = local_y;
-    int neighbor_x = local_x;
-    if (axis == 0) --neighbor_z;
-    if (axis == 1) --neighbor_y;
-    if (axis == 2) --neighbor_x;
-    const float center = h_fields[source_component * kFusedVolume +
-                                  FusedOffset(local_z, local_y, local_x)];
-    const float neighbor = h_fields[source_component * kFusedVolume +
-                                    FusedOffset(neighbor_z, neighbor_y,
-                                                neighbor_x)];
-    const int coordinate = axis == 0 ? z : (axis == 1 ? y : x);
-    return beamz::cuda::yee::ScaleYeeDifference(
-        center - neighbor, MetricScale<MetricKind>(launch, axis, coordinate));
-  };
-  constexpr auto a = beamz::cuda::yee::FirstCurlTerm(Component);
-  constexpr auto b = beamz::cuda::yee::SecondCurlTerm(Component);
-  const float curl = difference(a.source_component, a.derivative_axis) -
-                     difference(b.source_component, b.derivative_axis);
-  const float old_field = Read3D(launch.inputs[Component], z, y, x);
-  const float decay = FusedMaterialValue<ScalarCoefficients, Component>(launch, 6, z, y, x);
-  const float source = FusedMaterialValue<ScalarCoefficients, Component>(launch, 9, z, y, x);
-  return decay * old_field + source * curl;
-}
-
-template <int Phase, bool PackedLosslessMaterial,
-          bool HasMetallicEdges, bool WarpTile = false, int TileX = 64,
-          int TileY = 4, int CoreTileX = TileX, int CoreTileY = TileY>
-__device__ __forceinline__ void UpdateCombinedCpmlQueueBlock(
-    const BeamzLaunch& launch, int max_z, int max_y, int max_x, int high_z,
-    int high_y, int high_x, int z_region_blocks, int y_region_blocks,
-    int shell_blocks, int core_x_blocks, int core_y_blocks, int block) {
-  constexpr int tile_x = WarpTile ? 32 : TileX;
-  constexpr int tile_y = WarpTile ? 1 : TileY;
-  constexpr int core_tile_x = WarpTile ? 32 : CoreTileX;
-  constexpr int core_tile_y = WarpTile ? 1 : CoreTileY;
-  const int local_x_thread = WarpTile ? (threadIdx.x & 31) : threadIdx.x;
-  const int local_y_thread = WarpTile ? 0 : threadIdx.y;
   const int low = launch.uniform_cpml_thickness;
-  int z;
-  int y;
-  int x;
+  auto high = [&](int axis) { return int(MagneticExtent(launch, axis)) - low; };
+  return {Geometry(launch.outputs), low, high(0), high(1), high(2)};
+}
+
+struct ShellPoint {
+  int z, y, x;
+};
+
+template <int TileX, int TileY>
+__device__ __forceinline__ ShellPoint DecodeShell(
+    int block, int z_blocks, int y_blocks, int lane_x, int lane_y, int max_x, int max_y,
+    int low, int high_z, int high_y, int high_x) {
+  const bool z_face = block < z_blocks, x_face = block >= z_blocks + y_blocks;
+  const int width = x_face ? low + max_x - high_x : max_x;
+  const int height = z_face ? max_y : x_face ? high_y - low : low + max_y - high_y;
+  block -= z_face ? 0 : x_face ? z_blocks + y_blocks : z_blocks;
+  const int columns = (width + TileX - 1) / TileX, rows = (height + TileY - 1) / TileY;
+  const int plane = block / (columns * rows);
+  block -= plane * columns * rows;
+  const int row = block / columns;
+  const int local_x = (block - row * columns) * TileX + lane_x;
+  const int local_y = row * TileY + lane_y;
+  if constexpr (TileX > 1 || TileY > 1) {
+    if (local_x >= width || local_y >= height) return {-1, -1, -1};
+  }
+  auto face = [&](int local, int high) { return local < low ? local : high + local - low; };
+  return {z_face ? face(plane, high_z) : low + plane,
+          z_face ? local_y : x_face ? low + local_y : face(local_y, high_y),
+          x_face ? face(local_x, high_x) : local_x};
+}
+
+template <int Phase, bool Packed, bool Metallic, int TileX, int TileY,
+          int CoreTileX, int CoreTileY, bool WarpTile = false>
+__global__ void UpdateCombinedCpmlQueue(
+    StreamedYeePhase launch, int max_z, int max_y, int max_x, int high_z,
+    int high_y, int high_x, int z_blocks, int y_blocks,
+    int shell_blocks, int core_x_blocks, int core_y_blocks) {
+  const int low = launch.uniform_cpml_thickness;
+  int block = blockIdx.x;
   if (block < shell_blocks) {
-    const int x_blocks = (max_x + tile_x - 1) / tile_x;
-    if (block < z_region_blocks) {
-      const int y_blocks = (max_y + tile_y - 1) / tile_y;
-      const int block_z = block / (x_blocks * y_blocks);
-      block -= block_z * x_blocks * y_blocks;
-      const int block_y = block / x_blocks;
-      const int block_x = block - block_y * x_blocks;
-      z = block_z < low ? block_z : high_z + block_z - low;
-      y = block_y * tile_y + local_y_thread;
-      x = block_x * tile_x + local_x_thread;
-      if (y >= max_y || x >= max_x) return;
-    } else if ((block -= z_region_blocks, block < y_region_blocks)) {
-      const int outer_y = low + max_y - high_y;
-      const int y_blocks = (outer_y + tile_y - 1) / tile_y;
-      const int block_z = block / (x_blocks * y_blocks);
-      block -= block_z * x_blocks * y_blocks;
-      const int block_y = block / x_blocks;
-      const int block_x = block - block_y * x_blocks;
-      z = low + block_z;
-      const int local_y = block_y * tile_y + local_y_thread;
-      y = local_y < low ? local_y : high_y + local_y - low;
-      x = block_x * tile_x + local_x_thread;
-      if (local_y >= outer_y || x >= max_x) return;
-    } else {
-      block -= y_region_blocks;
-      const int outer_x = low + max_x - high_x;
-      const int inner_y = high_y - low;
-      const int region_x_blocks = (outer_x + tile_x - 1) / tile_x;
-      const int y_blocks = (inner_y + tile_y - 1) / tile_y;
-      const int block_z = block / (region_x_blocks * y_blocks);
-      block -= block_z * region_x_blocks * y_blocks;
-      const int block_y = block / region_x_blocks;
-      const int block_x = block - block_y * region_x_blocks;
-      z = low + block_z;
-      y = low + block_y * tile_y + local_y_thread;
-      const int local_x = block_x * tile_x + local_x_thread;
-      x = local_x < low ? local_x : high_x + local_x - low;
-      if (y >= high_y || local_x >= outer_x) return;
-    }
-    YeeUpdate<Phase, true, 0, PackedLosslessMaterial, HasMetallicEdges, true>::Apply(
-        launch, z, y, x);
+    constexpr int tx = WarpTile ? 32 : TileX, ty = WarpTile ? 1 : TileY;
+    const auto point = DecodeShell<tx, ty>(block, z_blocks, y_blocks,
+        WarpTile ? threadIdx.x & 31 : threadIdx.x, WarpTile ? 0 : threadIdx.y,
+        max_x, max_y, low, high_z, high_y, high_x);
+    if (point.z >= 0)
+      YeeUpdate<Phase, true, 0, Packed, Metallic, true>::Apply(launch, point.z, point.y, point.x);
     return;
   }
-
+  constexpr int tx = WarpTile ? 32 : CoreTileX, ty = WarpTile ? 1 : CoreTileY;
   block -= shell_blocks;
-  const int block_z = block / (core_x_blocks * core_y_blocks);
-  block -= block_z * core_x_blocks * core_y_blocks;
-  const int block_y = block / core_x_blocks;
-  const int block_x = block - block_y * core_x_blocks;
-  const int linear_thread = threadIdx.y * blockDim.x + threadIdx.x;
-  const int core_x_thread =
-      WarpTile ? local_x_thread : linear_thread % core_tile_x;
-  const int core_y_thread =
-      WarpTile ? local_y_thread : linear_thread / core_tile_x;
-  z = low + block_z;
-  y = low + block_y * core_tile_y + core_y_thread;
-  x = low + block_x * core_tile_x + core_x_thread;
+  const int plane = block / (core_x_blocks * core_y_blocks);
+  block -= plane * core_x_blocks * core_y_blocks;
+  const int row = block / core_x_blocks;
+  const int lane = WarpTile ? threadIdx.x & 31 : threadIdx.y * blockDim.x + threadIdx.x;
+  const int z = low + plane;
+  const int y = low + row * ty + lane / tx;
+  const int x = low + (block - row * core_x_blocks) * tx + lane % tx;
   if (z >= high_z || y >= high_y || x >= high_x) return;
-  YeeUpdate<Phase, false, 0, PackedLosslessMaterial, HasMetallicEdges>::Apply(
-      launch, z, y, x);
-}
-
-template <int Phase, bool PackedLosslessMaterial,
-          bool HasMetallicEdges, int TileX, int TileY, int CoreTileX,
-          int CoreTileY>
-__global__ void UpdateCombinedCpmlQueue(
-    BeamzLaunch launch, int max_z, int max_y, int max_x, int high_z,
-    int high_y, int high_x, int z_region_blocks, int y_region_blocks,
-    int shell_blocks, int core_x_blocks, int core_y_blocks) {
-  UpdateCombinedCpmlQueueBlock<Phase, PackedLosslessMaterial,
-                               HasMetallicEdges, false, TileX, TileY,
-                               CoreTileX, CoreTileY>(
-      launch, max_z, max_y, max_x, high_z, high_y, high_x, z_region_blocks,
-      y_region_blocks, shell_blocks, core_x_blocks, core_y_blocks, blockIdx.x);
+  YeeUpdate<Phase, false, 0, Packed, Metallic>::Apply(launch, z, y, x);
 }
 
 // Fuse a complete leapfrog timestep without a device-wide barrier.  Each block
@@ -923,22 +509,21 @@ __global__ void FusedFullStepPec(FusedYeePhase h_launch,
   extern __shared__ float h_fields[];
   const int thread = threadIdx.y * blockDim.x + threadIdx.x;
   const int threads = blockDim.x * blockDim.y;
-  const int origin_x = blockIdx.x * kFusedCoreX - 1;
-  const int origin_y = blockIdx.y * kFusedCoreY - 1;
-  const int origin_z = blockIdx.z * kFusedCoreZ - 1;
-  for (int index = thread; index < kFusedVolume; index += threads) {
-    const int local_x = index % kFusedSharedX;
-    const int local_y = (index / kFusedSharedX) % kFusedSharedY;
-    const int local_z = index / (kFusedSharedX * kFusedSharedY);
-    const int x = origin_x + local_x;
-    const int y = origin_y + local_y;
-    const int z = origin_z + local_z;
-    h_fields[index] =
-        FusedHValue<ScalarCoefficients, MetricKind, 0>(h_launch, z, y, x);
-    h_fields[kFusedVolume + index] =
-        FusedHValue<ScalarCoefficients, MetricKind, 1>(h_launch, z, y, x);
-    h_fields[2 * kFusedVolume + index] =
-        FusedHValue<ScalarCoefficients, MetricKind, 2>(h_launch, z, y, x);
+  const int origin_x = blockIdx.x * PecTile::X - 1;
+  const int origin_y = blockIdx.y * PecTile::Y - 1;
+  const int origin_z = blockIdx.z * PecTile::Z - 1;
+  for (int index = thread; index < PecTile::Volume; index += threads) {
+    const int x = origin_x + index % PecTile::SharedX;
+    const int y = origin_y + (index / PecTile::SharedX) % PecTile::SharedY;
+    const int z = origin_z + index / PecTile::Plane;
+    const FieldReader<> read{h_launch.inputs, z, y, x};
+    ForComponents([&](auto tag) {
+      constexpr int component = decltype(tag)::value;
+      h_fields[component * PecTile::Volume + index] =
+          BufferContains(h_launch.outputs[component], z, y, x)
+          ? FullPecValue<0, ScalarCoefficients, MetricKind>(h_launch, component, z, y, x, read)
+          : 0.f;
+    });
   }
   __syncthreads();
 
@@ -946,34 +531,22 @@ __global__ void FusedFullStepPec(FusedYeePhase h_launch,
   const int local_y = threadIdx.y + 1;
   const int x = origin_x + local_x;
   const int y = origin_y + local_y;
-  for (int core_z = 0; core_z < kFusedCoreZ; ++core_z) {
+  for (int core_z = 0; core_z < PecTile::Z; ++core_z) {
     const int local_z = core_z + 1;
     const int z = origin_z + local_z;
-    const int center = FusedOffset(local_z, local_y, local_x);
-    for (int component = 0; component < 3; ++component) {
-      const BeamzBuffer& h_output = h_launch.outputs[component];
-      if (BufferContains(h_output, z, y, x)) {
-        static_cast<float*>(h_output.data)[BeamzOffset3D<false>(h_output, z, y, x)] =
-            h_fields[component * kFusedVolume + center];
-      }
-    }
-    const float e0 =
-        FusedEValue<ScalarCoefficients, MetricKind, 0>(
-            e_launch, h_fields, local_z, local_y, local_x, z, y, x);
-    const float e1 =
-        FusedEValue<ScalarCoefficients, MetricKind, 1>(
-            e_launch, h_fields, local_z, local_y, local_x, z, y, x);
-    const float e2 =
-        FusedEValue<ScalarCoefficients, MetricKind, 2>(
-            e_launch, h_fields, local_z, local_y, local_x, z, y, x);
-    const float values[3] = {e0, e1, e2};
-    for (int component = 0; component < 3; ++component) {
-      const BeamzBuffer& e_output = e_launch.outputs[component];
-      if (BufferContains(e_output, z, y, x)) {
-        static_cast<float*>(e_output.data)[BeamzOffset3D<false>(e_output, z, y, x)] =
-            values[component];
-      }
-    }
+    auto read = [&](int source, int dz, int dy, int dx) {
+      return h_fields[source * PecTile::Volume + PecTile::Offset(local_z + dz, local_y + dy, local_x + dx)];
+    };
+    ForComponents([&](auto tag) {
+      constexpr int component = decltype(tag)::value;
+      const auto& magnetic = h_launch.outputs[component];
+      const auto& electric = e_launch.outputs[component];
+      if (BufferContains(magnetic, z, y, x))
+        Store3D(magnetic, z, y, x, read(component, 0, 0, 0));
+      if (BufferContains(electric, z, y, x))
+        Store3D(electric, z, y, x,
+            FullPecValue<1, ScalarCoefficients, MetricKind>(e_launch, component, z, y, x, read));
+    });
   }
 }
 
@@ -985,11 +558,10 @@ struct FusedHSources {
   int step;
 };
 
-template <int Component>
-__device__ __forceinline__ float
-AddFusedHSource(float value, const FusedHSources &sources, int z, int y, int x,
-                int step_offset = 0) {
-  const auto &group = sources.groups[Component];
+__device__ __forceinline__ float AddFusedSource(float value, const FusedHSources& sources,
+                                                int component, int z, int y, int x,
+                                                int step_offset = 0) {
+  const auto& group = sources.groups[component];
   const auto *starts = static_cast<const int32_t *>(group.starts.data);
   for (int source = 0; source < group.coefficients.dims[0]; ++source) {
     const int sz = z - starts[3 * source];
@@ -998,75 +570,25 @@ AddFusedHSource(float value, const FusedHSources &sources, int z, int y, int x,
     if (sz < 0 || sy < 0 || sx < 0 || sz >= group.coefficients.dims[1] ||
         sy >= group.coefficients.dims[2] || sx >= group.coefficients.dims[3])
       continue;
-    int t = static_cast<const int *>(group.current_step.data)[0] +
-            sources.step + step_offset;
-    t = max(0, min(t, static_cast<int>(group.waveforms.dims[1]) - 1));
-    const int index =
-        ((source * static_cast<int>(group.coefficients.dims[1]) + sz) *
-             static_cast<int>(group.coefficients.dims[2]) +
-         sy) *
-            static_cast<int>(group.coefficients.dims[3]) +
-        sx;
-    const float contribution =
-        static_cast<const float *>(group.coefficients.data)[index] *
-        static_cast<const float *>(
-            group.waveforms.data)[source * group.waveforms.dims[1] + t];
+    const float contribution = SourceProduct(group, source, sz, sy, sx, sources.step + step_offset);
     // Match the separately rounded multiply then source addition.
     value = __fadd_rn(value, contribution);
   }
   return value;
 }
 
-template <int Component>
-__device__ float CoreHValue(const FusedYeePhase &h,
-                            const FusedHSources &sources, int z, int y, int x,
-                            int low, int hz, int hy, int hx) {
-  if (!BufferContains(h.outputs[Component], z, y, x))
-    return 0.f;
-  if (z < low || y < low || x < low || z >= hz || y >= hy || x >= hx) {
-    return Read3D(h.outputs[Component], z, y, x);
-  }
-  constexpr auto a = beamz::cuda::yee::FirstCurlTerm(Component);
-  constexpr auto b = beamz::cuda::yee::SecondCurlTerm(Component);
-  const float curl =
-      UncheckedDifference<0>(h.inputs[3 + a.source_component],
-                             a.derivative_axis, z, y, x, h.inv_resolution) -
-      UncheckedDifference<0>(h.inputs[3 + b.source_component],
-                             b.derivative_axis, z, y, x, h.inv_resolution);
-  const float value = beamz::cuda::yee::AdvanceYeeField(
-      0, Read3D(h.inputs[Component], z, y, x),
-      Read(h.inputs[6 + Component], z, y, x),
-      Read(h.inputs[9 + Component], z, y, x), curl);
-  return AddFusedHSource<Component>(value, sources, z, y, x);
-}
-
-template <int Component, bool Packed, typename Tile>
-__device__ void CoreEValue(const FusedYeePhase& e, const float* h_fields,
-                           int lz, int ly, int lx, int z, int y, int x) {
-  auto difference = [&](int source, int axis) {
-    const int center = source * Tile::Volume + Tile::Offset(lz, ly, lx);
-    const int neighbor = source * Tile::Volume +
-                         Tile::Offset(axis == 0 ? (lz ^ 1) : lz,
-                                      ly - (axis == 1), lx - (axis == 2));
-    return beamz::cuda::yee::ScaleYeeDifference(
-        h_fields[center] - h_fields[neighbor], e.inv_resolution);
-  };
-  constexpr auto a = beamz::cuda::yee::FirstCurlTerm(Component);
-  constexpr auto b = beamz::cuda::yee::SecondCurlTerm(Component);
-  const float curl = difference(a.source_component, a.derivative_axis) -
-                     difference(b.source_component, b.derivative_axis);
-  const auto &output = e.outputs[Component];
-  const int linear = (z * static_cast<int>(output.dims[1]) + y) *
-                         static_cast<int>(output.dims[2]) +
-                     x;
-  const float decay = Packed ? 1.f : Read(e.inputs[6 + Component], z, y, x);
-  const float source =
-      Packed ? beamz::cuda::yee::PackedMaterialSource(
-                   e.inputs[6 + Component], e.inputs[9 + Component], linear)
-             : Read(e.inputs[9 + Component], z, y, x);
-  static_cast<float*>(output.data)[BeamzOffset3D<false>(output, z, y, x)] =
-      beamz::cuda::yee::AdvanceYeeField(1, Read3D(e.inputs[Component], z, y, x),
-                                        decay, source, curl);
+__device__ __forceinline__ float CoreHValue(const FusedYeePhase& launch,
+    const FusedHSources& sources, int component, int z, int y, int x,
+    int low, int hz, int hy, int hx) {
+  const auto& output = launch.outputs[component];
+  if (!BufferContains(output, z, y, x)) return 0.f;
+  if (z < low || y < low || x < low || z >= hz || y >= hy || x >= hx)
+    return Read3D(output, z, y, x);
+  const FieldReader<> read{launch.inputs, z, y, x};
+  const float curl = yee::InteriorCurl<0>(component, read, launch.inv_resolution);
+  const float old = Read3D(launch.inputs[component], z, y, x);
+  const float value = MaterialUpdate<0, false>(launch, component, z, y, x, old, curl);
+  return AddFusedSource(value, sources, component, z, y, x);
 }
 
 template <bool Packed, typename Tile, bool Band = false>
@@ -1085,17 +607,16 @@ __global__ __launch_bounds__(Tile::X* Tile::Y, 6) void FusedCpmlCore(
         oz + Tile::Z <= hz - 2)
       return;
   }
-  constexpr int plane = Tile::SharedX * Tile::SharedY;
   auto stage = [&](int z, int slot) {
-    for (int index = thread; index < plane; index += threads) {
+    for (int index = thread; index < Tile::Plane; index += threads) {
       const int x = ox + index % Tile::SharedX - 1;
       const int y = oy + index / Tile::SharedX - 1;
-      const int dest = slot * plane + index;
-      h_fields[dest] = CoreHValue<0>(h, sources, z, y, x, low, hz, hy, hx);
-      h_fields[Tile::Volume + dest] =
-          CoreHValue<1>(h, sources, z, y, x, low, hz, hy, hx);
-      h_fields[2 * Tile::Volume + dest] =
-          CoreHValue<2>(h, sources, z, y, x, low, hz, hy, hx);
+      const int dest = slot * Tile::Plane + index;
+      ForComponents([&](auto tag) {
+        constexpr int component = decltype(tag)::value;
+        h_fields[component * Tile::Volume + dest] =
+            CoreHValue(h, sources, component, z, y, x, low, hz, hy, hx);
+      });
     }
   };
   // Only two H planes are live: the current plane and its backward z halo.
@@ -1109,14 +630,17 @@ __global__ __launch_bounds__(Tile::X* Tile::Y, 6) void FusedCpmlCore(
     if (y < hy && x < hx &&
         (!Band || x < low + 2 || y < low + 2 || z < low + 2 || x >= hx - 2 ||
          y >= hy - 2 || z >= hz - 2)) {
-      for (int component = 0; component < 3; ++component) {
-        const auto &output = h.outputs[component];
-        static_cast<float*>(output.data)[BeamzOffset3D<false>(output, z, y, x)] =
-            h_fields[component * Tile::Volume + Tile::Offset(lz, ly, lx)];
-      }
-      CoreEValue<0, Packed, Tile>(e, h_fields, lz, ly, lx, z, y, x);
-      CoreEValue<1, Packed, Tile>(e, h_fields, lz, ly, lx, z, y, x);
-      CoreEValue<2, Packed, Tile>(e, h_fields, lz, ly, lx, z, y, x);
+      auto read = [&](int source, int dz, int dy, int dx) {
+        return h_fields[source * Tile::Volume + Tile::Offset(dz ? lz ^ 1 : lz, ly + dy, lx + dx)];
+      };
+      ForComponents([&](auto tag) {
+        constexpr int component = decltype(tag)::value;
+        Store3D(h.outputs[component], z, y, x, read(component, 0, 0, 0));
+        const float curl = yee::InteriorCurl<1>(component, read, e.inv_resolution);
+        const float old = Read3D(e.inputs[component], z, y, x);
+        Store3D(e.outputs[component], z, y, x,
+                MaterialUpdate<1, Packed>(e, component, z, y, x, old, curl));
+      });
     }
     __syncthreads();
   }
@@ -1129,45 +653,6 @@ __global__ __launch_bounds__(Tile::X* Tile::Y, 6) void FusedCpmlCore(
 #include "mstep.cuh"
 // clang-format on
 
-template <int MetricKind, bool HasMetallicEdges, bool UniformCpml>
-void LaunchFusedUpdate(cudaStream_t stream, const BeamzLaunch& launch,
-                       dim3 blocks, dim3 threads) {
-  const bool packed_lossless_material = launch.phase == 1 && BeamzHasPackedTables(launch);
-  if (launch.phase == 0 && launch.nterms == 0) {
-    UpdateFusedComponents<0, false, MetricKind, HasMetallicEdges, UniformCpml>
-        <<<blocks, threads, 0, stream>>>(launch);
-  } else if (launch.phase == 0) {
-    UpdateFusedComponents<0, true, MetricKind, HasMetallicEdges, UniformCpml>
-        <<<blocks, threads, 0, stream>>>(launch);
-  } else if (launch.nterms == 0) {
-    if (packed_lossless_material) {
-      UpdateFusedComponents<1, false, MetricKind, HasMetallicEdges, UniformCpml, true><<<blocks, threads, 0, stream>>>(launch);
-    } else {
-      UpdateFusedComponents<1, false, MetricKind, HasMetallicEdges, UniformCpml>
-          <<<blocks, threads, 0, stream>>>(launch);
-    }
-  } else if (packed_lossless_material) {
-    UpdateFusedComponents<1, true, MetricKind, HasMetallicEdges, UniformCpml, true><<<blocks, threads, 0, stream>>>(launch);
-  } else {
-    UpdateFusedComponents<1, true, MetricKind, HasMetallicEdges, UniformCpml>
-        <<<blocks, threads, 0, stream>>>(launch);
-  }
-}
-
-template <int MetricKind, bool HasMetallicEdges>
-void LaunchFusedUpdateForBoundary(cudaStream_t stream,
-                                  const BeamzLaunch& launch, dim3 blocks,
-                                  dim3 threads) {
-  if (launch.nterms != 0 && launch.uniform_cpml_thickness > 0) {
-    LaunchFusedUpdate<MetricKind, HasMetallicEdges, true>(stream, launch,
-                                                          blocks, threads);
-  } else {
-    LaunchFusedUpdate<MetricKind, HasMetallicEdges, false>(stream, launch,
-                                                           blocks, threads);
-  }
-}
-
-
 }  // namespace
 
 cudaError_t BeamzValidatePhase(const BeamzLaunch& launch) {
@@ -1179,97 +664,45 @@ int BeamzLaunchStreamed(void* raw_stream, const BeamzLaunch& launch) {
     return static_cast<int>(error);
   }
   auto stream = reinterpret_cast<cudaStream_t>(raw_stream);
-  const PhaseGeometry geometry = MakePhaseGeometry(launch);
-  const int y_blocks = (geometry.max_y + kTileY - 1) / kTileY;
-  const int tile_z =
-      launch.nterms != 0 || launch.metric_kind != 0 ? kPressureTileZ : kTileZ;
+  const int tile_z = launch.nterms || launch.metric_kind ? kPressureTileZ : kTileZ;
   const dim3 threads(kTileX, kTileY, tile_z);
-  const dim3 fused_blocks((geometry.max_x + kTileX - 1) / kTileX, y_blocks,
-                          (geometry.max_z + tile_z - 1) / tile_z);
+  const dim3 blocks = Geometry(launch.outputs).Blocks(kTileX, kTileY, tile_z);
   if (launch.tensor) {
-    if (launch.metric_kind == 0)
-      EnqueueTensorElectric<0>(stream, launch, fused_blocks, threads);
-    else if (launch.metric_kind == 1)
-      EnqueueTensorElectric<1>(stream, launch, fused_blocks, threads);
-    else
-      EnqueueTensorElectric<2>(stream, launch, fused_blocks, threads);
-    return static_cast<int>(cudaPeekAtLastError());
-  }
-  const bool scalar_coefficients =
-      launch.nterms == 0 && launch.inputs[6].rank == 0 &&
-      launch.inputs[7].rank == 0 && launch.inputs[8].rank == 0 &&
-      launch.inputs[9].rank == 0 && launch.inputs[10].rank == 0 &&
-      launch.inputs[11].rank == 0;
-  if (launch.metric_kind == 0 && scalar_coefficients &&
-      launch.metallic_edges == 63) {
-    if (launch.phase == 0) {
-      UpdateFusedFullPecScalarComponents<0>
-          <<<fused_blocks, threads, 0, stream>>>(launch);
-    } else {
-      UpdateFusedFullPecScalarComponents<1>
-          <<<fused_blocks, threads, 0, stream>>>(launch);
-    }
-  } else if (launch.metric_kind == 0) {
-    if (launch.metallic_edges == 0) {
-      LaunchFusedUpdateForBoundary<0, false>(stream, launch, fused_blocks,
-                                              threads);
-    } else {
-      LaunchFusedUpdateForBoundary<0, true>(stream, launch, fused_blocks,
-                                             threads);
-    }
-  } else if (launch.metric_kind == 1) {
-    if (launch.metallic_edges == 0) {
-      LaunchFusedUpdateForBoundary<1, false>(stream, launch, fused_blocks,
-                                              threads);
-    } else {
-      LaunchFusedUpdateForBoundary<1, true>(stream, launch, fused_blocks,
-                                             threads);
-    }
+    WithIndex(launch.metric_kind, [&](auto metric) {
+      EnqueueTensorElectric<decltype(metric)::value>(stream, launch, blocks, threads);
+    });
+  } else if (!launch.metric_kind && !launch.nterms && launch.metallic_edges == 63 &&
+             ScalarMaterial(launch)) {
+    WithFlag(launch.phase != 0, [&](auto electric) {
+      UpdateFusedFullPecScalarComponents<decltype(electric)::value>
+          <<<blocks, threads, 0, stream>>>(FusedYeePhase(launch));
+    });
   } else {
-    if (launch.metallic_edges == 0) {
-      LaunchFusedUpdateForBoundary<2, false>(stream, launch, fused_blocks,
-                                              threads);
-    } else {
-      LaunchFusedUpdateForBoundary<2, true>(stream, launch, fused_blocks,
-                                             threads);
-    }
+    auto submit = [&](auto update) {
+      UpdateFusedComponents<decltype(update)><<<blocks, threads, 0, stream>>>(
+          StreamedYeePhase(launch), nullptr);
+    };
+    if (launch.phase == 0) WithUpdate<0, false>(launch, submit);
+    else if (BeamzHasPackedTables(launch)) WithUpdate<1, true>(launch, submit);
+    else WithUpdate<1, false>(launch, submit);
   }
   return static_cast<int>(cudaPeekAtLastError());
 }
 
-cudaError_t BeamzEnqueueElectricCurl(cudaStream_t stream,
-                                     const BeamzLaunch &launch,
-                                     const BeamzBuffer *curls,
-                                     const BeamzBuffer *old_e, bool last_step) {
-  int size[3]{};
-  for (int c = 0; c < 3; ++c)
-    for (int axis = 0; axis < 3; ++axis)
-      size[axis] =
-          std::max(size[axis], static_cast<int>(launch.outputs[c].dims[axis]));
-  const dim3 threads(32, 4, 1);
-  const dim3 blocks((size[2] + 31) / 32, (size[1] + 3) / 4, size[0]);
-  if (launch.metric_kind == 0) {
-    if (launch.metallic_edges)
-      LaunchElectricCurl<0, true>(stream, launch, blocks, threads, curls, old_e,
-                                  last_step);
-    else
-      LaunchElectricCurl<0, false>(stream, launch, blocks, threads, curls,
-                                   old_e, last_step);
-  } else if (launch.metric_kind == 1) {
-    if (launch.metallic_edges)
-      LaunchElectricCurl<1, true>(stream, launch, blocks, threads, curls, old_e,
-                                  last_step);
-    else
-      LaunchElectricCurl<1, false>(stream, launch, blocks, threads, curls,
-                                   old_e, last_step);
-  } else {
-    if (launch.metallic_edges)
-      LaunchElectricCurl<2, true>(stream, launch, blocks, threads, curls, old_e,
-                                  last_step);
-    else
-      LaunchElectricCurl<2, false>(stream, launch, blocks, threads, curls,
-                                   old_e, last_step);
-  }
+cudaError_t BeamzEnqueueElectricCurl(cudaStream_t stream, const BeamzLaunch& launch,
+                                     const BeamzBuffer* curls, const BeamzBuffer* old_e,
+                                     bool last_step) {
+  const dim3 threads(kTileX, kTileY, 1);
+  const dim3 blocks = Geometry(launch.outputs).Blocks(kTileX, kTileY, 1);
+  auto pointer = [](const BeamzBuffer* fields, int component) {
+    return fields ? static_cast<float*>(fields[component].data) : nullptr;
+  };
+  const CurlTape tape{{pointer(curls, 0), pointer(curls, 1), pointer(curls, 2)},
+                      {pointer(old_e, 0), pointer(old_e, 1), pointer(old_e, 2)}, last_step};
+  WithUpdate<1, false>(launch, [&](auto update) {
+    UpdateFusedComponents<decltype(update)><<<blocks, threads, 0, stream>>>(
+        StreamedYeePhase(launch), tape);
+  });
   return cudaPeekAtLastError();
 }
 
@@ -1277,56 +710,28 @@ cudaError_t BeamzEnqueuePhase(void* raw_stream, const BeamzLaunch& launch) {
   return static_cast<cudaError_t>(BeamzLaunchStreamed(raw_stream, launch));
 }
 
-template <int Phase, bool PackedLosslessMaterial, int TileX, int TileY>
-void LaunchCpmlQueueTile(cudaStream_t stream,
-                                    const BeamzLaunch &launch,
-                                    const CpmlGeometry &geometry,
-                                    bool shell_only = false) {
-  constexpr int tile_x = TileX;
-  constexpr int tile_y = TileY;
-  constexpr int core_tile_x = 64;
-  constexpr int core_tile_y = tile_x * tile_y / core_tile_x;
-  static_assert(tile_x * tile_y == core_tile_x * core_tile_y);
-  const int max_z = geometry.field.max_z;
-  const int max_y = geometry.field.max_y;
-  const int max_x = geometry.field.max_x;
-  const int low = geometry.low;
-  const int high_z = geometry.high_z;
-  const int high_y = geometry.high_y;
-  const int high_x = geometry.high_x;
-  const int x_blocks = (max_x + tile_x - 1) / tile_x;
-  const int z_region_blocks =
-      x_blocks * ((max_y + tile_y - 1) / tile_y) *
-      (low + max_z - high_z);
-  const int y_region_blocks =
-      x_blocks * ((low + max_y - high_y + tile_y - 1) / tile_y) *
-      (high_z - low);
-  const int x_region_blocks =
-      ((low + max_x - high_x + tile_x - 1) / tile_x) *
-      ((high_y - low + tile_y - 1) / tile_y) * (high_z - low);
-  const int shell_blocks =
-      z_region_blocks + y_region_blocks + x_region_blocks;
-  const int core_x_blocks =
-      (high_x - low + core_tile_x - 1) / core_tile_x;
-  const int core_y_blocks =
-      (high_y - low + core_tile_y - 1) / core_tile_y;
-  const int core_blocks = core_x_blocks * core_y_blocks * (high_z - low);
-  const dim3 threads(tile_x, tile_y, 1);
-  if (launch.metallic_edges == 0) {
-    UpdateCombinedCpmlQueue<Phase, PackedLosslessMaterial, false,
-                            tile_x, tile_y, core_tile_x, core_tile_y>
-        <<<shell_blocks + (shell_only ? 0 : core_blocks), threads, 0, stream>>>(
-            launch, max_z, max_y, max_x, high_z, high_y, high_x,
-            z_region_blocks, y_region_blocks, shell_blocks, core_x_blocks,
-            core_y_blocks);
-  } else {
-    UpdateCombinedCpmlQueue<Phase, PackedLosslessMaterial, true,
-                            tile_x, tile_y, core_tile_x, core_tile_y>
-        <<<shell_blocks + (shell_only ? 0 : core_blocks), threads, 0, stream>>>(
-            launch, max_z, max_y, max_x, high_z, high_y, high_x,
-            z_region_blocks, y_region_blocks, shell_blocks, core_x_blocks,
-            core_y_blocks);
-  }
+template <int Phase, bool Packed, int TileX, int TileY,
+          int CoreX = 64, int CoreY = TileX * TileY / CoreX>
+void LaunchCpmlQueueTile(cudaStream_t stream, const BeamzLaunch& launch,
+                         const CpmlGeometry& geometry, bool shell_only) {
+  static_assert(TileX * TileY == CoreX * CoreY);
+  const auto& field = geometry.field;
+  const auto inner = geometry.Interior();
+  auto blocks = [](int width, int height, int depth) {
+    return ((width + TileX - 1) / TileX) * ((height + TileY - 1) / TileY) * depth;
+  };
+  const int z_blocks = blocks(field.max_x, field.max_y, field.max_z - inner.max_z);
+  const int y_blocks = blocks(field.max_x, field.max_y - inner.max_y, inner.max_z);
+  const int x_blocks = blocks(field.max_x - inner.max_x, inner.max_y, inner.max_z);
+  const int shell = z_blocks + y_blocks + x_blocks;
+  const dim3 core = inner.Blocks(CoreX, CoreY, 1);
+  const int count = shell + (shell_only ? 0 : core.x * core.y * core.z);
+  WithFlag(launch.metallic_edges != 0, [&](auto metallic) {
+    UpdateCombinedCpmlQueue<Phase, Packed, decltype(metallic)::value, TileX, TileY, CoreX, CoreY>
+        <<<count, dim3(TileX, TileY), 0, stream>>>(
+            StreamedYeePhase(launch), field.max_z, field.max_y, field.max_x, geometry.high_z, geometry.high_y,
+            geometry.high_x, z_blocks, y_blocks, shell, core.x, core.y);
+  });
 }
 
 template <int Phase, bool Packed>
@@ -1363,51 +768,16 @@ cudaError_t BeamzEnqueueCpmlPhase(cudaStream_t stream,
 cudaError_t BeamzEnqueueFusedFullStep(cudaStream_t stream,
                                       const BeamzLaunch& h_launch,
                                       const BeamzLaunch& e_launch) {
-  const FusedYeePhase h_phase = MakeFusedYeePhase(h_launch);
-  const FusedYeePhase e_phase = MakeFusedYeePhase(e_launch);
-  const bool scalar_coefficients =
-      h_launch.inputs[6].rank == 0 && h_launch.inputs[7].rank == 0 &&
-      h_launch.inputs[8].rank == 0 && h_launch.inputs[9].rank == 0 &&
-      h_launch.inputs[10].rank == 0 && h_launch.inputs[11].rank == 0 &&
-      e_launch.inputs[6].rank == 0 && e_launch.inputs[7].rank == 0 &&
-      e_launch.inputs[8].rank == 0 && e_launch.inputs[9].rank == 0 &&
-      e_launch.inputs[10].rank == 0 && e_launch.inputs[11].rank == 0;
-  PhaseGeometry geometry = MakePhaseGeometry(h_launch);
-  const PhaseGeometry e_geometry = MakePhaseGeometry(e_launch);
-  geometry.max_x =
-      e_geometry.max_x > geometry.max_x ? e_geometry.max_x : geometry.max_x;
-  geometry.max_y =
-      e_geometry.max_y > geometry.max_y ? e_geometry.max_y : geometry.max_y;
-  geometry.max_z =
-      e_geometry.max_z > geometry.max_z ? e_geometry.max_z : geometry.max_z;
-  const dim3 threads(kFusedCoreX, kFusedCoreY);
-  const dim3 blocks(
-      (geometry.max_x + kFusedCoreX - 1) / kFusedCoreX,
-      (geometry.max_y + kFusedCoreY - 1) / kFusedCoreY,
-      (geometry.max_z + kFusedCoreZ - 1) / kFusedCoreZ);
-  if (h_launch.metric_kind == 0) {
-    if (scalar_coefficients) {
-      FusedFullStepPec<true, 0>
-          <<<blocks, threads, kFusedSharedBytes, stream>>>(h_phase, e_phase);
-    } else {
-      FusedFullStepPec<false, 0>
-          <<<blocks, threads, kFusedSharedBytes, stream>>>(h_phase, e_phase);
-    }
-  } else if (h_launch.metric_kind == 1) {
-    if (scalar_coefficients) {
-      FusedFullStepPec<true, 1>
-          <<<blocks, threads, kFusedSharedBytes, stream>>>(h_phase, e_phase);
-    } else {
-      FusedFullStepPec<false, 1>
-          <<<blocks, threads, kFusedSharedBytes, stream>>>(h_phase, e_phase);
-    }
-  } else if (scalar_coefficients) {
-    FusedFullStepPec<true, 2>
-        <<<blocks, threads, kFusedSharedBytes, stream>>>(h_phase, e_phase);
-  } else {
-    FusedFullStepPec<false, 2>
-        <<<blocks, threads, kFusedSharedBytes, stream>>>(h_phase, e_phase);
-  }
+  const auto geometry = Geometry(h_launch.outputs, 3, Geometry(e_launch.outputs));
+  const dim3 threads(PecTile::X, PecTile::Y);
+  const dim3 blocks = geometry.Blocks(PecTile::X, PecTile::Y, PecTile::Z);
+  WithIndex(h_launch.metric_kind, [&](auto metric) {
+    WithFlag(ScalarMaterial(h_launch) && ScalarMaterial(e_launch), [&](auto scalar) {
+      FusedFullStepPec<decltype(scalar)::value, decltype(metric)::value>
+          <<<blocks, threads, PecTile::SharedBytes, stream>>>(
+              FusedYeePhase(h_launch), FusedYeePhase(e_launch));
+    });
+  });
   return cudaPeekAtLastError();
 }
 
@@ -1416,347 +786,242 @@ cudaError_t BeamzEnqueueCpmlShell(cudaStream_t stream,
   return LaunchCombinedCpmlQueuePhase(stream, launch, true);
 }
 
-template <typename Tile, bool Band = false>
-cudaError_t EnqueueCpmlCoreTile(cudaStream_t stream, const BeamzLaunch& h,
-                                const BeamzLaunch& e,
-                                const BeamzSourceGroupLaunch* groups,
-                                int step) {
-  const CpmlGeometry geometry = MakeCpmlGeometry(h);
+FusedHSources MakeSources(const BeamzSourceGroupLaunch* groups, int offset, int step) {
   FusedHSources sources{};
   sources.step = step;
-  if (groups != nullptr) {
-    for (int component = 0; component < 3; ++component)
-      sources.groups[component] = groups[3 + component];
-  }
-  const dim3 blocks((geometry.high_x - geometry.low + Tile::X - 1) / Tile::X,
-                    (geometry.high_y - geometry.low + Tile::Y - 1) / Tile::Y,
-                    (geometry.high_z - geometry.low + Tile::Z - 1) / Tile::Z);
-  if (BeamzHasPackedTables(e)) {
-    FusedCpmlCore<true, Tile, Band>
-        <<<blocks, dim3(Tile::X, Tile::Y), Tile::SharedBytes, stream>>>(
-            MakeFusedYeePhase(h), MakeFusedYeePhase(e), sources, geometry.low,
-            geometry.high_z, geometry.high_y, geometry.high_x);
-  } else {
-    FusedCpmlCore<false, Tile, Band>
-        <<<blocks, dim3(Tile::X, Tile::Y), Tile::SharedBytes, stream>>>(
-            MakeFusedYeePhase(h), MakeFusedYeePhase(e), sources, geometry.low,
-            geometry.high_z, geometry.high_y, geometry.high_x);
-  }
-  return cudaPeekAtLastError();
+  if (groups) std::copy_n(groups + offset, 3, sources.groups);
+  return sources;
+}
+
+PairFieldOutputs MakePairOutputs(const BeamzBuffer* fields) {
+  PairFieldOutputs outputs{};
+  std::copy_n(fields, 6, outputs.fields);
+  return outputs;
 }
 
 cudaError_t BeamzEnqueueCpmlCore(cudaStream_t stream, const BeamzLaunch& h,
                                  const BeamzLaunch& e,
                                  const BeamzSourceGroupLaunch* groups, int step,
                                  int tile, bool band) {
-  if (band) {
-    switch (tile) {
-      case 0:
-        return EnqueueCpmlCoreTile<CpmlTile<32, 8, 8>, true>(stream, h, e,
-                                                             groups, step);
-      case 1:
-        return EnqueueCpmlCoreTile<CpmlTile<64, 4, 8>, true>(stream, h, e,
-                                                             groups, step);
-      case 2:
-        return EnqueueCpmlCoreTile<CpmlTile<32, 4, 8>, true>(stream, h, e,
-                                                             groups, step);
-      default:
-        return cudaErrorInvalidValue;
-    }
-  }
-  switch (tile) {
-    case 0:
-      return EnqueueCpmlCoreTile<CpmlTile<32, 8, 8>>(stream, h, e, groups,
-                                                     step);
-    case 1:
-      return EnqueueCpmlCoreTile<CpmlTile<64, 4, 8>>(stream, h, e, groups,
-                                                     step);
-    case 2:
-      return EnqueueCpmlCoreTile<CpmlTile<32, 4, 8>>(stream, h, e, groups,
-                                                     step);
-    default:
-      return cudaErrorInvalidValue;
-  }
-}
-
-template <int X, int Y, int Z>
-cudaError_t EnqueueCpmlPairCoreTile(cudaStream_t stream, const BeamzLaunch &h,
-                                    const BeamzLaunch &e,
-                                    const BeamzBuffer *final_fields,
-                                    const BeamzSourceGroupLaunch *groups,
-                                    int step, BeamzBuffer publication) {
   const auto geometry = MakeCpmlGeometry(h);
-  PairFieldOutputs final{};
-  FusedHSources hs{}, es{};
-  hs.step = es.step = step;
-  for (int c = 0; c < 6; ++c)
-    final.fields[c] = final_fields[c];
-  for (int c = 0; c < 3; ++c) {
-    hs.groups[c] = groups[3 + c];
-    es.groups[c] = groups[6 + c];
-  }
-  const dim3 blocks((geometry.high_x - geometry.low - 4 + X - 1) / X,
-                    (geometry.high_y - geometry.low - 4 + Y - 1) / Y,
-                    (geometry.high_z - geometry.low - 4 + Z - 1) / Z);
-  if (BeamzHasPackedTables(e))
-    TemporalPairCore<true, X, Y, Z>
-        <<<blocks, 256, PairStage<X, Y, 3>::offset * sizeof(float), stream>>>(
-            MakeFusedYeePhase(h), MakeFusedYeePhase(e), final, hs, es,
-            publication, geometry.low, geometry.high_z, geometry.high_y,
-            geometry.high_x);
-  else
-    TemporalPairCore<false, X, Y, Z>
-        <<<blocks, 256, PairStage<X, Y, 3>::offset * sizeof(float), stream>>>(
-            MakeFusedYeePhase(h), MakeFusedYeePhase(e), final, hs, es,
-            publication, geometry.low, geometry.high_z, geometry.high_y,
-            geometry.high_x);
-  return cudaPeekAtLastError();
-}
-
-cudaError_t BeamzEnqueueCpmlPairCore(cudaStream_t stream, const BeamzLaunch &h,
-                                     const BeamzLaunch &e,
-                                     const BeamzBuffer *final_fields,
-                                     const BeamzSourceGroupLaunch *groups,
-                                     int step, BeamzBuffer publication,
-                                     int tile) {
+  auto enqueue = [&](auto shape) {
+    using Tile = decltype(shape);
+    const dim3 blocks = geometry.Interior().Blocks(Tile::X, Tile::Y, Tile::Z);
+    WithFlag(BeamzHasPackedTables(e), [&](auto packed) {
+      WithFlag(band, [&](auto coupling) {
+        FusedCpmlCore<decltype(packed)::value, Tile, decltype(coupling)::value>
+            <<<blocks, dim3(Tile::X, Tile::Y), Tile::SharedBytes, stream>>>(
+                FusedYeePhase(h), FusedYeePhase(e), MakeSources(groups, 3, step),
+                geometry.low, geometry.high_z, geometry.high_y, geometry.high_x);
+      });
+    });
+    return cudaPeekAtLastError();
+  };
   switch (tile) {
-  case 0:
-    return EnqueueCpmlPairCoreTile<16, 8, 16>(stream, h, e, final_fields,
-                                              groups, step, publication);
-  case 1:
-    return EnqueueCpmlPairCoreTile<32, 4, 16>(stream, h, e, final_fields,
-                                              groups, step, publication);
-  case 2:
-    return EnqueueCpmlPairCoreTile<32, 8, 16>(stream, h, e, final_fields,
-                                              groups, step, publication);
-  default:
-    return cudaErrorInvalidValue;
+    case 0: return enqueue(CpmlTile<32, 8, 8>{});
+    case 1: return enqueue(CpmlTile<64, 4, 8>{});
+    case 2: return enqueue(CpmlTile<32, 4, 8>{});
+    default: return cudaErrorInvalidValue;
   }
 }
 
-cudaError_t BeamzEnqueueCpmlPairBand(cudaStream_t stream, const BeamzLaunch &h,
-                                     const BeamzLaunch &e,
-                                     const BeamzSourceGroupLaunch *groups,
-                                     int step) {
-  const auto g = MakeCpmlGeometry(h);
-  const int nx = g.high_x - g.low, ny = g.high_y - g.low, nz = g.high_z - g.low;
+cudaError_t BeamzEnqueueCpmlPairCore(cudaStream_t stream, const BeamzLaunch& h,
+                                     const BeamzLaunch& e, const BeamzBuffer* final_fields,
+                                     const BeamzSourceGroupLaunch* groups, int step,
+                                     BeamzBuffer publication, int tile) {
+  const auto geometry = MakeCpmlGeometry(h);
+  auto enqueue = [&](auto shape) {
+    using Tile = decltype(shape);
+    const dim3 blocks = geometry.Interior(4).Blocks(Tile::X, Tile::Y, Tile::Z);
+    WithFlag(BeamzHasPackedTables(e), [&](auto packed) {
+      constexpr size_t bytes = PairStage<Tile::X, Tile::Y, 3>::offset * sizeof(float);
+      TemporalPairCore<decltype(packed)::value, Tile::X, Tile::Y, Tile::Z>
+          <<<blocks, 256, bytes, stream>>>(
+              FusedYeePhase(h), FusedYeePhase(e), MakePairOutputs(final_fields),
+              MakeSources(groups, 3, step), MakeSources(groups, 6, step), publication,
+              geometry.low, geometry.high_z, geometry.high_y, geometry.high_x);
+    });
+    return cudaPeekAtLastError();
+  };
+  switch (tile) {
+    case 0: return enqueue(CpmlTile<16, 8, 16>{});
+    case 1: return enqueue(CpmlTile<32, 4, 16>{});
+    case 2: return enqueue(CpmlTile<32, 8, 16>{});
+    default: return cudaErrorInvalidValue;
+  }
+}
+
+cudaError_t BeamzEnqueueCpmlPairBand(cudaStream_t stream, const BeamzLaunch& h,
+                                     const BeamzLaunch& e,
+                                     const BeamzSourceGroupLaunch* groups, int step) {
+  const auto geometry = MakeCpmlGeometry(h);
+  const auto inner = geometry.Interior();
+  const int nx = inner.max_x, ny = inner.max_y, nz = inner.max_z;
   const int count = nx * ny * nz - (nx - 4) * (ny - 4) * (nz - 4);
-  FusedHSources sources{};
-  sources.step = step;
-  for (int c = 0; c < 3; ++c)
-    sources.groups[c] = groups[3 + c];
-  if (BeamzHasPackedTables(e))
-    TemporalPairBand<true><<<(count + 255) / 256, 256, 0, stream>>>(
-        MakeFusedYeePhase(h), MakeFusedYeePhase(e), sources, g.low, g.high_z,
-        g.high_y, g.high_x);
-  else
-    TemporalPairBand<false><<<(count + 255) / 256, 256, 0, stream>>>(
-        MakeFusedYeePhase(h), MakeFusedYeePhase(e), sources, g.low, g.high_z,
-        g.high_y, g.high_x);
+  WithFlag(BeamzHasPackedTables(e), [&](auto packed) {
+    TemporalPairBand<decltype(packed)::value><<<(count + 255) / 256, 256, 0, stream>>>(
+        FusedYeePhase(h), FusedYeePhase(e), MakeSources(groups, 3, step),
+        geometry.low, geometry.high_z, geometry.high_y, geometry.high_x);
+  });
   return cudaPeekAtLastError();
 }
 
-
-template <bool Packed, int X, int Y, int Z, int Mask, int Steps>
+template <bool Packed, int Layout, int Mask, int Steps>
 cudaError_t LaunchTemporalCpmlMask(cudaStream_t stream,
     const PairCpmlPhase &h, const PairCpmlPhase &e, const PairFieldOutputs &final,
     const FusedHSources &hs, const FusedHSources &es, BeamzBuffer publication,
     PairCpmlGrid grid) {
+  constexpr bool face = Layout == 2 && (Mask == 1 || Mask == 2 || Mask == 4);
+  constexpr int width = Steps == 1 ? ((Mask & 4) ? 15 : 31)
+      : !face ? 16 : Mask == 4 ? 15 : Mask == 2 ? 16 : 32;
+  constexpr int height = Steps == 1 ? ((Mask & 4) ? 15 : 7)
+      : !face ? 8 : Mask == 4 ? 16 : Mask == 2 ? 15 : 4;
+  constexpr int depth = Steps == 1 || !Mask || !Layout || face ? 16 : 4;
   int counts[3];
-  const int sizes[3]={Z,Y,X};
-  for (int a=0;a<3;++a) {
-    counts[a]=(Mask & (1<<a)) ? (grid.high[a]+sizes[a]-1)/sizes[a]+(grid.extent[a]-grid.boundary[a]+sizes[a]-1)/sizes[a]
-                            : (grid.boundary[a]-grid.high[a]+sizes[a]-1)/sizes[a];
-    if (!counts[a]) return cudaSuccess;
+  const int sizes[3] = {depth, height, width};
+  for (int axis = 0; axis < 3; ++axis) {
+    auto tiles = [&](int span) { return (span + sizes[axis] - 1) / sizes[axis]; };
+    counts[axis] = Mask & (1 << axis)
+        ? tiles(grid.high[axis]) + tiles(grid.extent[axis] - grid.boundary[axis])
+        : tiles(grid.boundary[axis] - grid.high[axis]);
+    if (!counts[axis]) return cudaSuccess;
   }
-  constexpr size_t bytes=Steps==1 ? PairStage<X-2,Y-2,1>::offset*sizeof(float)
-      : PairPsiStage<X,Y,1,Mask>::offset*sizeof(float)+
-        2*PairPsiTerms(Mask)*(X+2)*(Y+2)*sizeof(float);
-  TemporalCpmlPair<Packed,X,Y,Z,Mask,Steps>
-      <<<dim3(counts[2],counts[1],counts[0]),
-         (Steps == 2 && ((Mask == 4 && X == 15 && Y == 16) || (Mask == 2 && X == 16 && Y == 15))) ? 384 : 256,
-         bytes,stream>>>(h,e,final,hs,es,publication,grid);
+  constexpr size_t words = Steps == 1 ? PairStage<width - 2, height - 2, 1>::offset
+      : PairPsiStage<width, height, 1, Mask>::offset + 2 * PairPsiTerms(Mask) * (width + 2) * (height + 2);
+  constexpr int threads = Steps == 2 && face && Mask != 1 ? 384 : 256;
+  TemporalCpmlPair<Packed, width, height, depth, Mask, Steps>
+      <<<dim3(counts[2], counts[1], counts[0]), threads, words * sizeof(float), stream>>>(
+          h, e, final, hs, es, publication, grid);
   return cudaPeekAtLastError();
 }
 
-template <bool Packed, int Tile, int Steps=2>
-cudaError_t LaunchTemporalCpmlMasks(cudaStream_t stream, const BeamzLaunch &h,
-    const BeamzLaunch &e, const BeamzBuffer *final_fields,
-    const BeamzSourceGroupLaunch *groups, int step, BeamzBuffer publication) {
-  PairFieldOutputs final{};
-  FusedHSources hs{}, es{};
-  hs.step = es.step = step;
-  int extents[3]{};
-  for (int c=0;c<6;++c) {
-    final.fields[c]=final_fields[c];
-    for (int a=0;a<3;++a)
-      extents[a]=std::max(extents[a],static_cast<int>(final_fields[c].dims[a]));
-  }
-  for (int c=0;c<3;++c) {hs.groups[c]=groups[3+c];es.groups[c]=groups[6+c];}
+template <int Steps, int... Masks, class Layout, class Packed, class... Args>
+cudaError_t SubmitMasks(Layout, Packed, const Args&... args) {
+  cudaError_t status = cudaSuccess;
+  (void)(((status = LaunchTemporalCpmlMask<Packed::value, Layout::value, Masks, Steps>(
+      args...)) == cudaSuccess) && ...);
+  return status;
+}
+
+template <int Steps>
+cudaError_t LaunchTemporalCpmlMasks(cudaStream_t stream, const BeamzLaunch& h,
+    const BeamzLaunch& e, const BeamzBuffer* final_fields, const BeamzSourceGroupLaunch* groups,
+    int step, BeamzBuffer publication, int tile) {
+  if (tile < 0 || tile > 2) return cudaErrorInvalidValue;
+  const auto final = MakePairOutputs(final_fields);
+  const auto hs = MakeSources(groups, 3, step), es = MakeSources(groups, 6, step);
+  const auto hp = MakePairCpmlPhase(h), ep = MakePairCpmlPhase(e);
+  const auto extent = Geometry(final_fields, 6);
   PairCpmlGrid grid{};
-  for (int a=0;a<3;++a) {
-    int limit=static_cast<int>(h.outputs[0].dims[a]);
-    for(int c=1;c<3;++c)limit=std::min(limit,static_cast<int>(h.outputs[c].dims[a]));
-    grid.field_high[a]=limit;
-    grid.extent[a]=extents[a];
-    grid.high[a]=h.uniform_cpml_thickness+Steps;
-    grid.boundary[a]=limit-h.uniform_cpml_thickness-Steps;
+  grid.extent[0] = extent.max_z;
+  grid.extent[1] = extent.max_y;
+  grid.extent[2] = extent.max_x;
+  for (int axis = 0; axis < 3; ++axis) {
+    grid.field_high[axis] = MagneticExtent(h, axis);
+    grid.high[axis] = h.uniform_cpml_thickness + Steps;
+    grid.boundary[axis] = grid.field_high[axis] - grid.high[axis];
   }
-  const auto hp=MakePairCpmlPhase(h), ep=MakePairCpmlPhase(e);
-#define LAUNCH_MASK(M) { \
-    constexpr bool face=(M==1||M==2||M==4); \
-    constexpr int X=Steps==1 ? ((M&4)?15:31) : M==0?16:Tile==2&&face?(M==4?15:M==2?16:32):16; \
-    constexpr int Y=Steps==1 ? ((M&4)?15:7) : M==0?8:Tile==2&&face?(M==4?16:M==2?15:4):8; \
-    constexpr int Z=Steps==1 ? 16 : M==0||Tile==0||Tile==2&&face?16:4; \
-    auto error=LaunchTemporalCpmlMask<Packed,X,Y,Z,M,Steps>( \
-        stream,hp,ep,final,hs,es,publication,grid); \
-    if(error!=cudaSuccess)return error; \
-  }
-  LAUNCH_MASK(0); LAUNCH_MASK(1); LAUNCH_MASK(2); LAUNCH_MASK(4);
-  LAUNCH_MASK(3); LAUNCH_MASK(5); LAUNCH_MASK(6); LAUNCH_MASK(7);
-#undef LAUNCH_MASK
-  return cudaSuccess;
+  return WithIndex(tile, [&](auto shape) {
+    return WithFlag(BeamzHasPackedTables(e), [&](auto packed) {
+      return SubmitMasks<Steps, 0, 1, 2, 4, 3, 5, 6, 7>(
+          shape, packed, stream, hp, ep, final, hs, es, publication, grid);
+    });
+  });
 }
 
-cudaError_t BeamzEnqueueTemporalCpml(cudaStream_t stream, const BeamzLaunch &h,
-    const BeamzLaunch &e, const BeamzBuffer *final_fields,
-    const BeamzSourceGroupLaunch *groups, int step, BeamzBuffer publication, int tile) {
-#define LAUNCH_TILE(T) \
-  if (BeamzHasPackedTables(e)) \
-    return LaunchTemporalCpmlMasks<true,T>(stream,h,e,final_fields,groups,step,publication); \
-  return LaunchTemporalCpmlMasks<false,T>(stream,h,e,final_fields,groups,step,publication);
-  switch(tile) {
-    case 0: {LAUNCH_TILE(0)}
-    case 1: {LAUNCH_TILE(1)}
-    case 2: {LAUNCH_TILE(2)}
-    default: return cudaErrorInvalidValue;
-  }
-#undef LAUNCH_TILE
+cudaError_t BeamzEnqueueTemporalCpml(cudaStream_t stream, const BeamzLaunch& h,
+    const BeamzLaunch& e, const BeamzBuffer* final_fields,
+    const BeamzSourceGroupLaunch* groups, int step, BeamzBuffer publication, int tile) {
+  return LaunchTemporalCpmlMasks<2>(stream, h, e, final_fields, groups, step, publication, tile);
 }
 
-
-cudaError_t BeamzEnqueueSpatialCpml(cudaStream_t stream, const BeamzLaunch &h,
-    const BeamzLaunch &e, const BeamzSourceGroupLaunch *groups, int step) {
+cudaError_t BeamzEnqueueSpatialCpml(cudaStream_t stream, const BeamzLaunch& h,
+    const BeamzLaunch& e, const BeamzSourceGroupLaunch* groups, int step) {
   BeamzBuffer final[6];
-  for(int c=0;c<3;++c){final[c]=h.outputs[c];final[3+c]=e.outputs[c];}
-  if (BeamzHasPackedTables(e))
-    return LaunchTemporalCpmlMasks<true,2,1>(stream,h,e,final,groups,step,{});
-  return LaunchTemporalCpmlMasks<false,2,1>(stream,h,e,final,groups,step,{});
+  std::copy_n(h.outputs, 3, final);
+  std::copy_n(e.outputs, 3, final + 3);
+  return LaunchTemporalCpmlMasks<1>(stream, h, e, final, groups, step, {}, 2);
 }
 
-template <bool Packed, bool ScalarH, int X, int Y>
-cudaError_t LaunchMstepColumn(cudaStream_t stream, const BeamzLaunch &h,
-                              const BeamzLaunch &e,
-                              const PairFieldOutputs &final,
-                              const BeamzBuffer &masks,
-                              const BeamzBuffer &bounds, int segment) {
-  // Map one thread to each lane in the shared input-plane window.
-  if (auto error = cudaFuncSetAttribute(
-          MstepColumnCore<Packed, ScalarH, X, Y>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize, MstepTile<X,Y>::shared);
-      error != cudaSuccess)
-    return error;
-  const dim3 blocks(masks.dims[1] * (32 / X), masks.dims[0] * (16 / Y), segment ? (h.inputs[0].dims[0] + segment - 1) / segment : 1);
-  MstepColumnCore<Packed, ScalarH, X, Y>
-      <<<blocks, MstepTile<X,Y>::threads, MstepTile<X,Y>::shared, stream>>>(
-          MakeFusedYeePhase(h), MakeFusedYeePhase(e), final, masks, bounds, segment);
-  return cudaGetLastError();
-}
-
-template <int Layout, int X, int Y, bool Publish = false>
-cudaError_t LaunchMstepPackedView(cudaStream_t stream,
-                                 const MstepPackedCoreView &view,
-                                 const BeamzBuffer &masks,
-                                 const BeamzBuffer &bounds, int nz, int segment) {
+template <int X, int Y, bool Publish>
+cudaError_t EnqueueMstepTile(cudaStream_t stream, const BeamzLaunch& h, const BeamzLaunch& e,
+    const BeamzBuffer* final_fields, const BeamzBuffer& masks, const BeamzBuffer& bounds,
+    int segment, const BeamzBuffer* publication_fields, const BeamzBuffer* publication_slots) {
   const dim3 blocks(masks.dims[1] * (32 / X), masks.dims[0] * (16 / Y),
-                    segment ? (nz + segment - 1) / segment : 1);
-#if BEAMZ_CUDA_MSTEP_REGISTER_CORE
-  if constexpr (Publish) return cudaErrorNotSupported;
-  if (auto error = cudaFuncSetAttribute(
-          MstepRegisterColumnCore<X, Y, Layout>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize,
-          MstepRegisterTile<X, Y>::shared_bytes); error != cudaSuccess)
-    return error;
-  MstepRegisterColumnCore<X, Y, Layout>
-      <<<blocks, MstepRegisterTile<X, Y>::threads,
-         MstepRegisterTile<X, Y>::shared_bytes, stream>>>(
-          view, static_cast<const int *>(masks.data),
-          static_cast<const int *>(bounds.data), masks.dims[1], segment);
-#else
-  if (auto error = cudaFuncSetAttribute(
-          MstepPackedColumnCore<X, Y, Layout, Publish>,
-          cudaFuncAttributeMaxDynamicSharedMemorySize,
-          MstepTile<X, Y>::packed_shared); error != cudaSuccess)
-    return error;
-  MstepPackedColumnCore<X, Y, Layout, Publish>
-      <<<blocks, MstepTile<X, Y>::threads, MstepTile<X, Y>::packed_shared, stream>>>(
-          view, static_cast<const int *>(masks.data),
-          static_cast<const int *>(bounds.data), masks.dims[1], segment);
-#endif
-  return cudaGetLastError();
-}
-
-template <int X, int Y, bool Publish = false>
-cudaError_t EnqueueMstepTile(cudaStream_t stream, const BeamzLaunch &h,
-                                  const BeamzLaunch &e,
-                                  const BeamzBuffer *final_fields,
-                                  const BeamzBuffer &masks,
-                                  const BeamzBuffer &bounds, int segment,
-                                  const BeamzBuffer *publication_fields = nullptr,
-                                  const BeamzBuffer *publication_slots = nullptr) {
-  PairFieldOutputs final{};
-  bool scalar_h = true;
-  for (int c = 0; c < 6; ++c) {
-    final.fields[c] = final_fields[c];
-    scalar_h &= h.inputs[6 + c].rank == 0;
-  }
-  if (e.inputs[9].element_type == kBeamzS32) {
-    if (scalar_h) {
-      MstepPackedCoreView v{};
-      v.min_y = v.min_x = std::numeric_limits<int>::max();
-      v.inv = h.inv_resolution;
-#if BEAMZ_CUDA_MSTEP_INPLACE_EDGES
-      if constexpr (Publish)
-        v.publication = MakeMstepPublicationView(publication_fields, *publication_slots,
-                                                 masks, bounds);
-#endif
-      for (int c = 0; c < 6; ++c) {
-        const auto &in = h.inputs[c];
-        const auto &out = final_fields[c];
-        v.input[c] = {static_cast<float *>(in.data), in.row_stride, in.plane_stride};
-        v.output[c] = {static_cast<float *>(out.data), out.row_stride, out.plane_stride};
-        v.min_y = std::min(v.min_y, static_cast<int>(in.dims[1]));
-        v.min_x = std::min(v.min_x, static_cast<int>(in.dims[2]));
-      }
-      for (int c = 0; c < 3; ++c) {
-        v.codes[c] = static_cast<const uint32_t *>(e.inputs[9 + c].data);
-        v.tables[c] = static_cast<const float *>(e.inputs[6 + c].data);
-        v.table_sizes[c] = static_cast<int>(e.inputs[6 + c].dims[0]);
-        v.code_ranks[c] = e.inputs[9 + c].rank;
-        v.h_decay[c] = static_cast<const float *>(h.inputs[6 + c].data);
-        v.h_source[c] = static_cast<const float *>(h.inputs[9 + c].data);
-      }
-#if BEAMZ_CUDA_MSTEP_LAYOUT_SPECIALIZE
-      // Prove a homogeneous representation once on the host, avoiding a rank
-      // branch at every E1/E2 material sample. Mixed component layouts remain
-      // supported by one dynamic fallback rather than eight kernel patterns.
-      if (v.code_ranks[0] == 1 && v.code_ranks[1] == 1 && v.code_ranks[2] == 1)
-        return LaunchMstepPackedView<1, X, Y, Publish>(stream, v, masks, bounds,
-                                            h.inputs[0].dims[0], segment);
-      if (v.code_ranks[0] == 2 && v.code_ranks[1] == 2 && v.code_ranks[2] == 2)
-        return LaunchMstepPackedView<2, X, Y, Publish>(stream, v, masks, bounds,
-                                            h.inputs[0].dims[0], segment);
-#endif
-      return LaunchMstepPackedView<0, X, Y, Publish>(stream, v, masks, bounds,
-                                          h.inputs[0].dims[0], segment);
-    }
+                    segment ? (h.inputs[0].dims[0] + segment - 1) / segment : 1);
+  const bool packed = e.inputs[9].element_type == kBeamzS32, scalar = ScalarMaterial(h);
+  if (!packed || !scalar) {
     if constexpr (Publish) return cudaErrorNotSupported;
-    return LaunchMstepColumn<true, false, X, Y>(stream, h, e, final, masks, bounds, segment);
+    auto submit = [&](auto electric, auto magnetic) {
+      using Tile = MstepTile<X, Y>;
+      constexpr bool Packed = decltype(electric)::value, ScalarH = decltype(magnetic)::value;
+      // Map one thread to each lane in the shared input-plane window.
+      const auto status = cudaFuncSetAttribute(MstepColumnCore<Packed, ScalarH, X, Y>,
+          cudaFuncAttributeMaxDynamicSharedMemorySize, Tile::shared);
+      if (status != cudaSuccess) return status;
+      MstepColumnCore<Packed, ScalarH, X, Y><<<blocks, Tile::threads, Tile::shared, stream>>>(
+          FusedYeePhase(h), FusedYeePhase(e), MakePairOutputs(final_fields), masks, bounds, segment);
+      return cudaGetLastError();
+    };
+    if (packed) return submit(std::true_type{}, std::false_type{});
+    return WithFlag(scalar, [&](auto magnetic) { return submit(std::false_type{}, magnetic); });
   }
-  if constexpr (Publish) return cudaErrorNotSupported;
-  if (scalar_h)
-    return LaunchMstepColumn<false, true, X, Y>(stream, h, e, final, masks, bounds, segment);
-  return LaunchMstepColumn<false, false, X, Y>(stream, h, e, final, masks, bounds, segment);
+  MstepPackedCoreView view{};
+  view.min_y = view.min_x = std::numeric_limits<int>::max();
+  view.inv = h.inv_resolution;
+#if BEAMZ_CUDA_MSTEP_INPLACE_EDGES
+  if constexpr (Publish)
+    view.publication = MakeMstepPublicationView(publication_fields, *publication_slots,
+                                             masks, bounds);
+#endif
+  for (int c = 0; c < 6; ++c) {
+    const auto &in = h.inputs[c];
+    const auto &out = final_fields[c];
+    view.input[c] = {static_cast<float *>(in.data), in.row_stride, in.plane_stride};
+    view.output[c] = {static_cast<float *>(out.data), out.row_stride, out.plane_stride};
+    view.min_y = std::min(view.min_y, static_cast<int>(in.dims[1]));
+    view.min_x = std::min(view.min_x, static_cast<int>(in.dims[2]));
+  }
+  for (int c = 0; c < 3; ++c) {
+    view.codes[c] = static_cast<const uint32_t *>(e.inputs[9 + c].data);
+    view.tables[c] = static_cast<const float *>(e.inputs[6 + c].data);
+    view.table_sizes[c] = static_cast<int>(e.inputs[6 + c].dims[0]);
+    view.code_ranks[c] = e.inputs[9 + c].rank;
+    view.h_decay[c] = static_cast<const float *>(h.inputs[6 + c].data);
+    view.h_source[c] = static_cast<const float *>(h.inputs[9 + c].data);
+  }
+  auto submit = [&](auto rank) {
+    constexpr int Layout = decltype(rank)::value;
+    const auto* indices = static_cast<const int*>(masks.data);
+    const auto* limits = static_cast<const int*>(bounds.data);
+#if BEAMZ_CUDA_MSTEP_REGISTER_CORE
+    if constexpr (Publish) return cudaErrorNotSupported;
+    using Tile = MstepRegisterTile<X, Y>;
+    const auto status = cudaFuncSetAttribute(MstepRegisterColumnCore<X, Y, Layout>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, Tile::shared_bytes);
+    if (status != cudaSuccess) return status;
+    MstepRegisterColumnCore<X, Y, Layout><<<blocks, Tile::threads, Tile::shared_bytes, stream>>>(
+        view, indices, limits, masks.dims[1], segment);
+#else
+    using Tile = MstepTile<X, Y>;
+    const auto status = cudaFuncSetAttribute(MstepPackedColumnCore<X, Y, Layout, Publish>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, Tile::packed_shared);
+    if (status != cudaSuccess) return status;
+    MstepPackedColumnCore<X, Y, Layout, Publish><<<blocks, Tile::threads, Tile::packed_shared, stream>>>(
+        view, indices, limits, masks.dims[1], segment);
+#endif
+    return cudaGetLastError();
+  };
+#if BEAMZ_CUDA_MSTEP_LAYOUT_SPECIALIZE
+  // Prove a homogeneous representation once on the host, avoiding a rank
+  // branch at every E1/E2 material sample. Mixed component layouts remain
+  // supported by one dynamic fallback rather than eight kernel patterns.
+  const int layout = view.code_ranks[0] == view.code_ranks[1] && view.code_ranks[0] == view.code_ranks[2]
+      ? view.code_ranks[0] : 0;
+  return WithIndex(layout == 1 || layout == 2 ? layout : 0, submit);
+#else
+  return submit(std::integral_constant<int, 0>{});
+#endif
 }
 
 template <bool Publish>
@@ -1768,13 +1033,15 @@ cudaError_t EnqueueMstepCoreImpl(cudaStream_t stream, const BeamzLaunch &h,
       (h.cuda_flags & beamz::cuda::abi::kBeamzMstepSegment64) ? 64 :
       (h.cuda_flags & beamz::cuda::abi::kBeamzMstepSegment128) ? 128 :
       (h.cuda_flags & beamz::cuda::abi::kBeamzMstepSegment256) ? 256 : 0;
-  if (h.cuda_flags & beamz::cuda::abi::kBeamzMstepTile8x32)
-    return EnqueueMstepTile<32,8,Publish>(stream,h,e,final_fields,masks,bounds,segment,publication_fields,publication_slots);
-  if (h.cuda_flags & beamz::cuda::abi::kBeamzMstepTile8x16)
-    return EnqueueMstepTile<16,8,Publish>(stream,h,e,final_fields,masks,bounds,segment,publication_fields,publication_slots);
-  if (h.cuda_flags & beamz::cuda::abi::kBeamzMstepTile16x16)
-    return EnqueueMstepTile<16,16,Publish>(stream,h,e,final_fields,masks,bounds,segment,publication_fields,publication_slots);
-  return EnqueueMstepTile<32,16,Publish>(stream,h,e,final_fields,masks,bounds,segment,publication_fields,publication_slots);
+  auto enqueue = [&](auto shape) {
+    using Tile = decltype(shape);
+    return EnqueueMstepTile<Tile::X, Tile::Y, Publish>(stream, h, e, final_fields,
+        masks, bounds, segment, publication_fields, publication_slots);
+  };
+  if (h.cuda_flags & beamz::cuda::abi::kBeamzMstepTile8x32) return enqueue(CpmlTile<32, 8, 1>{});
+  if (h.cuda_flags & beamz::cuda::abi::kBeamzMstepTile8x16) return enqueue(CpmlTile<16, 8, 1>{});
+  if (h.cuda_flags & beamz::cuda::abi::kBeamzMstepTile16x16) return enqueue(CpmlTile<16, 16, 1>{});
+  return enqueue(CpmlTile<32, 16, 1>{});
 }
 
 cudaError_t BeamzEnqueueMstepCore(cudaStream_t stream, const BeamzLaunch &h,
@@ -1789,10 +1056,7 @@ bool BeamzMstepCanPublish(const BeamzLaunch &h, const BeamzLaunch &e) {
 #if BEAMZ_CUDA_MSTEP_REGISTER_CORE
   return false;
 #else
-  if (!BeamzHasPackedTables(e)) return false;
-  for (int c = 0; c < 6; ++c)
-    if (h.inputs[6 + c].rank != 0) return false;
-  return true;
+  return BeamzHasPackedTables(e) && ScalarMaterial(h);
 #endif
 }
 

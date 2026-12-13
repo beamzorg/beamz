@@ -1,5 +1,7 @@
 #include "native_runtime.h"
 
+#include <cmath>
+
 namespace {
 __global__ void AdvanceClocks(int* current_step, int* elapsed_steps,
                               const float* origin, float* current_time,
@@ -21,9 +23,6 @@ cudaError_t BeamzNativeAdvanceClocks(cudaStream_t stream, int* current_step,
   return cudaGetLastError();
 }
 
-
-#include <cmath>
-
 namespace {
 
 __device__ float MaterialAt(const BeamzDiagnosticMaterial& material, int index) {
@@ -40,19 +39,23 @@ __device__ float MaterialAt(const BeamzDiagnosticMaterial& material, int index) 
 
 constexpr int kDiagnosticThreads = 256;
 
-struct AddDftNorms {
-  __device__ BeamzDftNorms operator()(BeamzDftNorms a, BeamzDftNorms b) const {
-    return {a.current + b.current, a.previous + b.previous,
-            a.difference + b.difference, a.nonfinite | b.nonfinite};
-  }
-};
+__device__ BeamzDftNorms Combine(BeamzDftNorms left, BeamzDftNorms right) {
+  return {left.current + right.current, left.previous + right.previous,
+          left.difference + right.difference, left.nonfinite | right.nonfinite};
+}
 
-__device__ BeamzDftNorms ReduceDftNorms(BeamzDftNorms local, BeamzDftNorms* shared) {
+__device__ BeamzDiagnosticPartial Combine(BeamzDiagnosticPartial left, BeamzDiagnosticPartial right) {
+  return {left.sum + right.sum, fmaxf(left.maximum, right.maximum), left.nonfinite | right.nonfinite};
+}
+
+template <class Partial>
+__device__ Partial ReduceDiagnosticBlock(Partial local) {
+  __shared__ Partial shared[kDiagnosticThreads];
   shared[threadIdx.x] = local;
   __syncthreads();
   for (int stride = kDiagnosticThreads / 2; stride; stride /= 2) {
     if (threadIdx.x < stride)
-      shared[threadIdx.x] = AddDftNorms{}(shared[threadIdx.x], shared[threadIdx.x + stride]);
+      shared[threadIdx.x] = Combine(shared[threadIdx.x], shared[threadIdx.x + stride]);
     __syncthreads();
   }
   return shared[0];
@@ -61,7 +64,6 @@ __device__ BeamzDftNorms ReduceDftNorms(BeamzDftNorms local, BeamzDftNorms* shar
 __global__ void DftDiagnosticTiles(const float* real, const float* imag,
     float* previous_real, float* previous_imag, int points, int tiles,
     bool compare, BeamzDftNorms* partials) {
-  __shared__ BeamzDftNorms storage[kDiagnosticThreads];
   const int frequency = blockIdx.x / tiles;
   const int first = (blockIdx.x % tiles) * kBeamzDftDiagnosticTile;
   const int count = min(points - first, kBeamzDftDiagnosticTile);
@@ -81,17 +83,16 @@ __global__ void DftDiagnosticTiles(const float* real, const float* imag,
     previous_real[i] = r;
     previous_imag[i] = q;
   }
-  const auto total = ReduceDftNorms(local, storage);
+  const auto total = ReduceDiagnosticBlock(local);
   if (!threadIdx.x) partials[blockIdx.x] = total;
 }
 
 __global__ void FinishDftDiagnostics(const BeamzDftNorms* partials, int tiles,
                                      BeamzDftResidual* result) {
-  __shared__ BeamzDftNorms storage[kDiagnosticThreads];
   BeamzDftNorms local{};
   for (int tile = threadIdx.x; tile < tiles; tile += blockDim.x)
-    local = AddDftNorms{}(local, partials[size_t(blockIdx.x) * tiles + tile]);
-  const auto total = ReduceDftNorms(local, storage);
+    local = Combine(local, partials[size_t(blockIdx.x) * tiles + tile]);
+  const auto total = ReduceDiagnosticBlock(local);
   if (!threadIdx.x) {
     if (total.nonfinite) atomicOr(&result->nonfinite, total.nonfinite);
     const double scale = fmax(total.current, total.previous);
@@ -99,52 +100,6 @@ __global__ void FinishDftDiagnostics(const BeamzDftNorms* partials, int tiles,
       atomicMax(&result->maximum_bits,
                 static_cast<unsigned long long>(__double_as_longlong(sqrt(total.difference / scale))));
   }
-}
-
-__device__ void ReduceDiagnosticBlock(BeamzDiagnosticPartial local,
-                                     BeamzDiagnosticPartial* partials) {
-  __shared__ BeamzDiagnosticPartial shared[kDiagnosticThreads];
-  shared[threadIdx.x] = local;
-  __syncthreads();
-  for (int stride = kDiagnosticThreads / 2; stride; stride /= 2) {
-    if (threadIdx.x < stride) {
-      shared[threadIdx.x].sum += shared[threadIdx.x + stride].sum;
-      shared[threadIdx.x].maximum = fmaxf(shared[threadIdx.x].maximum,
-                                         shared[threadIdx.x + stride].maximum);
-      shared[threadIdx.x].nonfinite |= shared[threadIdx.x + stride].nonfinite;
-    }
-    __syncthreads();
-  }
-  if (!threadIdx.x) partials[blockIdx.x] = shared[0];
-}
-
-__global__ void FieldDiagnostics(BeamzBuffer field,
-                                 BeamzDiagnosticMaterial material,
-                                 double domain_measure,
-                                 BeamzDiagnosticPartial* partials) {
-  const int nx = int(field.dims[2]), ny = int(field.dims[1]);
-  const int count = int(field.dims[0] * field.dims[1] * field.dims[2]);
-  BeamzDiagnosticPartial local{0.0, 0.0f, 0};
-  for (int64_t logical = int64_t(blockIdx.x) * kDiagnosticThreads + threadIdx.x;
-       logical < count; logical += int64_t(gridDim.x) * kDiagnosticThreads) {
-    const int index = int(logical), zy = index / nx;
-    if (!material.widths[0][zy / ny] || !material.widths[1][zy % ny] ||
-        !material.widths[2][index % nx]) continue;
-    const float value = static_cast<const float*>(field.data)[
-        BeamzPhysicalIndex(field, index)];
-    local.nonfinite |= isnan(value) ? 1u : isinf(value) ? 2u : 0u;
-    local.maximum = fmaxf(local.maximum, fabsf(value));
-    // Match the reference's float64 volume construction, FP32 conversion,
-    // and FP32 division by the domain measure. Accumulating products in double
-    // avoids a volume-dependent serial FP32 accumulation error.
-    const float volume = float(material.widths[0][zy / ny] *
-        material.widths[1][zy % ny] * material.widths[2][index % nx]);
-    const float measure = __fdiv_rn(volume, float(domain_measure));
-    const float density = __fmul_rn(MaterialAt(material, index),
-                                   __fmul_rn(value, value));
-    local.sum += double(__fmul_rn(density, measure));
-  }
-  ReduceDiagnosticBlock(local, partials);
 }
 
 // An electric component is centered along exactly one physical axis. Its
@@ -167,30 +122,57 @@ __device__ float ElectricAtNode(BeamzBuffer field, int axis, const int* point,
   return __fadd_rn(__fmul_rn(weight, left), __fmul_rn(__fadd_rn(1, -weight), right));
 }
 
-__global__ void TensorDiagnostics(
-    BeamzBuffer left, int left_axis, BeamzBuffer right, int right_axis,
-    BeamzBuffer nodes, BeamzDiagnosticMaterial material, const double* left_widths,
-    const double* right_widths, double domain_measure,
-    BeamzDiagnosticPartial* partials) {
+template <bool Tensor, class Product>
+__device__ __forceinline__ void DiagnosticTiles(
+    const BeamzBuffer& nodes, const BeamzDiagnosticMaterial& material, double domain_measure,
+    BeamzDiagnosticPartial* partials, Product product) {
   const int nx = int(nodes.dims[2]), ny = int(nodes.dims[1]);
   const int count = int(nodes.dims[0] * nodes.dims[1] * nodes.dims[2]);
-  BeamzDiagnosticPartial local{0.0, 0.0f, 0};
+  BeamzDiagnosticPartial local{};
   for (int64_t logical = int64_t(blockIdx.x) * kDiagnosticThreads + threadIdx.x;
        logical < count; logical += int64_t(gridDim.x) * kDiagnosticThreads) {
     const int index = int(logical), zy = index / nx;
-    const float cross = MaterialAt(material, index);
-    if (cross == 0) continue;
     const int point[] = {zy / ny, zy % ny, index % nx};
-    const double weight = material.widths[0][point[0]] *
-        material.widths[1][point[1]] * material.widths[2][point[2]];
-    if (weight == 0.) continue;
-    const float a = ElectricAtNode(left, left_axis, point, left_widths);
-    const float b = ElectricAtNode(right, right_axis, point, right_widths);
-    const float volume = float(weight);
-    const float measure = __fdiv_rn(volume, float(domain_measure));
-    local.sum += double(__fmul_rn(__fmul_rn(cross, __fmul_rn(a, b)), measure));
+    float coefficient;
+    if constexpr (Tensor) {
+      coefficient = MaterialAt(material, index);
+      if (coefficient == 0.f) continue;
+    }
+    const double depth = material.widths[0][point[0]], height = material.widths[1][point[1]];
+    const double width = material.widths[2][point[2]], weight = depth * height * width;
+    if (Tensor ? weight == 0. : !depth || !height || !width) continue;
+    if constexpr (!Tensor) coefficient = MaterialAt(material, index);
+    // Match the reference's float64 volume construction, FP32 conversion,
+    // and FP32 division by the domain measure. Accumulating products in double
+    // avoids a volume-dependent serial FP32 accumulation error.
+    const float measure = __fdiv_rn(float(weight), float(domain_measure));
+    const float density = __fmul_rn(coefficient, product(index, point, local));
+    local.sum += double(__fmul_rn(density, measure));
   }
-  ReduceDiagnosticBlock(local, partials);
+  const auto total = ReduceDiagnosticBlock(local);
+  if (!threadIdx.x) partials[blockIdx.x] = total;
+}
+
+__global__ void FieldDiagnostics(BeamzBuffer field, BeamzDiagnosticMaterial material,
+                                 double domain_measure, BeamzDiagnosticPartial* partials) {
+  DiagnosticTiles<false>(field, material, domain_measure, partials,
+      [&](int index, const int*, BeamzDiagnosticPartial& local) {
+        const float value = static_cast<const float*>(field.data)[BeamzPhysicalIndex(field, index)];
+        local.nonfinite |= isnan(value) ? 1u : isinf(value) ? 2u : 0u;
+        local.maximum = fmaxf(local.maximum, fabsf(value));
+        return __fmul_rn(value, value);
+      });
+}
+
+__global__ void TensorDiagnostics(
+    BeamzBuffer left, int left_axis, BeamzBuffer right, int right_axis,
+    BeamzBuffer nodes, BeamzDiagnosticMaterial material, const double* left_widths,
+    const double* right_widths, double domain_measure, BeamzDiagnosticPartial* partials) {
+  DiagnosticTiles<true>(nodes, material, domain_measure, partials,
+      [&](int, const int* point, BeamzDiagnosticPartial&) {
+        return __fmul_rn(ElectricAtNode(left, left_axis, point, left_widths),
+                         ElectricAtNode(right, right_axis, point, right_widths));
+      });
 }
 
 }  // namespace

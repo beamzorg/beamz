@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import math
+from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
+from functools import partial
 from types import MappingProxyType
 from typing import Any, Mapping
 
@@ -10,15 +12,10 @@ import numpy as np
 
 from beamz.simulation import _cuda_abi as abi
 
-from ._capabilities import _Unsupported
-from ._contracts import (
-    _CPML,
-    _FIELDS,
-    _PHASES,
-    _YEE,
-    _Buffer,
-    _ResourcePlanner,
-)
+from ._capabilities import _packet_restriction, _Unsupported
+from ._contracts import _CPML, _FIELDS, _YEE, _Buffer, _Layout, _ResourcePlanner
+
+_RESERVE_BYTES = 512 << 20
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,7 +37,7 @@ class _Plan:
     payload_bytes: int = 0
     memory_budget_bytes: int = 0
     memory_policy: str = "auto"
-    reserve_bytes: int = 512 << 20
+    reserve_bytes: int = _RESERVE_BYTES
     reason: str = ""
     physics_sha256: str = ""
     estimated_ordinary_s: float = 0.0
@@ -48,6 +45,15 @@ class _Plan:
 
     def _report(self) -> dict[str, Any]:
         return asdict(self)
+
+    @property
+    def _available(self) -> int:
+        return max(0, self.memory_budget_bytes - self.payload_bytes - self.reserve_bytes)
+
+
+def _effective_budget(device, budget):
+    total = device["total_memory_bytes"]
+    return min(budget or int(total * 0.9), int(device.get("free_memory_bytes", total)))
 
 
 def _resident_packet_bytes(inputs, module, layout):
@@ -160,44 +166,94 @@ def _choose(inputs: tuple[_Buffer, ...] = (), module: _ResourcePlanner | str = "
             device: Mapping[str, Any] = MappingProxyType({}), *, recorders: tuple = (),
             recorder_staging_bytes: int = 0, **options: Any) -> _Plan:
     """Compare a boundary download with ordinary/staged execution at its own memory cost."""
-    if (recorders and 0 < recorder_staging_bytes <= options.get("extra_payload_bytes", 0)
-            and device.get("name") == "NVIDIA GeForce RTX 3090"
-            and options.get("requested") != "ordinary" and options.get("memory_policy") != "capacity"):
-        boundary_bytes = _boundary_recorder_bytes(recorders, inputs[0].shape, module)
-        if boundary_bytes is not None and boundary_bytes <= recorder_staging_bytes:
-            direct: dict[str, Any] = dict(options, direct_volume_recording=boundary_bytes == 0,
-                          boundary_gather_bytes=boundary_bytes,
-                          extra_payload_bytes=options["extra_payload_bytes"] - recorder_staging_bytes + boundary_bytes)
-            prior = None
-            if boundary_bytes:
-                # Sparse recorder keys can make ordinary CUDA the smaller prior
-                # schedule. Charge a new band to that actual plan.
-                try:
-                    prior = _schedule(inputs, module, device, recorders=recorders, **options)
-                except MemoryError:
-                    pass
-                else:
-                    direct["rolling_payload_limit"] = prior.payload_bytes
-            try:
-                plan = _schedule(inputs, module, device, recorders=recorders, **direct)
-            except MemoryError:
-                pass
-            else:
-                if plan.rolling_band:
-                    return plan
-            if prior is not None:
-                return prior
-    return _schedule(inputs, module, device, recorders=recorders, **options)
+    if isinstance(module, str): raise ValueError("A native CUDA resource planner is required")
+    if options.get("memory_policy") == "capacity" and options.get("requested") == "temporal":
+        from beamz.simulation.backend import CudaBackendUnavailable
+        raise CudaBackendUnavailable("Temporal CUDA requires extra workspace; memory policy 'capacity' requires ordinary execution")
+    layout = _CPML if len(inputs) == _CPML.input_count else _YEE
+    resident = _resident_packet_bytes(inputs, module, layout)
+    options["budget"] = _effective_budget(device, options.get("budget", 0))
+    schedule = partial(_schedule, inputs, module, device, layout, resident, recorders=recorders, **options)
+    extra = options.get("extra_payload_bytes", 0)
+    if (not recorders or not 0 < recorder_staging_bytes <= extra
+            or device.get("name") != "NVIDIA GeForce RTX 3090"
+            or options.get("requested") == "ordinary" or options.get("memory_policy") == "capacity"):
+        return schedule()
+    boundary = _boundary_recorder_bytes(recorders, inputs[0].shape, module)
+    if boundary is None or boundary > recorder_staging_bytes:
+        return schedule()
+    prior = None
+    if boundary:
+        # Sparse recorder keys can make ordinary CUDA the smaller prior
+        # schedule. Charge a new band to that actual plan.
+        with suppress(MemoryError):
+            prior = schedule()
+    with suppress(MemoryError):
+        plan = schedule(direct_volume_recording=boundary == 0, boundary_gather_bytes=boundary,
+                        extra_payload_bytes=extra - recorder_staging_bytes + boundary,
+                        rolling_payload_limit=prior.payload_bytes if prior else options.get("rolling_payload_limit"))
+        if plan.rolling_band:
+            return plan
+    return prior or schedule()
+
+
+def _fit_overlap(base, inputs, module, depth, slots, effects, *, steps, measured, cells, boundary, limit):
+    if getattr(module, "compiled_rolling_tiles", False):
+        effects["macro_slab_count"] = max(2, min(16, (steps // depth) // 2 * 2))
+    while slots >= 2:
+        resource = module.moving_resource_plan(inputs, depth=depth, raw_slots=slots, **effects)
+        slots = int(resource.get("raw_slots", slots))
+        # Driver-owned graph storage grows with the number of captured
+        # wavefront levels. The RTX 3090 process peaks include this cost.
+        reserve = base.reserve_bytes
+        if measured:
+            reserve = max(reserve, (320 << 20) + int(resource["macro_levels"]) * (256 << 10))
+        width, rolling_bytes = 0, None
+        if effects.get("rolling_band"):
+            available = base.memory_budget_bytes - reserve
+            if limit is not None:
+                available = min(available, limit)
+            width, rolling_bytes = _admit_rolling(resource, cells, effects["rolling_band"],
+                available - base.payload_bytes, envelope=resource["extra_gpu_bytes"] if boundary else None)
+        payload = base.payload_bytes + (int(resource["extra_gpu_bytes"]) if rolling_bytes is None else rolling_bytes)
+        if payload + reserve <= base.memory_budget_bytes:
+            return resource, replace(base, schedule="temporal", depth=depth, raw_slots=slots,
+                                     payload_bytes=payload, reserve_bytes=reserve, rolling_band=width)
+        slots -= 1
+    return None
+
+
+def _wavefront_seconds(resource, depth, steps, cells, sms, hardware, startup):
+    # Measured RTX3090 tile-step priors: bulk, CPML-only, and remaining source/observer work.
+    # Counts and frontier costs come from the shared native planner, never geometry names.
+    policies = resource["policy_tile_counts"]
+    tile_step = policies[0] * 1.2e-7 + policies[1] * 1.6e-7 + sum(policies[2:]) * 4.5e-7
+    frontier = resource["max_frontier"]
+    cold = 2.0
+    if hardware == ("RTX 3090", (8, 6)) and "rank_count" in resource:
+        # Sparse ends of each wavefront also execute. A peak frontier can
+        # overstate occupancy on small cubes even with several macros live.
+        frontier = min(frontier, resource["tile_count"] / max(1, resource["rank_count"]))
+        cold = startup + 1e-7 * resource.get("observation_keys", 0)
+    utilization = max(1.0, sms / max(1, frontier))
+    waves = 1 + sms * resource["macro_levels"] / max(1, resource["tile_count"] * 32)
+    # The reference tile costs were collected at depth 16 on Ampere.
+    # At depth 32 the measured Blackwell cost per tile-step is lower.
+    if hardware == ("RTX 5090", (12, 0)) and depth == 32:
+        tile_step *= 0.7
+    return cold + tile_step * (steps // depth * depth) * utilization * waves + cells * (steps % depth) / 6e9
 
 
 def _schedule(
-    inputs: tuple[_Buffer, ...] = (),
-    module: _ResourcePlanner | str = "",
-    device: Mapping[str, Any] = MappingProxyType({}),
+    inputs: tuple[_Buffer, ...],
+    module: _ResourcePlanner,
+    device: Mapping[str, Any],
+    layout: _Layout,
+    resident: int,
     *,
+    budget: int,
     steps: int = 0,
     requested: str = "auto",
-    budget: int = 0,
     temporal_reason: str = "",
     memory_policy: str = "auto",
     extra_payload_bytes: int = 0,
@@ -208,150 +264,99 @@ def _schedule(
     rolling_payload_limit: int | None = None,
     attributes: Mapping[str, Any] = MappingProxyType({}),
 ) -> _Plan:
-    if isinstance(module, str): raise ValueError("A native CUDA resource planner is required")
-    if memory_policy == "capacity" and requested == "temporal":
-        from beamz.simulation.backend import CudaBackendUnavailable
-        raise CudaBackendUnavailable("Temporal CUDA requires extra workspace; memory policy 'capacity' requires ordinary execution")
-    layout = _CPML if len(inputs) == _CPML.input_count else _YEE
-    indices = layout.inputs
-    payload = _resident_packet_bytes(inputs, module, layout) + extra_payload_bytes
-    budget = min(budget or int(device["total_memory_bytes"] * .9), int(device.get("free_memory_bytes", device["total_memory_bytes"])))
-    reserve = 512 << 20
-    if payload + reserve > budget:
-        raise MemoryError(f"CUDA ordinary payload {payload} plus reserve {reserve} exceeds budget {budget}")
-    shape = tuple(min(v.shape[a] for v in inputs[:len(_FIELDS)]) for a in range(3))
+    payload = resident + extra_payload_bytes
+    if payload + _RESERVE_BYTES > budget:
+        raise MemoryError(f"CUDA ordinary payload {payload} plus reserve {_RESERVE_BYTES} exceeds budget {budget}")
+    shape = tuple(map(min, *(value.shape for value in inputs[:len(_FIELDS)])))
     cells = math.prod(shape)
     ordinary = cells * steps / 6e9 + steps * 6e-6
-    base = _Plan(payload_bytes=payload, memory_budget_bytes=budget, memory_policy=memory_policy, physics_sha256=str(module.compiled_program_sha256),
-        estimated_ordinary_s=ordinary, estimated_first_solve_s=ordinary)
-    if layout is _YEE and not getattr(module, "compiled_temporal_boundary_widths", False):
-        temporal_reason = "temporal execution requires CPML12"
-    if not getattr(module, "compiled_temporal_sources", False) and any(inputs[indices[f"source_{_PHASES[0]}_{axis}_coefficients"]].shape[0] for axis in "xyz"):
-        temporal_reason = "pre-electric sources require ordinary execution"
-    if not temporal_reason and not getattr(module, "compiled_temporal_diagonal_materials", False):
-        if any(inputs[i].shape for i in range(6, 12)):
-            temporal_reason = "spatial magnetic coefficients require ordinary execution"
-        elif any(inputs[indices["e_source_x"]+i].dtype != np.int32 for i in range(3)):
-            temporal_reason = "dense electric coefficients require ordinary execution"
-    if temporal_reason:
-        if requested == "temporal": raise _Unsupported("Temporal CUDA unsupported: " + temporal_reason)
-        return replace(base, ordinary_general=True, reason=temporal_reason)
-    if memory_policy == "capacity": return replace(base, reason="capacity policy selects minimum-memory ordinary execution")
-    if requested == "ordinary": return replace(base, reason="ordinary explicitly requested")
-    if tensor and requested != "temporal":
+    base = _Plan(payload_bytes=payload, memory_budget_bytes=budget, memory_policy=memory_policy,
+                 physics_sha256=str(module.compiled_program_sha256),
+                 estimated_ordinary_s=ordinary, estimated_first_solve_s=ordinary)
+    reason = _packet_restriction(inputs, layout, module, temporal_reason)
+    explicit = requested == "temporal"
+    if reason:
+        if explicit:
+            raise _Unsupported("Temporal CUDA unsupported: " + reason)
+        return replace(base, ordinary_general=True, reason=reason)
+    if memory_policy == "capacity":
+        return replace(base, reason="capacity policy selects minimum-memory ordinary execution")
+    if requested == "ordinary":
+        return replace(base, reason="ordinary explicitly requested")
+    if tensor and not explicit:
         return replace(base, reason="ordinary CUDA is faster for measured full tensor workloads")
     model = str(device.get("name", "")).removeprefix("NVIDIA ").removeprefix("GeForce ")
     capability = (int(device.get("major", 0)), int(device.get("minor", 0)))
-    ampere_3090 = model == "RTX 3090" and capability == (8, 6)
+    hardware = model, capability
     # Cold setup scans material blocks and builds the graph. Measured costs
     # grow with the grid and the distinct field values gathered by monitors.
-    startup = 0.04 + 4.5e-9 * cells if ampere_3090 else 2.0
-    if requested != "temporal" and ordinary <= startup:
+    startup = 0.04 + 4.5e-9 * cells if hardware == ("RTX 3090", (8, 6)) else 2.0
+    if not explicit and ordinary <= startup:
         return replace(base, reason="ordinary execution cannot amortize temporal startup")
-    # Preferred (time depth, simultaneous wavefronts) measured on independent
-    # CPML/DFT workloads. The resource planner still owns the memory decision.
+    # Preferred (time depth, simultaneous wavefronts, speed-policy overlap)
+    # measured on independent CPML/DFT workloads. Wider overlap improved warm
+    # MMI and large dielectric runs; the native planner still owns admission.
     profile = {
-        ("RTX 3090", (8, 6)): (16, 4), ("RTX 5090", (12, 0)): (32, 4),
-        ("A100-SXM4-80GB", (8, 0)): (16, 6), ("H100 NVL", (9, 0)): (16, 6),
-        ("H100 80GB HBM3", (9, 0)): (16, 6),
-    }.get((model, capability))
-    if requested != "temporal" and profile is None:
+        ("RTX 3090", (8, 6)): (16, 4, 4), ("RTX 5090", (12, 0)): (32, 4, 8),
+        ("A100-SXM4-80GB", (8, 0)): (16, 6, 6), ("H100 NVL", (9, 0)): (16, 6, 6),
+        ("H100 80GB HBM3", (9, 0)): (16, 6, 12),
+    }.get(hardware)
+    if not explicit and profile is None:
         return replace(base, reason="temporal cost model unvalidated for this device")
-    # Measured RTX3090 tile-step priors: bulk, CPML-only, and remaining source/observer work.
-    # Counts and frontier costs come from the shared native planner, never geometry names.
-    effects: dict[str, Any] = {name: values for name, values in (("scatters", scatters), ("recorders", recorders)) if values}
-    # Once the preferred depth exhausts its overlap choices, a shorter
-    # block can keep the field updates tiled inside the same device budget.
-    compiled_depths = getattr(module, "compiled_depths", (16,))
-    preferred_depth, preferred_slots = profile if profile and requested == "auto" else (16, 4)
-    if profile and memory_policy == "speed" and requested == "auto":
-        # Wider overlap improved warm runs on both the MMI and large dielectric
-        # grid. The native resource planner can reduce it to remain in budget.
-        preferred_slots = {"H100 80GB HBM3": 12, "RTX 5090": 8}.get(model, preferred_slots)
-    if tensor:
-        depths = (4,)
-        effects["tensor"] = True
-    else:
-        depths = tuple(depth for depth in (32, 16, 12, 8, 4) if depth <= preferred_depth and depth in compiled_depths)
+    preferred_depth, slots, speed_slots = profile if profile and requested == "auto" else (16, 4, 4)
+    speed = memory_policy == "speed"
+    effects: dict[str, Any] = {name: values for name, values in (
+        ("scatters", scatters), ("recorders", recorders), ("tensor", tensor),
+    ) if values}
     # The native planner can reuse one physical partition for all overlaps.
     if getattr(module, "compiled_budgeted_overlap", False):
-        effects.update(budget=budget - payload - reserve, minimum_overlap=2)
+        effects.update(budget=base._available, minimum_overlap=2)
     sms = int(device.get("multiprocessors", 82))
     if (model == "RTX 3090" and requested == "auto" and memory_policy == "auto"
             and getattr(module, "compiled_observation_spacing", False)):
         effects["scheduling_sms"] = sms
-    band = _single_rolling_band(shape, device, steps, module, layout, attributes, effects, direct_volume_recording or bool(boundary_gather_bytes))
-    if direct_volume_recording or boundary_gather_bytes:
+    direct = direct_volume_recording or bool(boundary_gather_bytes)
+    band = _single_rolling_band(shape, device, steps, module, layout, attributes, effects, direct)
+    if direct:
         if not band:
             return base
         # Completed fields supply each sample at the acquisition step. Weighted
         # gathers use their priced frame buffer, with no per-step recorder keys.
         effects.pop("recorders")
+    # Once the preferred depth exhausts its overlap choices, a shorter
+    # block can keep the field updates tiled inside the same device budget.
+    compiled = getattr(module, "compiled_depths", (16,))
+    depths = (4,) if tensor else (depth for depth in (32, 16, 12, 8, 4) if depth <= preferred_depth and depth in compiled)
     for depth in depths:
-        if getattr(module, "compiled_rolling_tiles", False):
-            effects["macro_slab_count"] = max(2, min(16, (steps // depth) // 2 * 2))
         if band and depth % 8 == 0:
             effects.update(rolling_band=band, boundary_code=attributes["boundary_code"])
         else:
             effects.pop("rolling_band", None)
-        slots = preferred_slots
-        while slots >= 2:
-            resource = module.moving_resource_plan(inputs, depth=depth, raw_slots=slots, **effects)
-            slots = int(resource.get("raw_slots", slots))
-            # Driver-owned graph storage grows with the number of captured
-            # wavefront levels. The RTX 3090 process peaks include this cost.
-            graph_reserve = reserve
-            if profile is not None:
-                graph_reserve = max(reserve, (320 << 20) + int(resource["macro_levels"]) * (256 << 10))
-            selected_band, roll_bytes = (0, None)
-            if effects.get("rolling_band"):
-                envelope = resource["extra_gpu_bytes"] if boundary_gather_bytes else None
-                available = min(budget - graph_reserve, budget if rolling_payload_limit is None else rolling_payload_limit) - payload
-                selected_band, roll_bytes = _admit_rolling(resource, cells, band, available, envelope=envelope)
-            total = payload + (roll_bytes if roll_bytes is not None else int(resource["extra_gpu_bytes"]))
-            if total + graph_reserve <= budget:
-                break
-            slots -= 1
-        else:
+        fit = _fit_overlap(base, inputs, module, depth, speed_slots if speed else slots, effects,
+                           steps=steps, measured=profile is not None, cells=cells, boundary=boundary_gather_bytes, limit=rolling_payload_limit)
+        if fit is None:
             continue
-        policies = resource["policy_tile_counts"]
-        tile_step = policies[0] * 1.2e-7 + policies[1] * 1.6e-7 + sum(policies[2:]) * 4.5e-7
-        frontier = resource["max_frontier"]
-        cold = 2.0
-        if ampere_3090 and "rank_count" in resource:
-            # Sparse ends of each wavefront also execute. A peak frontier can
-            # overstate occupancy on small cubes even with several macros live.
-            frontier = min(frontier, resource["tile_count"] / max(1, resource["rank_count"]))
-            cold = startup + 1e-7 * resource.get("observation_keys", 0)
-        utilization = max(1.0, sms / max(1, frontier))
-        waves = 1 + sms * resource["macro_levels"] / max(1, resource["tile_count"] * 32)
-        # The reference tile costs were collected at depth 16 on Ampere.
-        # At depth 32 the measured Blackwell cost per tile-step is lower.
-        if model == "RTX 5090" and capability == (12, 0) and depth == 32:
-            tile_step *= 0.7
-        temporal = cold + tile_step * (steps // depth * depth) * utilization * waves + cells * (steps % depth) / 6e9
-        prefer_ordinary = requested != "temporal" and temporal >= ordinary * (1.0 if memory_policy == "speed" else .9)
-        if roll_bytes is not None and not (scatters and prefer_ordinary):
+        resource, plan = fit
+        temporal = _wavefront_seconds(resource, depth, steps, cells, sms, hardware, startup)
+        prefer_ordinary = not explicit and temporal >= ordinary * (1.0 if speed else .9)
+        if plan.rolling_band and not (scatters and prefer_ordinary):
             rolling_rate = {(8, 0): 23e9, (9, 0): 38e9}.get(capability, 49e9)
             estimated = 2.0 + cells * steps / rolling_rate
             if scatters or recorders:
                 # Large Ampere windows pay the band rate plus transfer time for
                 # each full FP32 frame. A narrow current adds no frame transfer.
-                per_cell = 0.075e-9 if selected_band == 32 else 0.0625e-9
+                per_cell = 0.075e-9 if plan.rolling_band == 32 else 0.0625e-9
                 estimated = startup + cells * steps * (per_cell + 0.75e-9 * _volume_frame_density(recorders))
-            return replace(base, schedule="temporal", depth=depth, raw_slots=slots,
-                direct_volume_recording=direct_volume_recording, boundary_gather_bytes=boundary_gather_bytes,
-                macro_slab_count=int(resource["macro_slab_count"]), rolling_band=selected_band,
-                observation_slots=int(bool(resource.get("observation_keys"))),
-                payload_bytes=total, reserve_bytes=graph_reserve,
+            return replace(plan, direct_volume_recording=direct_volume_recording, boundary_gather_bytes=boundary_gather_bytes,
+                macro_slab_count=int(resource["macro_slab_count"]), observation_slots=int(bool(resource.get("observation_keys"))),
                 estimated_first_solve_s=estimated,
                 reason="four-step rolling tiles fit the measured workload and memory envelope")
         if prefer_ordinary:
-            return replace(base, reason="modeled temporal startup, tiles and tails exceed ordinary cost" if memory_policy == "speed" else "modeled temporal first-solve improvement is below the 10% automatic benefit threshold")
-        return replace(base, schedule="temporal", depth=depth, raw_slots=slots, reserve_bytes=graph_reserve,
-            observation_slots=int(resource.get("observation_slots", slots)), macro_slab_count=int(resource.get("macro_slab_count", 16)),
-            macro_level_stride=int(resource.get("macro_level_stride", 0)), scheduling_sms=effects.get("scheduling_sms", 0),
-            payload_bytes=total, estimated_first_solve_s=temporal,
-            reason="explicit temporal request" if requested=="temporal" else "modeled temporal startup, tiles and tails improve first-solve cost within budget")
-    if requested == "temporal": raise MemoryError(f"No bounded CUDA temporal overlap fits budget {budget}")
+            return replace(base, reason="modeled temporal startup, tiles and tails exceed ordinary cost" if speed else "modeled temporal first-solve improvement is below the 10% automatic benefit threshold")
+        return replace(plan, observation_slots=int(resource.get("observation_slots", plan.raw_slots)),
+            macro_slab_count=int(resource.get("macro_slab_count", 16)), macro_level_stride=int(resource.get("macro_level_stride", 0)),
+            scheduling_sms=effects.get("scheduling_sms", 0), estimated_first_solve_s=temporal,
+            reason="explicit temporal request" if explicit else "modeled temporal startup, tiles and tails improve first-solve cost within budget")
+    if explicit:
+        raise MemoryError(f"No bounded CUDA temporal overlap fits budget {budget}")
     return replace(base, reason="temporal storage exceeds the declared memory budget")

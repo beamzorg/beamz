@@ -10,13 +10,14 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from types import MappingProxyType
+from typing import Any, Callable, Literal, Mapping
 
 import numpy as np
 
 from beamz.const import µm
-from beamz.design.core import Design
-from beamz.design.materials import Material
+from beamz.design.core import Design, _unify_polygons
+from beamz.design.materials import Material, _static_values
 from beamz.design.structures import Box, Polygon, Rectangle
 from beamz.devices.ports import Port
 
@@ -25,7 +26,7 @@ Layer = tuple[int, int]
 
 @dataclass(frozen=True, slots=True)
 class _ImportSource:
-    render: Callable[..., ImportedComponent]
+    render: Callable[..., tuple[Design, tuple[Port, ...], tuple, tuple]]
     bounds: Any
     design: Design
 
@@ -112,7 +113,31 @@ def _polygons_on_layer(component: Any, layer: Layer) -> tuple[np.ndarray, ...]:
     return polygons
 
 
-def _component_ports(component: Any) -> tuple[dict[str, Any], ...]:
+@dataclass(frozen=True, slots=True)
+class _PortDatum:
+    name: str
+    layer: Layer
+    center: tuple[float, float]
+    width: float
+    axis: int
+    direction: Literal["+", "-"]
+
+    def local(self, origin):
+        return replace(self, center=tuple(np.subtract(self.center, origin[:2])))
+
+    def optical(self, z, low, high):
+        """Span the active stack symmetrically around the optical core."""
+        size = [self.width, self.width, 2.0 * max(z - low, high - z)]
+        size[self.axis] = 0.0
+        return Port(
+            center=(*self.center, z),
+            size=tuple(size),
+            name=self.name,
+            direction=self.direction,
+        )
+
+
+def _component_ports(component: Any) -> tuple[_PortDatum, ...]:
     ports = []
     for port in component.ports:
         if getattr(port, "port_type", "optical") != "optical":
@@ -121,47 +146,26 @@ def _component_ports(component: Any) -> tuple[dict[str, Any], ...]:
         if not np.isfinite(orientation):
             raise ValueError(f"Port {port.name!r} orientation must be finite.")
         rounded = int(round(orientation / 90.0) * 90) % 360
-        if not np.isclose(
-            (orientation - rounded + 180) % 360 - 180, 0, atol=1e-6, rtol=0
-        ):
+        if abs((orientation - rounded + 180) % 360 - 180) > 1e-6:
             raise ValueError(
                 f"Port {port.name!r} has unsupported orientation {orientation}; "
                 "BeamZ requires axis-aligned ports."
             )
-        direction = {180: "+x", 0: "-x", 90: "-y", 270: "+y"}[rounded]
         info = component.kcl.layout.get_info(port.layer)
         center_um = getattr(port, "dcenter", port.center)
         width_um = getattr(port, "dwidth", port.width)
+        center = (float(center_um[0]) * µm, float(center_um[1]) * µm)
         ports.append(
-            {
-                "name": str(port.name),
-                "layer": (info.layer, info.datatype),
-                "center": (float(center_um[0]) * µm, float(center_um[1]) * µm),
-                "width": float(width_um) * µm,
-                "direction": direction,
-            }
+            _PortDatum(
+                str(port.name),
+                (info.layer, info.datatype),
+                center,
+                float(width_um) * µm,
+                0 if rounded in (0, 180) else 1,
+                "+" if rounded in (180, 270) else "-",
+            )
         )
     return tuple(ports)
-
-
-def _optical_port(item: dict, z: float, low: float, high: float) -> Port:
-    """Span the active stack symmetrically around the optical core."""
-    width = float(item["width"])
-    span = 2.0 * max(z - low, high - z)
-    orientation = item["direction"]
-    size = (0.0, width, span) if orientation[1] == "x" else (width, 0.0, span)
-    return Port(
-        center=(*item["center"], z),
-        size=size,
-        name=str(item["name"]),
-        direction="+" if orientation[0] == "+" else "-",
-    )
-
-
-def _local_ports(ports, origin) -> tuple[dict[str, Any], ...]:
-    return tuple(
-        dict(port, center=tuple(np.subtract(port["center"], origin))) for port in ports
-    )
 
 
 def _extend_stack_polygon(polygon, ports, bounds):
@@ -171,18 +175,14 @@ def _extend_stack_polygon(polygon, ports, bounds):
     and continues slab/cladding footprints along with the port's core.
     """
     from shapely.geometry import LineString, box
-    from shapely.geometry import Polygon as ShapelyPolygon
     from shapely.ops import unary_union
 
-    from .raster.importers.gdsfactory import _shapely_polygons
-
-    area = ShapelyPolygon(polygon.exterior, polygon.holes)
+    area = polygon._area()
     additions = [area]
     for port in ports:
-        sign, axis = port["direction"]
-        i = "xy".index(axis)
-        plane = port["source_center"][i]
-        edge = bounds[0 if sign == "+" else 1][i]
+        i = port.axis
+        plane = port.center[i] + bounds[0][i]
+        edge = bounds[0 if port.direction == "+" else 1][i]
         if plane == edge or not area.bounds[i] <= plane <= area.bounds[i + 2]:
             continue
         # Intersect at the actual port datum so extensions never bridge gaps.
@@ -198,125 +198,88 @@ def _extend_stack_polygon(polygon, ports, bounds):
                         if i == 0
                         else box(low, start, high, stop)
                     )
-    return _shapely_polygons(unary_union(additions))
+    return polygon._from_area(unary_union(additions))
 
 
 def _import_stack(
-    name,
     levels,
     ports,
     *,
     material_map,
     bounds,
     port_levels,
-    xy_padding,
-    z_padding,
+    padding,
     extend_ports,
     port_overlap,
     unify,
 ):
     from .raster.importers.gdsfactory import _resolve_levels
-    from .raster.schema import ExtrudedPolygon, TaperedExtrudedPolygon
 
-    scene, report, bounds = _resolve_levels(
-        levels,
-        material_map=material_map,
-        bounds=bounds,
-        _padding=(xy_padding, z_padding),
+    groups, report, bounds = _resolve_levels(
+        levels, material_map=material_map, bounds=bounds, padding=padding
     )
-    origin = np.asarray(bounds[0])
+    origin = bounds[0]
     extent = np.subtract(bounds[1], origin)
-    raw_ports = _local_ports(ports, origin[:2])
-    levels = {level.name: level for level in levels}
-    port_levels = port_levels or {}
-    if set(port_levels) - {p["name"] for p in raw_ports}:
+    ports = tuple(port.local(origin) for port in ports)
+    if port_levels.keys() - {port.name for port in ports}:
         raise ValueError("port_levels contains unknown optical port names.")
-    ports, selected = [], []
+    active = [level for level, _, _ in groups]
     associations = {}
-    included = [r for r in report if r["status"] == "included"]
-    for port in raw_ports:
-        key = port["name"]
+    optical = []
+    for port in ports:
+        key = port.name
         if key in port_levels:
-            candidates = [e for e in included if e["name"] == port_levels[key]]
+            candidates = [level for level in active if level.name == port_levels[key]]
         else:
-            candidates = [
-                e for e in included if port["layer"] in levels[e["name"]].port_layers
-            ]
+            candidates = [level for level in active if port.layer in level.port_layers]
         if not candidates:
             raise ValueError(f"Port {key!r} has no physical level; set port_levels.")
         # Overlapping core/slab levels share a port: the winning level supplies
         # its datum. Vertically separated levels require an explicit selection.
-        if max(entry["z_bounds"][0] for entry in candidates) >= min(
-            entry["z_bounds"][1] for entry in candidates
-        ):
+        minima, maxima = zip(*(level.z_bounds for level in candidates), strict=True)
+        if max(minima) >= min(maxima):
             raise ValueError(f"Port {key!r} maps to multiple heights; set port_levels.")
-        entry = min(reversed(candidates), key=lambda entry: entry["mesh_order"])
-        associations.setdefault(entry["name"], []).append(key)
-        z = np.mean(entry["z_bounds"]) - origin[2]
-        x, y = port["center"]
-        if not (0 <= x <= extent[0] and 0 <= y <= extent[1] and 0 <= z <= extent[2]):
+        winner = max(candidates, key=lambda level: level.priority)
+        associations.setdefault(winner.name, []).append(key)
+        position = np.array((*port.center, np.mean(winner.z_bounds) - origin[2]))
+        if not np.all((position >= 0) & (position <= extent)):
             raise ValueError(f"Port {key!r} lies outside bounds.")
-        low, high = entry["z_bounds"]
+        low, high = winner.z_bounds
         center = 0.5 * ((low - origin[2]) + (high - origin[2]))
-        ports.append(_optical_port(port, center, 0, extent[2]))
-        selected.append({**port, "source_center": (x + origin[0], y + origin[1])})
-    frame = Design(
-        width=extent[0],
-        height=extent[1],
-        depth=extent[2],
-        background=scene.materials[scene.background_material],
-    )
+        optical.append(port.optical(center, 0, extent[2]))
     structures = []
-    objects_by_id = {obj.id: obj for obj in scene.objects}
-    for entry in sorted(
-        included,
-        key=lambda r: objects_by_id[r["object_ids"][0]].priority,
-    ):
-        group = []
-        for object_id in entry["object_ids"]:
-            obj = objects_by_id[object_id]
-            geometry = obj.geometry
-            assert isinstance(geometry, (ExtrudedPolygon, TaperedExtrudedPolygon))
-            footprints = (
-                _extend_stack_polygon(geometry.polygon, selected, bounds)
-                if extend_ports and not levels[entry["name"]].background
-                else [geometry.polygon]
+    for level, material, shapes in sorted(groups, key=lambda group: group[0].priority):
+        group = tuple(
+            _local_polygon(polygon, shape, origin, material)
+            for shape in shapes
+            for polygon in (
+                _extend_stack_polygon(shape.polygon, ports, bounds)
+                if extend_ports and not level.background
+                else (shape.polygon,)
             )
-            for polygon in footprints:
-                z = geometry.z_min - origin[2]
-
-                def ring(points, z=z):
-                    return tuple((x - origin[0], y - origin[1], z) for x, y in points)
-
-                group.append(
-                    Polygon(
-                        vertices=ring(polygon.exterior),
-                        interiors=tuple(ring(h) for h in polygon.holes),
-                        z=z,
-                        depth=geometry.z_max - geometry.z_min,
-                        material=scene.materials[obj.material_id],
-                        sidewall_angle=getattr(geometry, "sidewall_angle_degrees", 0),
-                        width_to_z=getattr(geometry, "width_to_z", 0),
-                    )
-                )
+        )
         # Unify only within a process level: merging across priorities changes ownership.
-        if unify:
-            group = frame.updated_copy(structures=group).unified_polygons().structures
-        structures.extend(group)
-    design = frame.updated_copy(structures=structures)
-    from types import MappingProxyType
-
-    report = tuple(
-        MappingProxyType(dict(r, ports=tuple(associations.get(r["name"], ()))))
-        for r in report
+        structures.extend(_unify_polygons(group) if unify else group)
+    design = Design(*extent, background=Material(), structures=structures)
+    records = tuple(
+        MappingProxyType(dict(entry, ports=tuple(associations.get(entry["name"], ()))))
+        for entry in report
     )
-    return ImportedComponent(
-        design,
-        tuple(ports),
-        name,
-        (-0.5 * design.width, -0.5 * design.height, float(origin[2])),
-        (float(origin[0]), float(origin[1]), float(origin[2])),
-        report,
+    return design, tuple(optical), origin, records
+
+
+def _local_polygon(polygon, shape, origin, material):
+    def ring(points):
+        return tuple((x - origin[0], y - origin[1]) for x, y in points)
+
+    return Polygon(
+        vertices=ring(polygon.exterior),
+        interiors=tuple(ring(hole) for hole in polygon.holes),
+        z=shape.z_min - origin[2],
+        depth=shape.z_max - shape.z_min,
+        material=material,
+        sidewall_angle=getattr(shape, "sidewall_angle_degrees", 0),
+        width_to_z=getattr(shape, "width_to_z", 0),
     )
 
 
@@ -396,12 +359,7 @@ def import_component(
     ):
         if not np.isfinite(value) or value < 0:
             raise ValueError(f"{name} must be finite and nonnegative.")
-    if bounds is not None:
-        from .raster.importers.gdsfactory import _validate_bounds
-
-        bounds = _validate_bounds(bounds)
-        if xy_padding or z_padding:
-            raise ValueError("Choose bounds or padding, not both.")
+    bounds = _view_bounds(bounds, xy_padding, z_padding)
     component = _resolve_component(component, settings)
     if layer_stack is not None:
         if material_map is None:
@@ -410,12 +368,11 @@ def import_component(
 
         render = partial(
             _import_stack,
-            str(component.name),
             _read_stack(component, layer_stack, fill_levels=fill_levels),
             _component_ports(component),
+            unify=unify,
             material_map=dict(material_map),
             port_levels=dict(port_levels or {}),
-            unify=unify,
         )
     else:
         if material_map is not None:
@@ -426,59 +383,54 @@ def import_component(
             raise ValueError("bounds, fill_levels and port_levels require layer_stack.")
         render = partial(
             _import_simple,
-            str(component.name),
             _polygons_on_layer(component, layer),
             _component_ports(component),
-            n_core=n_core,
-            n_clad=n_clad,
-            core_thickness=core_thickness,
-            clad_below=clad_below,
-            clad_above=clad_above,
             unify=unify,
+            core=Material(float(n_core) ** 2),
+            cladding=Material(float(n_clad) ** 2),
+            layers=tuple(map(float, (clad_below, core_thickness, clad_above))),
         )
 
     return _render_import(
         render,
+        str(component.name),
         xy_padding=xy_padding,
         z_padding=z_padding,
         bounds=bounds,
-        overlap=port_overlap,
+        port_overlap=port_overlap,
         extend_ports=extend_ports,
     )
 
 
-def _render_import(
-    render, *, xy_padding, z_padding, bounds=None, overlap=0.0, extend_ports=True
-):
-    from .raster.importers.gdsfactory import _validate_bounds
+def _view_bounds(bounds, xy_padding, z_padding):
+    if bounds is not None:
+        from .raster.importers.gdsfactory import _validate_bounds
 
-    bounds = _validate_bounds(bounds)
-    if bounds is not None and (xy_padding or z_padding):
-        raise ValueError(
-            "Choose bounds or padding, not both; use zero padding with explicit bounds."
-        )
-    result = render(
-        xy_padding=xy_padding,
-        z_padding=z_padding,
-        bounds=bounds,
-        port_overlap=overlap,
-        extend_ports=extend_ports,
+        if xy_padding or z_padding:
+            raise ValueError(
+                "Choose bounds or padding, not both; use zero padding with explicit bounds."
+            )
+        return _validate_bounds(bounds)
+    return None
+
+
+def _render_import(render, name, *, xy_padding, z_padding, bounds, **extensions):
+    design, ports, origin, report = render(
+        padding=(xy_padding, z_padding), bounds=bounds, **extensions
     )
-    return replace(result, _source=_ImportSource(render, bounds, result.design))
+    world = (-0.5 * design.width, -0.5 * design.height, float(origin[2]))
+    source = _ImportSource(render, bounds, design)
+    return ImportedComponent(design, ports, name, world, origin, report, source)
 
 
 def _import_simple(
-    name,
     polygons,
     ports,
     *,
-    n_core,
-    n_clad,
-    core_thickness,
-    clad_below,
-    clad_above,
-    xy_padding,
-    z_padding,
+    core,
+    cladding,
+    layers,
+    padding,
     extend_ports,
     port_overlap,
     unify,
@@ -487,65 +439,43 @@ def _import_simple(
     if bounds is not None:
         raise ValueError("bounds requires layer_stack.")
 
+    xy_padding, z_padding = padding
+    below, thickness, above = layers
     points = np.vstack(polygons)
     lower = points.min(axis=0)
     extent = (points.max(axis=0) - lower) * µm + 2.0 * float(xy_padding)
     origin = lower * µm - xy_padding
-    ports = _local_ports(ports, origin)
-    z = float(z_padding) + float(clad_below)
-    top = z + float(core_thickness)
-    depth = top + float(clad_above) + float(z_padding)
-    core = Material(float(n_core) ** 2)
+    ports = tuple(port.local(origin) for port in ports)
+    z = float(z_padding) + below
+    top = z + thickness
+    depth = top + above + float(z_padding)
 
     # Collect the simple extrusion and any extensions before freezing a Design.
+    profile = dict(z=z, depth=top - z, material=core)
     structures: list[Polygon | Rectangle] = [
-        Polygon(
-            vertices=tuple(map(tuple, (path - lower) * µm + float(xy_padding))),
-            z=z,
-            depth=top - z,
-            material=core,
-        )
+        Polygon(tuple(map(tuple, (path - lower) * µm + float(xy_padding))), **profile)
         for path in polygons
     ]
     if extend_ports:
         for port in ports:
-            sign, axis = port["direction"]
-            i = "xy".index(axis)
-            position = list(port["center"])
-            size = [float(port["width"])] * 2
-            edge = 0.0 if sign == "+" else extent[i]
-            start = position[i] + (
-                float(port_overlap) if sign == "+" else -float(port_overlap)
+            axis = port.axis
+            position = list(port.center)
+            size = [port.width] * 2
+            overlap = float(port_overlap)
+            edge, offset = (
+                (0.0, overlap) if port.direction == "+" else (extent[axis], -overlap)
             )
-            position[i] = min(start, edge)
-            position[1 - i] -= 0.5 * size[1 - i]
-            size[i] = abs(edge - start)
-            structures.append(
-                Rectangle(
-                    position=(*position, z),
-                    width=size[0],
-                    height=size[1],
-                    depth=top - z,
-                    material=core,
-                )
-            )
-    design = Design(
-        width=extent[0],
-        height=extent[1],
-        depth=depth,
-        background=Material(float(n_clad) ** 2),
-        structures=structures,
-    )
+            start = position[axis] + offset
+            position[axis] = min(start, edge)
+            position[1 - axis] -= 0.5 * port.width
+            size[axis] = abs(edge - start)
+            structures.append(Rectangle(position, *size, **profile))
+    design = Design(*extent, depth=depth, background=cladding, structures=structures)
     center = 0.5 * (z + top)
-    return ImportedComponent(
-        design=design.unified_polygons() if unify else design,
-        ports=tuple(
-            _optical_port(p, center, z_padding, depth - z_padding) for p in ports
-        ),
-        component_name=name,
-        world_origin=(-0.5 * design.width, -0.5 * design.height, -z),
-        source_origin=(origin[0], origin[1], -z),
+    optical = tuple(
+        port.optical(center, z_padding, depth - z_padding) for port in ports
     )
+    return design.unified_polygons() if unify else design, optical, (*origin, -z), ()
 
 
 def import_gds(path: str | Path, **kwargs: Any) -> ImportedComponent:
@@ -560,17 +490,6 @@ def import_gds(path: str | Path, **kwargs: Any) -> ImportedComponent:
     except Exception as exc:
         raise ValueError(f"Could not read GDS file {source}.") from exc
     return import_component(component, **kwargs)
-
-
-def _material_key(structure: Any) -> tuple[float, float, float] | None:
-    material = getattr(structure, "material", None)
-    if material is None:
-        return None
-    return (
-        float(getattr(material, "permittivity", 1.0)),
-        float(getattr(material, "permeability", 1.0)),
-        float(getattr(material, "conductivity", 0.0)),
-    )
 
 
 def _add_polygon(cell, structure, layer_index, *, kdb, precision):
@@ -626,23 +545,19 @@ def export_gds(
     layout = gf.kdb.Layout()
     layout.dbu = precision / µm
     cell = layout.create_cell(cell_name)
-    material_layers: dict[tuple[float, float, float], Layer] = {}
+    material_layers: dict[tuple[float, ...], Layer] = {}
     count = 0
     for structure in design.unified_polygons().structures:
-        if getattr(structure, "is_pml", False):
+        material = getattr(structure, "material", None)
+        if material is None or getattr(structure, "is_pml", False):
             continue
-        if (
-            layer_map is not None
-            and getattr(structure, "material", None) not in layer_map
-        ):
+        if layer_map is not None and material not in layer_map:
             continue
         if isinstance(structure, Box):
             structure = structure.to_rectangle()
-        material_key = _material_key(structure)
-        if material_key is None:
-            continue
+        material_key = tuple(map(float, _static_values(material, (1.0, 1.0, 0.0))))
         layer = (
-            layer_map[structure.material]
+            layer_map[material]
             if layer_map is not None
             else material_layers.setdefault(material_key, (len(material_layers), 0))
         )

@@ -201,12 +201,10 @@ class InverseDesign(Specification):
         data = self._modal_data(physical)
         post = jnp.asarray(post_process_fn(data, **(post_process_kwargs or {})))
         region = self.design_region
-        cost = (
-            region.penalty_value(params, beta=beta)
-            if region.penalty_input == "parameters"
-            else region._penalty(physical)
+        inputs = (
+            jnp.asarray(params) if region.penalty_input == "parameters" else physical
         )
-        penalty = penalty_weight * jnp.asarray(cost)
+        penalty = penalty_weight * jnp.asarray(region._penalty(inputs))
         if any(v.shape or jnp.iscomplexobj(v) for v in (post, penalty)):
             raise ValueError(
                 "post_process_fn and combined penalties must return real scalars."

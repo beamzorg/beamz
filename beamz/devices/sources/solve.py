@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 from types import SimpleNamespace
 from typing import Any, Literal, cast
 
@@ -9,6 +10,7 @@ import numpy as np
 from beamz._region_array import any_nonzero
 from beamz.devices._placement import _aperture_slice
 from beamz.devices.modes import line
+from beamz.devices.modes.fields import SIGNED_AXES
 from beamz.devices.modes.plane import SignedAxis, _local_diagonal_materials, solve_modes
 from beamz.devices.modes.specs import ModeData, ModeSpec
 
@@ -25,18 +27,22 @@ def _require_cell_mode_materials(material_grid, *, operation: str, port=None) ->
     if material_grid is None or not material_grid.uses_full_permittivity:
         return
     if port is not None and "epsilon" in material_grid.tensors:
-        from scipy.ndimage import binary_dilation
+        from beamz.design.discretization import _has_cross_terms
+        from beamz.design.material_views import _port_window
 
-        from beamz.design.material_views import port_cells
-
-        cell = np.asarray(material_grid.tensors["epsilon"])
+        cell = material_grid.tensors["epsilon"]
         if cell.shape[0] != 6:
             return
+        cells = _port_window(material_grid, port.center, port.size)
+
         # One extra cell covers Yee supports shared with neighbouring cells.
-        coupled = binary_dilation(
-            np.any(np.abs(cell[3:]) > 1e-10, axis=0), iterations=1
-        )
-        if not np.any(coupled & port_cells(material_grid, port.center, port.size)):
+        def neighbors():
+            for axis, span in enumerate(cells):
+                bounds = list(cells)
+                bounds[axis] = slice(max(span.start - 1, 0), span.stop + 1)
+                yield cell[:, *bounds]
+
+        if not _has_cross_terms(neighbors()):
             return
     raise ValueError(
         f"{operation} cannot yet reproduce full off-diagonal permittivity. "
@@ -57,6 +63,7 @@ def _simulation_grid_view(simulation: Any, materials: Any = None) -> Any:
         permittivity=fields.permittivity,
         conductivity=getattr(fields, "conductivity", None),
         tensors=getattr(materials, "tensors", {}),
+        material_grid=materials,
         grid=getattr(fields, "geometry", getattr(simulation, "grid", None)),
     )
 
@@ -68,7 +75,7 @@ def _resolve_solver_direction(axis: str, direction=None) -> str:
     direction_str = str(direction).lower()
     if direction_str in {"+", "-"}:
         return f"{direction_str}{axis}"
-    if direction_str not in {"+x", "-x", "+y", "-y", "+z", "-z"}:
+    if direction_str not in SIGNED_AXES:
         raise ValueError(
             "mode solve direction must be one of '+', '-', '+x', '-x', '+y', "
             f"'-y', '+z', or '-z', got {direction!r}."
@@ -78,6 +85,33 @@ def _resolve_solver_direction(axis: str, direction=None) -> str:
             f"mode solve direction {direction_str!r} does not match {axis!r}-normal plane."
         )
     return direction_str
+
+
+def _preview_port(plane, spec, direction, offset):
+    """Describe a preview using the same solver-frame plane as a mode source."""
+    axis, center, spans = plane_axis_and_spans(plane)
+    signed = _resolve_solver_direction(axis, direction)
+    return SimpleNamespace(
+        center=tuple(
+            value + delta for value, delta in zip(center, offset, strict=True)
+        ),
+        size=plane.size,
+        mode_spec=spec,
+        direction=signed[0],
+        axis=axis,
+        transverse_size=spans,
+        signed_direction=signed,
+    )
+
+
+def _public_edges(axes, edges, offset):
+    """Express solver edges in the same public frame as the preview plane."""
+    if edges is None:
+        return None
+    return tuple(
+        np.asarray(values, float) - float(offset["xyz".index(axis)])
+        for axis, values in zip(axes, edges, strict=True)
+    )
 
 
 @dataclass(frozen=True)
@@ -154,6 +188,30 @@ def mode_plane_context(*, simulation, plane) -> ModePlaneContext:
     )
 
 
+def _source_line_solver(port, fields, grid, resolution, solver, polarization):
+    """Bind one line geometry and its diagonal media for preview or launch."""
+    materials = getattr(fields, "material_grid", fields)
+    options = dict(spec=port.mode_spec, resolution=resolution)
+    context = line.prepare_mode_line(
+        permittivity=fields.permittivity,
+        center=port.center,
+        size=port.size,
+        axis=port.axis,
+        grid=grid,
+        permeability=line.cell_permeability(materials),
+        **options,
+    )
+    return context, partial(
+        line.solve_mode_line,
+        context,
+        direction=port.signed_direction,
+        polarization=polarization,
+        solver=solver,
+        use_grid_edges=line.metric_grid(grid) is not None,
+        **options,
+    )
+
+
 def solve_mode_plane(
     *,
     simulation,
@@ -199,13 +257,13 @@ def solve_mode_plane(
         raise ValueError("Prepared launch previews require a 3D simulation")
     offset = getattr(simulation, "coordinate_offset", (0.0, 0.0, 0.0))
     resolution = float(simulation.resolution)
-    diagnostics = tuple({} for _ in frequencies)
+    diagnostics: tuple[dict, ...] = tuple({} for _ in frequencies)
     if (materials is not None and len(materials.shape) == 2) or (
         fields is not None and np.ndim(fields.permittivity) == 2
     ):
         grid_view = _simulation_grid_view(simulation, materials)
-        axis, center, _ = plane_axis_and_spans(plane)
-        center = tuple(c + o for c, o in zip(center, offset, strict=True))
+        port = _preview_port(plane, spec, direction, offset)
+        axis, signed = port.axis, port.signed_direction
         geometry = getattr(grid_view, "grid", None)
         if geometry is not None:
             geometry = geometry.translated(tuple(-v for v in geometry.origin))
@@ -214,82 +272,55 @@ def solve_mode_plane(
         polarization = spec.polarization or getattr(grid_view, "polarization", None)
         if polarization is None:
             polarization = getattr(fields, "polarization_2d", "tm")
-        context = line.prepare_mode_line(
-            permittivity=grid_view.permittivity,
-            center=center,
-            size=plane.size,
-            axis=axis,
-            spec=spec,
-            resolution=simulation.resolution,
-            grid=geometry,
-            permeability=line.cell_permeability(materials or grid_view),
+        context, solve = _source_line_solver(
+            port, grid_view, geometry, resolution, solve_modes, polarization
         )
-        signed = _resolve_solver_direction(axis, direction)
-        graded = (
-            geometry is not None
-            and geometry.metric_kind_for(("x", "y")) != "isotropic_uniform"
-        )
-        solved = [
-            line.solve_mode_line(
-                context,
-                spec=spec,
-                frequency=f,
-                resolution=simulation.resolution,
-                direction=signed,
-                polarization=polarization,
-                solver=solve_modes,
-                diagnostics=info,
-                use_grid_edges=graded,
-            )
-            for f, info in zip(frequencies, diagnostics, strict=True)
-        ]
         profile, full = context.eps, None
-        axes, crop = (context.transverse_axis,), (context.crop,)
-        edges = (context.edges - offset[1 if axis == "x" else 0],)
         public_center = tuple(plane.center)
+        axes, crop = (context.transverse_axis,), (context.crop,)
+        edges = (context.edges,)
     else:
         region = mode_plane_context(simulation=simulation, plane=plane)
         axis, axes, crop = region.axis, region.transverse_axes, region.crop_slices
         signed = _resolve_solver_direction(axis, direction)
         full = region.diagonal_permittivity.get("xx", region.eps_profile_full)
         profile = full[crop]
-        x, y, z = (c - float(v) for c, v in zip(region.center, offset, strict=True))
-        public_center = (x, y, z)
-        edges = (
-            None
-            if region.profile_edges is None
-            else tuple(
-                np.asarray(edge, dtype=float) - float(offset["xyz".index(a)])
-                for a, edge in zip(axes, region.profile_edges, strict=True)
-            )
+        center_x, center_y, center_z = (
+            c - float(delta) for c, delta in zip(region.center, offset, strict=True)
         )
+        public_center = center_x, center_y, center_z
+        edges = region.profile_edges
         mirror = tuple(region.center["xyz".index(a)] for a in axes)
         # Diagonal component profiles are frequency independent.
-        eps = {k: v[crop] for k, v in region.diagonal_permittivity.items()}
-        mu = {k: v[crop] for k, v in region.diagonal_permeability.items()}
-        solved = []
-        for frequency, info in zip(frequencies, diagnostics, strict=True):
-            info["field_representation"] = "solver"
-            fields_at_frequency = solve_modes(
-                eps=profile,
-                omega=2.0 * np.pi * float(frequency),
-                dL=simulation.resolution,
-                m=int(spec.num_modes),
-                direction=cast(SignedAxis, signed),
-                filter_pol=cast(Literal["te", "tm"] | None, spec.polarization),
-                target_neff=spec.target_neff,
-                return_fields=True,
-                grid_edges=region.profile_edges,
-                force_symmetry=spec.force_symmetry,
-                mirror_center=mirror,
-                diagnostics=info,
-                eps_yy=eps.get("yy"),
-                eps_zz=eps.get("zz"),
-                mu_xx=mu.get("xx"),
-                mu_yy=mu.get("yy"),
-                mu_zz=mu.get("zz"),
+        diagonal = {
+            prefix + pair: values[crop]
+            for prefix, tensor in (
+                ("eps_", region.diagonal_permittivity),
+                ("mu_", region.diagonal_permeability),
             )
-            solved.append(fields_at_frequency[:3])
+            for pair, values in tensor.items()
+            if prefix + pair != "eps_xx"
+        }
+        raw = line.profile_solver(
+            solve_modes, spec, resolution, cast(SignedAxis, signed), spec.polarization
+        )
+
+        def solve(frequency, diagnostics):
+            diagnostics["field_representation"] = "solver"
+            return raw(
+                eps=profile,
+                omega=2 * np.pi * frequency,
+                m=spec.num_modes,
+                grid_edges=region.profile_edges,
+                mirror_center=mirror,
+                diagnostics=diagnostics,
+                **diagonal,
+            )[:3]
+
+    solved = [
+        solve(frequency=freq, diagnostics=info)
+        for freq, info in zip(frequencies, diagnostics, strict=True)
+    ]
 
     def profiles(values: np.ndarray) -> np.ndarray:
         # ModeData snapshots each array once, including broadcast profiles.
@@ -310,6 +341,6 @@ def solve_mode_plane(
         center=public_center,
         plane=plane,
         crop_slices=crop,
-        grid_edges=edges,
+        grid_edges=_public_edges(axes, edges, offset),
         transverse_axes=axes,
     )

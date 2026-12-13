@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, fields, replace
+from math import prod
 
 import numpy as np
 
@@ -18,7 +19,11 @@ class AxisMask:
 
 
 def compact_mask(mask):
-    """Use short profiles only when they reproduce every mask entry exactly."""
+    """Use short profiles only when they reproduce every mask entry exactly.
+
+    Each full plane is a subset of the original mask. Equal occupied counts
+    therefore prove equality without rebuilding the union on the full grid.
+    """
     if mask is None:
         return None
     if isinstance(mask, SeparableMask):
@@ -30,20 +35,16 @@ def compact_mask(mask):
                 profiles.append(profile.reshape(shape))
         return AxisMask(tuple(profiles)) if profiles else None
     values = np.asarray(mask, dtype=bool)
-    if not np.any(values):
+    occupied = np.count_nonzero(values)
+    if not occupied:
         return None
+    axes = tuple(range(values.ndim))
     profiles = tuple(
-        np.all(
-            values,
-            axis=tuple(other for other in range(values.ndim) if other != axis),
-            keepdims=True,
-        )
-        for axis in range(values.ndim)
+        np.all(values, axis=axes[:axis] + axes[axis + 1 :], keepdims=True)
+        for axis in axes
     )
-    rebuilt = np.zeros(values.shape, dtype=bool)
-    for profile in profiles:
-        rebuilt |= profile
-    if not np.array_equal(rebuilt, values):
+    uncovered = prod(profile.size - np.count_nonzero(profile) for profile in profiles)
+    if values.size - uncovered != occupied:
         return mask
     profiles = tuple(profile for profile in profiles if np.any(profile))
     for profile in profiles:

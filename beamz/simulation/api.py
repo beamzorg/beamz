@@ -41,10 +41,10 @@ from beamz.devices.monitors.monitors import (
 )
 from beamz.devices.sources import CANONICAL_SOURCE_TYPES
 from beamz.simulation.compile import CompiledProgramKey as CompiledProgramKey
+from beamz.simulation.compile import _cached, clear_program_cache, compile_program
 from beamz.simulation.compile import (
     _resolved_setup_device_context as _resolved_setup_device_context,
 )
-from beamz.simulation.compile import clear_program_cache, compile_program
 from beamz.simulation.compile import compile_simulation as compile_simulation
 from beamz.simulation.compile import simulation_memory_estimate as memory_estimate
 from beamz.simulation.execute import clear_execution_cache, execute_simulation
@@ -187,16 +187,69 @@ def _grid_domain(
     )
 
 
+def _validate_material_input(
+    design, material_grid, scene, raster_grid, background, grid_spec, options
+):
+    """Check exclusive material inputs before constructing a mesh or raster."""
+    if (scene is None) != (raster_grid is None):
+        raise ValueError("Pass scene and raster_grid together.")
+    if scene is not None:
+        if design is not None or material_grid is not None:
+            raise ValueError(
+                "Pass exactly one material source: design, material_grid, or scene."
+            )
+        kind, reason = "scene", "use raster_grid"
+    elif material_grid is not None:
+        if not isinstance(material_grid, MaterialGrid):
+            raise TypeError("Simulation material_grid must be a MaterialGrid.")
+        if design is not None:
+            raise ValueError("Pass either design=... or material_grid=..., not both.")
+        kind, reason = "material_grid", "the grid has already been rasterized"
+    else:
+        return
+    if background is not None:
+        raise ValueError(f"background cannot be combined with {kind}.")
+    if grid_spec is not None:
+        raise ValueError(f"grid_spec cannot be combined with {kind}; {reason}.")
+    if material_grid is not None and options is not None:
+        raise ValueError(
+            "raster_options cannot be combined with material_grid; smoothing has "
+            "already been applied."
+        )
+
+
+def _scene_grid(scene, grid, options, sources, boundaries, plane, polarization):
+    from beamz.design.raster import Grid, Scene
+    from beamz.design.raster.integration import _rasterize_solver_grid
+
+    if not isinstance(scene, Scene):
+        raise TypeError("Simulation scene must be a raster Scene.")
+    if not isinstance(grid, Grid):
+        raise TypeError("Simulation raster_grid must be a raster Grid.")
+    dimensions = 2 if grid.shape[2] == 1 else 3
+    options = _resolved_raster_options(
+        options, sources, boundaries=boundaries, is_3d=dimensions == 3, plane_2d=plane
+    )
+    if dimensions == 3 and polarization != "tm":
+        raise ValueError("polarization applies only to 2D simulations.")
+    return _rasterize_solver_grid(scene, grid, options, dimensions, polarization)
+
+
+def _raster_options(options):
+    from beamz.design.raster import RasterOptions
+
+    if options is None:
+        return RasterOptions()
+    if not isinstance(options, RasterOptions):
+        raise TypeError("raster_options must be RasterOptions or None.")
+    return options
+
+
 def _resolved_raster_options(
     options, sources, *, boundaries=(), is_3d=True, plane_2d="xy"
 ):
     """Resolve source frequency and periodic raster topology from the simulation."""
-    from beamz.design.raster import RasterOptions
-
-    if options is None:
-        options = RasterOptions()
-    if not isinstance(options, RasterOptions):
-        raise TypeError("raster_options must be RasterOptions or None.")
+    options = _raster_options(options)
     if options.reference_frequency is None:
         frequencies = (
             getattr(getattr(s, "source_time", None), "freq0", None)
@@ -215,19 +268,13 @@ def _resolved_raster_options(
 def _setup_device_policy(policy: str | None) -> tuple[str, str]:
     label = os.getenv("BEAMZ_SETUP_DEVICE", "auto") if policy is None else str(policy)
     normalized = label.strip().lower()
-    if normalized not in {
-        "auto",
-        "cpu",
-        "host",
-        "default",
-        "device",
-        "gpu",
-        "accelerator",
-    }:
-        raise ValueError(f"setup_device must be one of 'auto', 'cpu', or 'default', got {policy!r}.")  # fmt: skip
-    use_cpu = normalized in {"cpu", "host"} or (
-        env_bool("BEAMZ_SETUP_CPU", False) and normalized == "auto"
-    )
+    if normalized in {"default", "device", "gpu", "accelerator"}:
+        return label, "default"
+    if normalized not in {"auto", "cpu", "host"}:
+        raise ValueError(
+            f"setup_device must be one of 'auto', 'cpu', or 'default', got {policy!r}."
+        )
+    use_cpu = normalized != "auto" or env_bool("BEAMZ_SETUP_CPU")
     if use_cpu and not isinstance(_resolved_setup_device_context("cpu"), nullcontext):
         return label, "cpu"
     return label, "default"
@@ -237,7 +284,7 @@ def _normalize_devices(*, sources, monitors):
     def dedupe(devices, *, expected_types, kind):
         # Deduplicate by identity, not equality, because equal devices may be intentional repeats.
         unique = {}
-        for device in devices:
+        for device in devices or ():
             if type(device) not in expected_types:
                 expected = ", ".join(cls.__name__ for cls in expected_types)
                 raise TypeError(
@@ -254,6 +301,17 @@ def _normalize_devices(*, sources, monitors):
     if duplicates:
         raise ValueError(f"Duplicate monitor names: {', '.join(duplicates)}.")
     return sources, monitors
+
+
+def _normalization_index(index, sources):
+    if index is None:
+        return None
+    index = int(index)
+    if index < 0:
+        raise ValueError("normalize_source must be a non-negative index or None.")
+    if sources and index >= len(sources):
+        raise ValueError(f"normalize_source={index} exceeds {len(sources)} sources.")
+    return index
 
 
 def _normalize_time(time):
@@ -428,48 +486,34 @@ class Simulation:
         resolution = positive_float(resolution, name="Simulation resolution")
         if run_time is not None:
             run_time = positive_float(run_time, name="run_time")
-        if scene is not None or raster_grid is not None:
-            if scene is None or raster_grid is None:
-                raise ValueError("Pass scene and raster_grid together.")
-            if design is not None or material_grid is not None:
-                raise ValueError(
-                    "Pass exactly one material source: design, material_grid, or scene."
-                )
-            if background is not None:
-                raise ValueError("background cannot be combined with scene.")
-            if grid_spec is not None:
-                raise ValueError(
-                    "grid_spec cannot be combined with scene; use raster_grid."
-                )
-            # Raster topology and boundary compilation must see the same input,
-            # including when boundaries were supplied as a one-shot iterable.
-            boundaries = normalize_boundaries(boundaries)
-            from beamz.design.raster import Grid, Scene
-            from beamz.design.raster.integration import _rasterize_solver_grid
-
-            if not isinstance(scene, Scene):
-                raise TypeError("Simulation scene must be a raster Scene.")
-            if not isinstance(raster_grid, Grid):
-                raise TypeError("Simulation raster_grid must be a raster Grid.")
-            dimensions = 2 if raster_grid.shape[2] == 1 else 3
-            options = _resolved_raster_options(
+        _validate_material_input(
+            design,
+            material_grid,
+            scene,
+            raster_grid,
+            background,
+            grid_spec,
+            raster_options,
+        )
+        # Raster topology and boundary compilation must see the same input,
+        # including when boundaries were supplied as a one-shot iterable.
+        boundaries = normalize_boundaries(boundaries)
+        if scene is not None:
+            material_grid = _scene_grid(
+                scene,
+                raster_grid,
                 raster_options,
                 sources,
-                boundaries=boundaries,
-                is_3d=dimensions == 3,
-                plane_2d=plane_2d,
-            )
-            if dimensions == 3 and polarization != "tm":
-                raise ValueError("polarization applies only to 2D simulations.")
-            material_grid = _rasterize_solver_grid(
-                scene, raster_grid, options, dimensions, polarization
+                boundaries,
+                plane_2d,
+                polarization,
             )
             raster_options = None
         # Coordinates, mesh and clock are resolved once for every input form.
-        spec = grid_spec
+        requested = _normalize_domain(domain, size)
         if material_grid is None:
             design, offset, spec = _prepare_design(
-                design, _normalize_domain(domain, size), background, spec
+                design, requested, background, grid_spec
             )
             if spec is None:
                 grid = _realize_uniform_grid(design, resolution)
@@ -481,28 +525,8 @@ class Simulation:
                     else spec._target_spacing()
                 )
         else:
-            if not isinstance(material_grid, MaterialGrid):
-                raise TypeError("Simulation material_grid must be a MaterialGrid.")
-            if design is not None:
-                raise ValueError(
-                    "Pass either design=... or material_grid=..., not both."
-                )
-            if background is not None:
-                raise ValueError("background cannot be combined with material_grid.")
-            if grid_spec is not None:
-                raise ValueError(
-                    "grid_spec cannot be combined with material_grid; the grid has "
-                    "already been rasterized."
-                )
-            if raster_options is not None:
-                raise ValueError(
-                    "raster_options cannot be combined with material_grid; smoothing has "
-                    "already been applied."
-                )
-
-            grid, offset, design = _grid_domain(
-                material_grid, _normalize_domain(domain, size)
-            )
+            spec = None
+            grid, offset, design = _grid_domain(material_grid, requested)
             resolution = material_grid.resolution
 
         is_3d = bool(design.is_3d)
@@ -525,27 +549,12 @@ class Simulation:
             raise ValueError(
                 "MaterialGrid polarization does not match Simulation polarization."
             )
-        sources, monitors = _normalize_devices(
-            sources=sources or (), monitors=monitors or ()
-        )
-        if normalize_source is not None:
-            normalize_source = int(normalize_source)
-            if normalize_source < 0:
-                raise ValueError(
-                    "normalize_source must be a non-negative index or None."
-                )
-            if sources and normalize_source >= len(sources):
-                raise ValueError(
-                    f"normalize_source={normalize_source} exceeds {len(sources)} sources."
-                )
+        sources, monitors = _normalize_devices(sources=sources, monitors=monitors)
+        normalize_source = _normalization_index(normalize_source, sources)
         time = _normalize_time(time)
-        boundaries = normalize_boundaries(boundaries)
         validate_boundary_compatibility(boundaries, is_3d=is_3d, plane_2d=plane_2d)
         if raster_options is not None:
-            from beamz.design.raster import RasterOptions
-
-            if not isinstance(raster_options, RasterOptions):
-                raise TypeError("raster_options must be RasterOptions or None.")
+            _raster_options(raster_options)
         # Store the public grid spec. Only the realized grid uses translated coordinates.
         setup_device_policy, setup_device_resolved = _setup_device_policy(setup_device)
         uses_realized_grid = spec is not None and spec.is_automatic
@@ -755,19 +764,13 @@ class Simulation:
         """Return Design's immutable cell-centered material raster."""
         if self.material_grid is not None:
             return self.material_grid
-        token = self._material_grid_token()
-        cached = _MATERIAL_GRID_CACHE.get(token)
-        if cached is None:
-            cached = self._rasterize_materials(
-                self.grid if self._uses_realized_grid else self.resolution,
-                progress=progress,
-            )
-            _MATERIAL_GRID_CACHE[token] = cached
-            if len(_MATERIAL_GRID_CACHE) > _MAX_MATERIAL_GRIDS:
-                _MATERIAL_GRID_CACHE.popitem(last=False)
-        else:
-            _MATERIAL_GRID_CACHE.move_to_end(token)
-        return cached
+        grid = self.grid if self._uses_realized_grid else self.resolution
+        return _cached(
+            _MATERIAL_GRID_CACHE,
+            self._material_grid_token(),
+            _MAX_MATERIAL_GRIDS,
+            lambda: self._rasterize_materials(grid, progress=progress),
+        )
 
     @property
     def _mode_window_grid(self):
@@ -780,14 +783,17 @@ class Simulation:
             return self.grid
         return None
 
-    def _rasterize_materials(self, grid, **kwargs):
-        options = _resolved_raster_options(
+    def _raster_settings(self):
+        return _resolved_raster_options(
             self.raster_options,
             self.sources,
             boundaries=self.boundaries,
             is_3d=self.is_3d,
             plane_2d=self.plane_2d,
         )
+
+    def _rasterize_materials(self, grid, **kwargs):
+        options = self._raster_settings()
         with _resolved_setup_device_context(self.setup_device_resolved):
             return build_material_grid(
                 self.design,
@@ -809,23 +815,12 @@ class Simulation:
         """Hash only values that change Design's cell-centered raster."""
         if self.material_grid is not None:
             return cache_token(self.material_grid)
-        design = self.design
         return cache_token(
             (
                 self.resolution,
                 self.grid,
-                design.width,
-                design.height,
-                design.depth,
-                design.background,
-                design.structures,
-                _resolved_raster_options(
-                    self.raster_options,
-                    self.sources,
-                    boundaries=self.boundaries,
-                    is_3d=self.is_3d,
-                    plane_2d=self.plane_2d,
-                ),
+                *self.design.canonical_spec(),
+                self._raster_settings(),
                 self.polarization,
             )
         )
@@ -987,40 +982,35 @@ class Simulation:
         cache requests automatically. This method is exposed for diagnostics,
         compiler development, and reproducibility tooling.
         """
-        # 1. Resolve Design's material raster; numerical boundary lowering belongs to compile.py.
         from beamz.simulation.backend import normalize_execution_request
 
         backend, cuda_schedule, expected_runs = normalize_execution_request(
             backend, schedule, expected_runs
         )
-        material_grid = self._material_grid(progress=progress)
-        requested_steps = int(self.num_steps if num_steps is None else num_steps)
-        # 2. Snapshot grid, run, and domain controls into immutable value objects, then
-        # attach normalized sources, monitors, boundaries, and sharding configuration.
         return SimulationRequest(
             RunSpec(
-                dt=float(self.dt),
-                num_steps=requested_steps,
-                total_steps=int(self.num_steps),
-                t0=float(np.ravel(np.asarray(self.time, dtype=float))[0]),
+                dt=self.dt,
+                num_steps=self.num_steps if num_steps is None else int(num_steps),
+                total_steps=self.num_steps,
+                t0=float(self.time[0]),
                 loop_kind=str(loop_kind),
                 source_single_slab_dense=bool(source_single_slab_dense),
-                backend=str(backend),
+                backend=backend,
                 cuda_schedule=cuda_schedule,
                 cuda_expected_runs=expected_runs,
                 sharding=sharding,
             ),
             DomainSpec(
-                tuple(float(v) for v in self.size),  # type: ignore[arg-type]
-                bool(self.is_3d),
-                str(self.plane_2d),
+                self.size,
+                self.is_3d,
+                self.plane_2d,
                 self.coordinate_offset,
                 self.polarization,
             ),
-            material_grid,
-            tuple(self.sources),
-            tuple(self.monitors),
-            tuple(self.boundaries),
+            self._material_grid(progress=progress),
+            self.sources,
+            self.monitors,
+            self.boundaries,
             compiler_sharding,
         )
 

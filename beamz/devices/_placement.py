@@ -36,21 +36,23 @@ class SnappedInterval:
                 )
             object.__setattr__(self, "physical_bounds", raw_bounds)
 
+    def _bound(self, side: int) -> float:
+        index = (self.start, self.stop)[side]
+        if self.edges is not None:
+            return self.edges[index]
+        return (
+            index * self.step
+            if self.physical_bounds is None
+            else self.physical_bounds[side]
+        )
+
     @property
     def lower(self) -> float:
-        if self.edges is not None:
-            return float(self.edges[int(self.start)])
-        if self.physical_bounds is not None:
-            return self.physical_bounds[0]
-        return float(self.start) * float(self.step)
+        return self._bound(0)
 
     @property
     def upper(self) -> float:
-        if self.edges is not None:
-            return float(self.edges[int(self.stop)])
-        if self.physical_bounds is not None:
-            return self.physical_bounds[1]
-        return float(self.stop) * float(self.step)
+        return self._bound(1)
 
     @property
     def center(self) -> float:
@@ -107,13 +109,8 @@ class SnappedRegion:
         return self.intervals.get(str(axis).lower())
 
     def axis_coord(self, axis: str) -> float:
-        axis = str(axis).lower()
-        if axis == self.normal_axis:
-            return float(self.plane_coord)
-        interval = self.axis_interval(axis)
-        if interval is None:
-            return 0.0
-        return float(interval.center)
+        lower, upper = self.axis_bounds(axis)
+        return lower if lower == upper else 0.5 * (lower + upper)
 
     def axis_bounds(self, axis: str) -> tuple[float, float]:
         axis = str(axis).lower()
@@ -139,10 +136,8 @@ class SnappedRegion:
 
     @property
     def size(self) -> tuple[float, ...]:
-        return tuple(
-            self.axis_bounds(axis)[1] - self.axis_bounds(axis)[0]
-            for axis in _AXES[: self.ndim]
-        )
+        bounds = map(self.axis_bounds, _AXES[: self.ndim])
+        return tuple(upper - lower for lower, upper in bounds)
 
 
 def _aperture_slice(
@@ -172,19 +167,31 @@ def snap_cell_center(coord: float, step: float, count: int) -> tuple[int, float]
 def snap_edge_interval(
     lower: float, upper: float, step: float, count: int, *, min_cells: int = 1
 ) -> SnappedInterval:
-    step = float(step)
+    return _interval(lower, upper, float(step), count, min_cells)
+
+
+def _interval(lower, upper, step, count, min_cells, edges=None):
     if count <= 0:
-        return SnappedInterval(0, 0, step)
+        return SnappedInterval(0, 0, step, edges)
     lo, hi = sorted((float(lower), float(upper)))
-    eps = 1e-12 * max(abs(lo), abs(hi), abs(step), 1.0)
-    start = max(0, min(math.floor((lo + eps) / step), count))
-    stop = max(0, min(math.ceil((hi - eps) / step), count))
+    if edges is None:
+        eps = 1e-12 * max(abs(lo), abs(hi), abs(step), 1.0)
+        start, stop = math.floor((lo + eps) / step), math.ceil((hi - eps) / step)
+    else:
+        start = int(np.searchsorted(edges, lo, side="right")) - 1
+        stop = int(np.searchsorted(edges, hi))
+    start, stop = max(0, start), min(count, stop)
     need = max(1, int(min_cells))
     if stop - start < need:
-        cell = math.floor(0.5 * (lo + hi) / step)
+        mid = 0.5 * (lo + hi)
+        cell = (
+            math.floor(mid / step)
+            if edges is None
+            else snap_rectilinear_cell_center(mid, edges)[0]
+        )
         start = max(0, min(cell, count - need))
         stop = min(count, start + need)
-    return SnappedInterval(start, stop, step)
+    return SnappedInterval(start, stop, step, edges)
 
 
 def snap_rectilinear_cell_center(coord: float, edges) -> tuple[int, float]:
@@ -203,20 +210,8 @@ def snap_rectilinear_edge_interval(
     """Snap physical bounds to the overlapping rectilinear cells."""
     edge_array = np.asarray(edges, dtype=np.float64)
     count = max(0, edge_array.size - 1)
-    if count == 0:
-        return SnappedInterval(0, 0, 0.0, tuple(edge_array))
-    lo, hi = sorted((float(lower), float(upper)))
-    start = int(np.searchsorted(edge_array, lo, side="right") - 1)
-    stop = int(np.searchsorted(edge_array, hi, side="left"))
-    start = max(0, min(start, count))
-    stop = max(0, min(stop, count))
-    need = max(1, int(min_cells))
-    if stop - start < need:
-        cell, _ = snap_rectilinear_cell_center(0.5 * (lo + hi), edge_array)
-        start = max(0, min(cell, count - need))
-        stop = min(count, start + need)
-    representative = float(np.min(np.diff(edge_array)))
-    return SnappedInterval(start, stop, representative, tuple(edge_array))
+    step = float(np.min(np.diff(edge_array))) if count else 0.0
+    return _interval(lower, upper, step, count, min_cells, edge_array)
 
 
 def snap_axis_aligned_line_region_grid(
@@ -225,15 +220,28 @@ def snap_axis_aligned_line_region_grid(
     grid,
 ) -> SnappedRegion | None:
     """Snap a 2D line using realized x/y cell edges."""
-    edges = grid.x_edges, grid.y_edges
-    a, b = tuple(map(float, start[:2])), tuple(map(float, end[:2]))
-    tol = 1e-12 * max(*map(abs, (*a, *b)), grid.minimum_spacing, 1.0)
-    for i, normal in enumerate("xy"):
-        if abs(a[i] - b[i]) <= tol:
-            j = 1 - i
-            point = snap_rectilinear_cell_center(0.5 * (a[i] + b[i]), edges[i])
-            span = snap_rectilinear_edge_interval(a[j], b[j], edges[j])
-            return SnappedRegion(2, normal, *point, {"xy"[j]: span})
+    return _snap_line(start, end, grid=grid)
+
+
+def _snap_line(start, end, *, grid=None, steps=(), shape=()):
+    begin, finish = tuple(map(float, start[:2])), tuple(map(float, end[:2]))
+    if grid is None:
+        tol = 1e-9 * max(*map(abs, steps), 1.0)
+    else:
+        tol = 1e-12 * max(*map(abs, (*begin, *finish)), grid.minimum_spacing, 1.0)
+    for axis, name in enumerate("xy"):
+        if abs(begin[axis] - finish[axis]) <= tol:
+            other = 1 - axis
+            coord = 0.5 * (begin[axis] + finish[axis])
+            bounds = begin[other], finish[other]
+            if grid is None:
+                point = snap_cell_center(coord, steps[axis], shape[other])
+                span = snap_edge_interval(*bounds, steps[other], shape[axis])
+            else:
+                edges = grid.x_edges, grid.y_edges
+                point = snap_rectilinear_cell_center(coord, edges[axis])
+                span = snap_rectilinear_edge_interval(*bounds, edges[other])
+            return SnappedRegion(2, name, *point, {"xy"[other]: span})
     return None
 
 
@@ -298,16 +306,7 @@ def snap_axis_aligned_line_region(
         raise ValueError(
             "A 2D line region requires two coordinates and a rank-2 shape."
         )
-    dxdy = (dx, dy)
-    a, b = tuple(map(float, start[:2])), tuple(map(float, end[:2]))
-    tol = 1e-9 * max(abs(dx), abs(dy), 1.0)
-    for i, normal in enumerate("xy"):
-        if abs(a[i] - b[i]) <= tol:
-            j = 1 - i
-            point = snap_cell_center(0.5 * (a[i] + b[i]), dxdy[i], shape[j])
-            span = snap_edge_interval(a[j], b[j], dxdy[j], shape[i])
-            return SnappedRegion(2, normal, *point, {"xy"[j]: span})
-    return None
+    return _snap_line(start, end, steps=(dx, dy), shape=shape)
 
 
 def snap_plane_region(

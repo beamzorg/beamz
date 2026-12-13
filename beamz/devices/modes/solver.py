@@ -8,14 +8,15 @@ from typing import Any, Literal, cast
 import numpy as np
 import xarray as xr
 
+from beamz.lattice import _FIELD_COMPONENTS as _COMPONENTS
+
 from ._bend import bend_materials
 from ._sampling import native_coordinates
 from ._scipy import solve_diagonal_scipy_reference, solve_tensorial_scipy_reference
 from .constants import C_0
+from .fields import solver_axes
 from .models import BoundaryCondition, BoundarySpec, Materials, PmlSpec
 from .result import Result
-
-_COMPONENTS = ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
 
 
 # Public entry points keep geometry handling out of the solver core: callers
@@ -158,7 +159,8 @@ def _solve_materials(
     )
     # Local z is the propagation axis. At a y-normal plane, local y points
     # along -z to preserve the handedness of the solver's coordinate frame.
-    axes = ("yzx", "xzy", "xyz")[grid.normal_axis]
+    normal = "xyz"[grid.normal_axis]
+    axes = (*solver_axes(normal), normal)
     global_names = tuple(prefix + axis for prefix in "EH" for axis in axes)
     n_rows, solver_runs = [], []
     fields_by_component: dict[str, list[np.ndarray]] = {
@@ -288,7 +290,7 @@ def _field_data_arrays(
     if normal_axis not in {0, 1, 2}:
         raise ValueError("normal_axis must be 0, 1, or 2")
     normal = "xyz"[normal_axis]
-    axes = tuple(axis for axis in "xyz" if axis != normal)
+    axes = solver_axes(normal)
     dims = (*axes, normal, "f", "mode_index")
     edges = x_edges, y_edges
     out = {}

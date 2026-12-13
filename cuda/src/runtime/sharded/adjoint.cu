@@ -23,13 +23,8 @@ __device__ __forceinline__ void WarpAdd(float* address, float gradient) {
   if (lane == __ffs(mask) - 1) atomicAdd(address, gradient);
 }
 
-bool SameShape(const BeamzBuffer& a, const BeamzBuffer& b) {
-  if (a.rank != b.rank) return false;
-  for (int axis = 0; axis < a.rank; ++axis) {
-    if (a.dims[axis] != b.dims[axis]) return false;
-  }
-  return true;
-}
+using namespace beamz::cuda::dispatch;
+namespace yee = beamz::cuda::yee;
 
 bool Active(const BeamzAdjointLaunch& launch, int input) {
   return (launch.gradient_mask & (uint64_t{1} << input)) != 0;
@@ -150,12 +145,6 @@ Data PrepareAdjoint(const BeamzAdjointLaunch &launch, const BeamzBuffer *curls,
   return result;
 }
 
-template <int Term> __host__ __device__ constexpr auto CurlTerm() {
-  if constexpr (Term & 1)
-    return beamz::cuda::yee::SecondCurlTerm(Term / 2);
-  return beamz::cuda::yee::FirstCurlTerm(Term / 2);
-}
-
 __device__ __forceinline__ int Index(const AdjointView &view, const int *p) {
   return p[0] * view.stride[0] + p[1] * view.stride[1] + p[2] * view.stride[2];
 }
@@ -182,17 +171,7 @@ __device__ __forceinline__ int PackedCoordinate(const MaterialAdjoint &data,
   const int low =
       UniformSlabs ? data.uniform_cpml_thickness : data.metadata[5 * Term + 2];
   const int high = UniformSlabs ? low : data.metadata[5 * Term + 3];
-  return p < low ? p : (p >= size - high ? low + p - size + high : -1);
-}
-
-template <int Axis, int Metric>
-__device__ __forceinline__ float MetricAt(const MaterialAdjoint &data,
-                                          float inv_dx, int p) {
-  if constexpr (Metric == 0)
-    return inv_dx;
-  if constexpr (Metric == 1)
-    return data.metric[Axis][0];
-  return data.metric[Axis][p];
+  return yee::CpmlIndex(p, size, low, high);
 }
 
 template <class Data>
@@ -206,7 +185,7 @@ __device__ __forceinline__ float WeightedCotangent(const Data &data,
                                                    const int *p, float inv_dx,
                                                    int bank) {
   constexpr int component = Term / 2;
-  constexpr int axis = CurlTerm<Term>().derivative_axis;
+  constexpr int axis = yee::CpmlAxis(Term);
   const auto &target = data.target[component];
   constexpr float sign =
       ((Term & 1) ? -1.0f : 1.0f) * (Phase == 0 ? -1.0f : 1.0f);
@@ -228,7 +207,7 @@ __device__ __forceinline__ float WeightedCotangent(const Data &data,
                                Read(data.cpml_a[Term], q), gp);
     }
   }
-  const float scale = MetricAt<axis, Metric>(data, inv_dx, p[axis]);
+  const float scale = yee::MetricScale<Metric>(data.metric, inv_dx, axis, p[axis]);
   if constexpr (Data::general) return __fmul_rn(scale, weighted);
   return scale * weighted;
 }
@@ -237,33 +216,21 @@ template <int Phase, int Term, int Metric, bool Cpml, bool UniformSlabs, class D
 __device__ __forceinline__ float Gather(const Data &data,
                                         const AdjointField &source,
                                         const int *p, float inv_dx, int bank) {
-  constexpr int axis = CurlTerm<Term>().derivative_axis;
+  constexpr int axis = yee::CpmlAxis(Term);
   const int coord = p[axis];
   int neighbor[3] = {p[0], p[1], p[2]};
   float g = 0.0f;
   // Phase validation proves equal transverse extents and an exact one-cell
   // offset along this derivative axis. The source-coordinate tests below
   // therefore bound every target sample before WeightedCotangent reads it.
-  if constexpr (Phase == 0) {
-    if (coord > 0) {
-      --neighbor[axis];
-      g += WeightedCotangent<Phase, Term, Metric, Cpml, UniformSlabs>(
-          data, neighbor, inv_dx, bank);
-    }
-    if (coord + 1 < source.size[axis])
-      g -= WeightedCotangent<Phase, Term, Metric, Cpml, UniformSlabs>(
-          data, p, inv_dx, bank);
-  } else {
-    if (coord > 0 || (data.metallic_edges & (1 << (2 * axis))))
-      g += WeightedCotangent<Phase, Term, Metric, Cpml, UniformSlabs>(
-          data, p, inv_dx, bank);
-    if (coord + 1 < source.size[axis] ||
-        (data.metallic_edges & (1 << (2 * axis + 1)))) {
-      ++neighbor[axis];
-      g -= WeightedCotangent<Phase, Term, Metric, Cpml, UniformSlabs>(
-          data, neighbor, inv_dx, bank);
-    }
-  }
+  neighbor[axis] += Phase == 0 ? -1 : 1;
+  const int edges = Phase == 0 ? 0 : data.metallic_edges;
+  if (coord > 0 || (edges & (1 << (2 * axis))))
+    g += WeightedCotangent<Phase, Term, Metric, Cpml, UniformSlabs>(
+        data, Phase == 0 ? neighbor : p, inv_dx, bank);
+  if (coord + 1 < source.size[axis] || (edges & (2 << (2 * axis))))
+    g -= WeightedCotangent<Phase, Term, Metric, Cpml, UniformSlabs>(
+        data, Phase == 0 ? p : neighbor, inv_dx, bank);
   return g;
 }
 
@@ -278,8 +245,9 @@ __device__ __forceinline__ void Accumulate(const AdjointView &gradient, const in
 
 template <int Phase, int Term>
 __device__ __forceinline__ float PrimalDifference(const MaterialAdjoint &data, const int *point) {
-  constexpr int axis = CurlTerm<Term>().derivative_axis;
-  const auto &source = data.source[CurlTerm<Term>().source_component];
+  constexpr auto term = yee::TermAt(Term);
+  constexpr int axis = term.derivative_axis;
+  const auto &source = data.source[term.source_component];
   int neighbor[3] = {point[0], point[1], point[2]};
   if constexpr (Phase == 0) {
     ++neighbor[axis];
@@ -299,7 +267,7 @@ template <int Phase, int Term, int Metric, bool Cpml, bool UniformSlabs,
 __device__ __forceinline__ float
 TransposeRecurrence(const Data &data, const AdjointField &target,
                     const int *point, float inv_dx, int bank, float gcurl) {
-  constexpr int axis = CurlTerm<Term>().derivative_axis;
+  constexpr int axis = yee::CpmlAxis(Term);
   bool material = Phase == 1 && !SavedCurl;
   bool need_difference = material;
   if constexpr (Data::general) {
@@ -308,7 +276,8 @@ TransposeRecurrence(const Data &data, const AdjointField &target,
         (Cpml && (data.profile_gradient[3 * Term].data || data.profile_gradient[3 * Term + 2].data));
   }
   const float raw = need_difference ? PrimalDifference<Phase, Term>(data, point) : 0.0f;
-  const float derivative = need_difference ? raw * MetricAt<axis, Metric>(data, inv_dx, point[axis]) : 0.0f;
+  const float derivative = need_difference
+      ? raw * yee::MetricScale<Metric>(data.metric, inv_dx, axis, point[axis]) : 0.0f;
   float corrected = derivative;
   float adjoint = (Term & 1) ? -gcurl : gcurl;
   if constexpr (Cpml) {
@@ -408,29 +377,14 @@ __global__ void PhaseAdjoint(const __grid_constant__ Data data, float inv_dx) {
   TransposeComponent<Phase, 2, Metric, Cpml, UniformSlabs, SavedCurl>(data, point, inv_dx, bank);
 }
 
-template <int Phase, int Metric, bool SavedCurl, class Data>
-void EnqueueAdjoint(cudaStream_t stream, const BeamzLaunch &phase, dim3 blocks,
-                    dim3 threads, const Data &data) {
-  if (!phase.nterms)
-    PhaseAdjoint<Phase, Metric, false, false, SavedCurl>
-        <<<blocks, threads, 0, stream>>>(data, phase.inv_resolution);
-  else if (!Data::general && phase.uniform_cpml_thickness)
-    PhaseAdjoint<Phase, Metric, true, true, SavedCurl>
-        <<<blocks, threads, 0, stream>>>(data, phase.inv_resolution);
-  else
-    PhaseAdjoint<Phase, Metric, true, false, SavedCurl>
-        <<<blocks, threads, 0, stream>>>(data, phase.inv_resolution);
-}
-
 template <int Phase, bool SavedCurl, class Data>
-cudaError_t DispatchAdjoint(cudaStream_t stream, const BeamzLaunch &phase, dim3 blocks,
-                            dim3 threads, const Data &data) {
-  if (phase.metric_kind == 0)
-    EnqueueAdjoint<Phase, 0, SavedCurl>(stream, phase, blocks, threads, data);
-  else if (phase.metric_kind == 1)
-    EnqueueAdjoint<Phase, 1, SavedCurl>(stream, phase, blocks, threads, data);
-  else
-    EnqueueAdjoint<Phase, 2, SavedCurl>(stream, phase, blocks, threads, data);
+cudaError_t DispatchAdjoint(cudaStream_t stream, const BeamzLaunch& phase, dim3 blocks,
+                            dim3 threads, const Data& data) {
+  WithBoundary(phase, [&](auto metric, auto treatment) {
+    constexpr int cpml = decltype(treatment)::value;
+    PhaseAdjoint<Phase, decltype(metric)::value, cpml != 0, !Data::general && cpml == 2, SavedCurl>
+        <<<blocks, threads, 0, stream>>>(data, phase.inv_resolution);
+  });
   return cudaPeekAtLastError();
 }
 
@@ -438,13 +392,8 @@ template <int Phase>
 cudaError_t LaunchPhase(cudaStream_t stream, const BeamzAdjointLaunch &launch,
                         const BeamzBuffer *curls, const BeamzBuffer *old_e,
                         const BeamzBuffer *decay_gradients) {
-  int sizes[3] = {};
-  for (int field = 0; field < 6; ++field)
-    for (int axis = 0; axis < 3; ++axis)
-      if (launch.phase.inputs[field].dims[axis] > sizes[axis])
-        sizes[axis] = static_cast<int>(launch.phase.inputs[field].dims[axis]);
   const dim3 threads(32, 4, 1);
-  const dim3 blocks((sizes[2] + 31) / 32, (sizes[1] + 3) / 4, sizes[0]);
+  const dim3 blocks = Geometry(launch.phase.inputs, 6).Blocks(32, 4, 1);
   // Specialize the common lossless inverse-design cases, while keeping the
   // complete coefficient/CPML/metric VJP for callers who train those inputs.
   const uint64_t psi_mask = launch.phase.nterms ? uint64_t{63} << 31 : 0;

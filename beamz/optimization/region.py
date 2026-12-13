@@ -7,8 +7,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax.scipy.signal import convolve
 
-from ._validation import check_density, fixed_density_masks
-from .autodiff import apply_fixed_density
+from ._validation import _readonly_array, check_density, fixed_density_masks
+from .autodiff import _conic_kernel, apply_fixed_density
 from .projections import smoothed_heaviside
 
 
@@ -81,14 +81,9 @@ class FilterProject(Specification):
             pad = int(np.ceil(radius))
             if spatial_data.ndim not in (2, 3):
                 raise ValueError("FilterProject requires a 2D or 3D density array.")
-            # Sum sparse axes so a 3D filter only materializes the final distance grid.
-            axes = np.ogrid[(slice(-pad, pad + 1),) * spatial_data.ndim]
-            distance = np.sqrt(sum(axis**2 for axis in axes))
-            kernel = np.maximum(0, 1 - distance / pad)
-            kernel /= kernel.sum()
             spatial_data = convolve(
                 jnp.pad(spatial_data, pad, mode=self.padding),
-                jnp.asarray(kernel),
+                jnp.asarray(_conic_kernel(pad, spatial_data.ndim, np)),
                 mode="valid",
                 method="fft" if spatial_data.ndim == 3 else "direct",
             )
@@ -105,10 +100,9 @@ class CustomInitializationSpec(Specification):
     params: Any
 
     def __post_init__(self):
-        params = np.array(self.params, dtype=np.float32, copy=True)
+        params = _readonly_array(self.params, np.float32)
         if not np.isfinite(params).all() or np.any((params < 0) | (params > 1)):
             raise ValueError("Initialization parameters must be finite in [0, 1].")
-        params.setflags(write=False)
         object.__setattr__(self, "params", params)
 
     def create_parameters(self, shape):
@@ -240,13 +234,14 @@ class TopologyDesignRegion(Specification):
     def check_params(self, params):
         check_density(params, self.params_shape, "Parameters")
 
+    def _has_transform(self, kind):
+        return any(isinstance(transform, kind) for transform in self.transformations)
+
     def material_density(self, params, *, beta=None):
         params = jnp.asarray(params)
         if params.shape != self.params_shape:
             raise ValueError("Parameters must match design_region.params_shape.")
-        if beta is not None and not any(
-            isinstance(t, FilterProject) for t in self.transformations
-        ):
+        if beta is not None and not self._has_transform(FilterProject):
             raise ValueError("A beta override requires a FilterProject transformation.")
         params = apply_fixed_density(params, self.fixed_solid, self.fixed_void)
         for transform in self.transformations:
@@ -273,8 +268,6 @@ class TopologyDesignRegion(Specification):
         return self._penalty(density)
 
     def _penalty(self, density: Any) -> Any:
-        return (
-            sum(p(density, self.pixel_size) for p in self.penalties)
-            if self.penalties
-            else 0.0
-        )
+        if not self.penalties:
+            return 0.0
+        return sum(penalty(density, self.pixel_size) for penalty in self.penalties)

@@ -207,6 +207,46 @@ def _edge_regions(shape, axis, side, count):
     return tuple(slab), tuple(reference)
 
 
+def _copy_edges(value, counts, offset=0, *, lazy=False):
+    """Copy the first interior sample, sharing unchanged dictionary planes."""
+    result = value if lazy else value.copy()
+    for _, axis, side, count in counts:
+        axis -= offset
+        if 0 <= axis < value.ndim and 0 < count < value.shape[axis]:
+            slab, ref = _edge_regions(value.shape, axis, side, count)
+            if not lazy or not np.array_equal(
+                result[slab], np.broadcast_to(result[ref], result[slab].shape)
+            ):
+                if result is value:
+                    result = value.copy()
+                result[slab] = result[ref]
+    return result
+
+
+def _extend_material(source, counts, host, yee):
+    """Extrude common samples, physical plane dictionaries or region-backed storage."""
+    if not np.ndim(source):
+        return source
+    if not host:
+        return jnp.asarray(_copy_edges(np.asarray(source), counts))
+    dictionary = plane_dictionary(source)
+    if dictionary is not None:
+        bank, ids = dictionary
+        planes = list(bank)
+        rows = [_copy_edges(plane, counts, 1, lazy=True) for plane in planes]
+        layers = _copy_edges(ids, counts, lazy=True)
+        if layers is ids and all(
+            row is plane for row, plane in zip(rows, planes, strict=True)
+        ):
+            return source
+        return mapped_planes(rows, layers[None, :])[0]
+    if not _extrusion_changes_material(source, counts):
+        return source
+    if yee:
+        return _extruded_yee_material(source, counts)
+    return np.broadcast_to(_copy_edges(broadcast_base(source), counts), source.shape)
+
+
 class _AbsorberCompiler:
     """Lower one immutable Device specification into grid-aware solver arrays."""
 
@@ -215,102 +255,74 @@ class _AbsorberCompiler:
         self.cell_thickness = cell_thickness
 
     def _physical_thickness(self) -> float:
-        thickness = self.spec.thickness
-        if thickness is None:
+        if self.spec.thickness is None:
             raise ValueError("PML thickness must be resolved before profile sampling.")
-        return float(thickness)
+        return float(self.spec.thickness)
 
     def compile_absorber_regions(self, fields, domain_size, resolution, dt):
-        """Create grid-aligned masks and graded conductivity profiles."""
-        profile = self._resolved_profile_boundary(fields, resolution, dt)
+        """Resolve physical parameters once, then use the same edges for all materials."""
+        cells = PML.DEFAULT_CELLS if self.spec.thickness is None else None
+        sigma, alpha = self._resolved_profile_params(fields, resolution, dt)
+        changes: dict[str, float | None] = {"sigma_max": sigma}
+        if cells is not None:
+            changes["thickness"] = cells * float(resolution)
+        if isinstance(self.spec, PML):
+            changes["alpha_max"] = alpha
+        profile = type(self)(self.spec.updated_copy(**changes), cell_thickness=cells)
         out = profile._create_profiles(fields, domain_size)
+        counts = self._pml_material_edge_counts(fields.permittivity, out)
         if self.spec.formulation == "cpml":
-            self._extend_cpml_materials_to_absorber(fields, out)
+            host = getattr(fields, "region_setup", False)
+            yee = getattr(fields, "yee_materials", {})
+            for name in ("permittivity", "conductivity", "permeability"):
+                value = _extend_material(getattr(fields, name), counts, host, False)
+                setattr(fields, name, value)
+            for name, value in yee.items():
+                yee[name] = _extend_material(value, counts, host, True)
         else:
-            self._warn_if_material_not_extruded(fields, out)
+            self._warn_if_material_not_extruded(np.asarray(fields.permittivity), counts)
         return out
 
-    def _resolved_profile_boundary(self, fields, resolution, dt):
-        # Build this profile on its exact staggered support to avoid interpolation
-        # inside timestep kernels.
-        cell_thickness = (
-            self.spec.DEFAULT_CELLS
-            if isinstance(self.spec, PML) and self.spec.thickness is None
-            else None
-        )
-        spec = (
-            self.spec.updated_copy(thickness=cell_thickness * float(resolution))
-            if cell_thickness is not None
-            else self.spec
-        )
-        profile = type(self)(spec, cell_thickness=cell_thickness)
-        sigma_max, alpha_max = profile._resolved_profile_params(fields, resolution, dt)
-        changes: dict[str, float | None] = {"sigma_max": sigma_max}
-        if isinstance(spec, PML):
-            changes["alpha_max"] = alpha_max
-        return type(self)(spec.updated_copy(**changes), cell_thickness=cell_thickness)
-
     def _resolved_profile_params(self, fields, resolution, dt):
-        sigma_max = self.spec.sigma_max
-        if sigma_max is None:
-            eta = np.sqrt(MU_0 / (EPS_0 * 1.0))
-            thickness = max(self._physical_thickness(), float(resolution))
-            sigma_max = (
-                -(self.spec.m + 1)
-                * np.log(max(self.spec.target_reflection, 1e-16))
-                / (2.0 * eta * thickness)
+        spec = self.spec
+        thickness = spec.thickness
+        if thickness is None:
+            thickness = PML.DEFAULT_CELLS * float(resolution)
+        sigma, alpha = spec.sigma_max, spec.alpha_max
+        if sigma is None:
+            eta = np.sqrt(MU_0 / EPS_0)
+            reflection = np.log(max(spec.target_reflection, 1e-16))
+            sigma = (
+                -(spec.m + 1)
+                * reflection
+                / (2.0 * eta * max(thickness, float(resolution)))
             )
-        alpha_max = self.spec.alpha_max
-        if self.spec.formulation == "cpml" and alpha_max is None:
-            # Use the physical layer transit time so mesh/timestep refinement
-            # preserves the shift. Zero-thickness layers have no active samples.
-            thickness = self._physical_thickness() or float(resolution)
-            alpha_max = 0.1 * EPS_0 * LIGHT_SPEED / thickness
-        return float(sigma_max), None if alpha_max is None else float(alpha_max)
+        if spec.formulation == "cpml" and alpha is None:
+            alpha = 0.1 * EPS_0 * LIGHT_SPEED / (thickness or float(resolution))
+        return float(sigma), None if alpha is None else float(alpha)
 
-    def _pml_material_variation_edges(self, fields, pml_data):
-        """Return edges where material changes along the PML normal."""
-        # Map storage axes to named physical walls once so every boundary path uses
-        # the same convention.
-        material = np.asarray(fields.permittivity)
-        if material.size == 0:
-            return []
-        return [
-            edge
-            for edge, axis, side, count in self._pml_material_edge_counts(
-                material, pml_data
-            )
-            if 0 < count < material.shape[axis]
-            and self._pml_edge_material_varies(material, axis, side, count)
-        ]
+    def _pml_material_edge_counts(self, material, profiles):
+        """Count contiguous active samples inward from each selected wall."""
+        storage = "zyx" if material.ndim == 3 else "yx"
+        counts = []
+        for edge in edges_for_dimension(self.spec.edges, material.ndim == 3):
+            name, side = _FACE_AXES[edge]
+            axis = storage.index(name)
+            sigma = np.asarray(profiles[f"sigma_{name}"])
+            transverse = tuple(dim for dim in range(sigma.ndim) if dim != axis)
+            active = np.any(sigma > 0, axis=transverse)
+            inward = active if side == "low" else active[::-1]
+            if inward.size and (count := int(np.argmin(inward))):
+                counts.append((edge, axis, side, count))
+        return counts
 
-    def _pml_material_edge_counts(self, material, pml_data):
-        """Return active absorber-cell counts for material extrusion checks."""
-        # 1. Map public wall names to storage axes for the current dimensionality; 2D
-        # planes omit one physical axis and therefore need a plane-specific mapping.
-        mat = np.asarray(material)
-        is_3d = mat.ndim == 3
-        storage = "zyx" if is_3d else "yx"
-        edge_counts = []
-        for edge in edges_for_dimension(self.spec.edges, is_3d):
-            axis_name, side = _FACE_AXES[edge]
-            sigma = pml_data.get(f"sigma_{axis_name}")
-            if sigma is None:
-                continue
-            axis = storage.index(axis_name)
-            active_1d = np.any(
-                np.asarray(sigma) > 0.0,
-                axis=tuple(i for i in range(material.ndim) if i != axis),
-            )
-            inward = active_1d if side == "low" else active_1d[::-1]
-            count = int(np.argmax(~inward)) if np.any(~inward) else 0
-            edge_counts.append((edge, axis, side, count))
-        return edge_counts
-
-    def _warn_if_material_not_extruded(self, fields, pml_data):
-        """Warn when material changes along the PML normal inside the absorber."""
-        # Diagnose impedance changes inside the absorber because they create avoidable reflection.
-        bad_edges = self._pml_material_variation_edges(fields, pml_data)
+    def _warn_if_material_not_extruded(self, material, counts):
+        bad_edges = []
+        for edge, axis, side, count in counts:
+            if count < material.shape[axis] and material.size:
+                slab, ref = _edge_regions(material.shape, axis, side, count)
+                if np.any(np.abs(material[slab] - material[ref]) > 1e-9):
+                    bad_edges.append(edge)
         if bad_edges:
             warnings.warn(
                 f"{type(self.spec).__name__} material varies along the absorber normal on edges "
@@ -320,135 +332,71 @@ class _AbsorberCompiler:
                 stacklevel=3,
             )
 
-    def _extend_cpml_materials_to_absorber(self, fields, pml_data):
-        """Copy first-interior material values through active CPML slabs."""
-        counts = self._pml_material_edge_counts(fields.permittivity, pml_data)
-        host = getattr(fields, "region_setup", False)
-        yee_materials = getattr(fields, "yee_materials", {})
-        materials = {
-            name: getattr(fields, name)
-            for name in ("permittivity", "conductivity", "permeability")
-        } | yee_materials
-        for name, source in materials.items():
-            if not isinstance(source, RegionArray):
-                source = np.asarray(source)
-            dictionary = plane_dictionary(source) if host else None
-            if dictionary is not None:
-                bank, ids = dictionary
-                ids = ids.copy()
-                rows = []
-                changed = False
-                for plane in bank:
-                    row = plane
-                    for _edge, axis, side, count in counts:
-                        if axis and 0 < count < source.shape[axis]:
-                            dest, ref = _edge_regions(row.shape, axis - 1, side, count)
-                            if not np.array_equal(
-                                row[dest], np.broadcast_to(row[ref], row[dest].shape)
-                            ):
-                                if row is plane:
-                                    row = plane.copy()
-                                row[dest] = row[ref]
-                                changed = True
-                    rows.append(row)
-                for _edge, axis, side, count in counts:
-                    if axis == 0 and 0 < count < ids.size:
-                        dest, ref = _edge_regions(ids.shape, 0, side, count)
-                        ids[dest] = ids[ref]
-                if changed or not np.array_equal(ids, dictionary[1]):
-                    value = mapped_planes(rows, ids[None, :])[0]
-                    if name in yee_materials:
-                        yee_materials[name] = value
-                    else:
-                        setattr(fields, name, value)
-                continue
-            if source.ndim == 0 or (
-                host and not _extrusion_changes_material(source, counts)
-            ):
-                continue
-            if host and name in yee_materials:
-                yee_materials[name] = _extruded_yee_material(source, counts)
-                continue
-            # CPML extrusion maps each axis independently. An axis that repeats
-            # a single sample still repeats that sample after its boundary copy.
-            material = np.array(broadcast_base(source) if host else source, copy=True)
-            for _edge, axis, side, count in counts:
-                if count <= 0 or count >= material.shape[axis]:
-                    continue
-                destination, reference = _edge_regions(
-                    material.shape, axis, side, count
-                )
-                material[destination] = material[reference]
-            value = (
-                np.broadcast_to(material, source.shape)
-                if host
-                else jnp.asarray(material, dtype=source.dtype)
-            )
-            if name in yee_materials:
-                yee_materials[name] = value
-            else:
-                setattr(fields, name, value)
-
     @staticmethod
-    def _pml_edge_material_varies(material, axis: int, side: str, count: int) -> bool:
-        # Map storage axes to named physical walls once so every boundary path uses
-        # the same convention.
-        mat = np.asarray(material)
-        slab, reference = _edge_regions(mat.shape, axis, side, count)
-        return bool(np.any(np.abs(mat[slab] - mat[reference]) > 1e-9))
+    def _depths(coords, width, lo, hi, low, high):
+        if low:
+            yield width - (coords - lo)
+        if high:
+            yield coords - (hi - width)
 
     def _compute_1d_profile(self, coords, length, low_active, high_active):
         """Compute 1D graded-sigma profile along an axis."""
-        # Build this profile on its exact staggered support to avoid interpolation
-        # inside timestep kernels.
-        sigma = jnp.zeros_like(coords)
-        thickness = self._physical_thickness()
+        width = self._physical_thickness()
         if self.spec.sigma_max is None:
             raise ValueError("PML profile parameters must be resolved before sampling.")
-
-        for active, distance in (
-            (low_active, thickness - coords),
-            (high_active, coords - (length - thickness)),
-        ):
-            if active:
-                sigma = (
-                    sigma
-                    + self.spec.sigma_max
-                    * (jnp.clip(distance, 0.0, None) / thickness) ** self.spec.m
-                )
-
+        sigma = jnp.zeros_like(coords)
+        for depth in self._depths(coords, width, 0, length, low_active, high_active):
+            ramp = (jnp.clip(depth, 0.0, None) / width) ** self.spec.m
+            sigma = sigma + self.spec.sigma_max * ramp
         return sigma
 
     def _compute_1d_cpml_profile(self, coords, length, low_active, high_active):
         """Compute 1D CPML sigma/kappa/alpha profiles."""
-        coords = np.asarray(coords, dtype=jax.dtypes.canonicalize_dtype(coords.dtype))
         if self.cell_thickness is not None:
             length = float(coords.size)
             coords = np.arange(coords.size, dtype=np.float32) + 0.5
-            thickness = max(float(self.cell_thickness), 1e-30)
+            width = float(self.cell_thickness)
         else:
-            thickness = max(self._physical_thickness(), 1e-30)
-        if self.spec.sigma_max is None or self.spec.alpha_max is None:
+            coords = np.asarray(
+                coords, dtype=jax.dtypes.canonicalize_dtype(coords.dtype)
+            )
+            width = self._physical_thickness()
+        return self._graded_cpml(
+            coords, max(width, 1e-30), 0, length, low_active, high_active
+        )
+
+    def _graded_cpml(self, coords, width, lo, hi, low, high, orders=None):
+        """Cell profiles add opposing losses; Yee recurrences use the stronger face."""
+        spec = self.spec
+        if spec.sigma_max is None or spec.alpha_max is None:
             raise ValueError(
                 "CPML profile parameters must be resolved before sampling."
             )
-        sigma, kappa, alpha = (
-            np.zeros_like(coords),
-            np.ones_like(coords),
-            np.zeros_like(coords),
-        )
-        for active, dist in (
-            (low_active, thickness - coords),
-            (high_active, coords - (length - thickness)),
-        ):
-            if active:
-                graded = np.clip(np.clip(dist, 0.0, None) / thickness, 0.0, 1.0)
-                ramp = graded**self.spec.m
-                sigma = sigma + self.spec.sigma_max * ramp
-                kappa = np.where(
-                    dist > 0, 1.0 + (self.spec.kappa_max - 1.0) * ramp, kappa
-                )
-                alpha = np.where(dist > 0, self.spec.alpha_max * (1.0 - graded), alpha)
+        sigma = np.zeros_like(coords)
+        kappa, alpha = np.ones_like(coords), np.zeros_like(coords)
+        for depth in self._depths(coords, width, lo, hi, low, high):
+            depth = np.clip(depth, 0.0, width if orders else None)
+            fraction = depth / max(width, 1e-30)
+            if orders is not None:
+                fraction = np.asarray(fraction, dtype=np.float32)
+            fraction = np.clip(fraction, 0.0, 1.0)
+            mask = depth > 0
+            if orders is None:
+                ramp = fraction**spec.m
+                sigma = sigma + spec.sigma_max * ramp
+                kappa = np.where(mask, 1.0 + (spec.kappa_max - 1.0) * ramp, kappa)
+                alpha = np.where(mask, spec.alpha_max * (1.0 - fraction), alpha)
+            else:
+                loss, stretch, shift = orders
+                scale = np.float32(spec.kappa_max) - np.float32(1)
+                ramp = np.power(fraction, loss)
+                dilation = ramp if loss == stretch else np.power(fraction, stretch)
+                for profile, value in (
+                    (sigma, np.float32(spec.sigma_max) * ramp),
+                    (kappa, 1 + scale * dilation),
+                    (alpha, np.float32(spec.alpha_max) * np.power(1 - fraction, shift)),
+                ):
+                    np.maximum(profile, value, out=profile, where=mask)
         return sigma, kappa, alpha
 
     def _compute_fdtdx_staggered_profile_1d(
@@ -501,37 +449,12 @@ class _AbsorberCompiler:
                 count = round(self._physical_thickness() / max(float(spacing), 1e-30))
             width = float(max(int(count), 1))
 
-        sigma_order = float(self.spec.m if sigma_order is None else sigma_order)
-        kappa_order = float(self.spec.m if kappa_order is None else kappa_order)
-        alpha_order = float(1.0 if alpha_order is None else alpha_order)
-        sigma = np.zeros(samples, dtype=np.float32)
-        kappa, alpha = np.ones_like(sigma), np.zeros_like(sigma)
-        one = np.float32(1)
-        for active, distance in (
-            (low_active, width - (coords - lo)),
-            (high_active, coords - (hi - width)),
-        ):
-            if not active:
-                continue
-            depth = np.clip(distance, 0.0, width)
-            mask = depth > 0.0
-            u = np.clip(
-                np.asarray(depth / max(width, 1e-30), dtype=np.float32), 0.0, 1.0
-            )
-            s = np.asarray(self.spec.sigma_max, dtype=np.float32) * np.power(
-                u, sigma_order
-            )
-            k = one + (
-                np.asarray(self.spec.kappa_max, dtype=np.float32) - one
-            ) * np.power(u, kappa_order)
-            a = np.asarray(self.spec.alpha_max, dtype=np.float32) * np.power(
-                one - u, alpha_order
-            )
-            # Opposite slabs may overlap in a short domain.
-            sigma = np.where(mask, np.maximum(sigma, s), sigma)
-            kappa = np.where(mask, np.maximum(kappa, k), kappa)
-            alpha = np.where(mask, np.maximum(alpha, a), alpha)
-        return sigma, kappa, alpha
+        orders = (
+            float(self.spec.m if sigma_order is None else sigma_order),
+            float(self.spec.m if kappa_order is None else kappa_order),
+            float(1.0 if alpha_order is None else alpha_order),
+        )
+        return self._graded_cpml(coords, width, lo, hi, low_active, high_active, orders)
 
     def _create_profiles(self, fields: Any, domain_size: tuple) -> dict[str, Any]:
         shape = fields.permittivity.shape
@@ -582,10 +505,17 @@ class _AbsorberCompiler:
             staggered = {}
             out[f"{polarization}_xy_cpml"] = staggered
         for kind in ("H", "E"):
+            profiles = {}
             for term in yee_curl_terms(kind, is_3d, polarization):
                 name = term.direction
-                cells, length, low, high = axes[name]
                 samples = getattr(fields, term.target).shape[term.axis]
+                previous = profiles.setdefault((name, samples), term.profile)
+                if previous != term.profile:
+                    for family in families:
+                        value = staggered[f"{previous}_{family}"]
+                        staggered[f"{term.profile}_{family}"] = value.copy()
+                    continue
+                cells, length, low, high = axes[name]
                 coordinates = bounds = None
                 if geometry is not None:
                     walls = geometry.axis_edges(name)

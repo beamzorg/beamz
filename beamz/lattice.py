@@ -46,6 +46,65 @@ def component_shape_3d(
     return shape[0], shape[1], shape[2]
 
 
+@dataclass(frozen=True, slots=True)
+class _YeeWindow:
+    """Contiguous cell slices in storage order and their bounding Yee supports."""
+
+    cells: tuple[slice, ...]
+
+    @classmethod
+    def from_bounds(cls, bounds):
+        return cls(tuple(slice(start, stop) for start, stop in bounds))
+
+    @property
+    def origin(self):
+        return tuple(span.start or 0 for span in self.cells)
+
+    @property
+    def shape(self):
+        return tuple(span.stop - (span.start or 0) for span in self.cells)
+
+    @property
+    def nodes(self):
+        return tuple(
+            slice(span.start, None if span.stop is None else span.stop + 1)
+            for span in self.cells
+        )
+
+    def component(self, name, field_shape=None):
+        offsets = component_axis_offsets_3d(name)
+        axes = "zyx"[-len(self.cells) :]
+        spans = tuple(
+            cell if offsets[axis] else node
+            for axis, cell, node in zip(axes, self.cells, self.nodes, strict=True)
+        )
+        if field_shape is None:
+            return spans
+        clipped = []
+        for span, size in zip(spans, field_shape, strict=True):
+            start = max(0, min(int(span.start or 0), int(size)))
+            stop = int(size) if span.stop is None else min(int(span.stop), int(size))
+            clipped.append(slice(start, max(start, stop)))
+        return tuple(clipped)
+
+    def edges(self, grid):
+        axes = "xyz"[: len(self.cells)]
+        return tuple(
+            grid.axis_edges(axis)[span]
+            for axis, span in zip(axes, self.nodes[::-1], strict=True)
+        )
+
+    def packed(self, tensors, *, supports=None, copy=False):
+        """Keep the component axis and the full bounding support of each tensor."""
+        supports = self.nodes if supports is None else supports
+        result = {}
+        for name, tensor in tensors.items():
+            region = self.cells if name in ("epsilon", "mu", "mu_cell") else supports
+            data = np.asarray(tensor[:, *region])
+            result[name] = data.copy() if copy else data
+        return result
+
+
 def component_coordinates_3d_um(
     component: str, grid_shape: tuple[int, ...], dx_um: float
 ) -> dict[str, np.ndarray]:
@@ -143,6 +202,10 @@ def coordinates_in_public_frame(
 
 _FIELD_COMPONENTS = tuple(_COMPONENT_AXIS_OFFSETS_3D)
 _ACTIVE_2D = {"tm": ("Ez", "Hx", "Hy"), "te": ("Ex", "Ey", "Hz")}
+_FIELD_MATERIALS = {
+    name: ("eps_" if name.startswith("E") else "mu_") + name.lower()
+    for name in _FIELD_COMPONENTS
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -569,11 +632,7 @@ def yee_curl_terms(
 
 def curl_e_to_h_3d(ex, ey, ez, resolution):
     """Differentiate the complete electric Yee supports onto H sites."""
-    return (
-        ((ez[:, 1:, :] - ez[:, :-1, :]) - (ey[1:, :, :] - ey[:-1, :, :])) / resolution,
-        ((ex[1:, :, :] - ex[:-1, :, :]) - (ez[:, :, 1:] - ez[:, :, :-1])) / resolution,
-        ((ey[:, :, 1:] - ey[:, :, :-1]) - (ex[:, 1:, :] - ex[:, :-1, :])) / resolution,
-    )
+    return _curl_3d((ex, ey, ez), resolution, None)
 
 
 def _inverse_distances(
@@ -594,18 +653,12 @@ def _inverse_distances(
 
 def curl_e_to_h_3d_metric(ex, ey, ez, grid):
     """Differentiate electric fields using exact rectilinear cell widths."""
-    fields = ex, ey, ez
-    metrics = [
-        _inverse_distances(grid.cell_widths(axis), backward=False) for axis in "zyx"
-    ]
+    return _curl_3d((ex, ey, ez), None, grid)
 
-    def derivative(source: int, axis: int):
-        return metric_adjacent_difference(fields[source], axis, metrics[axis])
 
-    return tuple(
-        derivative(*positive) - derivative(*negative)
-        for positive, negative in CURL_TERMS
-    )
+def _raw_difference(array, axis):
+    leading = (slice(None),) * axis
+    return array[(*leading, slice(1, None))] - array[(*leading, slice(None, -1))]
 
 
 def _difference(array: Any, axis: int, distance: Any, scale: Any) -> Any:
@@ -696,9 +749,31 @@ def build_h_boundary_views_for_e_3d(
     }
 
 
-def _curl_h(
-    fields: tuple, shapes: tuple, views: Mapping, difference: Any, spacing: tuple
-) -> tuple:
+def _curl_3d(sources, resolution, grid, *, backward=False):
+    metrics = ()
+    if grid is not None:
+        metrics = tuple(
+            _inverse_distances(grid.cell_widths(axis), backward=backward)
+            for axis in "zyx"
+        )
+
+    def derivative(source: int, axis: int):
+        key = f"h{'xyz'[source]}_{'zyx'[axis]}" if backward else source
+        values = sources[key]
+        if metrics:
+            return metric_adjacent_difference(values, axis, metrics[axis])
+        if backward:
+            return adjacent_difference(values, axis, resolution)
+        return _raw_difference(values, axis)
+
+    curls = []
+    for positive, negative in CURL_TERMS:
+        curl = derivative(*positive) - derivative(*negative)
+        curls.append(curl if backward or metrics else curl / resolution)
+    return tuple(curls)
+
+
+def _curl_h(fields: tuple, resolution, grid, *, shapes: tuple, views: Mapping) -> tuple:
     hx, hy, hz = fields
     ex, ey, ez = shapes
     expected = (
@@ -707,13 +782,7 @@ def _curl_h(
         (hy.shape[0], hy.shape[1], hy.shape[2] + 1) if ez is None else ez,
     )
 
-    def derivative(source: int, axis: int):
-        return difference(views[f"h{'xyz'[source]}_{'zyx'[axis]}"], axis, spacing[axis])
-
-    curls = tuple(
-        derivative(*positive) - derivative(*negative)
-        for positive, negative in CURL_TERMS
-    )
+    curls = _curl_3d(views, resolution, grid, backward=True)
     actual = tuple(curl.shape for curl in curls)
     if actual != expected:
         raise ValueError(f"curl(H) shapes {actual} do not match {expected}")
@@ -733,43 +802,40 @@ def curl_h_to_e_3d(
 ):
     """Differentiate H onto E sites using explicit boundary ghost views."""
     shapes = ex_shape, ey_shape, ez_shape
-    return _curl_h(
-        (hx, hy, hz), shapes, boundary_views, adjacent_difference, (resolution,) * 3
-    )
+    return _curl_h((hx, hy, hz), resolution, None, shapes=shapes, views=boundary_views)
 
 
 def curl_h_to_e_3d_metric(
     hx, hy, hz, grid, ex_shape=None, ey_shape=None, ez_shape=None, *, boundary_views
 ):
     """Differentiate magnetic fields using exact dual-grid distances."""
-    distances = tuple(
-        _inverse_distances(grid.cell_widths(axis), backward=True) for axis in "zyx"
-    )
     shapes = ex_shape, ey_shape, ez_shape
-    return _curl_h(
-        (hx, hy, hz), shapes, boundary_views, metric_adjacent_difference, distances
-    )
+    return _curl_h((hx, hy, hz), None, grid, shapes=shapes, views=boundary_views)
 
 
 def advance_h_field(field, curl, sigma_m, dt):
     """Advance one magnetic Yee component through a source-free half-step."""
-    denominator = 1.0 + sigma_m * dt / (2.0 * MU_0)
-    return (
-        field * (1.0 - sigma_m * dt / (2.0 * MU_0)) / denominator
-        - (dt / MU_0) / denominator * curl
-    )
+    loss = sigma_m * dt / (2.0 * MU_0)
+    denominator = 1.0 + loss
+    return field * (1.0 - loss) / denominator - (dt / MU_0) / denominator * curl
 
 
 def advance_e_field(field, curl, conductivity, permittivity, dt, region):
     """Advance one electric Yee component through a source-free half-step."""
-    denominator = 1.0 + conductivity * dt / (2.0 * EPS_0 * permittivity)
-    updated = (
-        field[region]
-        * (1.0 - conductivity * dt / (2.0 * EPS_0 * permittivity))
-        / denominator
-    )
+    loss = conductivity * dt / (2.0 * EPS_0 * permittivity)
+    denominator = 1.0 + loss
+    updated = field[region] * (1.0 - loss) / denominator
     updated += (dt / (EPS_0 * permittivity)) / denominator * curl[region]
     return field.at[region].set(updated)
+
+
+def _yee_indices(shape, region=None):
+    return [
+        np.arange(length, dtype=np.int32)[span]
+        for length, span in zip(
+            shape, region or (slice(None),) * len(shape), strict=False
+        )
+    ]
 
 
 def component_index_arrays_3d(
@@ -788,10 +854,8 @@ def component_index_arrays_3d(
         component_axis_offsets_3d(component)
         shape = tuple(map(int, stored_shape))
     indices = [
-        np.clip(np.arange(n, dtype=np.int32), 0, m - 1)[sl]
-        for n, m, sl in zip(
-            shape, grid_shape, region or (slice(None),) * 3, strict=False
-        )
+        np.clip(index, 0, size - 1)
+        for index, size in zip(_yee_indices(shape, region), grid_shape, strict=False)
     ]
     return indices[0], indices[1], indices[2]
 
@@ -805,18 +869,13 @@ def sample_voxel_grid_at_component_3d(
 ):
     """Sample a cell-centered 3D raster on a Yee component lattice."""
 
-    # Electric interfaces need symmetric averaging; magnetic ownership uses one voxel.
-    if component in ("Ex", "Ey", "Ez"):
-        return sample_voxel_grid_at_e_component_3d_centered(
-            grid, component, stored_shape=stored_shape, region=region
-        )
     values = jnp.asarray(grid)
-    indices = component_index_arrays_3d(
-        component, values.shape, stored_shape=stored_shape, region=region
+    shape = (
+        component_shape_3d(component, values.shape)
+        if stored_shape is None
+        else stored_shape
     )
-    for axis, index in enumerate(indices):
-        values = jnp.take(values, index, axis=axis)
-    return values
+    return _sample_yee_axes(values, component, _yee_indices(shape, region), jnp)
 
 
 def sample_voxel_grid_at_e_component_3d_centered(
@@ -832,29 +891,22 @@ def sample_voxel_grid_at_e_component_3d_centered(
         raise ValueError(
             "sample_voxel_grid_at_e_component_3d_centered only supports Ex/Ey/Ez"
         )
-    values = jnp.asarray(grid)
-    shape = (
-        component_shape_3d(component, values.shape)
-        if stored_shape is None
-        else stored_shape
+    return sample_voxel_grid_at_component_3d(
+        grid, component, stored_shape=stored_shape, region=region
     )
-    indices = [
-        np.arange(n, dtype=np.int32)[sl]
-        for n, sl in zip(shape, region or (slice(None),) * 3, strict=False)
-    ]
-    return _sample_yee_axes(values, component, indices, jnp)
 
 
 def _sample_yee_axes(
     values: Any, component: str, indices: list[np.ndarray], xp: Any
 ) -> Any:
     """Apply the same axis-ordered gather to a complete raster or a local tile."""
-    offsets = _COMPONENT_AXIS_OFFSETS_3D[component]
+    offsets = component_axis_offsets_3d(component)
+    centered = values.ndim == 3 and component.startswith("E")
     for d, index in enumerate(indices):
         end = values.shape[d] - 1
         high = xp.take(values, np.clip(index, 0, end), axis=d)
         # Clip each neighbor independently so a padded upper node samples the last cell twice.
-        if component.startswith("E") and offsets["zyx"[d]] == 0:
+        if centered and offsets["zyx"[d]] == 0:
             low = xp.take(values, np.clip(index - 1, 0, end), axis=d)
             high = 0.5 * (low + high)
         values = high
@@ -971,9 +1023,7 @@ def sample_voxel_grid_at_component_2d(
     if stored_shape is not None and tuple(map(int, stored_shape)) != shape:
         raise ValueError(f"stored_shape={stored_shape!r} does not match {shape!r}")
     # Both half-cell and node offsets floor to the current cell.
-    for d, length in enumerate(shape):
-        index = np.clip(np.arange(length, dtype=np.int32), 0, grid_values.shape[d] - 1)
-        grid_values = jnp.take(grid_values, index, axis=d)
+    grid_values = _sample_yee_axes(grid_values, canonical, _yee_indices(shape), jnp)
     return grid_values[region] if region else grid_values
 
 
@@ -1000,13 +1050,10 @@ def _total_conductivity(fields):
     base_sigma = fields.conductivity
     if not (fields.has_pml and not fields.has_cpml and hasattr(fields, "pml_data")):
         return base_sigma
-    keys = (
-        ("sigma_x", "sigma_y", "sigma_z")
-        if fields.permittivity.ndim == 3
-        else ("sigma_x", "sigma_y")
-    )
+    axes = "xyz" if fields.permittivity.ndim == 3 else "xy"
     sigma_pml = jnp.zeros_like(base_sigma)
-    for key in keys:
+    for axis in axes:
+        key = "sigma_" + axis
         if key in fields.pml_data:
             sigma_pml = sigma_pml + fields.pml_data[key]
     material_grid = getattr(fields, "material_grid", None)
@@ -1098,9 +1145,9 @@ def _assemble_materials(
         data["eps_" + axis] = electric("eps_" + axis, eps, e)
         data["sig_" + axis] = electric("sig_" + axis, total, e)
         data["sigma_m_h" + axis] = sample(sigma, h)
-        key = "mu_h" + axis
+        key = _FIELD_MATERIALS[h]
         data[key] = direct[key] if key in direct else sample(mu, h)
-        data["eps_e" + axis] = data["eps_" + axis]
+        data[_FIELD_MATERIALS[e]] = data["eps_" + axis]
         data["region_" + axis] = region
     return MaterialCoefficients(**data)
 
@@ -1112,16 +1159,8 @@ def attach_material_coefficients(fields, materials) -> None:
 
 
 def material_for_component(materials, component: str):
-    mapping = {
-        "Ex": "eps_ex",
-        "Ey": "eps_ey",
-        "Ez": "eps_ez",
-        "Hx": "mu_hx",
-        "Hy": "mu_hy",
-        "Hz": "mu_hz",
-    }
     try:
-        return getattr(materials, mapping[component])
+        return getattr(materials, _FIELD_MATERIALS[component])
     except KeyError as exc:
         raise ValueError(f"Unsupported field component {component!r}") from exc
 

@@ -31,6 +31,8 @@ from beamz._cache_tokens import cache_token
 from beamz.devices.monitors.compiler import vector_dft_only
 from beamz.simulation import _cuda_abi as abi
 
+from .schedule import normalize_expected_runs
+
 _SCHEMA = 2
 _AXES = ((0, 1, 2), (1, 2, 0), (2, 0, 1))
 _TILES = ("64x4", "32x8")
@@ -38,6 +40,12 @@ _REPORTS = OrderedDict()
 _TUNING_LOCK = threading.RLock()
 _GEOMETRY_MODEL = "cpml12-queue-v1"
 _MINIMUM_WORK_REDUCTION = 0.25
+_BASELINE = "012/64x4"
+_POLICY_KEYS = {
+    "BEAMZ_CUDA_AUTOTUNE",
+    "BEAMZ_CUDA_TUNING_CACHE",
+    "BEAMZ_CUDA_MEMORY_POLICY",
+}
 # (physical cells, canonical GCUPS, rotated GCUPS, additional startup seconds).
 # Compact monitor-block ordering; two fresh rounds at 256 steps, checked at
 # 4096 steps. Source: docs/reviews/cuda-schedule-space.json.gz, main-anchors
@@ -55,20 +63,12 @@ def tuning_policy_from_env():
     mode = os.environ.get("BEAMZ_CUDA_AUTOTUNE", "auto").strip().lower()
     if mode not in {"auto", "off", "calibrate", "refresh"}:
         raise ValueError("BEAMZ_CUDA_AUTOTUNE must be auto, off, calibrate, or refresh")
-    overrides = tuple(
-        sorted(
-            (key, value)
-            for key, value in os.environ.items()
-            if key.startswith("BEAMZ_CUDA_")
-            and key
-            not in {
-                "BEAMZ_CUDA_AUTOTUNE",
-                "BEAMZ_CUDA_TUNING_CACHE",
-                "BEAMZ_CUDA_MEMORY_POLICY",
-            }
-        )
+    overrides = (
+        (key, value)
+        for key, value in os.environ.items()
+        if key.startswith("BEAMZ_CUDA_") and key not in _POLICY_KEYS
     )
-    return mode, os.environ.get("BEAMZ_CUDA_TUNING_CACHE", ""), overrides
+    return mode, os.environ.get("BEAMZ_CUDA_TUNING_CACHE", ""), tuple(sorted(overrides))
 
 
 def tuning_report(program):
@@ -193,22 +193,13 @@ def predict_layout_time_to_result(shape, steps, expected_runs=1):
     narrow-x, CPML12, packed-E case; runtime additionally checks the workload.
     """
     try:
-        work_steps, runs = operator.index(steps), operator.index(expected_runs)
-    except TypeError as exc:
+        work_steps, runs = map(normalize_expected_runs, (steps, expected_runs))
+    except ValueError as exc:
         raise ValueError("steps and expected_runs must be positive integers") from exc
-    if (
-        isinstance(steps, bool)
-        or isinstance(expected_runs, bool)
-        or min(work_steps, runs) < 1
-    ):
-        raise ValueError("steps and expected_runs must be positive integers")
     report = predict_layout(shape)
     candidate = report["choice"]
-    report = {
-        **report,
-        "candidate_choice": candidate,
-        "choice": dict(axes=(0, 1, 2), shell_tile="64x4"),
-    }
+    report["candidate_choice"] = candidate
+    report["choice"] = dict(axes=_AXES[0], shell_tile=_TILES[0])
     z, y, x = report["logical_shape"]
     if candidate["axes"] == (0, 1, 2):
         return report
@@ -258,9 +249,9 @@ def _measured_layout_workload(program, shape):
 
 def choose_winner(samples, *, minimum_gain=0.03):
     """Keep baseline unless a candidate wins both balanced timing halves."""
-    baseline = samples["012/64x4"]
+    baseline = samples[_BASELINE]
     median = statistics.median
-    eligible = ["012/64x4"]
+    eligible = [_BASELINE]
     for key, values in samples.items():
         if len(values) != len(baseline) or len(values) < 4:
             continue
@@ -344,10 +335,8 @@ def _gpu_status() -> dict[str, Any] | None:
             timeout=3,
             check=True,
         )
-        rows = result.stdout.strip().splitlines()
-        if len(rows) != 1:
-            return None
-        uuid, driver, power, free, temperature = (x.strip() for x in rows[0].split(","))
+        (row,) = result.stdout.strip().splitlines()
+        uuid, driver, power, free, temperature = map(str.strip, row.split(","))
         return dict(
             uuid=uuid,
             driver=driver,
@@ -368,6 +357,11 @@ def _safe_headroom():
     )
 
 
+def _logical_shape(program):
+    shapes = program.boundary.logical_component_shapes
+    return tuple(map(min, shapes["Ex"], shapes["Ey"], shapes["Ez"]))
+
+
 def _eligible(program):
     cfg = program.config
     if not (
@@ -375,39 +369,32 @@ def _eligible(program):
         and cfg.is_3d
         and not cfg.sharding.enabled
         and cfg.metric_kind == "isotropic_uniform"
+        and cfg.cuda_flags == abi.CUDA_DEFAULT_FLAGS
+        and cfg.cuda_storage_axes == _AXES[0]
+        and cfg.num_steps >= (16 if cfg.cuda_schedule == "auto" else 32)
+        and cfg.num_steps * cfg.cuda_expected_runs >= 32
     ):
         return False
-    if cfg.cuda_flags != abi.CUDA_DEFAULT_FLAGS or cfg.cuda_storage_axes != (0, 1, 2):
-        return False
-    minimum_steps = 16 if cfg.cuda_schedule == "auto" else 32
-    if cfg.num_steps < minimum_steps or cfg.num_steps * cfg.cuda_expected_runs < 32:
-        return False
-    shapes = program.boundary.logical_component_shapes
-    shape = tuple(min(shapes[name][a] for name in ("Ex", "Ey", "Ez")) for a in range(3))
+    shape = _logical_shape(program)
     if min(shape) <= 24 or np.prod(shape) < 8 * 1024 * 1024:
         return False
     cpml = program.boundary.cpml
-    if not cpml.enabled or len(cpml.h_terms) != 6 or len(cpml.e_terms) != 6:
-        return False
-    if not all(t.slab.low == t.slab.high == 12 for t in (*cpml.h_terms, *cpml.e_terms)):
-        return False
-    coefficients = program.coefficients
-    if coefficients.e_inverse_offdiagonal.size:
-        return False
     # Packed E material IDs use e_decay_* to carry their coefficient lookup
     # tables. Inspect conductivity rather than mistaking those tables for decay.
-    if np.any(np.asarray(program.grid.conductivity) != 0):
-        return False
-    if not all(
-        np.asarray(getattr(coefficients, f"{p}_decay_{c}")).shape == ()
-        and float(getattr(coefficients, f"{p}_decay_{c}")) == 1.0
-        for p in "h"
-        for c in "xyz"
-    ):
-        return False
-    if not all(s.is_slab for s in program.sources):
-        return False
-    return all(map(vector_dft_only, program.monitors))
+    decay = (getattr(program.coefficients, f"h_decay_{axis}") for axis in "xyz")
+    return (
+        cpml.enabled
+        and len(cpml.h_terms) == len(cpml.e_terms) == 6
+        and all(
+            term.slab.low == term.slab.high == 12
+            for term in (*cpml.h_terms, *cpml.e_terms)
+        )
+        and not program.coefficients.e_inverse_offdiagonal.size
+        and not np.any(np.asarray(program.grid.conductivity) != 0)
+        and all(np.ndim(value) == 0 and float(value) == 1.0 for value in decay)
+        and all(source.is_slab for source in program.sources)
+        and all(map(vector_dft_only, program.monitors))
+    )
 
 
 def _state_hashes(state):
@@ -420,60 +407,59 @@ def _state_hashes(state):
     return hashes
 
 
+def _tuning_device():
+    devices = jax.devices()
+    if len(devices) == 1 and devices[0].device_kind.endswith("RTX 3090"):
+        return devices[0]
+    return None
+
+
 def select_program(program, signature, policy):
     """Predict by default; measurement and persistent lookup require opt-in."""
     if policy[0] == "off" or policy[2] or not _eligible(program):
         return program
     with _TUNING_LOCK:
-        if policy[0] == "auto":
-            devices = jax.devices()
-            if len(devices) != 1 or not devices[0].device_kind.endswith("RTX 3090"):
-                return program
-            shapes = program.boundary.logical_component_shapes
-            shape = tuple(
-                min(shapes[name][a] for name in ("Ex", "Ey", "Ez")) for a in range(3)
+        if policy[0] != "auto":
+            return _select_program(program, signature, policy)
+        if _tuning_device() is None:
+            return program
+        shape, cfg = _logical_shape(program), program.config
+        startup = cfg.cuda_schedule == "auto"
+        if startup:
+            report = predict_layout_time_to_result(
+                shape, cfg.num_steps, cfg.cuda_expected_runs
             )
-            if program.config.cuda_schedule == "auto":
-                prediction = predict_layout_time_to_result(
-                    shape, program.config.num_steps, program.config.cuda_expected_runs
-                )
-                if not _measured_layout_workload(program, shape):
-                    prediction = {
-                        **prediction,
-                        "choice": dict(axes=(0, 1, 2), shell_tile="64x4"),
-                        "reason": "Workload has no measured layout startup model",
-                    }
-                method = "geometry_and_startup"
-            else:
-                prediction = predict_layout(shape)
-                method = "geometry"
-            report = dict(
-                prediction,
-                selection_method=method,
-                calibration_s=0.0,
-                calibration_steps=0,
-                requested_steps=program.config.num_steps,
-                validated=False,  # No validation trial was executed for this request.
-                cache_hit=False,
-            )
-            return _remember(_apply(program, report["choice"]), report)
-        return _select_program(program, signature, policy)
+            if not _measured_layout_workload(program, shape):
+                report["choice"] = dict(axes=_AXES[0], shell_tile=_TILES[0])
+                report["reason"] = "Workload has no measured layout startup model"
+        else:
+            report = predict_layout(shape)
+        report.update(
+            selection_method="geometry_and_startup" if startup else "geometry",
+            calibration_s=0.0,
+            calibration_steps=0,
+            requested_steps=cfg.num_steps,
+            validated=False,  # No validation trial was executed for this request.
+            cache_hit=False,
+        )
+        return _remember(_apply(program, report["choice"]), report)
 
 
 def _select_program(program, signature, policy):
-    devices = jax.devices()
-    if len(devices) != 1 or not devices[0].device_kind.endswith("RTX 3090"):
+    device = _tuning_device()
+    if device is None:
         return program
-    device = devices[0]
+
+    def skip(reason, **details):
+        return _remember(program, dict(reason=reason, **details))
+
     status = _gpu_status()
     if status is None:
-        return _remember(
-            program, dict(reason="GPU telemetry unavailable; calibration skipped")
-        )
+        return skip("GPU telemetry unavailable; calibration skipped")
     hardware = {k: status[k] for k in ("uuid", "driver", "power_limit")}
     path, key = _cache_path(signature, device, policy, hardware)
     if policy[0] != "refresh":
-        try:
+        with suppress(OSError, ValueError, KeyError, TypeError):
             record = json.loads(path.read_text())
             if (
                 record["key"] == key
@@ -482,8 +468,6 @@ def _select_program(program, signature, policy):
             ):
                 selected = _apply(program, record["choice"])
                 return _remember(selected, dict(record, cache_hit=True))
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
 
     from beamz.simulation import observe, sharding
     from beamz.simulation.execute import (
@@ -493,9 +477,7 @@ def _select_program(program, signature, policy):
     )
 
     if not _safe_headroom():
-        return _remember(
-            program, dict(reason="Insufficient GPU headroom; calibration skipped")
-        )
+        return skip("Insufficient GPU headroom; calibration skipped")
     started = time.perf_counter()
     # Long executions replay native chunks of this size. Profile one chunk with
     # the real source/monitor plans, then retain the original execution horizon.
@@ -524,14 +506,12 @@ def _select_program(program, signature, policy):
     reference = None
     for name, choice in choices.items():
         if not _safe_headroom():
-            return _remember(
-                program, dict(reason="Calibration stopped for GPU headroom")
-            )
+            return skip("Calibration stopped for GPU headroom")
         candidate = _apply(probe, choice)
         try:
             executable = build_scan(candidate).lower(state, coefficients).compile()
         except ValueError as exc:
-            if name == "012/64x4":
+            if name == _BASELINE:
                 raise
             rejected[name] = str(exc)
             continue
@@ -540,12 +520,7 @@ def _select_program(program, signature, policy):
             hashes = _state_hashes(result)
         except FloatingPointError:
             if reference is None:
-                return _remember(
-                    program,
-                    dict(
-                        reason="Nonfinite baseline calibration state", validated=False
-                    ),
-                )
+                return skip("Nonfinite baseline calibration state", validated=False)
             rejected[name] = "Nonfinite calibration state"
             continue
         del result
@@ -565,9 +540,7 @@ def _select_program(program, signature, policy):
     orders += [order[::-1] for order in orders[::-1]]
     for order in orders:
         if not _safe_headroom():
-            return _remember(
-                program, dict(reason="Calibration stopped for GPU headroom")
-            )
+            return skip("Calibration stopped for GPU headroom")
         for name in order:
             start = time.perf_counter()
             result = jax.block_until_ready(executables[name](state, coefficients))

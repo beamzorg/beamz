@@ -19,13 +19,20 @@ import numpy as np
 
 from beamz.const import EPS_0, MU_0
 from beamz.lattice import _ACTIVE_2D, _FIELD_COMPONENTS
-from beamz.simulation import kernels
+from beamz.simulation import kernels as kernels
 from beamz.simulation.differentiable import (
     _cell_centers_to_yee,
-    topology_coefficients,
     topology_yee_permittivity,
 )
-from beamz.simulation.execute import build_step_context, constrain_phase, forward_step
+from beamz.simulation.differentiable import (
+    topology_coefficients as topology_coefficients,
+)
+from beamz.simulation.execute import (
+    _step_kernel,
+    build_step_context,
+    constrain_phase,
+    forward_step,
+)
 from beamz.simulation.observe import monitor_dft_sample_scale
 
 _IMPEDANCE = np.sqrt(MU_0 / EPS_0)
@@ -75,12 +82,7 @@ class SpectralAdjoint:
         self._build_solves()
 
         def objective(density, beta):
-            re, im, weights = monitor_run(density, beta)
-            return reduce_objective(
-                problem._initial._replace(
-                    dft_vec_re=re, dft_vec_im=im, dft_weight_sum=weights
-                )
-            )
+            return reduce_objective(self._monitor_state(density, beta))
 
         def material_map(density, beta):
             eps = topology_yee_permittivity(
@@ -116,6 +118,12 @@ class SpectralAdjoint:
         # sources. Each FDTD run is JIT compiled; the whole driver is not jittable.
         self.value_and_grad = jax.value_and_grad(objective)
 
+    def _monitor_state(self, density, beta):
+        re, im, weights = self._monitor_run(density, beta)
+        return self.problem._initial._replace(
+            dft_vec_re=re, dft_vec_im=im, dft_weight_sum=weights
+        )
+
     def _validate(self):
         program = self.program
         if program.boundary.periodic_axes:
@@ -137,9 +145,10 @@ class SpectralAdjoint:
         problem, program = self.problem, self.program
         initial = problem._initial
         ctx = build_step_context(program)
-        kernel = kernels.select_update_kernel(ctx)
+        kernel, _ = _step_kernel(program, ctx)
         indices = self.design_indices
         frequencies = jnp.asarray(self.frequencies)
+        steps = program.config.num_steps
 
         def empty_dfts(count: int) -> tuple:
             return tuple(jnp.zeros((count, idx.size), jnp.complex64) for idx in indices)
@@ -158,32 +167,21 @@ class SpectralAdjoint:
             )
 
         def forward(density, beta):
-            eps = problem._permittivity(density, beta)
-            coefficients = topology_coefficients(program, eps, problem._mask)
+            coeffs = problem._coefficients(density, beta)
             dfts = empty_dfts(frequencies.size)
 
             def step(carry, _):
                 state, dfts, peak = carry
                 state = forward_step(
-                    state,
-                    ctx=ctx,
-                    coeffs=coefficients,
-                    program=program,
-                    update_kernel=kernel,
-                    observation_time=problem._initial.t
-                    + (state.current_step + 1).astype(jnp.float32) * ctx.dt_scalar,
+                    state, ctx=ctx, coeffs=coeffs, program=program, update_kernel=kernel
                 )
                 phase = jnp.exp(2j * jnp.pi * frequencies * state.t)
                 electric = tuple(getattr(state, name) for name in self.e_names)
                 dfts = observe(dfts, phase, electric)
                 return (state, dfts, jnp.maximum(peak, energy(state))), None
 
-            (state, dfts, peak), _ = jax.lax.scan(
-                step,
-                (problem._initial, dfts, jnp.asarray(0.0)),
-                None,
-                length=program.config.num_steps,
-            )
+            start = (initial, dfts, jnp.asarray(0.0))
+            (state, dfts, peak), _ = jax.lax.scan(step, start, None, length=steps)
             return state, dfts, jnp.sqrt(energy(state) / jnp.maximum(peak, 1e-30))
 
         self._forward = jax.jit(forward)
@@ -291,10 +289,8 @@ class SpectralAdjoint:
     def _adjoint_sources(self, grad_re, grad_im):
         plans = []
         for mon in self.program.monitors:
-            section = mon.dft_value_slice
-            grads = (
-                np.asarray(grad_re[section]) - 1j * np.asarray(grad_im[section])
-            ).reshape(mon.dft_shape)
+            real = np.asarray(mon.dft_view(grad_re))
+            grads = real - 1j * np.asarray(mon.dft_view(grad_im))
             scale = float(
                 monitor_dft_sample_scale(
                     1.0,
@@ -335,39 +331,32 @@ class SpectralAdjoint:
         assert self.last_diagnostics is not None
         # The shared three-cycle pulse must have useful spectrum throughout
         # the group. Wide bands retain independent, individually centered pulses.
-        center_frequency = np.mean(self.frequencies)
-        narrow_band = (
-            np.max(np.abs(self.frequencies - center_frequency))
-            <= 0.1 * center_frequency
-        )
-        if (
-            self.problem.adjoint_source_grouping == "auto"
-            and len(self.frequencies) > 1
-            and narrow_band
-        ):
-            compact = np.stack(list(sources))
-            norms = np.linalg.norm(compact, axis=1)
+        center = np.mean(self.frequencies)
+        narrow = np.max(np.abs(self.frequencies - center)) <= 0.1 * center
+        automatic = self.problem.adjoint_source_grouping == "auto"
+        if automatic and len(self.frequencies) > 1 and narrow:
+            sources = np.stack(list(sources))
+            norms = np.linalg.norm(sources, axis=1)
             active = np.flatnonzero(norms > 0)
-            if active.size:
-                normalized = compact[active] / norms[active, None]
+            self.last_diagnostics["active_frequencies"] = int(active.size)
+            if active.size > 1:
+                normalized = sources[active] / norms[active, None]
                 u, singular, vh = np.linalg.svd(normalized, full_matrices=False)
                 for rank in range(1, active.size):
                     reconstructed = (u[:, :rank] * singular[:rank]) @ vh[:rank]
-                    error = float(
-                        np.max(np.linalg.norm(normalized - reconstructed, axis=1))
+                    residual = np.linalg.norm(normalized - reconstructed, axis=1)
+                    error = float(np.max(residual))
+                    if error > 1e-7 or not np.isfinite(error):
+                        continue
+                    self.last_diagnostics.update(
+                        source_grouping="broadband_basis",
+                        source_basis_rank=rank,
+                        source_reconstruction_error=error,
                     )
-                    if error <= 1e-7:
-                        self.last_diagnostics.update(
-                            source_grouping="broadband_basis",
-                            source_basis_rank=rank,
-                            source_reconstruction_error=error,
-                            active_frequencies=int(active.size),
-                        )
-                        for k in range(rank):
-                            yield active, vh[k], norms[active] * u[:, k] * singular[k]
-                        return
-            self.last_diagnostics["active_frequencies"] = int(active.size)
-            sources = compact
+                    for column in range(rank):
+                        weights = norms[active] * u[:, column] * singular[column]
+                        yield active, vh[column], weights
+                    return
         self.last_diagnostics.update(source_grouping="frequency")
         for fi, source in enumerate(sources):
             norm = np.linalg.norm(source)
@@ -401,8 +390,7 @@ class SpectralAdjoint:
         """
         assert self.last_diagnostics is not None  # populated by the custom VJP forward
         sources = self._adjoint_sources(grad_re, grad_im)
-        eps = self.problem._permittivity(density, beta)
-        coefficients = topology_coefficients(self.program, eps, self.problem._mask)
+        coefficients = self.problem._coefficients(density, beta)
         material = tuple(np.asarray(v) for v in self._material_map(density, beta))
         cotangent = tuple(np.zeros_like(v, dtype=np.float64) for v in material)
         adjoint_tails = []

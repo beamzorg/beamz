@@ -16,6 +16,8 @@ from beamz.simulation.results import (
     MonitorResults,
     SimulationMetadata,
     SimulationResults,
+    _convert,
+    _member,
 )
 
 
@@ -41,12 +43,8 @@ class AnalysisData:
     monitor_geometry: _Monitor | None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.coordinates, SimulationMetadata):
-            raise TypeError("AnalysisData.coordinates must be SimulationMetadata.")
-        if self.materials is not None and not isinstance(
-            self.materials, MaterialRegion
-        ):
-            raise TypeError("AnalysisData.materials must be a MaterialRegion or None.")
+        _member(self, "coordinates", SimulationMetadata)
+        _member(self, "materials", MaterialRegion, optional=True)
         if self.monitor_geometry is not None and not isinstance(
             self.monitor_geometry, _Monitor
         ):
@@ -54,19 +52,12 @@ class AnalysisData:
                 "AnalysisData.monitor_geometry must be a canonical monitor."
             )
         object.__setattr__(self, "fields", immutable_snapshot(dict(self.fields)))
-        object.__setattr__(self, "materials", immutable_snapshot(self.materials))
+        _convert(self, immutable_snapshot, "materials", "monitor_geometry")
         object.__setattr__(
             self, "frequencies", readonly_array(self.frequencies, dtype=float)
         )
-        object.__setattr__(
-            self, "monitor_geometry", immutable_snapshot(self.monitor_geometry)
-        )
 
-    name = property(
-        lambda self: (
-            None if self.monitor_geometry is None else self.monitor_geometry.name
-        )
-    )
+    name = property(lambda self: getattr(self.monitor_geometry, "name", None))
     dt = property(lambda self: self.coordinates.dt)
     resolution = property(lambda self: self.coordinates.resolution)
     is_3d = property(lambda self: self.coordinates.is_3d)
@@ -89,12 +80,8 @@ def _lower_monitor(
         replace(metadata, time=sample_times) if sample_times.size else metadata
     )
     fields = dict(result.fields)
-    fields.update(
-        {
-            component: result.get_dft_component(component)
-            for component in result.dft_fields
-        }
-    )
+    for component in result.dft_fields:
+        fields[component] = result.get_dft_component(component)
     frequencies = result.get_dft_frequencies()
     has_dft_flux_fields = bool(result.dft_fields) and isinstance(
         result.monitor, (FluxMonitor, ModeMonitor)
@@ -111,22 +98,17 @@ def _lower_monitor(
 
 def analysis_inputs(value) -> Mapping[str, AnalysisData]:
     """Return canonical named analysis inputs without live-object adaptation."""
+    if isinstance(value, SimulationResults):
+        meta = value.metadata
+        if value.monitors:
+            inputs = {
+                name: _lower_monitor(meta, result)
+                for name, result in value.monitors.items()
+            }
+            return MappingProxyType(inputs)
+        value = AnalysisData(meta, {}, meta.fields.materials, np.empty(0), None)
     if isinstance(value, AnalysisData):
         return MappingProxyType({value.name or "analysis": value})
-    if isinstance(value, SimulationResults):
-        lowered = {
-            name: _lower_monitor(value.metadata, result)
-            for name, result in value.monitors.items()
-        }
-        if not lowered:
-            lowered["analysis"] = AnalysisData(
-                value.metadata,
-                {},
-                value.metadata.fields.materials,
-                np.empty(0, dtype=float),
-                None,
-            )
-        return MappingProxyType(lowered)
     if isinstance(value, Mapping) and all(
         isinstance(item, AnalysisData) for item in value.values()
     ):

@@ -9,15 +9,18 @@ from typing import Any
 import numpy as np
 
 from beamz import lattice
+from beamz.analysis._coordinates import _axis_extent as _axis_extent
 from beamz.analysis._coordinates import (
-    _axis_extent,
-    _component_coordinates,
-    monitor_plane_coordinates_3d,
+    _field_coordinates,
+    _image_extent_um,
+    _monitor_plane_edges,
+)
+from beamz.analysis._coordinates import (
+    monitor_plane_coordinates_3d as monitor_plane_coordinates_3d,
 )
 from beamz.simulation.results import MonitorResults, SimulationResults
 
 _UM = 1e-6
-_AXIS_INDEX = {"z": 0, "y": 1, "x": 2}
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,16 +71,11 @@ def _select_recording(results, *, monitor_name, field) -> MonitorResults:
             )
         return recording
 
-    matches = [
-        recording
-        for recording in results.monitors.values()
-        if field in recording.fields
-    ]
+    monitors = results.monitors
+    matches = [item for item in monitors.values() if field in item.fields]
     if not matches:
         available = {
-            name: sorted(recording.fields)
-            for name, recording in results.monitors.items()
-            if recording.fields
+            name: sorted(item.fields) for name, item in monitors.items() if item.fields
         }
         raise ValueError(
             f"No recorder contains field {field!r}; available fields: {available}."
@@ -99,10 +97,7 @@ def _video_data(results, recording, *, field, plane, index):
             f"Recorder {recording.monitor.name!r} has no complete {field!r} frames."
         )
 
-    offsets_um = tuple(value / _UM for value in metadata.coordinate_offset)
-    resolution_um = metadata.resolution / _UM
     monitor = recording.monitor
-
     if getattr(monitor, "region", "domain") == "slice":
         if not metadata.is_3d or frames.ndim != 3:
             raise ValueError(
@@ -111,44 +106,33 @@ def _video_data(results, recording, *, field, plane, index):
             )
         normal = monitor.plane_normal
         vertical, horizontal = lattice.plane_axes_3d(normal)
-        region, coord0, coord1 = monitor_plane_coordinates_3d(
-            metadata, monitor, region=recording.sample_region
+        origin = metadata.coordinate_offset
+        region, shape, x_edges, y_edges = _monitor_plane_edges(
+            metadata, monitor, recording.sample_region, origin
         )
-        if frames.shape[1:] != (coord0.size, coord1.size):
+        if frames.shape[1:] != shape:
             raise ValueError(
                 f"Recorded {field!r} frame shape {frames.shape[1:]} does not match "
-                f"the monitor plane {(coord0.size, coord1.size)}."
+                f"the monitor plane {shape}."
             )
-
-        offsets = dict(zip("xyz", offsets_um, strict=True))
-        bounds = []
-        for axis, coords in ((horizontal, coord1), (vertical, coord0)):
-            if metadata.grid is None:
-                values = coords / _UM - offsets[axis]
-                bounds.extend(_axis_extent(values, fallback_step=resolution_um))
-            else:
-                interval = region.axis_interval(axis)
-                assert interval is not None
-                edges = metadata.grid.axis_edges(axis)
-                bounds.extend(
-                    float(edges[i] / _UM - offsets[axis])
-                    for i in (interval.start, interval.stop)
-                )
-        position = region.plane_coord / _UM - offsets[normal]
-        label = f"{normal}={position:.3g} um"
-        return _VideoData(frames, times, tuple(bounds), horizontal, vertical, label)
+        position = (region.plane_coord - origin["xyz".index(normal)]) / _UM
+        bounds = (x_edges[0], x_edges[-1], y_edges[0], y_edges[-1])
+        return _VideoData(
+            frames, times, bounds, horizontal, vertical, f"{normal}={position:.3g} um"
+        )
 
     dim = 3 if metadata.is_3d else 2
     if frames.ndim != dim + 1:
         raise ValueError(
             f"Full-domain {dim}D frames must have rank {dim + 1}, got {frames.shape}."
         )
+    shape = frames.shape[1:]
     if metadata.is_3d:
         normal = str(plane).lower()
-        if normal not in _AXIS_INDEX:
+        if normal not in ("x", "y", "z"):
             raise ValueError("plane must be 'x', 'y', or 'z'.")
         # A basic slice keeps a view into the recording, even for strided planes.
-        planes = np.moveaxis(frames, _AXIS_INDEX[normal] + 1, 0)
+        planes = np.moveaxis(frames, "zyx".index(normal) + 1, 0)
         size = len(planes)
         selected = size // 2 if index is None else int(index)
         if not -size <= selected < size:
@@ -161,38 +145,26 @@ def _video_data(results, recording, *, field, plane, index):
     else:
         horizontal, vertical = metadata.plane_2d
 
-    local = _component_coordinates(
-        field,
-        metadata.fields.grid_shape,
-        resolution_um,
-        metadata.grid,
-        plane="" if metadata.is_3d else metadata.plane_2d,
-        polarization=metadata.polarization_2d,
-        unit=_UM,
+    coordinates = _field_coordinates(metadata, field, shape)
+    bounds = _image_extent_um(
+        coordinates, horizontal, vertical, resolution=metadata.resolution
     )
-    coordinates = lattice.coordinates_in_public_frame(local, offsets_um)
-    x_extent = _axis_extent(coordinates[horizontal], fallback_step=resolution_um)
-    y_extent = _axis_extent(coordinates[vertical], fallback_step=resolution_um)
-    label = None
-    if metadata.is_3d:
-        label = f"{normal}={coordinates[normal][selected]:.3g} um"
-    return _VideoData(
-        frames, times, (*x_extent, *y_extent), horizontal, vertical, label
+    label = (
+        f"{normal}={coordinates[normal][selected] / _UM:.3g} um"
+        if metadata.is_3d
+        else None
     )
+    return _VideoData(frames, times, bounds, horizontal, vertical, label)
 
 
 def _color_limits(frames, cmap_limits, *, vmin, vmax):
+    message = "cmap_limits must be 'dynamic', 'global', or a (vmin, vmax) pair."
     explicit = vmin is not None or vmax is not None
-    if cmap_limits is None:
-        cmap_limits = "dynamic"
-    if isinstance(cmap_limits, str):
-        choice = cmap_limits.lower()
-        if choice == "dynamic":
+    if cmap_limits is None or isinstance(cmap_limits, str):
+        if cmap_limits is None or cmap_limits.lower() == "dynamic":
             return vmin, vmax, True
-        if choice not in {"max", "global", "global_max", "field_max"}:
-            raise ValueError(
-                "cmap_limits must be 'dynamic', 'global', or a (vmin, vmax) pair."
-            )
+        if cmap_limits.lower() not in {"max", "global", "global_max", "field_max"}:
+            raise ValueError(message)
         if explicit:
             raise ValueError("Use either cmap_limits='global' or vmin/vmax, not both.")
         # Bound peak temporary storage to one frame for full-domain recordings.
@@ -206,9 +178,7 @@ def _color_limits(frames, cmap_limits, *, vmin, vmax):
     try:
         low, high = cmap_limits
     except (TypeError, ValueError) as exc:
-        raise ValueError(
-            "cmap_limits must be 'dynamic', 'global', or a (vmin, vmax) pair."
-        ) from exc
+        raise ValueError(message) from exc
     return (
         None if low is None else float(low),
         None if high is None else float(high),
@@ -230,12 +200,13 @@ def _dynamic_limits(frame, *, vmin, vmax):
 
 def _format_time(value):
     magnitude = abs(float(value))
-    if magnitude < 1e-12:
-        return f"{value * 1e15:.2f} fs"
-    if magnitude < 1e-9:
-        return f"{value * 1e12:.2f} ps"
-    if magnitude < 1e-6:
-        return f"{value * 1e9:.2f} ns"
+    for limit, scale, unit in (
+        (1e-12, 1e15, "fs"),
+        (1e-9, 1e12, "ps"),
+        (1e-6, 1e9, "ns"),
+    ):
+        if magnitude < limit:
+            return f"{value * scale:.2f} {unit}"
     return f"{value:.3g} s"
 
 

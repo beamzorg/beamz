@@ -138,20 +138,21 @@ def _write_touchstone(
     ]
     # Two ports use column order; larger networks start each matrix row on a
     # new line and continue rows after at most four complex pairs (IBIS 1.0).
-    if len(ports) == 2:
-        rows = [[(out, source) for source in ports for out in ports]]
-    else:
-        rows = [[(out, source) for source in ports] for out in ports]
+    matrix = result.s_matrix
+    rows = (
+        [[matrix[out, source] for source in ports for out in ports]]
+        if len(ports) == 2
+        else [[matrix[out, source] for source in ports] for out in ports]
+    )
+    blocks = [row[start : start + 4] for row in rows for start in range(0, len(row), 4)]
 
     with destination.open("w", encoding="ascii") as stream:
         stream.write("\n".join(header) + "\n")
         for sample in order:
-            tokens = [f"{frequencies[sample]:.17g}"]
-            for row in rows:
-                for start in range(0, len(row), 4):
-                    for key in row[start : start + 4]:
-                        value = result.s_matrix[key].item(sample).conjugate()
-                        tokens.extend((f"{value.real:.17g}", f"{value.imag:.17g}"))
-                    stream.write(" ".join(tokens) + "\n")
-                    tokens = []
+            prefix = f"{frequencies[sample]:.17g} "
+            for block in blocks:
+                values = (vector.item(sample).conjugate() for vector in block)
+                pairs = (f"{value.real:.17g} {value.imag:.17g}" for value in values)
+                stream.write(prefix + " ".join(pairs) + "\n")
+                prefix = ""
     return destination

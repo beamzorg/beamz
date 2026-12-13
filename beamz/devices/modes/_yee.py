@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Any, cast
 
 import numpy as np
 
-_C0 = 299_792_458.0
-_EPS0 = 8.854_187_812_8e-12
-_MU0 = 1.256_637_062_12e-6
+from beamz.const import EPS_0 as _EPS0
+from beamz.const import LIGHT_SPEED as _C0
+from beamz.const import MU_0 as _MU0
+from beamz.lattice import _FIELD_COMPONENTS
 
-_E_COMPONENTS = ("Ex", "Ey", "Ez")
-_H_COMPONENTS = ("Hx", "Hy", "Hz")
+from .fields import _dominant_phase, _modal_power
+
+_E_COMPONENTS, _H_COMPONENTS = _FIELD_COMPONENTS[:3], _FIELD_COMPONENTS[3:]
 
 
 def transverse_grid_metrics(indices, grid):
@@ -60,7 +63,8 @@ def refine_x_mode_at_fixed_beta(
     from scipy.sparse import linalg as spla
 
     out = _complex_profiles(profiles)
-    nz, ny = out["Ex"].shape
+    shape = out["Ex"].shape
+    longitudinal_size = out["Ex"].size
     d = float(resolution)
     sign = 1.0 if float(direction_sign) >= 0.0 else -1.0
     # The transverse stencil and the material sampling are independent of beta.
@@ -88,7 +92,7 @@ def refine_x_mode_at_fixed_beta(
         curl_e, curl_h = base_e + delta * e_beta, base_h + delta * h_beta
         eig = None
         # The reduced transverse system must reach the factorization reuse threshold.
-        if seed.size - nz * ny >= 16384:
+        if seed.size - longitudinal_size >= 16384:
             eig = _transverse_eigenpairs(
                 sparse,
                 spla,
@@ -99,7 +103,7 @@ def refine_x_mode_at_fixed_beta(
                 delta,
                 seed,
                 target,
-                (nz, ny),
+                shape,
                 _prior_factor,
             )
         if eig is None:
@@ -111,8 +115,8 @@ def refine_x_mode_at_fixed_beta(
                 target=target,
                 seed=seed,
                 count=min(4, seed.size - 2),
-                longitudinal_size=nz * ny,
-                transverse_shape=(nz, ny),
+                longitudinal_size=longitudinal_size,
+                transverse_shape=shape,
                 prior_factor=_prior_factor,
             )
         values, vectors = eig
@@ -202,7 +206,7 @@ def _transverse_eigenpairs(
     if any(np.any(v.imag) or np.any(v.real <= 0) for v in (eps, mu)):
         return None
     transverse = seed[ex:]
-    phase = np.exp(-1j * np.angle(transverse[np.argmax(np.abs(transverse))]))
+    phase = np.exp(-1j * _dominant_phase(transverse))
     transverse = transverse * phase
     imaginary = np.hypot(
         np.linalg.norm(transverse.imag), np.linalg.norm((seed[:ex] * phase).real)
@@ -262,7 +266,7 @@ def _transverse_eigenpairs(
 def _track_corrected_mode(operator, mass, target, seed, factor):
     """Refine the same polarization after a small change of propagation constant."""
     seed_norm = np.linalg.norm(seed)
-    if not np.isfinite(seed_norm) or not seed_norm:
+    if not 0 < seed_norm < np.inf:
         return None
     reference = seed / seed_norm
     vector = reference
@@ -317,8 +321,7 @@ def _converged_shift_invert_eigenpairs(
         phase = np.ones(seed.size, dtype=complex)
         phase[:longitudinal_size] = 1j
         seed_in_basis = phase.conj() * seed
-        peak = seed_in_basis[np.argmax(np.abs(seed_in_basis))]
-        seed_in_basis *= np.exp(-1j * np.angle(peak))
+        seed_in_basis *= np.exp(-1j * _dominant_phase(seed_in_basis))
         if np.linalg.norm(seed_in_basis.imag) <= 1e-12 * np.linalg.norm(seed_in_basis):
             rotated = operator.tocoo(copy=True)
             rotated.data *= phase[rotated.row].conj() * phase[rotated.col]
@@ -328,17 +331,15 @@ def _converged_shift_invert_eigenpairs(
                 seed = seed_in_basis.real
                 phases = phase
     real = np.isrealobj(operator.data) and np.isrealobj(seed)
-    if prior_factor and prior_factor["OPinv"].shape != operator.shape:
-        prior_factor.clear()
-    if prior_factor and real:
+    if prior_factor and real and prior_factor["OPinv"].shape == operator.shape:
         tracked = _track_corrected_mode(
             operator, mass, target, seed, prior_factor["OPinv"]
         )
         if tracked is not None:
             value, vector = tracked
-            return np.array([value]), (
-                phases * vector if phases is not None else vector
-            )[:, None]
+            if phases is not None:
+                vector = phases * vector
+            return np.array([value]), vector[:, None]
     if prior_factor:
         prior_factor.clear()
     inverse = {}
@@ -364,16 +365,13 @@ def _converged_shift_invert_eigenpairs(
             tol=1e-9,  # pyright: ignore[reportArgumentType] -- SciPy infers int from its untyped default.
         )
         values, vectors = cast(tuple[np.ndarray, np.ndarray], eigenpairs)
-        valid = []
-        for index, value in enumerate(values):
-            vector = vectors[:, index]
-            right = value * (mass @ vector)
-            relative_residual = np.linalg.norm(operator @ vector - right) / max(
-                np.linalg.norm(right), np.finfo(float).eps
-            )
-            if np.isfinite(relative_residual) and relative_residual <= 1e-6:
-                valid.append(index)
-        if valid:
+        right = (mass @ vectors) * values
+        residual = np.linalg.norm(operator @ vectors - right, axis=0)
+        relative = residual / np.maximum(
+            np.linalg.norm(right, axis=0), np.finfo(float).eps
+        )
+        valid = np.isfinite(relative) & (relative <= 1e-6)
+        if valid.any():
             selected = vectors[:, valid]
             if phases is not None:
                 selected = phases[:, None] * selected
@@ -436,8 +434,9 @@ def validate_x_mode_refinement(
             _EPS0 * float(np.vdot(electric, eps_weight * electric).real),
             _MU0 * float(np.vdot(magnetic, mu_weight * magnetic).real),
         )
-        diagnostics[label + "_signed_power"] = _signed_x_power(
-            profiles, resolution, direction_sign, integration_weights
+        area = resolution**2 if integration_weights is None else integration_weights
+        diagnostics[label + "_signed_power"] = _modal_power(
+            profiles, "x", area, direction_sign
         )
         return electric, magnetic
 
@@ -519,6 +518,8 @@ def _yee_curl_operators(
         for count, cells, distances in zip((nz, ny), widths, metrics, strict=True)
     )
 
+    kron = partial(sparse.kron, format="csc")
+
     def family(names, targets, z, y):
         # The x component supplies both tangential sizes. The other family
         # interchanges node and cell counts, and uses the dual differences.
@@ -534,13 +535,9 @@ def _yee_curl_operators(
         )
         curl = sparse.bmat(
             [
-                [
-                    None,
-                    -sparse.kron(z, oy, format="csc"),
-                    sparse.kron(oz, y, format="csc"),
-                ],
-                [sparse.kron(z, iy, format="csc"), None, -delta * z_step],
-                [-sparse.kron(iz, y, format="csc"), delta * y_step, None],
+                [None, -kron(z, oy), kron(oz, y)],
+                [kron(z, iy), None, -delta * z_step],
+                [-kron(iz, y), delta * y_step, None],
             ],
             format="csc",
         )
@@ -592,22 +589,6 @@ def _ratio_change(candidate, seed):
     return float(max(candidate / seed, seed / candidate))
 
 
-def _signed_x_power(
-    profiles: dict, resolution: float, direction_sign: float, weights: dict | None
-) -> float:
-    def flux(e: str, h: str) -> complex:
-        area = (
-            float(resolution) ** 2
-            if weights is None
-            else np.asarray(weights[e], dtype=float).ravel()
-        )
-        return cast(complex, np.vdot(profiles[h].ravel(), area * profiles[e].ravel()))
-
-    return float(
-        0.5 * float(direction_sign) * (flux("Ey", "Hz") - flux("Ez", "Hy")).real
-    )
-
-
 def _relative_pair_residual(left, right):
     denominator = max(np.linalg.norm(left), np.linalg.norm(right), np.finfo(float).eps)
     return float(np.linalg.norm(left - right) / denominator)
@@ -622,6 +603,11 @@ def _material(values, index, shape):
     return profile.reshape(-1)
 
 
+def _adjacent_nodes(sparse: Any, count, left, right):
+    """Apply a two-point stencil to every adjacent pair along one Yee axis."""
+    return sparse.diags((left, right), (0, 1), shape=(count - 1, count), format="csc")
+
+
 def _transverse_differences(
     sparse: Any,
     count: int,
@@ -630,9 +616,7 @@ def _transverse_differences(
     metrics: tuple | None = None,
 ) -> tuple[Any, Any]:
     """Scale one incidence matrix by the distances on each staggered grid."""
-    incidence = sparse.diags(
-        (-1.0, 1.0), (0, 1), shape=(count - 1, count), format="csc"
-    )
+    incidence = _adjacent_nodes(sparse, count, -1.0, 1.0)
     if metrics is not None:
         primal, dual = map(np.asarray, metrics)
         if primal.shape != (count - 1,) or dual.shape != (count,):

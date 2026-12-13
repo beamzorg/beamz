@@ -1,12 +1,3 @@
-// Capture the streamed curl before applying the shared-node correction.
-template <bool Cpml, int MetricKind, bool Packed = false>
-__global__ void TensorElectricUpdate(BeamzLaunch launch, BeamzTensorLaunch tensor) {
-  const int x = blockIdx.x * blockDim.x + threadIdx.x;
-  const int y = blockIdx.y * blockDim.y + threadIdx.y;
-  const int z = blockIdx.z * blockDim.z + threadIdx.z;
-  YeeUpdate<1, Cpml, MetricKind, Packed>::Apply(launch, z, y, x, tensor);
-}
-
 template <int Component>
 __device__ __forceinline__ float TensorNodeCurl(
     const BeamzTensorLaunch& tensor, int z, int y, int x) {
@@ -42,20 +33,13 @@ __device__ __forceinline__ float TensorCrossTerm(
 template <int Row>
 __device__ __forceinline__ float TensorNodeCorrection(
     const BeamzTensorLaunch& tensor, int z, int y, int x) {
-  if constexpr (Row == 0)
-    return TensorCrossTerm<0, 1>(tensor, z, y, x) +
-           TensorCrossTerm<0, 2>(tensor, z, y, x);
-  if constexpr (Row == 1)
-    return TensorCrossTerm<1, 0>(tensor, z, y, x) +
-           TensorCrossTerm<1, 2>(tensor, z, y, x);
-  if constexpr (Row == 2)
-    return TensorCrossTerm<2, 0>(tensor, z, y, x) +
-           TensorCrossTerm<2, 1>(tensor, z, y, x);
+  return TensorCrossTerm<Row, Row == 0 ? 1 : 0>(tensor, z, y, x) +
+         TensorCrossTerm<Row, Row == 2 ? 1 : 2>(tensor, z, y, x);
 }
 
 template <int Component>
 __device__ __forceinline__ void AddTensorComponent(
-    const BeamzLaunch& launch, const BeamzTensorLaunch& tensor, int z, int y, int x) {
+    const FusedYeePhase& launch, const BeamzTensorLaunch& tensor, int z, int y, int x) {
   const auto& scratch = tensor.curls[Component];
   if (z >= scratch.dims[0] || y >= scratch.dims[1] || x >= scratch.dims[2]) return;
   const auto* origin = static_cast<const int32_t*>(tensor.origin.data);
@@ -74,7 +58,7 @@ __device__ __forceinline__ void AddTensorComponent(
       launch.dt_over_eps * cross;
 }
 
-__global__ void AddTensorCorrection(BeamzLaunch launch, BeamzTensorLaunch tensor) {
+__global__ void AddTensorCorrection(FusedYeePhase launch, BeamzTensorLaunch tensor) {
   const int x = blockIdx.x * blockDim.x + threadIdx.x;
   const int y = blockIdx.y * blockDim.y + threadIdx.y;
   const int z = blockIdx.z * blockDim.z + threadIdx.z;
@@ -86,24 +70,18 @@ __global__ void AddTensorCorrection(BeamzLaunch launch, BeamzTensorLaunch tensor
 template <int MetricKind>
 void EnqueueTensorElectric(cudaStream_t stream, const BeamzLaunch& launch,
                           dim3 blocks, dim3 threads) {
-  const bool packed = launch.inputs[9].element_type == kBeamzS32;
-  if (launch.nterms && packed)
-    TensorElectricUpdate<true, MetricKind, true><<<blocks, threads, 0, stream>>>(
-        launch, *launch.tensor);
-  else if (packed)
-    TensorElectricUpdate<false, MetricKind, true><<<blocks, threads, 0, stream>>>(
-        launch, *launch.tensor);
-  else if (launch.nterms)
-    TensorElectricUpdate<true, MetricKind><<<blocks, threads, 0, stream>>>(
-        launch, *launch.tensor);
-  else
-    TensorElectricUpdate<false, MetricKind><<<blocks, threads, 0, stream>>>(
-        launch, *launch.tensor);
+  WithFlag(launch.nterms != 0, [&](auto cpml) {
+    WithFlag(launch.inputs[9].element_type == kBeamzS32, [&](auto packed) {
+      using Update = YeeUpdate<1, decltype(cpml)::value, MetricKind, decltype(packed)::value>;
+      UpdateFusedComponents<Update><<<blocks, threads, 0, stream>>>(
+          StreamedYeePhase(launch), *launch.tensor);
+    });
+  });
   const auto& cross = launch.tensor->cross;
   const dim3 correction_blocks(
       (cross.dims[2] + threads.x - 1) / threads.x,
       (cross.dims[1] + threads.y - 1) / threads.y,
       (cross.dims[0] + threads.z - 1) / threads.z);
   AddTensorCorrection<<<correction_blocks, threads, 0, stream>>>(
-      launch, *launch.tensor);
+      FusedYeePhase(launch), *launch.tensor);
 }

@@ -272,6 +272,40 @@ def test_native_step_and_chunk_vjps_match_unrolled_model(native_model, nsteps, t
     assert abs(float(expected[1])) > 0
 
 
+@pytest.mark.parametrize("column", ["e_source_z", "h_decay_x"])
+def test_native_replay_mixed_checkpoint_lengths(native_model, column):
+    program, state, ctx, coeffs, forward = native_model
+    stepper = diff.build_native_step(
+        program, ctx, None, lambda value: value, lambda value: value
+    )
+
+    def loss(value, native):
+        dynamic = coeffs._replace(**{column: value})
+        carry, offset = state, jnp.int32(7)
+        for count in (3, 1, 2):
+            if native:
+                run = stepper if count == 1 else stepper.for_steps(count)
+                carry = run(carry, dynamic, ctx, state.t, offset)
+            else:
+                for index in range(count):
+                    carry = forward(
+                        carry,
+                        ctx=ctx,
+                        coeffs=dynamic,
+                        program=program,
+                        update_kernel=None,
+                        observation_time=state.t + (offset + index + 1) * ctx.dt_scalar,
+                    )
+            offset += count
+        return carry.dft_vec_re + carry.ex + carry.ez
+
+    value = getattr(coeffs, column)
+    expected = jax.value_and_grad(lambda entry: loss(entry, False))(value)
+    actual = jax.jit(jax.value_and_grad(lambda entry: loss(entry, True)))(value)
+    np.testing.assert_allclose(actual, expected, rtol=3e-6, atol=2e-6)
+    assert abs(float(expected[1])) > 0
+
+
 def test_native_step_eligibility(native_model):
     program, _state, ctx, _coeffs, _forward = native_model
 

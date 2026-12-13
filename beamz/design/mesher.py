@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import pairwise
 
 import numpy as np
+
+from beamz.design.grid import _adjacent_ratios, _validate_edges
 
 _FLAT_SLOPE = 32.0 * np.finfo(float).eps
 
@@ -71,10 +74,7 @@ class _SpacingProfile:
             out=widths / h[:-1],
             where=np.abs(gradient) > _FLAT_SLOPE,
         )
-        density = np.empty_like(x)
-        density[0] = 0.0
-        np.cumsum(areas, out=density[1:])
-        return cls(x, h, density)
+        return cls(x, h, np.r_[0.0, np.cumsum(areas)])
 
     @property
     def total_density(self) -> float:
@@ -139,14 +139,13 @@ class _GradedMesher:
             raise ValueError("max_scale must be finite and strictly between 1 and 2.")
         if not 0.0 < transition_safety <= 1.0:
             raise ValueError("transition_safety must be in the interval (0, 1].")
-        if int(self.max_refinement_passes) <= 0 or int(self.max_slope_passes) <= 0:
-            raise ValueError("Mesher pass limits must be positive integers.")
+        for name in ("max_refinement_passes", "max_slope_passes"):
+            limit = int(getattr(self, name))
+            if limit <= 0:
+                raise ValueError("Mesher pass limits must be positive integers.")
+            object.__setattr__(self, name, limit)
         object.__setattr__(self, "max_scale", max_scale)
         object.__setattr__(self, "transition_safety", transition_safety)
-        object.__setattr__(
-            self, "max_refinement_passes", int(self.max_refinement_passes)
-        )
-        object.__setattr__(self, "max_slope_passes", int(self.max_slope_passes))
 
     @staticmethod
     def _boundary_spacings(
@@ -172,16 +171,12 @@ class _GradedMesher:
         # grades smoothly into its neighbors instead of creating a sliver cell.
         effective_caps = np.minimum(caps, lengths)
         spacing = _GradedMesher._boundary_spacings(lengths, effective_caps, slope)
+        intervals = zip(
+            pairwise(coords), effective_caps, pairwise(spacing), strict=True
+        )
         return [
             _SpacingProfile.from_interval(lo, hi, cap, left, right, slope)
-            for lo, hi, cap, left, right in zip(
-                coords[:-1],
-                coords[1:],
-                effective_caps,
-                spacing[:-1],
-                spacing[1:],
-                strict=True,
-            )
+            for (lo, hi), cap, (left, right) in intervals
         ]
 
     @staticmethod
@@ -214,15 +209,7 @@ class _GradedMesher:
     ) -> np.ndarray:
         """Return graded edges satisfying interval and neighbor constraints."""
         coords = np.asarray(interval_coords, dtype=np.float64)
-        if (
-            coords.ndim != 1
-            or coords.size < 2
-            or not np.all(np.isfinite(coords))
-            or np.any(np.diff(coords) <= 0.0)
-        ):
-            raise ValueError(
-                "interval_coords must be finite, one-dimensional, and strictly increasing."
-            )
+        _validate_edges(coords, "interval_coords")
         caps = np.asarray(max_spacings, dtype=np.float64)
         if caps.ndim != 1 or not caps.size:
             raise ValueError("max_spacings must be a nonempty one-dimensional array.")
@@ -255,7 +242,9 @@ class _GradedMesher:
         scale = self.max_scale
         slope = 2.0 * (scale - 1.0) / (scale + 1.0) * self.transition_safety
         interval_lengths = np.diff(coords)
-        target_tolerance = 128.0 * np.finfo(float).eps
+        tolerance = 1.0 + 128.0 * np.finfo(float).eps
+        width_limits = caps * tolerance
+        ratio_limit = scale * tolerance
 
         for _slope_pass in range(self.max_slope_passes):
             profiles = self._profiles(coords, caps, slope)
@@ -268,21 +257,17 @@ class _GradedMesher:
             # hard cap. Its profile density can be just above one because the
             # envelope also grades neighboring cells; blindly taking ceil would
             # split it into the new sliver that this propagation is meant to avoid.
-            counts[interval_lengths <= caps * (1.0 + target_tolerance)] = 1
+            counts[interval_lengths <= width_limits] = 1
             for _refinement_pass in range(self.max_refinement_passes):
                 edges, starts = self._realize(profiles, counts)
                 widths = np.diff(edges)
                 widest = np.maximum.reduceat(widths, starts)
-                if np.any(widest > caps * (1.0 + target_tolerance)):
+                if np.any(widest > width_limits):
                     factors = widest / caps
                     refine = np.flatnonzero(widest > caps)
                     reason = "hard-spacing refinement"
                 else:
-                    left, right = widths[:-1], widths[1:]
-                    ratios = np.maximum(left / right, right / left)
-                    pairs = np.flatnonzero(
-                        ratios > self.max_scale * (1.0 + target_tolerance)
-                    )
+                    pairs = np.flatnonzero(_adjacent_ratios(widths) > ratio_limit)
                     if not pairs.size:
                         return edges
 
@@ -290,7 +275,7 @@ class _GradedMesher:
                     joint = np.searchsorted(starts, pairs + 1, side="right") - 1
                     if np.any(starts[joint] != pairs + 1):
                         break
-                    a, b = left[pairs], right[pairs]
+                    a, b = widths[pairs], widths[pairs + 1]
                     owners = np.where(a > b, joint - 1, joint)
                     required = np.maximum(a, b) / (self.max_scale * np.minimum(a, b))
                     # An interval can have a limiting neighbour on either end.

@@ -171,9 +171,7 @@ def _solve_reference(
         float,
     )
     residuals /= np.maximum(np.linalg.norm(vectors, axis=0), np.finfo(float).eps)
-    neff = np.asarray(
-        [np.sqrt(-value + 0j) if diagonal else value for value in values], np.complex128
-    )
+    neff = np.asarray(np.sqrt(-values + 0j) if diagonal else values, np.complex128)
     order = np.argsort(-neff.real, kind="stable")
 
     inv_eps = sparse.diags(1.0 / eps_tensor[2, 2, :], format="csc")
@@ -182,20 +180,16 @@ def _solve_reference(
     modes = []
     for i in order:
         vector = np.asarray(vectors[:, i], dtype=np.complex128)
-        ex, ey = vector[:n].copy(), vector[n : 2 * n].copy()
+        ex, ey = vector[: 2 * n].reshape(2, n).copy()
         hz_source = dxf @ ey - dyf @ ex
         if blocks is not None:
             denom = complex(-neff[i].imag, neff[i].real)
-            h_field = cast(Any, blocks["qmat"]) @ vector
-            hx = np.asarray(h_field[:n] / denom, dtype=np.complex128)
-            hy = np.asarray(h_field[n:] / denom, dtype=np.complex128)
+            hx, hy = ((cast(Any, blocks["qmat"]) @ vector) / denom).reshape(2, n)
             # Only the electric block contributes to the longitudinal E curl.
-            partial = np.asarray(
-                (cast(Any, blocks["q_ep"]) @ vector) / denom, np.complex128
-            )
-            ez_source = dxb @ partial[n:] - dyb @ partial[:n]
+            hx_e, hy_e = ((cast(Any, blocks["q_ep"]) @ vector) / denom).reshape(2, n)
+            ez_source = dxb @ hy_e - dyb @ hx_e
         else:
-            hx, hy = vector[2 * n : 3 * n].copy(), vector[3 * n : 4 * n].copy()
+            hx, hy = vector[2 * n :].reshape(2, n).copy()
             hz_source = hz_source - mu_tensor[2, 0, :] * hx - mu_tensor[2, 1, :] * hy
             ez_source = (
                 dxb @ hy
@@ -289,11 +283,8 @@ def _create_derivative_matrices(
                 )
                 # C-order flattening runs y fastest. Scale each stencil as built.
                 factors = np.asarray([1.0 / value for value in stretch], np.complex128)
-                values = (
-                    np.repeat(factors, shape[1])
-                    if axis == 0
-                    else np.tile(factors, shape[0])
-                )
+                line = factors[:, None] if axis == 0 else factors[None, :]
+                values = np.broadcast_to(line, shape).ravel()
                 matrix = sparse.diags(values, format="csc") @ matrix
             matrices.append(matrix * complex(scale, 0.0))
     return tuple(matrices)
@@ -481,7 +472,7 @@ def _pml_average_all_sides(
     shape: tuple[int, int], num_pml: tuple[int, int], tensor: np.ndarray
 ) -> np.ndarray:
     """Average diagonal material components on each boundary side."""
-    diagonal = np.asarray([tensor[c, c, :] for c in range(3)]).reshape(3, *shape)
+    diagonal = tensor.diagonal(axis1=0, axis2=1).T.reshape(3, *shape)
     out = np.ones(4, dtype=np.complex128)
     for axis, count in enumerate(num_pml):
         if count <= 0:
@@ -530,22 +521,12 @@ def _s_value(
 ) -> complex:
     """Evaluate one polynomial PML stretch factor."""
     # Defaults match PmlSpec and are overridden by a validated profile dict.
-    values = {
-        "sigma_max": 2.0,
-        "kappa_min": 1.0,
-        "kappa_max": 3.0,
-        "order": 3,
-    }
-    if profile is not None:
-        values.update(profile)
-
+    values = {} if profile is None else profile
     # Polynomial depth controls both attenuation sigma and coordinate kappa.
-    step_power = step ** int(values["order"])
-    kappa = (
-        float(values["kappa_min"])
-        + (float(values["kappa_max"]) - float(values["kappa_min"])) * step_power
-    )
-    sigma = avg_speed * (float(values["sigma_max"]) / (ETA0 * dl) * step_power)
+    step_power = step ** int(values.get("order", 3))
+    lower, upper = float(values.get("kappa_min", 1)), float(values.get("kappa_max", 3))
+    kappa = lower + (upper - lower) * step_power
+    sigma = avg_speed * (float(values.get("sigma_max", 2)) / (ETA0 * dl) * step_power)
     return complex(kappa, 0.0) + 1j * sigma / (omega * EPSILON0)
 
 
@@ -558,9 +539,11 @@ def _lorentz_orthogonalize_and_normalize(
         _normalize_to_unit_power(mode, cell_areas)
 
     # Modified Gram-Schmidt using the unconjugated Lorentz overlap.
+    lorentz_norms = np.empty(len(modes), np.complex128)
     for mode_index, mode in enumerate(modes):
-        for previous in modes[:mode_index]:
-            denom = _lorentz_overlap(previous, previous, cell_areas)
+        for index in range(mode_index):
+            previous = modes[index]
+            denom = complex(lorentz_norms[index])
             if abs(denom) <= np.finfo(float).eps:
                 continue
             coeff = _lorentz_overlap(previous, mode, cell_areas) / denom
@@ -569,24 +552,18 @@ def _lorentz_orthogonalize_and_normalize(
         # Renormalize and pin phase after each projection step.
         _normalize_to_unit_power(mode, cell_areas)
         _apply_dominant_e_phase_convention(mode)
+        lorentz_norms[mode_index] = _lorentz_overlap(mode, mode, cell_areas)
 
     # Diagnostics expose both power normalization and residual Lorentz coupling.
     power_norms = np.asarray(
         [abs(_transverse_power(mode, cell_areas)) for mode in modes], float
     )
-    lorentz_norms = np.asarray(
-        [_lorentz_overlap(mode, mode, cell_areas) for mode in modes], np.complex128
-    )
+    magnitudes = [abs(norm) for norm in lorentz_norms]
     error = 0.0
     for left_index, left in enumerate(modes):
-        for right_index, right in enumerate(modes):
-            if left_index == right_index:
-                continue
-            denom = float(
-                np.sqrt(
-                    abs(lorentz_norms[left_index]) * abs(lorentz_norms[right_index])
-                )
-            )
+        for right_index in range(left_index):
+            right = modes[right_index]
+            denom = float(np.sqrt(magnitudes[left_index] * magnitudes[right_index]))
             if denom <= np.finfo(float).eps:
                 continue
             # Track the largest normalized off-diagonal overlap.

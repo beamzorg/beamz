@@ -2,19 +2,24 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from itertools import chain
-from types import MappingProxyType
+from functools import cache
 from typing import Any, cast
 
 import numpy as np
 
+from beamz.design.structures import _positive
+
 from ..schema import (
-    ExtrudedPolygon,
+    ExtrudedPolygon as ExtrudedPolygon,
+)
+from ..schema import (
     Material,
     Object,
     Polygon,
     Scene,
-    TaperedExtrudedPolygon,
+)
+from ..schema import (
+    TaperedExtrudedPolygon as TaperedExtrudedPolygon,
 )
 
 _BUILTIN_MATERIALS_NEAR_1550_NM = {
@@ -35,73 +40,43 @@ def _polygons_by_layer(component: Any) -> Mapping[tuple[int, int], Any]:
         return component.get_polygons_points(by_spec=True)
 
 
-def _region_polygons(
-    component: Any,
-    level: Any,
-    polygons_by_layer: Mapping[tuple[int, int], Any],
-    unit_scale: float,
-) -> list[Polygon]:
-    layer_expression = getattr(level, "layer", None)
-    get_shapes = getattr(layer_expression, "get_shapes", None)
-    if callable(get_shapes):
-        region: Any = get_shapes(component)
-        database_unit = float(component.kcl.dbu)
-        scale = database_unit * unit_scale
-        result = []
-        for polygon in region.each():
-            exterior = tuple(
-                (float(point.x) * scale, float(point.y) * scale)
-                for point in polygon.each_point_hull()
-            )
-            holes = tuple(
-                tuple(
-                    (float(point.x) * scale, float(point.y) * scale)
-                    for point in polygon.each_point_hole(hole)
-                )
-                for hole in range(polygon.holes())
-            )
-            result.append(Polygon(exterior, holes))
-        return result
+def _region_polygons(component, layer, masks, unit_scale):
+    if callable(get_shapes := getattr(layer, "get_shapes", None)):
+        scale = float(component.kcl.dbu) * unit_scale
 
-    layer = (
-        (int(layer_expression[0]), int(layer_expression[1]))
-        if isinstance(layer_expression, (tuple, list)) and len(layer_expression) == 2
-        else None
-    )
-    if layer is None or layer not in polygons_by_layer:
-        return []
-    return [
-        Polygon(
-            tuple(
-                (float(x) * unit_scale, float(y) * unit_scale)
-                for x, y in np.asarray(points, dtype=float)[:, :2]
+        def ring(points):
+            return tuple(
+                (float(point.x) * scale, float(point.y) * scale) for point in points
             )
-        )
-        for points in polygons_by_layer[layer]
-    ]
+
+        region: Any = get_shapes(component)
+        for polygon in region.each():
+            holes = tuple(
+                ring(polygon.each_point_hole(index)) for index in range(polygon.holes())
+            )
+            yield Polygon(ring(polygon.each_point_hull()), holes)
+    elif isinstance(layer, (tuple, list)) and len(layer) == 2:
+        for path in masks.get(tuple(map(int, layer)), ()):
+            yield Polygon(
+                tuple(map(tuple, np.asarray(path, dtype=float)[:, :2] * unit_scale))
+            )
 
 
 def _z_to_bias_profile(value: Any) -> tuple[np.ndarray, np.ndarray]:
     """Normalize tabulated bias or approximate a callable with fixed policy."""
     if callable(value):
-        samples: dict[float, float] = {}
         knots = {0.0, 1.0}
 
+        @cache
         def evaluate(z: float) -> float:
-            if z not in samples:
-                bias = float(cast(Any, value(float(z))))
-                if not np.isfinite(bias):
-                    raise ValueError("z_to_bias callable returned a non-finite bias.")
-                samples[z] = bias
-            return samples[z]
+            bias = float(cast(Any, value(z)))
+            if not np.isfinite(bias):
+                raise ValueError("z_to_bias callable returned a non-finite bias.")
+            return bias
 
         def refine(z0: float, z1: float, depth: int) -> None:
             b0, b1 = evaluate(z0), evaluate(z1)
-            probes = (
-                z0 + 0.25 * (z1 - z0),
-                z0 + 0.5 * (z1 - z0),
-                z0 + 0.75 * (z1 - z0),
-            )
+            probes = [z0 + portion * (z1 - z0) for portion in (0.25, 0.5, 0.75)]
             error = max(
                 abs(evaluate(z) - (b0 + (z - z0) / (z1 - z0) * (b1 - b0)))
                 for z in probes
@@ -118,9 +93,8 @@ def _z_to_bias_profile(value: Any) -> tuple[np.ndarray, np.ndarray]:
             refine(middle, z1, depth + 1)
 
         refine(0.0, 1.0, 0)
-        z = np.asarray(sorted(knots), dtype=float)
-        bias = np.asarray([samples[value] for value in z], dtype=float)
-        return z, bias
+        heights = sorted(knots)
+        return np.asarray(heights), np.asarray(list(map(evaluate, heights)))
 
     if not isinstance(value, (tuple, list)) or len(value) != 2:
         raise ValueError("z_to_bias must be a (normalized_z, bias) pair or callable.")
@@ -146,16 +120,7 @@ def _z_to_bias_profile(value: Any) -> tuple[np.ndarray, np.ndarray]:
     return z, bias
 
 
-def _offset_polygon(polygon: Polygon, distance: float) -> list[Polygon]:
-    if distance == 0.0:
-        return [polygon]
-    from shapely.geometry import Polygon as ShapelyPolygon
-
-    buffered = ShapelyPolygon(polygon.exterior, polygon.holes).buffer(distance)
-    return _shapely_polygons(buffered)
-
-
-def _level_profile(level, name, downward, unit_scale):
+def _level_profile(level, name, z_start, z_end, unit_scale):
     bias_value = getattr(level, "bias", 0.0)
     if bias_value is not None and not np.isscalar(bias_value):
         raise ValueError(f"Layer {name!r}: only scalar bias is supported.")
@@ -168,13 +133,17 @@ def _level_profile(level, name, downward, unit_scale):
         or not 0 <= reference <= 1
     ):
         raise ValueError(f"Layer {name!r}: invalid bias, sidewall angle or width_to_z.")
+    downward = z_end < z_start
+    lower, upper = sorted((z_start, z_end))
     if downward:
         sidewall, reference = -sidewall, 1.0 - reference
     profile = getattr(level, "z_to_bias", None)
-    sampled = callable(profile)
+    segments = [(lower, upper, mask_bias, sidewall, reference)]
+    margin = abs(mask_bias) + (upper - lower) * abs(np.tan(np.radians(sidewall)))
+    kind = "sidewall"
     if profile is not None:
         try:
-            normalized_z, bias = _z_to_bias_profile(profile)
+            heights, bias = _z_to_bias_profile(profile)
         except ValueError as exc:
             raise ValueError(f"Layer {name!r}: {exc}") from exc
         # GDSFactory's default zero profile must not disable sidewalls.
@@ -184,47 +153,69 @@ def _level_profile(level, name, downward, unit_scale):
                     f"Layer {name!r}: specify sidewall_angle or z_to_bias, not both."
                 )
             if downward:
-                normalized_z, bias = 1 - normalized_z[::-1], bias[::-1]
-        else:
-            profile = None
-    return (
-        mask_bias,
-        sidewall,
-        reference,
-        tuple(tuple(values) for values in (normalized_z, bias))
-        if profile is not None
-        else None,
-        sampled,
-    )
+                heights, bias = 1 - heights[::-1], bias[::-1]
+            margin += float(np.max(np.abs(bias))) * unit_scale
+            kind = "tabulated"
+            knots = lower + heights * (upper - lower)
+            offsets = mask_bias + bias * unit_scale
+            angles = np.degrees(np.arctan2(-np.diff(offsets), np.diff(knots)))
+            segments = [
+                (bottom, top, offset, float(angle), 0.0)
+                for bottom, top, offset, angle in zip(
+                    knots[:-1], knots[1:], offsets[:-1], angles, strict=True
+                )
+            ]
+    if callable(profile):
+        return tuple(segments), margin, "sampled callable", 1e-3 * unit_scale
+    return tuple(segments), margin, kind, 0.0
 
 
-def _layer_geometry(level: _Layer, polygons: Sequence[Polygon], unit_scale: float):
-    """Prepare a stack of extrusion segments once for all polygons in a mask."""
-    lo, hi = level.z_bounds
-    mask, angle, reference, profile, _ = level.profile
-    segments = [(lo, hi, mask, angle or None, reference)]
-    if profile is not None:
-        z, bias = profile
-        heights = lo + np.asarray(z) * (hi - lo)
-        widths = mask + np.asarray(bias) * unit_scale
-        segments = []
-        for i in range(len(z) - 1):
-            lower, upper = heights[i : i + 2]
-            left, right = widths[i : i + 2]
-            angle = (
-                None
-                if left == right
-                else float(np.degrees(np.arctan2(left - right, upper - lower)))
-            )
-            segments.append((lower, upper, left, angle, 0.0))
+@dataclass(frozen=True)
+class _Layer:
+    name: str
+    polygons: tuple
+    background: bool
+    port_layers: frozenset
+    z_bounds: tuple[float, float]
+    material: str
+    mesh_order: int
+    priority: int
+    segments: tuple
+    margin: float
+    profile: str
+    tolerance: float
 
-    for polygon in polygons:
-        for lower, upper, offset, angle, ref in segments:
-            for shape in _offset_polygon(polygon, offset):
-                if angle is None:
-                    yield ExtrudedPolygon(shape, lower, upper)
-                else:
-                    yield TaperedExtrudedPolygon(shape, lower, upper, angle, ref)
+    def geometry(self, bounds):
+        lower, upper = self.z_bounds
+        if not np.isfinite(self.z_bounds).all():
+            raise ValueError(f"Layer {self.name!r}: zmin and thickness must be finite.")
+        if lower == upper:
+            return "zero thickness", ()
+        if bounds is not None and (upper <= bounds[0][2] or lower >= bounds[1][2]):
+            return "outside bounds", ()
+        polygons = self.polygons
+        if self.background:
+            if bounds is None:
+                raise ValueError(
+                    f"Layer {self.name!r}: background fills require bounds."
+                )
+            polygons = _fill_polygons(polygons, bounds, self.margin)
+        if not polygons:
+            return "empty mask", ()
+        if bounds is not None and not _intersects_bounds(polygons, bounds, self.margin):
+            return "outside bounds", ()
+        shapes = []
+        for polygon in polygons:
+            for bottom, top, offset, angle, reference in self.segments:
+                parts = (
+                    Polygon._from_area(polygon._area().buffer(offset))
+                    if offset
+                    else (polygon,)
+                )
+                shapes.extend(
+                    part._extrude(bottom, top, angle, reference) for part in parts
+                )
+        return ("included" if shapes else "empty after bias"), tuple(shapes)
 
 
 def _resolve_levels(
@@ -232,11 +223,9 @@ def _resolve_levels(
     *,
     material_map: Mapping[str, Material | float] | None = None,
     use_builtin_materials: bool = False,
-    background: Material | None = None,
-    unit_scale: float = 1e-6,
     bounds: tuple[Sequence[float], Sequence[float]] | None = None,
-    _padding: tuple[float, float] | None = None,
-) -> tuple[Scene, tuple[Mapping[str, Any], ...], Any]:
+    padding: tuple[float, float] | None = None,
+):
     """Convert a GDSFactory component and PDK layer stack.
 
     GDSFactory layout and layer-stack coordinates are conventionally expressed
@@ -245,95 +234,52 @@ def _resolve_levels(
     only to opt into nondispersive Si/SiO2/SiN approximations near 1.55 µm.
     """
 
-    unit_scale = float(unit_scale)
-    if not np.isfinite(unit_scale) or unit_scale <= 0.0:
-        raise ValueError("unit_scale must be finite and positive.")
     if not isinstance(use_builtin_materials, (bool, np.bool_)):
         raise TypeError("use_builtin_materials must be a boolean.")
-    background = Material() if background is None else background
     lookup = _BUILTIN_MATERIALS_NEAR_1550_NM.copy() if use_builtin_materials else {}
     for key, value in (material_map or {}).items():
         lookup[str(key).strip().lower()] = (
             value if isinstance(value, Material) else Material(float(value))
         )
-    material_ids = {background: 0}
-    bounds = _validate_bounds(bounds)
-    levels = {level.name: level for level in levels}
-    # Low mesh orders and later ties win. User objects stay above the stack.
-    ranked = sorted(levels.values(), key=lambda level: -level.mesh_order)
-    priorities = {level.name: rank for rank, level in enumerate(ranked, -len(levels))}
-    objects = []
+    groups = []
     reports = {}
-
+    next_id = 1
     # Patterned layers must be resolved before fills that infer domain bounds.
-    for level in sorted(levels.values(), key=lambda layer: layer.background):
-        name = level.name
-        if level.background and bounds is None and _padding is not None:
-            bounds = _geometry_bounds(objects, _padding)
-        z_min, z_max = level.z_bounds
+    for level in sorted(levels, key=lambda layer: layer.background):
+        if level.background and bounds is None and padding is not None:
+            bounds = _geometry_bounds(groups, padding)
+        status, shapes = level.geometry(bounds)
         record: dict[str, Any] = dict(
-            name=name, z_bounds=level.z_bounds, material=level.material, object_ids=()
+            name=level.name,
+            z_bounds=level.z_bounds,
+            material=level.material,
+            status=status,
+            object_ids=(),
         )
-        reports[name] = MappingProxyType(record)
-        if not np.isfinite(level.z_bounds).all():
-            raise ValueError(f"Layer {name!r}: zmin and thickness must be finite.")
-        if z_min == z_max:
-            record["status"] = "zero thickness"
-            continue
-        if bounds is not None and (z_max <= bounds[0][2] or z_min >= bounds[1][2]):
-            record["status"] = "outside bounds"
-            continue
-
-        mask, angle, _, profile, sampled = level.profile
-        margin = abs(mask) + (z_max - z_min) * abs(np.tan(np.radians(angle)))
-        if profile is not None:
-            margin += float(np.max(np.abs(profile[1]))) * unit_scale
-        polygons = level.polygons
-        if level.background:
-            if bounds is None:
-                raise ValueError(f"Layer {name!r}: background fills require bounds.")
-            polygons = _fill_polygons(level.exclusions, bounds, margin)
-        if not polygons:
-            record["status"] = "empty mask"
-            continue
-        if bounds is not None and not _intersects_bounds(polygons, bounds, margin):
-            record["status"] = "outside bounds"
-            continue
-
-        geometries = _layer_geometry(level, polygons, unit_scale)
-        first = next(geometries, None)
-        if first is None:
-            record["status"] = "empty after bias"
+        reports[level.name] = record
+        if not shapes:
             continue
         material = level.material.strip().lower()
         if material not in lookup:
             raise ValueError(
                 f"No BeamZ raster material is configured for PDK material "
-                f"{material!r} on layer {name!r}. Pass material_map=... "
+                f"{material!r} on layer {level.name!r}. Pass material_map=... "
                 "with the intended wavelength-dependent model, or explicitly set "
                 "use_builtin_materials=True for approximate 1.55 µm constants."
             )
-        material_id = material_ids.setdefault(lookup[material], len(material_ids))
-        first_id = len(objects) + 1
-        for geometry in chain((first,), geometries):
-            objects.append(
-                Object(geometry, material_id, priorities[name], id=len(objects) + 1)
-            )
-        kind = "tabulated" if profile is not None else "sidewall"
+        groups.append((level, lookup[material], shapes))
         record.update(
-            status="included",
             mesh_order=level.mesh_order,
-            object_ids=tuple(range(first_id, len(objects) + 1)),
-            bias_tolerance=1e-3 * unit_scale if sampled else 0.0,
-            profile="sampled callable" if sampled else kind,
+            object_ids=tuple(range(next_id, next_id + len(shapes))),
+            bias_tolerance=level.tolerance,
+            profile=level.profile,
         )
-
-    if not objects:
+        next_id += len(shapes)
+    if not groups:
         raise ValueError("No physical layer-stack levels matched component polygons.")
-    if bounds is None and _padding is not None:
-        bounds = _geometry_bounds(objects, _padding)
-    scene = Scene(tuple(material_ids), tuple(objects), 0)
-    return scene, tuple(reports[name] for name in levels), bounds
+    if bounds is None and padding is not None:
+        bounds = _geometry_bounds(groups, padding)
+    return groups, tuple(reports[level.name] for level in levels), bounds
 
 
 def _validate_bounds(bounds):
@@ -352,34 +298,16 @@ def _validate_bounds(bounds):
 
 
 def _fill_polygons(exclusions, bounds, profile_margin):
-    from shapely.geometry import Polygon as ShapelyPolygon
     from shapely.geometry import box
     from shapely.ops import unary_union
 
     # The outside rectangle is a computational boundary, not a tapered material
     # interface. Extend it beyond the domain before applying an exclusion profile.
     margin = max(np.subtract(bounds[1], bounds[0])) * 2 + profile_margin
-    area = box(
-        bounds[0][0] - margin,
-        bounds[0][1] - margin,
-        bounds[1][0] + margin,
-        bounds[1][1] + margin,
-    )
-    excluded = [ShapelyPolygon(p.exterior, p.holes) for p in exclusions]
-    if excluded:
-        area = area.difference(unary_union(excluded))
-    return _shapely_polygons(area)
-
-
-def _shapely_polygons(area):
-    return [
-        Polygon(
-            tuple(p.exterior.coords)[:-1],
-            tuple(tuple(r.coords)[:-1] for r in p.interiors),
-        )
-        for p in getattr(area, "geoms", (area,))
-        if p.geom_type == "Polygon" and not p.is_empty
-    ]
+    area = box(*np.subtract(bounds[0][:2], margin), *np.add(bounds[1][:2], margin))
+    if exclusions:
+        area = area.difference(unary_union([polygon._area() for polygon in exclusions]))
+    return Polygon._from_area(area)
 
 
 def from_gdsfactory(
@@ -401,43 +329,40 @@ def from_gdsfactory(
     slabs in older PDKs; background metadata and exclusions are also supported.
     Materials are explicit unless approximate 1.55 µm constants are opted into.
     """
-    return _resolve_levels(
+    groups, _, _ = _resolve_levels(
         _read_stack(component, layer_stack, unit_scale, fill_levels),
         material_map=material_map,
         use_builtin_materials=use_builtin_materials,
-        background=background,
-        unit_scale=unit_scale,
-        bounds=bounds,
-    )[0]
+        bounds=_validate_bounds(bounds),
+    )
+    material_ids = {Material() if background is None else background: 0}
+    objects = []
+    for level, material, shapes in groups:
+        material_id = material_ids.setdefault(material, len(material_ids))
+        for shape in shapes:
+            objects.append(
+                Object(shape, material_id, level.priority, id=len(objects) + 1)
+            )
+    return Scene(tuple(material_ids), tuple(objects))
 
 
-def _geometry_bounds(objects, padding):
-    if not objects:
+def _geometry_bounds(groups, padding):
+    if not groups:
         raise ValueError(
             "Cannot infer bounds without patterned geometry; pass bounds explicitly."
         )
-    lower, upper = [], []
-    for obj in objects:
-        g = obj.geometry
-        xy = np.asarray(g.polygon.exterior)
-        growth = 0.0
-        if isinstance(g, TaperedExtrudedPolygon):
-            h = g.z_max - g.z_min
-            slope = np.tan(np.radians(g.sidewall_angle_degrees))
-            growth = max(0.0, h * g.width_to_z * slope, -h * (1 - g.width_to_z) * slope)
-        lower.append((*(xy.min(axis=0) - growth), g.z_min))
-        upper.append((*(xy.max(axis=0) + growth), g.z_max))
+    boxes = [shape._bounds() for _, _, shapes in groups for shape in shapes]
+    lower, upper = zip(*boxes, strict=True)
     pad = np.array([padding[0], padding[0], padding[1]])
     return _validate_bounds((np.min(lower, axis=0) - pad, np.max(upper, axis=0) + pad))
 
 
 def _intersects_bounds(polygons, bounds, margin):
-    from shapely.geometry import Polygon as ShapelyPolygon
     from shapely.geometry import box
 
     domain = box(*bounds[0][:2], *bounds[1][:2])
     for polygon in polygons:
-        area = ShapelyPolygon(polygon.exterior, polygon.holes)
+        area = polygon._area()
         # Conservative envelope across the whole taper/profile, including holes.
         if margin:
             area = area.buffer(margin, join_style="mitre")
@@ -454,78 +379,53 @@ def _mesh_order(level):
     )
 
 
-def _exclusion_polygons(component, level, polygons, unit_scale):
-    from types import SimpleNamespace
-
-    result = []
-    for layer in getattr(level, "background_exclude_layers", ()):
-        from gdsfactory.technology import LogicalLayer
-
-        expression = (
-            layer if hasattr(layer, "get_shapes") else LogicalLayer(layer=layer)
-        )
-        result.extend(
-            _region_polygons(
-                component, SimpleNamespace(layer=expression), polygons, unit_scale
-            )
-        )
-    return tuple(result)
-
-
-@dataclass(frozen=True)
-class _Layer:
-    name: str
-    polygons: tuple
-    exclusions: tuple | None
-    port_layers: frozenset
-    z_bounds: tuple[float, float]
-    material: str
-    mesh_order: int
-    profile: tuple
-
-    @property
-    def background(self):
-        return self.exclusions is not None
-
-
 def _read_stack(component, stack, unit_scale=1e-6, fill_levels=()):
-    unit_scale = float(unit_scale)
-    if not np.isfinite(unit_scale) or unit_scale <= 0:
-        raise ValueError("unit_scale must be finite and positive.")
+    unit_scale = _positive("unit_scale", unit_scale)
     levels = getattr(stack, "layers", {})
     if unknown := set(fill_levels) - set(levels):
         raise ValueError(f"Unknown fill_levels: {sorted(unknown)}.")
-    polygons = _polygons_by_layer(component)
+    masks = _polygons_by_layer(component)
+    # Low mesh orders and later ties win. User objects stay above the stack.
+    orders = {name: _mesh_order(level) for name, level in levels.items()}
+    ranked = sorted(orders, key=lambda name: -orders[name])
+    priorities = dict(zip(ranked, range(-len(ranked), 0), strict=True))
     result = []
     for name, level in levels.items():
         fill = name in fill_levels or bool(getattr(level, "background", False))
-        masks = (
-            ()
-            if fill
-            else tuple(_region_polygons(component, level, polygons, unit_scale))
-        )
-        z_start = float(level.zmin) * unit_scale
-        z_end = z_start + float(level.thickness) * unit_scale
+        layer = getattr(level, "layer", None)
+        polygons = []
+        if fill:
+            for exclusion in getattr(level, "background_exclude_layers", ()):
+                from gdsfactory.technology import LogicalLayer
+
+                if not hasattr(exclusion, "get_shapes"):
+                    exclusion = LogicalLayer(layer=exclusion)
+                polygons.extend(
+                    _region_polygons(component, exclusion, masks, unit_scale)
+                )
+        else:
+            polygons.extend(_region_polygons(component, layer, masks, unit_scale))
+        start = float(level.zmin) * unit_scale
+        end = start + float(level.thickness) * unit_scale
         profile = (
-            _level_profile(level, name, z_end < z_start, unit_scale)
-            if masks or fill
-            else (0, 0, 0, None, False)
+            _level_profile(level, name, start, end, unit_scale)
+            if polygons or fill
+            else ((), 0.0, "sidewall", 0.0)
+        )
+        sources = _source_layers(layer) | _source_layers(
+            getattr(level, "derived_layer", None)
         )
         result.append(
             _Layer(
                 str(name),
-                masks,
-                _exclusion_polygons(component, level, polygons, unit_scale)
-                if fill
-                else None,
-                frozenset(
-                    _source_layers(getattr(level, "layer", None))
-                    | _source_layers(getattr(level, "derived_layer", None))
-                ),
-                (min(z_start, z_end), max(z_start, z_end)),
+                tuple(polygons),
+                fill,
+                frozenset(sources),
+                (min(start, end), max(start, end)),
                 str(getattr(level, "material", "")),
-                _mesh_order(level),
-                profile,
+                orders[name],
+                priorities[name],
+                *profile,
             )
         )
     return tuple(result)

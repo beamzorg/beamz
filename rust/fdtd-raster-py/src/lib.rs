@@ -2,13 +2,14 @@
 mod planes;
 
 use fdtd_raster_core::{
-    Grid, IntegrationOptions, OutputComponents, Quality, RasterResult, Scene, SmoothingMode,
-    TensorArray, TriangleMesh, interface_samples, rasterize_prevalidated,
+    Grid, IntegrationOptions, RasterResult, Scene, SmoothingMode, TensorArray, TriangleMesh,
+    interface_samples, rasterize_prevalidated,
 };
 use numpy::{PyArray1, PyArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use serde::de::{DeserializeOwned, value::StrDeserializer};
 
 const ENGINE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-geometry-2");
 
@@ -40,17 +41,14 @@ impl NativeCompiledScene {
         staircase_materials: Vec<usize>,
         periodic_axes: [bool; 3],
     ) -> PyResult<Py<PyAny>> {
-        let (x, y, z) = grid_edges;
-        let grid = Grid::new(x, y, z).map_err(value_error)?;
-        let mut options = integration_options(quality, "farjadpour_diagonal", components)?;
-        if staircase_materials
-            .iter()
-            .any(|&id| id >= self.scene.materials.len())
-        {
-            return Err(value_error("staircase material ID is out of range"));
-        }
-        options.staircase_materials = staircase_materials;
-        options.periodic_axes = periodic_axes;
+        let (grid, options) = self.request(
+            grid_edges,
+            quality,
+            "farjadpour_diagonal",
+            components,
+            staircase_materials,
+            periodic_axes,
+        )?;
         let samples = py.detach(|| interface_samples(&self.scene, &grid, &options));
         let result = PyDict::new(py);
         for sample in samples {
@@ -85,17 +83,14 @@ impl NativeCompiledScene {
         staircase_materials: Vec<usize>,
         periodic_axes: [bool; 3],
     ) -> PyResult<NativeRasterResult> {
-        let (x_edges, y_edges, z_edges) = grid_edges;
-        let grid = Grid::new(x_edges, y_edges, z_edges).map_err(value_error)?;
-        let mut options = integration_options(quality, smoothing, components)?;
-        if staircase_materials
-            .iter()
-            .any(|&id| id >= self.scene.materials.len())
-        {
-            return Err(value_error("staircase material ID is out of range"));
-        }
-        options.staircase_materials = staircase_materials;
-        options.periodic_axes = periodic_axes;
+        let (grid, mut options) = self.request(
+            grid_edges,
+            quality,
+            smoothing,
+            components,
+            staircase_materials,
+            periodic_axes,
+        )?;
         options.broadcast_uniform = true;
         options.compact_planes = cfg!(target_os = "linux")
             && grid.shape().into_iter().fold(1usize, usize::saturating_mul) >= 2 * 1024 * 1024;
@@ -110,37 +105,31 @@ impl NativeCompiledScene {
 impl NativeRasterResult {
     fn take_arrays(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let arrays = PyDict::new(py);
-        for (name, tensor) in ["epsilon_ex", "epsilon_ey", "epsilon_ez"]
-            .into_iter()
-            .zip(&mut self.result.epsilon)
-        {
+        let result = &mut self.result;
+        let [ex, ey, ez] = &mut result.epsilon;
+        let [hx, hy, hz] = &mut result.mu;
+        let [sx, sy, sz] = &mut result.conductivity;
+        for (name, tensor) in [
+            ("epsilon_ex", ex),
+            ("epsilon_ey", ey),
+            ("epsilon_ez", ez),
+            ("epsilon_node", &mut result.node_epsilon),
+            ("mu_hx", hx),
+            ("mu_hy", hy),
+            ("mu_hz", hz),
+            ("conductivity_ex", sx),
+            ("conductivity_ey", sy),
+            ("conductivity_ez", sz),
+            ("tensor_epsilon", &mut result.cell_epsilon),
+            ("tensor_mu", &mut result.cell_mu),
+            ("tensor_conductivity", &mut result.cell_conductivity),
+        ] {
             insert_tensor(py, &arrays, name, tensor)?;
         }
-        insert_tensor(py, &arrays, "epsilon_node", &mut self.result.node_epsilon)?;
-        for (name, tensor) in ["mu_hx", "mu_hy", "mu_hz"]
-            .into_iter()
-            .zip(&mut self.result.mu)
-        {
-            insert_tensor(py, &arrays, name, tensor)?;
-        }
-        for (name, tensor) in ["conductivity_ex", "conductivity_ey", "conductivity_ez"]
-            .into_iter()
-            .zip(&mut self.result.conductivity)
-        {
-            insert_tensor(py, &arrays, name, tensor)?;
-        }
-        insert_tensor(py, &arrays, "tensor_epsilon", &mut self.result.cell_epsilon)?;
-        insert_tensor(py, &arrays, "tensor_mu", &mut self.result.cell_mu)?;
-        insert_tensor(
-            py,
-            &arrays,
-            "tensor_conductivity",
-            &mut self.result.cell_conductivity,
-        )?;
-        arrays.set_item("scene_hash", &self.result.scene_hash)?;
+        arrays.set_item("scene_hash", &result.scene_hash)?;
         arrays.set_item(
             "diagnostics_json",
-            serde_json::to_string(&self.result.diagnostics).map_err(value_error)?,
+            serde_json::to_string(&result.diagnostics).map_err(value_error)?,
         )?;
         Ok(arrays.into_any().unbind())
     }
@@ -172,54 +161,52 @@ fn insert_tensor(
     }
 }
 
-fn integration_options(
-    quality: &str,
-    smoothing: &str,
-    components: &str,
-) -> PyResult<IntegrationOptions> {
-    let quality = match quality {
-        "fast" => Quality::Fast,
-        "balanced" => Quality::Balanced,
-        "reference" => Quality::Reference,
-        _ => {
-            return Err(PyValueError::new_err(
-                "quality must be 'fast', 'balanced', or 'reference'",
-            ));
-        }
-    };
-    let mut options = IntegrationOptions::for_quality(quality);
-    options.smoothing = match smoothing {
-        "volume" => SmoothingMode::Volume,
-        "farjadpour_diagonal" => SmoothingMode::FarjadpourDiagonal,
-        "farjadpour_full" => SmoothingMode::FarjadpourFull,
-        _ => {
-            return Err(PyValueError::new_err(
-                "smoothing must be 'volume', 'farjadpour_diagonal', or 'farjadpour_full'",
-            ));
-        }
-    };
-    let components = if let Some(name) = components.strip_prefix("solver_diagonal_") {
-        if options.smoothing != SmoothingMode::FarjadpourDiagonal {
-            return Err(PyValueError::new_err(
+fn parse<T: DeserializeOwned>(name: &str, message: &'static str) -> PyResult<T> {
+    T::deserialize(StrDeserializer::<serde::de::value::Error>::new(name))
+        .map_err(|_| PyValueError::new_err(message))
+}
+
+impl NativeCompiledScene {
+    fn request(
+        &self,
+        (x_edges, y_edges, z_edges): (Vec<f64>, Vec<f64>, Vec<f64>),
+        quality: &str,
+        smoothing: &str,
+        components: &str,
+        staircase_materials: Vec<usize>,
+        periodic_axes: [bool; 3],
+    ) -> PyResult<(Grid, IntegrationOptions)> {
+        let grid = Grid::new(x_edges, y_edges, z_edges).map_err(value_error)?;
+        let quality = parse(
+            quality,
+            "quality must be 'fast', 'balanced', or 'reference'",
+        )?;
+        let mut options = IntegrationOptions::for_quality(quality);
+        options.smoothing = parse(
+            smoothing,
+            "smoothing must be 'volume', 'farjadpour_diagonal', or 'farjadpour_full'",
+        )?;
+        let projection = components.strip_prefix("solver_diagonal_");
+        if projection.is_some() && options.smoothing != SmoothingMode::FarjadpourDiagonal {
+            return Err(value_error(
                 "solver diagonal projection requires diagonal smoothing",
             ));
         }
-        options.project_yee_diagonal = true;
-        name
-    } else {
-        components
-    };
-    options.output_components = match components {
-        "all" => OutputComponents::All,
-        "two_dimensional_tm" => OutputComponents::TwoDimensionalTm,
-        "two_dimensional_te" => OutputComponents::TwoDimensionalTe,
-        _ => {
-            return Err(PyValueError::new_err(
-                "components must be 'all', 'two_dimensional_tm', or 'two_dimensional_te'",
-            ));
+        options.project_yee_diagonal = projection.is_some();
+        options.output_components = parse(
+            projection.unwrap_or(components),
+            "components must be 'all', 'two_dimensional_tm', or 'two_dimensional_te'",
+        )?;
+        if staircase_materials
+            .iter()
+            .any(|&id| id >= self.scene.materials.len())
+        {
+            return Err(value_error("staircase material ID is out of range"));
         }
-    };
-    Ok(options)
+        options.staircase_materials = staircase_materials;
+        options.periodic_axes = periodic_axes;
+        Ok((grid, options))
+    }
 }
 
 fn value_error(error: impl std::fmt::Display) -> PyErr {

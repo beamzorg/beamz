@@ -5,13 +5,13 @@ import os
 import sys
 import time
 from contextlib import contextmanager
-from functools import wraps
+from importlib import import_module
 from pathlib import Path
 
 
 def _memory():
     try:
-        import resource
+        resource = import_module("resource")
     except ImportError:
         return {"host_peak_bytes": None, "host_rss_bytes": None}
 
@@ -41,20 +41,16 @@ def preparation_phase(name):
     started = time.perf_counter()
 
     def emit(event, **extra):
+        record = dict(
+            phase=name,
+            event=event,
+            pid=os.getpid(),
+            time_ns=time.time_ns(),
+            **_memory(),
+            **extra,
+        )
         with open(path, "a") as stream:
-            stream.write(
-                json.dumps(
-                    dict(
-                        phase=name,
-                        event=event,
-                        pid=os.getpid(),
-                        time_ns=time.time_ns(),
-                        **_memory(),
-                        **extra,
-                    )
-                )
-                + "\n"
-            )
+            stream.write(json.dumps(record) + "\n")
 
     emit("start")
     try:
@@ -71,12 +67,4 @@ def preparation_phase(name):
 
 
 def trace_preparation(name):
-    def decorate(function):
-        @wraps(function)
-        def traced(*args, **kwargs):
-            with preparation_phase(name):
-                return function(*args, **kwargs)
-
-        return traced
-
-    return decorate
+    return preparation_phase(name)

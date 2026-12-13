@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import fields, is_dataclass, replace
 from types import MappingProxyType
 from typing import Any, cast
@@ -9,6 +9,11 @@ import numpy as np
 
 from beamz._plane_array import detached_planes, physical_crop
 from beamz._region_array import broadcast_base
+
+
+def _convert(owner: Any, transform: Callable, *names: str, **options) -> None:
+    for name in names:
+        object.__setattr__(owner, name, transform(getattr(owner, name), **options))
 
 
 def readonly_array(value: Any, *, dtype: Any | None = None) -> np.ndarray:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import Any
 
 import numpy as np
@@ -15,15 +16,9 @@ from beamz.design.core import Design
 from beamz.design.materials import Material
 from beamz.design.structures import Structure
 
-from ._validation import fixed_density_masks
+from ._validation import _density_shape, _readonly_array, fixed_density_masks
 from .autodiff import compute_parameter_gradient_vjp, transform_density
 from .projections import validate_projection_options
-
-
-def _readonly_array(value, dtype=None):
-    array = np.array(value, dtype=dtype, copy=True)
-    array.setflags(write=False)
-    return array
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -262,9 +257,7 @@ class TopologySpec:
         The region mask shape for two materials, otherwise ``K - 1`` nested
         channels ``(K - 1, *region_mask.shape)``.
         """
-        if self.num_materials == 2:
-            return self.region_mask.shape
-        return (self.num_materials - 1, *self.region_mask.shape)
+        return _density_shape(self.region_mask.shape, self.num_materials)
 
     def _transform(self, density, beta, *, options: dict | None = None):
         """Filter and project latent density into traced physical density.
@@ -273,11 +266,11 @@ class TopologySpec:
         """
         import jax
 
-        if options is None:
-            options = self._transform_options
-        if self.num_materials == 2:
-            return transform_density(density, beta=beta, **options)
-        return jax.vmap(lambda d: transform_density(d, beta=beta, **options))(density)
+        settings = self._transform_options if options is None else options
+        transform = partial(transform_density, beta=beta, **settings)
+        if self.num_materials > 2:
+            return jax.vmap(transform)(density)
+        return transform(density)
 
     def beta(self, step: int, total_steps: int) -> float:
         """Return the projection strength for a continuation step.
@@ -376,24 +369,26 @@ class TopologySpec:
 
     def apply_parameter_gradient(self, state: TopologyState, gradient):
         """Advance using a gradient already differentiated to latent density."""
+        density, opt_state, change = self._update_parameters(
+            self._optimizer(), state.density, state.optimizer_state, gradient
+        )
+        return replace(state, density=density, optimizer_state=opt_state), change
+
+    def _update_parameters(self, optimizer, density, opt_state, gradient):
         import jax.numpy as jnp
 
         grad_param = jnp.asarray(gradient)
-        if grad_param.shape != state.density.shape:
+        if grad_param.shape != density.shape:
             raise ValueError("Parameter gradient must match the density shape.")
         grad_param = jnp.where(self.region_mask, grad_param, 0.0)
-        optimizer = self._optimizer()
-        opt_state = state.optimizer_state
         if opt_state is None:
-            opt_state = optimizer.init(jnp.asarray(state.density))
+            opt_state = optimizer.init(jnp.asarray(density))
         updates, opt_state = optimizer.update(-grad_param, opt_state)
         update = np.asarray(updates)
-        density = np.asarray(state.density).copy()
-        density[..., self.region_mask] += update[..., self.region_mask]
-        density = np.clip(density, 0.0, 1.0)
-        return replace(state, density=density, optimizer_state=opt_state), float(
-            np.max(np.abs(update))
-        )
+        density = np.array(density, dtype=float, copy=True)
+        np.add(density, update, where=self.region_mask, out=density)
+        np.clip(density, 0.0, 1.0, out=density)
+        return density, opt_state, float(np.max(np.abs(update)))
 
     def gradient_to_design_grid(self, grad_eps: np.ndarray) -> np.ndarray:
         """Collocate a field-grid permittivity gradient onto design cells.
@@ -430,19 +425,12 @@ def compute_overlap_gradient(
     if len(forward_fields_history) == 0 or len(adjoint_fields_history) == 0:
         raise ValueError("Field histories must be non-empty.")
 
-    forward_start = max(int(forward_start), 0)
-    adjoint_start = max(int(adjoint_start), 0)
-    fwd_hist = forward_fields_history[forward_start:]
-    adj_hist = adjoint_fields_history[adjoint_start:]
-
+    fwd_hist = forward_fields_history[max(int(forward_start), 0) :]
+    adj_hist = adjoint_fields_history[max(int(adjoint_start), 0) :]
     grad = np.zeros_like(forward_fields_history[0], dtype=float)
-
-    n_steps = min(len(fwd_hist), len(adj_hist))
-    if n_steps <= 0:
-        return grad
-
-    for i in range(n_steps):
-        grad += fwd_hist[i] * adj_hist[n_steps - 1 - i]
+    reverse = reversed(adj_hist[: len(fwd_hist)])
+    for forward, adjoint in zip(fwd_hist, reverse, strict=False):
+        grad += forward * adjoint
 
     return grad
 
@@ -462,8 +450,6 @@ def fold_high_side_yee_padding_to_shape(
 
     out = np.asarray(grad, dtype=float)
     target_shape = tuple(map(int, target_shape))
-    if out.shape == target_shape:
-        return out
     if out.ndim != len(target_shape):
         raise ValueError(
             f"Gradient ndim {out.ndim} does not match target ndim {len(target_shape)}."
@@ -510,9 +496,7 @@ def create_optimization_mask(grid, region_structure):
 
     # Mask is where permittivity > background
     # Use a safe threshold to include any partial fill
-    mask = temp_grid.permittivity > 1.001
-
-    return mask
+    return temp_grid.permittivity > 1.001
 
 
 def get_fixed_structure_mask(grid, eps_min, eps_max, design_mask):
@@ -520,13 +504,5 @@ def get_fixed_structure_mask(grid, eps_min, eps_max, design_mask):
     Identify fixed structures (waveguides) from the base permittivity grid.
     Returns boolean mask where fixed solid material exists outside design region.
     """
-    # Threshold for "solid" material. E.g. > 90% of core-clad difference
     threshold = eps_min + 0.9 * (eps_max - eps_min)
-
-    # High permittivity regions
-    high_eps = grid.permittivity >= threshold
-
-    # Exclude design region (we only care about fixed structures outside)
-    fixed_structures = high_eps & (~design_mask)
-
-    return fixed_structures
+    return (grid.permittivity >= threshold) & ~design_mask

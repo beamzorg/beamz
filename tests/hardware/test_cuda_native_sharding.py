@@ -287,7 +287,7 @@ def test_temporal_shards_exchange_fields_and_finish_tail(monkeypatch, bands):
             assert links == (False,)  # Two logical ranks share one physical device.
             with pytest.raises(ValueError, match="one entry per temporal interface"):
                 module.NativeSession._run_temporal_partitions(
-                    [shard[1] for shard in stepper.shards],
+                    [shard.owner for shard in stepper.shards],
                     spans,
                     axis,
                     1,
@@ -307,7 +307,8 @@ def test_temporal_shards_exchange_fields_and_finish_tail(monkeypatch, bands):
         # A shard's inner face is artificial. Only its outer half of a
         # normal CPML history belongs to the global physical state.
         terms = (*full.state.cpml_psi_h_terms, *full.state.cpml_psi_e_terms)
-        for rank, (_, owner, _, _) in enumerate(stepper.shards):
+        for rank, shard in enumerate(stepper.shards):
+            owner = shard.owner
             assert owner.metadata().get("rolling_band", 0) == bands[rank]
             # Compare the actual owned fields on both sides of the cut.
             # The native rank keeps an additional causal halo at the inner face.
@@ -436,7 +437,7 @@ def test_public_two_temporal_partitions_share_one_gpu(monkeypatch):
 
         from beamz.simulation.cuda.engine._runtime import _SESSIONS
 
-        owners = [owner for _, owner, _, _ in _SESSIONS[sim].shards]
+        owners = [shard.owner for shard in _SESSIONS[sim].shards]
         planned = sum(result.cuda_plan["shard_payload_bytes"])
         assert all(owner.metadata()["moving_macro_slab_count"] == 2 for owner in owners)
         assert planned == sum(

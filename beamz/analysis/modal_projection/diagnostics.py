@@ -4,6 +4,15 @@ from __future__ import annotations
 
 import numpy as np
 
+_RECONSTRUCTION_DEFAULTS = {
+    "residual": np.nan,
+    "residual_e": np.nan,
+    "residual_h": np.nan,
+    "residual_balanced": np.nan,
+    "e_scale": np.nan + 0j,
+    "h_scale": np.nan + 0j,
+}
+
 
 def _relative_residual(target, reconstruction):
     denom = float(np.linalg.norm(target))
@@ -30,14 +39,7 @@ def _modal_projection_reconstruction_diagnostics_from_matrix(
     component_slices=(),
 ):
     matrix = np.asarray(mode_matrix, dtype=np.complex128)
-    result = {
-        "residual": np.nan,
-        "residual_e": np.nan,
-        "residual_h": np.nan,
-        "residual_balanced": np.nan,
-        "e_scale": np.nan + 0j,
-        "h_scale": np.nan + 0j,
-    }
+    result = _RECONSTRUCTION_DEFAULTS.copy()
     if matrix.ndim != 2 or not matrix.size:
         return result
     target = np.asarray(field_vec, dtype=np.complex128).ravel()[: len(matrix)]

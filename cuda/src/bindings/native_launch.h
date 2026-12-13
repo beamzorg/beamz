@@ -4,6 +4,20 @@
 #include "abi_layout.h"
 #include "launch.h"
 
+inline void BeamzDenseStrides(BeamzBuffer& buffer) {
+  buffer.row_stride = static_cast<int32_t>(buffer.dims[2]);
+  buffer.plane_stride = static_cast<int32_t>(buffer.dims[1] * buffer.dims[2]);
+}
+
+inline int BeamzYeeStagger(int component, int axis) {
+  return (component % 3 == 2 - axis) != (component >= 3);
+}
+
+inline BeamzTensorLaunch BeamzTensor(const BeamzBuffer* inputs, const BeamzBuffer* curls) {
+  return {inputs[0], inputs[1], {inputs[2], inputs[3], inputs[4]},
+          {curls[0], curls[1], curls[2]}};
+}
+
 struct BeamzProgramAttributes {
   int abi_version = beamz::cuda::abi::kAbiVersion;
   int cuda_flags = beamz::cuda::abi::kBeamzGraphCache;

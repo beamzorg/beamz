@@ -150,6 +150,9 @@ nanobind_add_module(
   src/physics/tensor/tensor_media.cu
 )
 target_compile_features(_cuda PRIVATE cxx_std_17)
+if(MSVC)
+  target_compile_options(_cuda PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/Zc:preprocessor>)
+endif()
 target_include_directories(_cuda PRIVATE "${JAX_FFI_INCLUDE}" ${BEAMZ_CUDA_INCLUDE_DIRS} ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
 target_link_libraries(_cuda PRIVATE beamz_cuda_core beamz_cuda_native)
 set_target_properties(

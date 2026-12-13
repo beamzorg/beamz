@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, cast, get_args
+from typing import Any, Literal, cast
 
 import numpy as np
 
 from beamz._helpers import positive_float
 from beamz.devices._immutable import (
+    _convert,
     _wavevector,
     canonical_tuple,
     finite_tuple,
@@ -19,19 +20,13 @@ from beamz.devices._immutable import (
     normalize_source_signal,
     shifted_center,
 )
-from beamz.devices.modes.specs import (
-    ModeData,
-    ModeSpec,
-)
+from beamz.devices.modes.fields import SIGNED_AXES
+from beamz.devices.modes.fields import AxisName as FieldAxis3D
+from beamz.devices.modes.fields import ComponentIndex as FieldIndex3D
+from beamz.devices.modes.fields import DirectionName as Direction3D
+from beamz.devices.modes.specs import ModeData, ModeSpec
 
 from .time import chebyshev_frequency_nodes
-
-Direction3D = Literal["+x", "-x", "+y", "-y", "+z", "-z"]
-
-FieldAxis3D = Literal["x", "y", "z"]
-
-
-FieldIndex3D = tuple[int | slice, int | slice, int | slice]
 
 
 @dataclass(frozen=True)
@@ -50,11 +45,7 @@ class FieldProfile3D:
     power_weights: Mapping[str, np.ndarray] = field(default_factory=dict)
 
     def __post_init__(self):
-        object.__setattr__(self, "components", immutable_snapshot(self.components))
-        object.__setattr__(self, "indices", immutable_snapshot(self.indices))
-        object.__setattr__(
-            self, "power_weights", immutable_snapshot(self.power_weights)
-        )
+        _convert(self, immutable_snapshot, "components", "indices", "power_weights")
 
 
 SourceDirection = Literal["+", "-"]
@@ -70,6 +61,25 @@ def plane_axis_and_spans(plane):
         raise ValueError("A modal plane size must contain exactly one zero extent.")
     i = zeros[0]
     return "xyz"[i], center, size[:i] + size[i + 1 :]
+
+
+def _source_spectrum(source_time, freqs, normalize, *, carrier=None):
+    frequency = np.asarray(freqs, float)
+    if normalize and hasattr(source_time, "dft_normalization_spectrum"):
+        spectrum = np.asarray(
+            source_time.dft_normalization_spectrum(frequency), complex
+        )
+        if carrier is not None:
+            spectrum = spectrum * np.sqrt(np.maximum(frequency, 0.0) / carrier)
+        return spectrum
+    if not hasattr(source_time, "spectrum"):
+        return None
+    try:
+        return np.asarray(source_time.spectrum(frequency, normalize=normalize), complex)
+    except TypeError:
+        if carrier is not None:
+            raise
+        return np.asarray(source_time.spectrum(frequency), complex)
 
 
 class _Source:
@@ -208,16 +218,8 @@ class ModeSource(_Source):
 
         Normalization of a tapered launch uses the simulation's sampling clock.
         """
-        frequency = np.asarray(freqs, dtype=float)
-        if normalize and hasattr(self.source_time, "dft_normalization_spectrum"):
-            spectrum = self.source_time.dft_normalization_spectrum(frequency)
-            return np.asarray(spectrum, dtype=np.complex128) * np.sqrt(
-                np.maximum(frequency, 0.0) / self.frequency
-            )
-        if not hasattr(self.source_time, "spectrum"):
-            return None
-        return np.asarray(
-            self.source_time.spectrum(frequency, normalize=normalize), complex
+        return _source_spectrum(
+            self.source_time, freqs, normalize, carrier=self.frequency
         )
 
     def launch_power_normalization_spectrum(self, freqs, *, fields=None, dt=None):
@@ -361,17 +363,11 @@ class GaussianBeamSource(_Source):
         object.__setattr__(self, "size", canonical_tuple(self.size, dtype=float))
         object.__setattr__(self, "source_time", immutable_snapshot(self.source_time))
         direction = str(self.direction)
-        if direction not in get_args(Direction3D):
+        if direction not in SIGNED_AXES:
             raise ValueError(f"Unsupported GaussianBeamSource direction {direction!r}.")
         object.__setattr__(self, "direction", direction)
-        for name in (
-            "angle_theta",
-            "angle_phi",
-            "pol_angle",
-            "waist_distance",
-            "background_index",
-        ):
-            object.__setattr__(self, name, float(getattr(self, name)))
+        _convert(self, float, "angle_theta", "angle_phi", "pol_angle")
+        _convert(self, float, "waist_distance", "background_index")
         for name in ("waist_radius", "wavelength"):
             value = getattr(self, name)
             if value is not None:
@@ -410,22 +406,7 @@ class GaussianBeamSource(_Source):
         normalize : bool, default=True
             Apply the waveform's DFT normalization when available.
         """
-        source_time = self.source_time
-        if source_time is None:
-            return None
-        frequency = np.asarray(freqs, float)
-        if normalize and hasattr(source_time, "dft_normalization_spectrum"):
-            return np.asarray(
-                source_time.dft_normalization_spectrum(frequency), complex
-            )
-        if not hasattr(source_time, "spectrum"):
-            return None
-        try:
-            return np.asarray(
-                source_time.spectrum(frequency, normalize=normalize), complex
-            )
-        except TypeError:
-            return np.asarray(source_time.spectrum(frequency), complex)
+        return _source_spectrum(self.source_time, freqs, normalize)
 
 
 @dataclass(frozen=True, slots=True)
@@ -461,10 +442,8 @@ class CustomSource(_Source):
     target_shape: tuple[int, ...]
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "component", str(self.component))
-        object.__setattr__(self, "timing", str(self.timing))
-        for name in ("index", "coeff", "waveform"):
-            object.__setattr__(self, name, immutable_snapshot(getattr(self, name)))
+        _convert(self, str, "component", "timing")
+        _convert(self, immutable_snapshot, "index", "coeff", "waveform")
         object.__setattr__(self, "target_shape", tuple(map(int, self.target_shape)))
 
     def shifted(self, offset):

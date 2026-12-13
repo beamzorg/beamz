@@ -1,11 +1,13 @@
 use std::array::from_fn;
 
-use geo::{Area, BooleanOps, Coord, LineString, Polygon as GeoPolygon, Rect};
+use geo::{Area, BooleanOps, LineString, Polygon as GeoPolygon, Rect};
 use serde::{Deserialize, Serialize};
 
+use crate::spatial::Bvh;
 use crate::{RasterError, Result, TriangleMesh};
 
 pub type Vec3 = [f64; 3];
+type Point2 = [f64; 2];
 
 /// A plane containing a positive-area surface patch inside a raster support.
 #[derive(Clone, Copy, Debug)]
@@ -16,6 +18,14 @@ pub(crate) struct PlanarPatch {
 }
 
 impl PlanarPatch {
+    pub(crate) fn new(plane_points: [Vec3; 3], normal: Vec3) -> Self {
+        Self {
+            point: plane_points[0],
+            normal,
+            plane_points,
+        }
+    }
+
     pub(crate) fn coplanar_with(&self, other: &Self) -> bool {
         let coord = |p: Vec3| robust::Coord3D {
             x: p[0],
@@ -43,12 +53,10 @@ pub(crate) enum InterfaceAssessment {
 /// describe the same lamination. Patches are aligned to the first reliable
 /// normal before accumulation. Every distinct direction is checked against
 /// every earlier one so a broad fan cannot be hidden by a central first patch.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct InterfaceEvidence {
-    reference: Option<Vec3>,
     directions: Vec<Vec3>,
     aligned_sum: Vec3,
-    total_weight: f64,
     minimum_alignment: f64,
     ambiguous: bool,
 }
@@ -56,12 +64,8 @@ pub(crate) struct InterfaceEvidence {
 impl InterfaceEvidence {
     pub(crate) fn new(minimum_alignment: f64) -> Self {
         Self {
-            reference: None,
-            directions: Vec::new(),
-            aligned_sum: [0.0; 3],
-            total_weight: 0.0,
             minimum_alignment,
-            ambiguous: false,
+            ..Self::default()
         }
     }
 
@@ -69,57 +73,49 @@ impl InterfaceEvidence {
         if self.ambiguous {
             return;
         }
-        let length = dot3(normal, normal).sqrt();
-        if !weight.is_finite() || weight <= 0.0 || !length.is_finite() || length == 0.0 {
+        let Some(mut unit) = unit(normal) else { return };
+        if !weight.is_finite() || weight <= 0.0 {
             return;
         }
-        let mut unit = normal.map(|value| value / length);
         if self
             .directions
-            .iter()
-            .any(|existing| dot3(*existing, unit).abs() < self.minimum_alignment)
+            .first()
+            .is_some_and(|&first| dot3(first, unit) < 0.0)
         {
-            self.ambiguous = true;
-            return;
+            unit = unit.map(|value| -value);
         }
-        if let Some(reference) = self.reference {
-            let alignment = dot3(reference, unit);
-            if alignment < 0.0 {
-                unit = unit.map(|value| -value);
+        let mut distinct = true;
+        for &earlier in &self.directions {
+            let alignment = dot3(earlier, unit).abs();
+            if alignment < self.minimum_alignment {
+                self.ambiguous = true;
+                return;
             }
-        } else {
-            self.reference = Some(unit);
+            distinct &= alignment < 1.0 - 64.0 * f64::EPSILON;
         }
-        if !self
-            .directions
-            .iter()
-            .any(|existing| dot3(*existing, unit).abs() >= 1.0 - 64.0 * f64::EPSILON)
-        {
+        if distinct {
             self.directions.push(unit);
         }
         for (target, value) in self.aligned_sum.iter_mut().zip(unit) {
             *target += weight * value;
         }
-        self.total_weight += weight;
     }
 
-    pub(crate) fn mark_ambiguous(&mut self) {
-        self.ambiguous = true;
+    fn faces(&mut self, volume: &Aabb, axis: usize, limits: [f64; 2], area: f64) {
+        for (coordinate, sign) in limits.into_iter().zip([-1.0, 1.0]) {
+            if strictly_inside(coordinate, volume.min[axis], volume.max[axis]) {
+                let mut normal = [0.0; 3];
+                normal[axis] = sign;
+                self.add(normal, area);
+            }
+        }
     }
 
     pub(crate) fn assess(self) -> InterfaceAssessment {
         if self.ambiguous {
             return InterfaceAssessment::MultipleOrientations;
         }
-        if self.reference.is_none() || self.total_weight <= 0.0 {
-            return InterfaceAssessment::Missing;
-        }
-        let length = dot3(self.aligned_sum, self.aligned_sum).sqrt();
-        if !length.is_finite() || length == 0.0 {
-            InterfaceAssessment::Missing
-        } else {
-            InterfaceAssessment::Laminar(self.aligned_sum.map(|value| value / length))
-        }
+        unit(self.aligned_sum).map_or(InterfaceAssessment::Missing, InterfaceAssessment::Laminar)
     }
 }
 
@@ -129,7 +125,35 @@ pub struct Aabb {
     pub max: Vec3,
 }
 
+fn point_bounds<const N: usize>(points: &[[f64; N]]) -> [[f64; N]; 2] {
+    let mut min = [f64::INFINITY; N];
+    let mut max = [f64::NEG_INFINITY; N];
+    for point in points {
+        for axis in 0..N {
+            min[axis] = min[axis].min(point[axis]);
+            max[axis] = max[axis].max(point[axis]);
+        }
+    }
+    [min, max]
+}
+
 impl Aabb {
+    pub(crate) fn around(points: &[Vec3]) -> Self {
+        let [min, max] = point_bounds(points);
+        Self { min, max }
+    }
+
+    fn from_xy(min: Point2, max: Point2, heights: [f64; 2]) -> Self {
+        Self {
+            min: [min[0], min[1], heights[0]],
+            max: [max[0], max[1], heights[1]],
+        }
+    }
+
+    pub(crate) fn xy_rect(&self) -> Rect<f64> {
+        Rect::new((self.min[0], self.min[1]), (self.max[0], self.max[1]))
+    }
+
     pub fn new(min: Vec3, max: Vec3) -> Result<Self> {
         if min.iter().chain(max.iter()).any(|v| !v.is_finite())
             || (0..3).any(|axis| max[axis] < min[axis])
@@ -151,6 +175,10 @@ impl Aabb {
 
     pub fn contains_half_open(&self, point: Vec3) -> bool {
         (0..3).all(|axis| point[axis] >= self.min[axis] && point[axis] < self.max[axis])
+    }
+
+    pub(crate) fn encloses(&self, other: &Self) -> bool {
+        (0..3).all(|axis| self.min[axis] <= other.min[axis] && other.max[axis] <= self.max[axis])
     }
 
     pub fn intersection(&self, other: &Self) -> Option<Self> {
@@ -176,9 +204,21 @@ impl Aabb {
         (high.min(self.max[2]) - low.max(self.min[2])).max(0.0)
     }
 
+    fn squared_distances<const N: usize>(&self, point: [f64; N]) -> [f64; 2] {
+        let mut nearest = 0.0;
+        let mut farthest = 0.0;
+        for (axis, coordinate) in point.into_iter().enumerate() {
+            let lower = self.min[axis] - coordinate;
+            let upper = coordinate - self.max[axis];
+            nearest += lower.max(upper).max(0.0).powi(2);
+            farthest += lower.abs().max(upper.abs()).powi(2);
+        }
+        [nearest, farthest]
+    }
+
     fn crosses_radius<const N: usize>(&self, center: [f64; N], radius: f64) -> bool {
-        minimum_squared_distance(center, self) < radius * radius
-            && maximum_squared_distance(center, self) >= radius * radius
+        let [near, far] = self.squared_distances(center);
+        near < radius * radius && far >= radius * radius
     }
 
     pub fn center(&self) -> Vec3 {
@@ -211,7 +251,7 @@ pub struct Polygon2 {
     pub(crate) cache: PolygonCache,
 }
 
-/// Bounds and, for polygons with many edges, a uniform bin index of edges,
+/// Bounds and, for polygons with many edges, a hierarchy of edge bounds,
 /// built on first use. Queries visit candidate edges in ring order, so every
 /// indexed scan visits the edges the full scan would act on, in its order.
 #[derive(Clone, Default)]
@@ -233,88 +273,45 @@ impl std::fmt::Debug for PolygonCache {
 const EDGE_INDEX_MIN_EDGES: usize = 64;
 
 pub struct PolygonIndex {
-    bounds: [[f64; 2]; 2],
-    edges: Option<EdgeBins>,
+    bounds: [Point2; 2],
+    rectangular: bool,
+    edges: Option<IndexedEdges>,
 }
 
-struct EdgeBins {
-    origin: [f64; 2],
-    scale: [f64; 2],
-    bins: [usize; 2],
-    starts: Vec<u32>,
-    ids: Vec<u32>,
-    /// First global edge ID of each ring (exterior first), then the total.
-    ring_starts: Vec<usize>,
+type Edge = (usize, Point2, Point2);
+
+struct IndexedEdges {
+    tree: Bvh,
+    segments: Vec<Edge>,
     /// +1 where a ring has the orientation its role expects (exterior
     /// counter-clockwise, holes clockwise), else -1.
     orientation: Vec<f64>,
 }
 
-impl EdgeBins {
-    fn bin(&self, axis: usize, value: f64) -> usize {
-        let index = ((value - self.origin[axis]) * self.scale[axis]).floor();
-        if index.is_nan() || index <= 0.0 {
-            0
-        } else {
-            (index as usize).min(self.bins[axis] - 1)
-        }
-    }
-
-    fn slice(&self, x: usize, y: usize) -> &[u32] {
-        let bin = y * self.bins[0] + x;
-        &self.ids[self.starts[bin] as usize..self.starts[bin + 1] as usize]
-    }
-
-    /// Visit, in ascending order and once each, the IDs of the edges whose
-    /// bins meet the closed box, until ``visit`` returns true.
-    fn any(&self, min: [f64; 2], max: [f64; 2], mut visit: impl FnMut(u32) -> bool) -> bool {
-        let (x0, x1) = (self.bin(0, min[0]), self.bin(0, max[0]));
-        let (y0, y1) = (self.bin(1, min[1]), self.bin(1, max[1]));
-        if x0 == x1 && y0 == y1 {
-            // A bin lists its edges in ascending order.
-            return self.slice(x0, y0).iter().any(|&id| visit(id));
-        }
-        self.query(min, max).into_iter().any(visit)
-    }
-
-    /// Sorted, distinct IDs of the edges whose bins meet the closed box.
-    fn query(&self, min: [f64; 2], max: [f64; 2]) -> Vec<u32> {
-        let (x0, x1) = (self.bin(0, min[0]), self.bin(0, max[0]));
-        let (y0, y1) = (self.bin(1, min[1]), self.bin(1, max[1]));
-        let mut ids = Vec::new();
-        for y in y0..=y1 {
-            let row = y * self.bins[0];
-            let (start, end) = (
-                self.starts[row + x0] as usize,
-                self.starts[row + x1 + 1] as usize,
-            );
-            ids.extend_from_slice(&self.ids[start..end]);
-        }
-        ids.sort_unstable();
-        ids.dedup();
-        ids
-    }
-
-    fn ring_of(&self, id: usize) -> usize {
-        self.ring_starts.partition_point(|&start| start <= id) - 1
+impl IndexedEdges {
+    /// Each segment occurs once, even when it spans the entire scan line.
+    fn scan(&self, axis: usize, coordinate: f64) -> impl Iterator<Item = Edge> {
+        self.tree
+            .candidates(move |bounds| {
+                bounds.min[axis] <= coordinate && coordinate <= bounds.max[axis]
+            })
+            .map(|index| self.segments[index])
     }
 }
 
+fn ring_edges(ring: &[Point2]) -> impl Iterator<Item = (Point2, Point2)> {
+    (0..ring.len()).map(|index| (ring[index], ring[(index + 1) % ring.len()]))
+}
+
 impl Polygon2 {
-    fn ring(&self, index: usize) -> &[[f64; 2]] {
-        if index == 0 {
-            &self.exterior
-        } else {
-            &self.holes[index - 1]
-        }
+    fn rings(&self) -> impl Iterator<Item = &Vec<Point2>> {
+        std::iter::once(&self.exterior).chain(&self.holes)
     }
 
-    fn edge(&self, bins: &EdgeBins, id: u32) -> (usize, [f64; 2], [f64; 2]) {
-        let id = id as usize;
-        let ring = bins.ring_of(id);
-        let points = self.ring(ring);
-        let index = id - bins.ring_starts[ring];
-        (ring, points[index], points[(index + 1) % points.len()])
+    fn segments(&self) -> impl Iterator<Item = Edge> {
+        self.rings().enumerate().flat_map(|(ring, points)| {
+            ring_edges(points).map(move |(start, end)| (ring, start, end))
+        })
     }
 
     fn index(&self) -> &PolygonIndex {
@@ -324,88 +321,45 @@ impl Polygon2 {
     }
 
     fn build_index(&self) -> PolygonIndex {
-        let mut min = [f64::INFINITY; 2];
-        let mut max = [f64::NEG_INFINITY; 2];
-        for point in &self.exterior {
-            for axis in 0..2 {
-                min[axis] = min[axis].min(point[axis]);
-                max[axis] = max[axis].max(point[axis]);
-            }
-        }
-        let bounds = [min, max];
-        let rings = 1 + self.holes.len();
-        let mut ring_starts = Vec::with_capacity(rings + 1);
-        ring_starts.push(0);
-        for ring in 0..rings {
-            ring_starts.push(ring_starts[ring] + self.ring(ring).len());
-        }
-        let count = ring_starts[rings];
-        let extent = [max[0] - min[0], max[1] - min[1]];
-        if count < EDGE_INDEX_MIN_EDGES || !(extent[0] > 0.0 && extent[1] > 0.0) {
-            return PolygonIndex {
-                bounds,
-                edges: None,
-            };
-        }
-        // About two bins per edge, of similar aspect: measured fastest on a
-        // 22k-edge polygon.
-        let target = count as f64 * 2.0;
-        let nx = ((target * extent[0] / extent[1]).sqrt().ceil() as usize).clamp(1, 2048);
-        let ny = ((target / nx as f64).ceil() as usize).clamp(1, 2048);
-        let mut bins = EdgeBins {
-            origin: min,
-            scale: [nx as f64 / extent[0], ny as f64 / extent[1]],
-            bins: [nx, ny],
-            starts: vec![0; nx * ny + 1],
-            ids: Vec::new(),
-            ring_starts,
-            orientation: (0..rings)
-                .map(|ring| {
-                    if (signed_area(self.ring(ring)) > 0.0) == (ring == 0) {
-                        1.0
-                    } else {
-                        -1.0
-                    }
+        let [min, max] = point_bounds(&self.exterior);
+        // Keep the analytic box path after material unions turn boxes into
+        // polygons. Overlay quantization on an already rectangular clipping
+        // problem can otherwise perturb aligned, mirror-symmetric Yee slices.
+        let rectangular = self.holes.is_empty()
+            && ring_edges(&self.exterior).all(|(start, end)| {
+                (0..2).any(|axis| {
+                    start[axis] == end[axis] && [min[axis], max[axis]].contains(&start[axis])
                 })
-                .collect(),
-        };
-        let mut ranges = Vec::with_capacity(count);
-        for ring in 0..rings {
-            let points = self.ring(ring);
-            for index in 0..points.len() {
-                let a = points[index];
-                let b = points[(index + 1) % points.len()];
-                let range = [
-                    bins.bin(0, a[0].min(b[0])),
-                    bins.bin(0, a[0].max(b[0])),
-                    bins.bin(1, a[1].min(b[1])),
-                    bins.bin(1, a[1].max(b[1])),
-                ];
-                for y in range[2]..=range[3] {
-                    for x in range[0]..=range[1] {
-                        bins.starts[y * nx + x + 1] += 1;
-                    }
+            });
+        let count = self.rings().map(Vec::len).sum::<usize>();
+        let edges = (count >= EDGE_INDEX_MIN_EDGES && (0..2).all(|axis| max[axis] > min[axis]))
+            .then(|| {
+                let segments: Vec<_> = self.segments().collect();
+                let tree = Bvh::build(count, |index| {
+                    let (_, start, end) = segments[index];
+                    [start, end].map(|[horizontal, vertical]| [horizontal, vertical, 0.0])
+                });
+                let orientation = self
+                    .rings()
+                    .enumerate()
+                    .map(|(ring, points)| {
+                        if (signed_area(points) > 0.0) == (ring == 0) {
+                            1.0
+                        } else {
+                            -1.0
+                        }
+                    })
+                    .collect();
+                IndexedEdges {
+                    tree,
+                    segments,
+                    orientation,
                 }
-                ranges.push(range);
-            }
-        }
-        for bin in 0..nx * ny {
-            bins.starts[bin + 1] += bins.starts[bin];
-        }
-        let mut cursor = bins.starts.clone();
-        bins.ids = vec![0; bins.starts[nx * ny] as usize];
-        for (id, range) in ranges.iter().enumerate() {
-            for y in range[2]..=range[3] {
-                for x in range[0]..=range[1] {
-                    let slot = &mut cursor[y * nx + x];
-                    bins.ids[*slot as usize] = id as u32;
-                    *slot += 1;
-                }
-            }
-        }
+            });
         PolygonIndex {
-            bounds,
-            edges: Some(bins),
+            bounds: [min, max],
+            rectangular,
+            edges,
         }
     }
 
@@ -417,142 +371,108 @@ impl Polygon2 {
         max: [f64; 2],
         mut visit: impl FnMut(usize, [f64; 2], [f64; 2]) -> bool,
     ) -> bool {
-        if let Some(bins) = &self.index().edges {
-            return bins.any(min, max, |id| {
-                let (ring, a, b) = self.edge(bins, id);
-                visit(ring, a, b)
-            });
-        }
-        (0..1 + self.holes.len()).any(|ring| {
-            let points = self.ring(ring);
-            (0..points.len())
-                .any(|index| visit(ring, points[index], points[(index + 1) % points.len()]))
+        let Some(edges) = &self.index().edges else {
+            return self
+                .segments()
+                .any(|(ring, start, end)| visit(ring, start, end));
+        };
+        let bounds = Aabb::from_xy(min, max, [0.0; 2]);
+        let mut ids: Vec<_> = edges.tree.query(&bounds).collect();
+        ids.sort_unstable();
+        ids.into_iter().any(|index| {
+            let (ring, start, end) = edges.segments[index];
+            visit(ring, start, end)
         })
+    }
+
+    fn clipped_edges(
+        &self,
+        rect: &Aabb,
+        mut visit: impl FnMut(Point2, Point2, f64) -> bool,
+    ) -> bool {
+        self.for_each_edge_near(
+            [rect.min[0], rect.min[1]],
+            [rect.max[0], rect.max[1]],
+            |_, start, end| {
+                clipped_segment_length(start, end, rect)
+                    .is_some_and(|length| visit(start, end, length))
+            },
+        )
     }
 
     /// Exact area of the polygon inside ``rect`` from the edges near it: the
     /// boundary integral of (x - x_min) dy over the polygon's edges inside the
     /// open rectangle, plus the rectangle's right side where the polygon lies
     /// just inside it. The other sides add nothing to that integral.
-    fn local_intersection_area(&self, bins: &EdgeBins, rect: &Aabb) -> f64 {
-        let ([x0, y0], [x1, y1]) = ([rect.min[0], rect.min[1]], [rect.max[0], rect.max[1]]);
+    fn local_intersection_area(&self, edges: &IndexedEdges, rect: &Aabb) -> f64 {
+        let [x0, y0, _] = rect.min;
+        let [x1, y1, _] = rect.max;
         let mut integral = 0.0;
-        bins.any([x0, y0], [x1, y1], |id| {
-            let (ring, a, b) = self.edge(bins, id);
-            if a[0].max(b[0]) <= x0
-                || a[0].min(b[0]) >= x1
-                || a[1].max(b[1]) <= y0
-                || a[1].min(b[1]) >= y1
-            {
-                return false;
-            }
-            let delta = [b[0] - a[0], b[1] - a[1]];
-            let (mut low, mut high) = (0.0_f64, 1.0_f64);
-            for (p, q) in [
-                (-delta[0], a[0] - x0),
-                (delta[0], x1 - a[0]),
-                (-delta[1], a[1] - y0),
-                (delta[1], y1 - a[1]),
-            ] {
-                if p == 0.0 {
-                    continue;
-                }
-                let t = q / p;
-                if p < 0.0 {
-                    low = low.max(t);
-                } else {
-                    high = high.min(t);
-                }
-            }
-            if high > low {
-                let start = [a[0] + low * delta[0] - x0, a[1] + low * delta[1]];
-                let end = [a[0] + high * delta[0] - x0, a[1] + high * delta[1]];
+        self.for_each_edge_near([x0, y0], [x1, y1], |ring, start, end| {
+            if let Some([low, high]) = clipped_interval(start, end, rect, 0.0) {
+                let point = |fraction| {
+                    [
+                        start[0] + fraction * (end[0] - start[0]) - x0,
+                        start[1] + fraction * (end[1] - start[1]),
+                    ]
+                };
+                let [lower, upper] = [low, high].map(point);
                 integral +=
-                    bins.orientation[ring] * (end[1] - start[1]) * 0.5 * (start[0] + end[0]);
+                    edges.orientation[ring] * (upper[1] - lower[1]) * 0.5 * (lower[0] + upper[0]);
             }
             false
         });
         // Heights where the vertical line just left of x1 crosses the boundary.
-        // A whole line crosses the boundary an even number of times, so the
-        // parity at y0 follows from the crossings on either side of it; scan
-        // whichever end of the bin column is shorter. An edge spans several
-        // bins of the column; count it once, in the first bin scanned. One
-        // extra bin covers a crossing rounded just past the end of its edge.
-        let column = bins.bin(0, x1);
-        let (low_row, high_row) = (bins.bin(1, y0), bins.bin(1, y1));
-        let upward = low_row + high_row < bins.bins[1];
-        let rows = if upward {
-            0..(high_row + 2).min(bins.bins[1])
-        } else {
-            low_row.saturating_sub(1)..bins.bins[1]
-        };
-        let start = rows.start;
-        let (mut crossings, mut outside_parity) = (Vec::new(), false);
-        for row in rows {
-            for &id in bins.slice(column, row) {
-                let (_, a, b) = self.edge(bins, id);
-                if !(a[0].min(b[0]) < x1 && x1 <= a[0].max(b[0]))
-                    || bins.bin(1, a[1].min(b[1])).max(start) != row
-                {
-                    continue;
-                }
-                let y = if a[0] == x1 {
-                    a[1]
-                } else if b[0] == x1 {
-                    b[1]
-                } else {
-                    a[1] + (x1 - a[0]) * (b[1] - a[1]) / (b[0] - a[0])
-                };
-                if y > y0 && y < y1 {
-                    crossings.push(y);
-                } else if (y <= y0) == upward {
-                    outside_parity = !outside_parity;
-                }
+        // Crossings below y0 determine the initial parity, including at a vertex.
+        let mut crossings = Vec::new();
+        let mut inside = false;
+        for (_, start, end) in edges.scan(0, x1) {
+            if (start[0] < x1) == (end[0] < x1) {
+                continue;
+            }
+            let height = if start[0] == x1 {
+                start[1]
+            } else if end[0] == x1 {
+                end[1]
+            } else {
+                start[1] + (x1 - start[0]) * (end[1] - start[1]) / (end[0] - start[0])
+            };
+            if height <= y0 {
+                inside = !inside;
+            } else if height < y1 {
+                crossings.push(height);
             }
         }
         crossings.sort_unstable_by(f64::total_cmp);
-        // Crossings above y1 (scanning down) pair with those inside the
-        // rectangle: those below y0 number as many, modulo two, as the rest.
-        let mut inside = if upward {
-            outside_parity
-        } else {
-            outside_parity != (crossings.len() % 2 == 1)
-        };
         let mut from = y0;
         let mut length = 0.0;
-        for &y in &crossings {
+        for height in crossings.into_iter().chain([y1]) {
             if inside {
-                length += y - from;
+                length += height - from;
             }
             inside = !inside;
-            from = y;
-        }
-        if inside {
-            length += y1 - from;
+            from = height;
         }
         (integral + (x1 - x0) * length).clamp(0.0, (x1 - x0) * (y1 - y0))
     }
 
     pub fn new(exterior: Vec<[f64; 2]>, holes: Vec<Vec<[f64; 2]>>) -> Result<Self> {
         let exterior = normalize_ring(exterior, true, "exterior")?;
-        let mut normalized_holes = Vec::with_capacity(holes.len());
-        for (index, hole) in holes.into_iter().enumerate() {
-            normalized_holes.push(normalize_ring(hole, false, &format!("hole {index}"))?);
-        }
-        let result = Self {
-            exterior,
-            holes: normalized_holes,
-            cache: PolygonCache::default(),
-        };
-        if result.holes.iter().any(|hole| {
-            let point = hole[0];
-            !point_in_ring(point, &result.exterior)
-        }) {
+        let holes = holes
+            .into_iter()
+            .enumerate()
+            .map(|(index, hole)| normalize_ring(hole, false, &format!("hole {index}")))
+            .collect::<Result<Vec<_>>>()?;
+        if holes.iter().any(|hole| !point_in_ring(hole[0], &exterior)) {
             return Err(RasterError::InvalidPolygon(
                 "every hole must lie inside the exterior ring".into(),
             ));
         }
-        Ok(result)
+        Ok(Self {
+            exterior,
+            holes,
+            cache: PolygonCache::default(),
+        })
     }
 
     fn validate(&self) -> Result<()> {
@@ -581,42 +501,19 @@ impl Polygon2 {
     }
 
     pub fn contains_half_open(&self, point: [f64; 2]) -> bool {
-        let Some(bins) = &self.index().edges else {
+        let Some(edges) = &self.index().edges else {
             return point_in_ring(point, &self.exterior)
                 && !self.holes.iter().any(|hole| point_in_ring(point, hole));
         };
         // point_in_ring's rightward ray toggles on edges spanning the point's
-        // y with their crossing to its right. A whole line crosses each closed
-        // ring an even number of times, so the crossings at or left of the
-        // point have the same parities; scan whichever side of the bin row is
-        // shorter. An edge spans several bins of the row; count it once, in
-        // the first bin scanned. One extra bin covers a crossing rounded just
-        // past the end of its edge. Exterior and holes keep separate parities.
+        // y with their crossing to its right. Exterior and holes keep separate parities.
         let (mut exterior, mut holes) = (false, Vec::new());
-        let row = bins.bin(1, point[1]);
-        let column = bins.bin(0, point[0]);
-        let right = 2 * column >= bins.bins[0];
-        let columns = if right {
-            column.saturating_sub(1)..bins.bins[0]
-        } else {
-            0..(column + 2).min(bins.bins[0])
-        };
-        let start = columns.start;
-        for scanned in columns {
-            for &id in bins.slice(scanned, row) {
-                let (ring, a, b) = self.edge(bins, id);
-                if (a[1] > point[1]) == (b[1] > point[1])
-                    || bins.bin(0, a[0].min(b[0])).max(start) != scanned
-                {
-                    continue;
-                }
-                let x = a[0] + (point[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
-                if (point[0] < x) == right {
-                    if ring == 0 {
-                        exterior = !exterior;
-                    } else {
-                        holes.push(ring);
-                    }
+        for (ring, start, end) in edges.scan(1, point[1]) {
+            if crosses_ray(point, start, end) {
+                if ring == 0 {
+                    exterior = !exterior;
+                } else {
+                    holes.push(ring);
                 }
             }
         }
@@ -630,41 +527,17 @@ impl Polygon2 {
 
     pub fn intersection_area(&self, rect: &Aabb) -> f64 {
         let [minimum, maximum] = self.bounds();
-        if rect.max[0] <= minimum[0]
-            || rect.min[0] >= maximum[0]
-            || rect.max[1] <= minimum[1]
-            || rect.min[1] >= maximum[1]
-        {
+        if (0..2).any(|axis| rect.max[axis] <= minimum[axis] || rect.min[axis] >= maximum[axis]) {
             return 0.0;
         }
-        // Keep the analytic box path after material unions turn boxes into
-        // polygons. Overlay quantization on an already rectangular clipping
-        // problem can otherwise perturb aligned, mirror-symmetric Yee slices.
-        let rectangular = self.holes.is_empty()
-            && (0..self.exterior.len()).all(|i| {
-                let a = self.exterior[i];
-                let b = self.exterior[(i + 1) % self.exterior.len()];
-                (0..2).any(|axis| {
-                    a[axis] == b[axis] && (a[axis] == minimum[axis] || a[axis] == maximum[axis])
-                })
-            });
-        if rectangular {
+        if self.index().rectangular {
             return (rect.max[0].min(maximum[0]) - rect.min[0].max(minimum[0]))
                 * (rect.max[1].min(maximum[1]) - rect.min[1].max(minimum[1]));
         }
-        if rect.min[0] <= minimum[0]
-            && rect.max[0] >= maximum[0]
-            && rect.min[1] <= minimum[1]
-            && rect.max[1] >= maximum[1]
-        {
+        if (0..2).all(|axis| rect.min[axis] <= minimum[axis] && rect.max[axis] >= maximum[axis]) {
             return self.area();
         }
-        let crosses_boundary = self.for_each_edge_near(
-            [rect.min[0], rect.min[1]],
-            [rect.max[0], rect.max[1]],
-            |_, a, b| clipped_segment_length(a, b, rect).is_some(),
-        );
-        if !crosses_boundary {
+        if !self.clipped_edges(rect, |_, _, _| true) {
             let center = rect.center();
             return if self.contains_half_open([center[0], center[1]]) {
                 (rect.max[0] - rect.min[0]) * (rect.max[1] - rect.min[1])
@@ -672,22 +545,12 @@ impl Polygon2 {
                 0.0
             };
         }
-        if let Some(bins) = &self.index().edges {
-            return self.local_intersection_area(bins, rect);
+        if let Some(edges) = &self.index().edges {
+            return self.local_intersection_area(edges, rect);
         }
-        let polygon = self.to_geo();
-        let clip = Rect::new(
-            Coord {
-                x: rect.min[0],
-                y: rect.min[1],
-            },
-            Coord {
-                x: rect.max[0],
-                y: rect.max[1],
-            },
-        )
-        .to_polygon();
-        polygon.intersection(&clip).unsigned_area()
+        self.to_geo()
+            .intersection(&rect.xy_rect().to_polygon())
+            .unsigned_area()
     }
 
     pub fn area(&self) -> f64 {
@@ -700,13 +563,9 @@ impl Polygon2 {
     }
 
     fn signed_distance(&self, point: [f64; 2]) -> f64 {
-        let distance = std::iter::once(&self.exterior)
-            .chain(self.holes.iter())
-            .flat_map(|ring| {
-                (0..ring.len()).map(move |index| {
-                    point_segment_distance(point, ring[index], ring[(index + 1) % ring.len()])
-                })
-            })
+        let distance = self
+            .segments()
+            .map(|(_, start, end)| point_segment_distance(point, start, end))
             .fold(f64::INFINITY, f64::min);
         if self.contains_half_open(point) {
             -distance
@@ -719,30 +578,18 @@ impl Polygon2 {
         self.for_each_edge_near(
             [rect.min[0] - padding, rect.min[1] - padding],
             [rect.max[0] + padding, rect.max[1] + padding],
-            |_, a, b| {
-                let min_x = a[0].min(b[0]) - padding;
-                let max_x = a[0].max(b[0]) + padding;
-                let min_y = a[1].min(b[1]) - padding;
-                let max_y = a[1].max(b[1]) + padding;
-                max_x > rect.min[0]
-                    && min_x < rect.max[0]
-                    && max_y > rect.min[1]
-                    && min_y < rect.max[1]
+            |_, start, end| {
+                (0..2).all(|axis| {
+                    start[axis].max(end[axis]) + padding > rect.min[axis]
+                        && start[axis].min(end[axis]) - padding < rect.max[axis]
+                })
             },
         )
     }
 
     pub(crate) fn to_geo(&self) -> GeoPolygon<f64> {
-        fn line(ring: &[[f64; 2]]) -> LineString<f64> {
-            let mut coords: Vec<Coord<f64>> =
-                ring.iter().map(|p| Coord { x: p[0], y: p[1] }).collect();
-            coords.push(coords[0]);
-            LineString::new(coords)
-        }
-        GeoPolygon::new(
-            line(&self.exterior),
-            self.holes.iter().map(|ring| line(ring)).collect(),
-        )
+        let mut lines = self.rings().map(|points| LineString::from(points.clone()));
+        GeoPolygon::new(lines.next().unwrap(), lines.collect())
     }
 }
 
@@ -753,8 +600,16 @@ pub struct ExtrudedPolygon {
     pub z_max: f64,
 }
 
+fn valid_radius(center: &[f64], radius: f64) -> bool {
+    center.iter().all(|coordinate| coordinate.is_finite()) && radius.is_finite() && radius > 0.0
+}
+
+fn valid_height(low: f64, high: f64) -> bool {
+    low.is_finite() && high.is_finite() && low < high
+}
+
 fn validate_height(z_min: f64, z_max: f64) -> Result<()> {
-    if !z_min.is_finite() || !z_max.is_finite() || z_max <= z_min {
+    if !valid_height(z_min, z_max) {
         return Err(RasterError::InvalidPolygon(
             "extrusion z bounds must be finite and increasing".into(),
         ));
@@ -860,34 +715,22 @@ impl Geometry {
             Self::Box { bounds } => {
                 Aabb::new(bounds.min, bounds.max)?;
             }
-            Self::Sphere { center, radius } => {
-                if !center.iter().all(|value| value.is_finite())
-                    || !radius.is_finite()
-                    || *radius <= 0.0
-                {
-                    return Err(RasterError::InvalidScene(
-                        "sphere center must be finite and radius positive".into(),
-                    ));
-                }
+            Self::Sphere { center, radius } if !valid_radius(center, *radius) => {
+                return Err(RasterError::InvalidScene(
+                    "sphere center must be finite and radius positive".into(),
+                ));
             }
             Self::Cylinder {
                 center,
                 radius,
                 z_min,
                 z_max,
-            } => {
-                if !center.iter().all(|value| value.is_finite())
-                    || !radius.is_finite()
-                    || *radius <= 0.0
-                    || !z_min.is_finite()
-                    || !z_max.is_finite()
-                    || z_max <= z_min
-                {
-                    return Err(RasterError::InvalidScene(
-                        "cylinder parameters must be finite with positive radius and height".into(),
-                    ));
-                }
+            } if !valid_radius(center, *radius) || !valid_height(*z_min, *z_max) => {
+                return Err(RasterError::InvalidScene(
+                    "cylinder parameters must be finite with positive radius and height".into(),
+                ));
             }
+            Self::Cylinder { .. } | Self::Sphere { .. } => {}
             Self::ExtrudedPolygon(extrusion) => {
                 extrusion.polygon.validate()?;
                 validate_height(extrusion.z_min, extrusion.z_max)?;
@@ -919,10 +762,7 @@ impl Geometry {
             },
             Self::ExtrudedPolygon(extrusion) => {
                 let [min, max] = extrusion.polygon.bounds();
-                Aabb {
-                    min: [min[0], min[1], extrusion.z_min],
-                    max: [max[0], max[1], extrusion.z_max],
-                }
+                Aabb::from_xy(min, max, [extrusion.z_min, extrusion.z_max])
             }
             Self::TaperedExtrudedPolygon(extrusion) => {
                 let [min, max] = extrusion.polygon.bounds();
@@ -1031,11 +871,7 @@ impl Geometry {
                         let j = (axis + i) % 3;
                         p[j] = volume.max[j];
                     }
-                    patches.push(PlanarPatch {
-                        point,
-                        normal,
-                        plane_points,
-                    });
+                    patches.push(PlanarPatch::new(plane_points, normal));
                 }
             }
         };
@@ -1049,26 +885,21 @@ impl Geometry {
                 if extrusion.polygon.intersection_area(volume) > 0.0 {
                     faces(2, extrusion.z_min, extrusion.z_max);
                 }
-                extrusion.polygon.for_each_edge_near(
-                    [volume.min[0], volume.min[1]],
-                    [volume.max[0], volume.max[1]],
-                    |_, a, b| {
-                        if clipped_segment_length(a, b, volume).is_some() {
-                            patches.push(PlanarPatch {
-                                point: [a[0], a[1], volume.min[2]],
-                                normal: [b[1] - a[1], a[0] - b[0], 0.0],
-                                plane_points: [
-                                    [a[0], a[1], volume.min[2]],
-                                    [b[0], b[1], volume.min[2]],
-                                    [a[0], a[1], volume.max[2]],
-                                ],
-                            });
-                        }
-                        false
-                    },
-                );
+                extrusion.polygon.clipped_edges(volume, |start, end, _| {
+                    let lower = volume.min[2];
+                    let vertices = [
+                        [start[0], start[1], lower],
+                        [end[0], end[1], lower],
+                        [start[0], start[1], volume.max[2]],
+                    ];
+                    let normal = [end[1] - start[1], start[0] - end[0], 0.0];
+                    patches.push(PlanarPatch::new(vertices, normal));
+                    false
+                });
             }
-            Self::TriangleMesh(mesh) => return Some(mesh.planar_patches(volume)),
+            Self::TriangleMesh(mesh) => {
+                patches.extend(mesh.patches(volume).map(|(patch, _)| patch))
+            }
             // Curved or tapered geometry retains the adaptive path. Its
             // averaged interface normal cannot certify an exact partition.
             _ => return None,
@@ -1085,13 +916,21 @@ impl Geometry {
         let point = volume.center();
         let [dx, dy, _] = volume.extents();
         match self {
-            Self::Box { bounds } => add_box_evidence(&mut evidence, bounds, volume),
+            Self::Box { bounds } => {
+                let overlap: Vec3 = from_fn(|axis| {
+                    (bounds.max[axis].min(volume.max[axis])
+                        - bounds.min[axis].max(volume.min[axis]))
+                    .max(0.0)
+                });
+                for axis in 0..3 {
+                    let area = overlap[(axis + 1) % 3] * overlap[(axis + 2) % 3];
+                    evidence.faces(volume, axis, [bounds.min[axis], bounds.max[axis]], area);
+                }
+            }
             Self::Sphere { center, radius } => {
                 evidence.add(sub(point, *center), 1.0);
                 let half_diagonal = 0.5 * squared_distance(volume.max, volume.min).sqrt();
-                if half_diagonal / radius > 0.15 {
-                    evidence.mark_ambiguous();
-                }
+                evidence.ambiguous |= half_diagonal / radius > 0.15;
             }
             Self::Cylinder {
                 center,
@@ -1099,19 +938,20 @@ impl Geometry {
                 z_min,
                 z_max,
             } => {
-                let cap_area = rectangle_circle_overlap_upper_bound(volume, *center, *radius);
+                let [near, far] = volume.squared_distances(*center);
+                if near >= radius * radius {
+                    return evidence;
+                }
                 for (z, sign) in [(*z_min, -1.0), (*z_max, 1.0)] {
                     if volume.min[2] < z && z < volume.max[2] {
-                        evidence.add([0.0, 0.0, sign], cap_area);
+                        evidence.add([0.0, 0.0, sign], dx * dy);
                     }
                 }
-                if volume.crosses_radius(*center, *radius) {
+                if far >= radius * radius {
                     let radial = [point[0] - center[0], point[1] - center[1], 0.0];
                     evidence.add(radial, volume.height_in(*z_min, *z_max) * dx.max(dy));
                     let half_diagonal_xy = 0.5 * (dx.powi(2) + dy.powi(2)).sqrt();
-                    if half_diagonal_xy / radius > 0.15 {
-                        evidence.mark_ambiguous();
-                    }
+                    evidence.ambiguous |= half_diagonal_xy / radius > 0.15;
                 }
             }
             Self::ExtrudedPolygon(e) => add_extrusion_evidence(
@@ -1138,30 +978,6 @@ impl Geometry {
     }
 }
 
-fn add_box_evidence(evidence: &mut InterfaceEvidence, bounds: &Aabb, volume: &Aabb) {
-    for axis in 0..3 {
-        let transverse = [(axis + 1) % 3, (axis + 2) % 3];
-        let weight = transverse
-            .iter()
-            .map(|other| {
-                (bounds.max[*other].min(volume.max[*other])
-                    - bounds.min[*other].max(volume.min[*other]))
-                .max(0.0)
-            })
-            .product::<f64>();
-        if weight <= 0.0 {
-            continue;
-        }
-        for (coordinate, sign) in [(bounds.min[axis], -1.0), (bounds.max[axis], 1.0)] {
-            if strictly_inside(coordinate, volume.min[axis], volume.max[axis]) {
-                let mut normal = [0.0; 3];
-                normal[axis] = sign;
-                evidence.add(normal, weight);
-            }
-        }
-    }
-}
-
 fn add_extrusion_evidence(
     evidence: &mut InterfaceEvidence,
     polygon: &Polygon2,
@@ -1170,12 +986,7 @@ fn add_extrusion_evidence(
     padding: f64,
     volume: &Aabb,
 ) {
-    let cap_area = polygon.intersection_area(volume);
-    for (z, sign) in heights.into_iter().zip([-1.0, 1.0]) {
-        if strictly_inside(z, volume.min[2], volume.max[2]) {
-            evidence.add([0.0, 0.0, sign], cap_area);
-        }
-    }
+    evidence.faces(volume, 2, heights, polygon.intersection_area(volume));
     add_extrusion_side_evidence(evidence, polygon, heights, slope, padding, volume);
 }
 
@@ -1196,17 +1007,11 @@ pub(crate) fn add_extrusion_side_evidence(
         rect.min[i] -= padding;
         rect.max[i] += padding;
     }
-    polygon.for_each_edge_near(
-        [rect.min[0], rect.min[1]],
-        [rect.max[0], rect.max[1]],
-        |_, a, b| {
-            let edge = [b[0] - a[0], b[1] - a[1]];
-            if let Some(clipped_length) = clipped_segment_length(a, b, &rect) {
-                evidence.add(sidewall_normal(edge, slope), clipped_length * z_overlap);
-            }
-            false
-        },
-    );
+    polygon.clipped_edges(&rect, |start, end, length| {
+        let edge = [end[0] - start[0], end[1] - start[1]];
+        evidence.add(sidewall_normal(edge, slope), length * z_overlap);
+        false
+    });
 }
 
 pub(crate) fn strictly_inside(value: f64, minimum: f64, maximum: f64) -> bool {
@@ -1214,14 +1019,7 @@ pub(crate) fn strictly_inside(value: f64, minimum: f64, maximum: f64) -> bool {
     value > minimum + tolerance && value < maximum - tolerance
 }
 
-fn clipped_segment_length(a: [f64; 2], b: [f64; 2], rect: &Aabb) -> Option<f64> {
-    // A sidewall on a support boundary does not divide its interior. Match
-    // the strict face test used for boxes and extrusion caps.
-    if (0..2).any(|axis| {
-        a[axis].max(b[axis]) <= rect.min[axis] || a[axis].min(b[axis]) >= rect.max[axis]
-    }) {
-        return None;
-    }
+fn clipped_segment_length(a: Point2, b: Point2, rect: &Aabb) -> Option<f64> {
     let tolerance = 64.0
         * f64::EPSILON
         * a.iter()
@@ -1229,6 +1027,19 @@ fn clipped_segment_length(a: [f64; 2], b: [f64; 2], rect: &Aabb) -> Option<f64> 
             .chain(rect.min[..2].iter())
             .chain(rect.max[..2].iter())
             .fold(0.0_f64, |scale, value| scale.max(value.abs()));
+    let [low, high] = clipped_interval(a, b, rect, tolerance)?;
+    let length = (high - low) * squared_distance(a, b).sqrt();
+    (length > tolerance).then_some(length)
+}
+
+fn clipped_interval(a: Point2, b: Point2, rect: &Aabb, tolerance: f64) -> Option<[f64; 2]> {
+    // A sidewall on a support boundary does not divide its interior. Match
+    // the strict face test used for boxes and extrusion caps.
+    if (0..2).any(|axis| {
+        a[axis].max(b[axis]) <= rect.min[axis] || a[axis].min(b[axis]) >= rect.max[axis]
+    }) {
+        return None;
+    }
     let delta = [b[0] - a[0], b[1] - a[1]];
     let mut low: f64 = 0.0;
     let mut high: f64 = 1.0;
@@ -1254,49 +1065,51 @@ fn clipped_segment_length(a: [f64; 2], b: [f64; 2], rect: &Aabb) -> Option<f64> 
             return None;
         }
     }
-    let length = (high - low) * (delta[0] * delta[0] + delta[1] * delta[1]).sqrt();
-    (length > tolerance).then_some(length)
-}
-
-fn hypot2(value: [f64; 2]) -> f64 {
-    value[0].hypot(value[1])
+    Some([low, high])
 }
 
 fn sidewall_normal(edge: [f64; 2], slope: f64) -> Vec3 {
-    normalize([edge[1], -edge[0], slope * hypot2(edge)])
-}
-
-fn rectangle_circle_overlap_upper_bound(volume: &Aabb, center: [f64; 2], radius: f64) -> f64 {
-    if minimum_squared_distance(center, volume) >= radius * radius {
-        return 0.0;
-    }
-    (volume.max[0] - volume.min[0]) * (volume.max[1] - volume.min[1])
+    normalize([edge[1], -edge[0], slope * edge[0].hypot(edge[1])])
 }
 
 fn squared_distance<const N: usize>(left: [f64; N], right: [f64; N]) -> f64 {
     (0..N).map(|i| (left[i] - right[i]).powi(2)).sum()
 }
 
-fn minimum_squared_distance<const N: usize>(point: [f64; N], bounds: &Aabb) -> f64 {
-    (0..N)
-        .map(|i| {
-            (bounds.min[i] - point[i])
-                .max(point[i] - bounds.max[i])
-                .max(0.0)
-                .powi(2)
-        })
-        .sum()
+pub(crate) fn triangles(points: &[Vec3]) -> impl Iterator<Item = [Vec3; 3]> {
+    points
+        .windows(2)
+        .skip(1)
+        .map(|edge| [points[0], edge[0], edge[1]])
 }
 
-fn maximum_squared_distance<const N: usize>(point: [f64; N], bounds: &Aabb) -> f64 {
-    (0..N)
-        .map(|i| {
-            (point[i] - bounds.min[i])
-                .abs()
-                .max((point[i] - bounds.max[i]).abs())
-                .powi(2)
-        })
-        .sum()
+pub(crate) fn clip_face(
+    points: &[Vec3],
+    coordinate: impl Fn(Vec3) -> f64,
+    inside: impl Fn(f64) -> bool,
+    fraction: impl Fn(f64, f64) -> f64,
+    mut crossing: impl FnMut(Vec3),
+) -> Vec<Vec3> {
+    let Some(mut previous) = points.last().copied() else {
+        return Vec::new();
+    };
+    let mut value = coordinate(previous);
+    let mut output = Vec::with_capacity(points.len() + 1);
+    for &current in points {
+        let next = coordinate(current);
+        if inside(value) != inside(next) {
+            let ratio = fraction(value, next);
+            let hit = from_fn(|axis| previous[axis] + ratio * (current[axis] - previous[axis]));
+            output.push(hit);
+            crossing(hit);
+        }
+        if inside(next) {
+            output.push(current);
+        }
+        previous = current;
+        value = next;
+    }
+    output
 }
 
 pub(crate) fn sub(a: Vec3, b: Vec3) -> Vec3 {
@@ -1315,7 +1128,12 @@ pub(crate) fn dot3(left: Vec3, right: Vec3) -> f64 {
     left[0] * right[0] + left[1] * right[1] + left[2] * right[2]
 }
 
-fn normalize(value: Vec3) -> Vec3 {
+pub(crate) fn unit(value: Vec3) -> Option<Vec3> {
+    let length = dot3(value, value).sqrt();
+    (length.is_finite() && length > 0.0).then(|| value.map(|component| component / length))
+}
+
+pub(crate) fn normalize(value: Vec3) -> Vec3 {
     let length = dot3(value, value).sqrt();
     if length == 0.0 {
         value
@@ -1334,25 +1152,19 @@ fn normalize_ring(mut ring: Vec<[f64; 2]>, ccw: bool, name: &str) -> Result<Vec<
         ring.pop();
     }
     ring.dedup();
-    loop {
-        let mut changed = false;
-        if ring.len() >= 3 {
-            for i in 0..ring.len() {
-                let a = ring[(i + ring.len() - 1) % ring.len()];
-                let b = ring[i];
-                let c = ring[(i + 1) % ring.len()];
-                let cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
-                let scale = (b[0] - a[0]).hypot(b[1] - a[1]) * (c[0] - b[0]).hypot(c[1] - b[1]);
-                if cross.abs() <= f64::EPSILON * scale {
-                    ring.remove(i);
-                    changed = true;
-                    break;
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
+    while ring.len() >= 3 {
+        let collinear = (0..ring.len()).find(|&index| {
+            let previous = ring[(index + ring.len() - 1) % ring.len()];
+            let point = ring[index];
+            let next = ring[(index + 1) % ring.len()];
+            let incoming = [point[0] - previous[0], point[1] - previous[1]];
+            let outgoing = [next[0] - point[0], next[1] - point[1]];
+            let cross = incoming[0] * outgoing[1] - incoming[1] * outgoing[0];
+            let scale = incoming[0].hypot(incoming[1]) * outgoing[0].hypot(outgoing[1]);
+            cross.abs() <= f64::EPSILON * scale
+        });
+        let Some(index) = collinear else { break };
+        ring.remove(index);
     }
     if ring.len() < 3 {
         return Err(RasterError::InvalidPolygon(format!(
@@ -1376,70 +1188,45 @@ fn normalize_ring(mut ring: Vec<[f64; 2]>, ccw: bool, name: &str) -> Result<Vec<
 
 fn signed_area(ring: &[[f64; 2]]) -> f64 {
     let origin = ring[0];
-    0.5 * (0..ring.len())
-        .map(|i| {
-            let a = ring[i];
-            let b = ring[(i + 1) % ring.len()];
-            (a[0] - origin[0]) * (b[1] - origin[1]) - (b[0] - origin[0]) * (a[1] - origin[1])
-        })
+    0.5 * ring_edges(ring)
+        .map(|(start, end)| orient(origin, start, end))
         .sum::<f64>()
 }
 
-fn point_in_ring(point: [f64; 2], ring: &[[f64; 2]]) -> bool {
-    let mut inside = false;
-    for i in 0..ring.len() {
-        let a = ring[i];
-        let b = ring[(i + 1) % ring.len()];
-        let crosses = (a[1] > point[1]) != (b[1] > point[1]);
-        if crosses {
-            let x = a[0] + (point[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
-            if point[0] < x {
-                inside = !inside;
-            }
-        }
-    }
-    inside
+fn crosses_ray(point: Point2, start: Point2, end: Point2) -> bool {
+    (start[1] > point[1]) != (end[1] > point[1])
+        && point[0] < start[0] + (point[1] - start[1]) * (end[0] - start[0]) / (end[1] - start[1])
+}
+
+fn point_in_ring(point: Point2, ring: &[Point2]) -> bool {
+    ring_edges(ring).fold(false, |inside, (start, end)| {
+        inside != crosses_ray(point, start, end)
+    })
 }
 
 fn point_segment_distance(point: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     let edge = [b[0] - a[0], b[1] - a[1]];
     let length2 = edge[0] * edge[0] + edge[1] * edge[1];
     if length2 == 0.0 {
-        return ((point[0] - a[0]).powi(2) + (point[1] - a[1]).powi(2)).sqrt();
+        return squared_distance(point, a).sqrt();
     }
     let t = (((point[0] - a[0]) * edge[0] + (point[1] - a[1]) * edge[1]) / length2).clamp(0.0, 1.0);
     let closest = [a[0] + t * edge[0], a[1] + t * edge[1]];
-    ((point[0] - closest[0]).powi(2) + (point[1] - closest[1]).powi(2)).sqrt()
+    squared_distance(point, closest).sqrt()
 }
 
-fn ring_self_intersects(ring: &[[f64; 2]]) -> bool {
-    let n = ring.len();
-    for i in 0..n {
-        let a = ring[i];
-        let b = ring[(i + 1) % n];
-        for j in (i + 1)..n {
-            if j == i || j == (i + 1) % n || (j + 1) % n == i {
-                continue;
-            }
-            let c = ring[j];
-            let d = ring[(j + 1) % n];
-            if segments_cross(a, b, c, d) {
-                return true;
-            }
-        }
-    }
-    false
+fn orient(origin: Point2, first: Point2, second: Point2) -> f64 {
+    (first[0] - origin[0]) * (second[1] - origin[1])
+        - (first[1] - origin[1]) * (second[0] - origin[0])
 }
 
-fn segments_cross(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
-    fn orient(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
-        (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
-    }
-    let ab_c = orient(a, b, c);
-    let ab_d = orient(a, b, d);
-    let cd_a = orient(c, d, a);
-    let cd_b = orient(c, d, b);
-    ab_c * ab_d < 0.0 && cd_a * cd_b < 0.0
+fn ring_self_intersects(ring: &[Point2]) -> bool {
+    ring_edges(ring).enumerate().any(|(index, (start, end))| {
+        ring_edges(ring).skip(index + 2).any(|(left, right)| {
+            orient(start, end, left) * orient(start, end, right) < 0.0
+                && orient(left, right, start) * orient(left, right, end) < 0.0
+        })
+    })
 }
 
 #[cfg(test)]
