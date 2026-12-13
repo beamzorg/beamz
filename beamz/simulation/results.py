@@ -20,6 +20,7 @@ from beamz.lattice import _FIELD_COMPONENTS, canonical_component_2d, public_comp
 
 from .model import CompiledGrid, SimulationState
 from .observe import (
+    _normalization_index,
     _OwnedFields,
     monitor_dft_component,
     monitor_dft_flux,
@@ -56,6 +57,19 @@ class _RunConfigLike(Protocol):
     polarization_2d: str
 
 
+def _counts(owner: Any, *names: str, positive: bool = False) -> None:
+    for name in names:
+        value = getattr(owner, name)
+        if (
+            isinstance(value, (bool, np.bool_))
+            or int(value) != value
+            or int(value) < int(positive)
+        ):
+            kind = "positive" if positive else "non-negative"
+            raise ValueError(f"{type(owner).__name__}.{name} must be a {kind} integer.")
+        object.__setattr__(owner, name, int(value))
+
+
 @dataclass(frozen=True, slots=True)
 class SimulationPerformance:
     """JIT- and setup-free execution statistics for one simulation run.
@@ -75,17 +89,7 @@ class SimulationPerformance:
             raise ValueError(
                 "SimulationPerformance.runtime_s must be positive and finite."
             )
-        for name in ("cells", "steps"):
-            value = getattr(self, name)
-            if (
-                isinstance(value, (bool, np.bool_))
-                or int(value) != value
-                or int(value) <= 0
-            ):
-                raise ValueError(
-                    f"SimulationPerformance.{name} must be a positive integer."
-                )
-            object.__setattr__(self, name, int(value))
+        _counts(self, "cells", "steps", positive=True)
         object.__setattr__(self, "runtime_s", runtime_s)
 
     @property
@@ -140,17 +144,7 @@ class RunTermination:
         if reason not in reasons:
             raise ValueError(f"RunTermination.reason must be one of {sorted(reasons)}.")
         object.__setattr__(self, "reason", reason)
-        for name in ("steps", "consecutive_checks"):
-            value = getattr(self, name)
-            if (
-                isinstance(value, (bool, np.bool_))
-                or int(value) != value
-                or int(value) < 0
-            ):
-                raise ValueError(
-                    f"RunTermination.{name} must be a non-negative integer."
-                )
-            object.__setattr__(self, name, int(value))
+        _counts(self, "steps", "consecutive_checks")
         time = float(self.time)
         if not np.isfinite(time):
             raise ValueError("RunTermination.time must be finite.")
@@ -217,12 +211,6 @@ class RunProgress:
         return self.step / max(self.total_steps, 1)
 
 
-def _array_snapshot(value: Any, dtype=None) -> np.ndarray:
-    # Copy only analysis-required data so results remain reproducible without live
-    # simulation ownership.
-    return readonly_array(value, dtype=dtype)
-
-
 def _analysis_function(module: str, name: str):
     """Resolve analysis lazily so result values do not import it eagerly."""
     return getattr(import_module(f"beamz.analysis.{module}"), name)
@@ -273,82 +261,75 @@ class MaterialRegion:
         if self.dispersion_folding is None:
             return self
         folded = self.dispersion_folding.fold(frequency)
-        tensors = dict(self.material_tensors)
-        for name in ("epsilon", "mu"):
-            if name in tensors and name in folded:
-                tensors[name] = folded[name]
-        yee = dict(self.yee_materials)
-        yee.update({k: v for k, v in folded["yee_materials"].items() if k in yee})
-        yee_tensors = dict(self.yee_tensors)
-        yee_tensors.update(folded["yee_tensors"])
-        magnetic = dict(self.magnetic_tensors)
-        magnetic.update(folded.get("magnetic_tensors", {}))
+        support = folded["yee_materials"]
         return MaterialRegion(
             folded["permittivity"],
             folded.get("permeability", self.permeability),
             self.origin,
             self.full_shape,
-            material_tensors=tensors,
-            yee_materials=yee,
-            yee_tensors=yee_tensors,
-            magnetic_tensors=magnetic,
+            material_tensors={
+                k: folded.get(k, v) if k in ("epsilon", "mu") else v
+                for k, v in self.material_tensors.items()
+            },
+            yee_materials={k: support.get(k, v) for k, v in self.yee_materials.items()},
+            yee_tensors={**self.yee_tensors, **folded["yee_tensors"]},
+            magnetic_tensors={
+                **self.magnetic_tensors,
+                **folded.get("magnetic_tensors", {}),
+            },
         )
 
 
 def _snapshot_material_region(runtime_fields, crop, origin):
     """Keep the coefficients used by the source's 3D mode solve, including halos."""
-    permittivity = runtime_fields.permittivity
-    permeability = runtime_fields.permeability
-    material_grid = runtime_fields.material_grid
-    tensors = {}
-    yee = {}
-    component_crop = tuple(
-        slice(index.start, None if index.stop is None else index.stop + 1)
-        for index in crop
+    eps, mu = runtime_fields.permittivity, runtime_fields.permeability
+    grid = runtime_fields.material_grid
+    # Node-aligned components retain one more sample than the voxel grid.
+    supports = tuple(
+        slice(s.start, None if s.stop is None else s.stop + 1) for s in crop
     )
-    if permittivity.ndim in (2, 3):
-        tensors = {
-            name: np.asarray(values[(slice(None), *crop)])
-            for name, values in material_grid.tensors.items()
-            if name in {"epsilon", "mu"}
+
+    def packed(values: Mapping) -> dict:
+        return {
+            k: np.asarray(
+                v[
+                    (
+                        slice(None),
+                        *(crop if k in ("epsilon", "mu", "mu_cell") else supports),
+                    )
+                ]
+            )
+            for k, v in values.items()
         }
-        if material_grid.uses_direct_yee_materials:
-            # Node-aligned components have one more sample than the voxel grid.
-            # Keep that upper sample so local mode crops retain their Yee support.
+
+    tensors, yee = {}, {}
+    if eps.ndim in (2, 3):
+        tensors = packed(
+            {k: v for k, v in grid.tensors.items() if k in ("epsilon", "mu")}
+        )
+        if grid.uses_direct_yee_materials:
             yee = {
-                name: np.asarray(values[component_crop])
-                for name, values in material_grid.yee_materials.items()
-                if name in {"eps_x", "eps_y", "eps_z", "mu_hx", "mu_hy", "mu_hz"}
+                k: np.asarray(v[supports])
+                for k, v in grid.yee_materials.items()
+                if k.startswith(("eps_", "mu_h"))
             }
-    support_tensors = {
-        name: np.asarray(values[(slice(None), *component_crop)])
-        for name, values in material_grid.yee_tensors.items()
-    }
-    magnetic = {
-        name: np.asarray(values)[
-            (slice(None), *(crop if name == "mu_cell" else component_crop))
-        ]
-        for name, values in getattr(material_grid, "magnetic_tensors", {}).items()
-    }
     folding = None
-    if getattr(material_grid, "tensor_dispersion", ()):
+    if getattr(grid, "tensor_dispersion", ()):
         from beamz.design.material_views import DispersionFolding
 
-        folding = DispersionFolding.from_material_grid(material_grid).crop(
-            crop, component_crop
-        )
+        folding = DispersionFolding.from_material_grid(grid).crop(crop, supports)
         if not folding.overlaps():
             folding = None
     return MaterialRegion(
-        permittivity[crop],
-        np.asarray(permeability) if np.ndim(permeability) == 0 else permeability[crop],
+        eps[crop],
+        np.asarray(mu) if np.ndim(mu) == 0 else mu[crop],
         tuple(origin),
-        permittivity.shape,
+        eps.shape,
         material_tensors=tensors,
         yee_materials=yee,
-        yee_tensors=support_tensors,
+        yee_tensors=packed(grid.yee_tensors),
         dispersion_folding=folding,
-        magnetic_tensors=magnetic,
+        magnetic_tensors=packed(getattr(grid, "magnetic_tensors", {})),
     )
 
 
@@ -533,7 +514,7 @@ class SimulationMetadata:
             raise ValueError(
                 "SimulationMetadata.coordinate_offset must have three values."
             )
-        time = _array_snapshot(self.time, dtype=float)
+        time = readonly_array(self.time, dtype=float)
         if time.ndim != 1 or not np.all(np.isfinite(time)):
             raise ValueError("SimulationMetadata.time must be a finite 1D array.")
         plane_2d = str(self.plane_2d).lower()
@@ -624,11 +605,10 @@ class SimulationMetadata:
             raise TypeError("Result metadata requires a canonical Simulation.")
         if not isinstance(runtime_fields, CompiledGrid):
             raise TypeError("Result metadata requires a canonical CompiledGrid.")
-        fields = runtime_fields
         design = simulation.design
-        offset = simulation.coordinate_offset
-        grid_shape = tuple(int(v) for v in fields.permittivity.shape)
-        component_shapes = {}
+        shape = runtime_fields.permittivity.shape
+        dims = len(shape)
+        shapes = {}
         for name in _FIELD_COMPONENTS:
             canonical = (
                 name
@@ -637,32 +617,24 @@ class SimulationMetadata:
                     name, simulation.plane_2d, simulation.polarization
                 )
             )
-            component = None if canonical is None else getattr(fields, canonical, None)
-            component_shapes[name] = (
-                (1, 1) if component is None else tuple(int(v) for v in component.shape)
+            component = getattr(runtime_fields, canonical, None) if canonical else None
+            shapes[name] = getattr(component, "shape", (1, 1))
+        materials = None
+        if store_full_materials:
+            materials = _snapshot_material_region(
+                runtime_fields, (slice(None),) * dims, (0,) * dims
             )
-        materials = (
-            _snapshot_material_region(
-                fields, (slice(None),) * len(grid_shape), (0,) * len(grid_shape)
-            )
-            if store_full_materials
-            else None
-        )
         return cls(
-            dt=float(simulation.dt),
-            resolution=float(simulation.resolution),
-            is_3d=bool(simulation.is_3d),
-            plane_2d=str(simulation.plane_2d),
-            coordinate_offset=(offset[0], offset[1], offset[2]),
+            dt=simulation.dt,
+            resolution=simulation.resolution,
+            is_3d=simulation.is_3d,
+            plane_2d=simulation.plane_2d,
+            coordinate_offset=simulation.coordinate_offset,
             time=simulation.time,
-            width=float(design.width),
-            height=float(design.height),
-            depth=float(design.depth),
-            fields=FieldMetadata(
-                grid_shape=grid_shape,
-                component_shapes=component_shapes,
-                materials=materials,
-            ),
+            width=design.width,
+            height=design.height,
+            depth=design.depth,
+            fields=FieldMetadata(shape, shapes, materials),
             polarization_2d=simulation.polarization,
             # Field arrays are indexed on the compiler's normalized geometry. Imported
             # material grids may retain a nonzero public origin on ``simulation.grid``.
@@ -795,26 +767,21 @@ class MonitorResults:
     def __post_init__(self):
         if not isinstance(self.monitor, _Monitor):
             raise TypeError("MonitorResults.monitor must be a canonical monitor.")
-        if self.material_region is not None and not isinstance(
-            self.material_region, MaterialRegion
+        for name, expected in (
+            ("material_region", MaterialRegion),
+            ("sample_region", SnappedRegion),
         ):
-            raise TypeError(
-                "MonitorResults.material_region must be a MaterialRegion or None."
-            )
-        if self.sample_region is not None and not isinstance(
-            self.sample_region, SnappedRegion
-        ):
-            raise TypeError(
-                "MonitorResults.sample_region must be a SnappedRegion or None."
-            )
-        if not isinstance(self.fields, Mapping) or not isinstance(
-            self.dft_fields, Mapping
-        ):
-            raise TypeError("MonitorResults field collections must be mappings.")
-        if not isinstance(self.fields, _OwnedFields):
-            object.__setattr__(self, "fields", immutable_snapshot(self.fields))
-        if not isinstance(self.dft_fields, _OwnedFields):
-            object.__setattr__(self, "dft_fields", immutable_snapshot(self.dft_fields))
+            value = getattr(self, name)
+            if value is not None and not isinstance(value, expected):
+                raise TypeError(
+                    f"MonitorResults.{name} must be a {expected.__name__} or None."
+                )
+        for name in ("fields", "dft_fields"):
+            values = getattr(self, name)
+            if not isinstance(values, Mapping):
+                raise TypeError("MonitorResults field collections must be mappings.")
+            if not isinstance(values, _OwnedFields):
+                object.__setattr__(self, name, immutable_snapshot(values))
         for name in (
             "power_history",
             "power_timestamps",
@@ -825,7 +792,7 @@ class MonitorResults:
             "dft_weight_sum",
             "integration_weights",
         ):
-            object.__setattr__(self, name, _array_snapshot(getattr(self, name)))
+            object.__setattr__(self, name, readonly_array(getattr(self, name)))
         if self.field_times.shape != self.field_steps.shape:
             raise ValueError(
                 "Recorded field times and steps must have matching shapes."
@@ -835,26 +802,18 @@ class MonitorResults:
         for name in ("dft_base_dt", "resolution", "normal_sign", "power_scale"):
             object.__setattr__(self, name, float(getattr(self, name)))
         object.__setattr__(self, "normal_axis", int(self.normal_axis))
-        raw_fields = (
-            self.dft_fields if self._raw_dft_fields is None else self._raw_dft_fields
-        )
-        raw_power = (
-            self.power_spectrum
-            if self._raw_power_spectrum is None
-            else self._raw_power_spectrum
-        )
-        if raw_fields is not self.dft_fields and not isinstance(
-            raw_fields, _OwnedFields
-        ):
-            raw_fields = immutable_snapshot(raw_fields)
-        object.__setattr__(self, "_raw_dft_fields", raw_fields)
-        object.__setattr__(
-            self,
-            "_raw_power_spectrum",
-            raw_power
-            if raw_power is self.power_spectrum
-            else _array_snapshot(raw_power),
-        )
+        fields = self._raw_dft_fields
+        power = self._raw_power_spectrum
+        if fields is None:
+            fields = self.dft_fields
+        elif fields is not self.dft_fields and not isinstance(fields, _OwnedFields):
+            fields = immutable_snapshot(fields)
+        if power is None:
+            power = self.power_spectrum
+        elif power is not self.power_spectrum:
+            power = readonly_array(power)
+        object.__setattr__(self, "_raw_dft_fields", fields)
+        object.__setattr__(self, "_raw_power_spectrum", power)
 
     def get_dft_frequencies(self):
         """Return frequencies associated with frequency-domain acquisitions.
@@ -1007,29 +966,24 @@ class MonitorResults:
         """
         i = int(spec.monitor_index)
         fc = int(spec.freq_count)
-        if spec.recorder_index >= 0:
-            recorder_count = int(np.asarray(state.recorded_counts[spec.recorder_index]))
+        recorder = spec.recorder_index
+        if recorder >= 0:
+            stop = int(np.asarray(state.recorded_counts[recorder]))
+            channels = zip(spec.components, spec.field_buffer_indices, strict=True)
             fields = {
-                component: np.asarray(
-                    state.recorded_fields[buffer_index][:recorder_count]
-                )
-                for component, buffer_index in zip(
-                    spec.components, spec.field_buffer_indices, strict=True
-                )
+                c: np.asarray(state.recorded_fields[j][:stop]) for c, j in channels
             }
             return cls(
                 monitor=monitor,
                 fields=_OwnedFields(fields) if owned_recordings else fields,
-                power_history=np.empty(0, dtype=float),
-                power_timestamps=np.empty(0, dtype=float),
+                power_history=np.empty(0),
+                power_timestamps=np.empty(0),
                 power_spectrum=np.empty(0, dtype=np.complex64),
                 field_times=np.asarray(
-                    state.recorded_times[spec.recorder_index][:recorder_count],
-                    dtype=float,
+                    state.recorded_times[recorder][:stop], dtype=float
                 ),
                 field_steps=np.asarray(
-                    state.recorded_steps[spec.recorder_index][:recorder_count],
-                    dtype=int,
+                    state.recorded_steps[recorder][:stop], dtype=int
                 ),
                 sample_region=spec.sample_region,
             )
@@ -1178,26 +1132,17 @@ class SimulationResults:
             "source_launch_powers",
             tuple(None if value is None else float(value) for value in launch_powers),
         )
-        source = self.normalization_source
-        if source is not None:
-            source = int(source)
-            if source < 0 or source >= len(self.sources):
-                raise ValueError(
-                    f"normalization source {source} is invalid for {len(self.sources)} sources."
-                )
+        source = _normalization_index(self.normalization_source, len(self.sources))
         object.__setattr__(self, "normalization_source", source)
-        if self.termination is not None and not isinstance(
-            self.termination, RunTermination
+        for name, expected in (
+            ("termination", RunTermination),
+            ("performance", SimulationPerformance),
         ):
-            raise TypeError(
-                "SimulationResults.termination must be RunTermination or None."
-            )
-        if self.performance is not None and not isinstance(
-            self.performance, SimulationPerformance
-        ):
-            raise TypeError(
-                "SimulationResults.performance must be SimulationPerformance or None."
-            )
+            value = getattr(self, name)
+            if value is not None and not isinstance(value, expected):
+                raise TypeError(
+                    f"SimulationResults.{name} must be {expected.__name__} or None."
+                )
 
     def __getitem__(self, name):
         """Return a named monitor result.

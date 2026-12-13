@@ -1795,9 +1795,12 @@ def run_until_terminated(
     source_activity = _remaining_source_activity(first_program, total)
     # Built after the first chunk, when the fields carry their run placement.
     terms = None
-    # The stepper already initializes fresh fields on their destination devices.
-    state = None if _native is None else _native.initial
-    current_step = 0 if state is None else int(state.current_step)
+    state = (
+        _native.initial
+        if _native is not None
+        else SimulationState.initial(first_program.grid, t=float(simulation.time[0]))
+    )
+    current_step = int(state.current_step)
     previous_energy: float | None = None
     previous_monitor: dict[tuple[str, str, int], np.ndarray] | None = None
     energy = peak_energy = max_field = 0.0
@@ -1822,7 +1825,7 @@ def run_until_terminated(
         if stepper is None:
             stepper = _ProgramStepper(
                 {chunk_steps: first_program},
-                None,
+                state,
                 monitor_steps=total,
                 donate_state=True,
                 timed=performance,
@@ -1933,7 +1936,7 @@ def run_until_terminated(
         if progress:
             _finish_inline_progress()
 
-    if state is None or not current_step:
+    if not current_step:
         raise RuntimeError("Automatic termination executed no simulation steps.")
     options = {}
     if _native is not None:

@@ -323,38 +323,32 @@ def _scale_frequency_axis(values, scale):
     )
 
 
+def _normalization_index(source: int | None, count: int) -> int | None:
+    if source is None:
+        return None
+    index = int(source)
+    if not 0 <= index < count:
+        raise ValueError(
+            f"normalization source {index} is invalid for {count} sources."
+        )
+    return index
+
+
 def renormalize_result(result, source: int | None):
     """Return an immutable raw or source-normalized view of a run result."""
-    if source is not None:
-        source = int(source)
-        if source < 0 or source >= len(result.sources):
-            raise ValueError(
-                f"normalization source {source} is invalid for "
-                f"{len(result.sources)} sources."
-            )
-
-    raw_monitors = {
-        name: (
-            replace(
-                monitor,
-                dft_fields=monitor._raw_dft_fields or {},
-                power_spectrum=monitor._raw_power_spectrum,
-            )
-            if (
-                monitor.dft_fields is not monitor._raw_dft_fields
-                or monitor.power_spectrum is not monitor._raw_power_spectrum
-            )
-            else monitor
-        )
-        for name, monitor in result.monitors.items()
-    }
+    source = _normalization_index(source, len(result.sources))
+    raw_monitors = {}
+    changed = result.normalization_source is not None
+    for name, monitor in result.monitors.items():
+        fields, power = monitor._raw_dft_fields, monitor._raw_power_spectrum
+        if fields is not monitor.dft_fields or power is not monitor.power_spectrum:
+            monitor = replace(monitor, dft_fields=fields or {}, power_spectrum=power)
+            changed = True
+        raw_monitors[name] = monitor
     raw_result = (
-        result
-        if result.normalization_source is None
-        and all(
-            monitor is result.monitors[name] for name, monitor in raw_monitors.items()
-        )
-        else replace(result, monitors=raw_monitors, normalization_source=None)
+        replace(result, monitors=raw_monitors, normalization_source=None)
+        if changed
+        else result
     )
     if source is None:
         return raw_result
