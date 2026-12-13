@@ -269,37 +269,49 @@ def _create_derivative_matrices(
     scale: float,
 ):
     """Assemble scaled Yee derivative matrices with optional PML stretching."""
-    # Build raw finite-difference stencils first; optional PML scaling is a
-    # diagonal pre-multiplication applied afterward.
-    matrices = tuple(
-        _plane_difference(
-            sparse, steps[axis], shape, dmin_pmc[axis], axis=axis, forward=forward
-        )
-        for axis in (0, 1)
-        for forward, steps in ((True, dlf), (False, dlb))
-    )
-    if num_pml[0] > 0 or num_pml[1] > 0:
-        # Complex stretch factors require angular frequency to scale sigma.
+    speeds = None
+    if max(num_pml) > 0:
         if omega is None:
             raise ValueError("omega is required when num_pml is nonzero")
-        pml_values = _create_s_diagonal_values(
-            shape=shape,
-            num_pml=num_pml,
-            dlf=dlf,
-            dlb=dlb,
-            eps_tensor=eps_tensor,
-            mu_tensor=mu_tensor,
-            dmin_pml=dmin_pml,
-            omega=float(omega),
-            profile=pml_profile,
-        )
-        matrices = tuple(
-            sparse.diags(values, format="csc") @ matrix
-            for values, matrix in zip(pml_values, matrices, strict=True)
-        )
+        # Estimate relative speed in each side slab once for both stencils.
+        eps = _pml_average_all_sides(shape, num_pml, eps_tensor)
+        mu = _pml_average_all_sides(shape, num_pml, mu_tensor)
+        speeds = (1.0 / np.sqrt(eps * mu)).reshape(2, 2)
 
-    # derivative_scale nondimensionalizes spatial derivatives by wavelength.
-    return tuple(matrix * complex(scale, 0.0) for matrix in matrices)
+    matrices = []
+    for axis, size in enumerate(shape):
+        for direction, steps in (("f", dlf), ("b", dlb)):
+            matrix = _plane_difference(
+                sparse,
+                steps[axis],
+                shape,
+                dmin_pmc[axis],
+                axis=axis,
+                forward=direction == "f",
+            )
+            if speeds is not None and omega is not None:
+                stretch = _create_sfactor(
+                    direction,
+                    float(omega),
+                    np.asarray(steps[axis], dtype=float),
+                    size,
+                    num_pml[axis],
+                    dmin_pml[axis],
+                    speeds[axis],
+                    pml_profile,
+                )
+                # C-order flattening runs y fastest. Scale each stencil as built.
+                factors = np.asarray(
+                    [1.0 / value for value in stretch], dtype=np.complex128
+                )
+                values = (
+                    np.repeat(factors, shape[1])
+                    if axis == 0
+                    else np.tile(factors, shape[0])
+                )
+                matrix = sparse.diags(values, format="csc") @ matrix
+            matrices.append(matrix * complex(scale, 0.0))
+    return tuple(matrices)
 
 
 def _plane_difference(sparse, dls, shape, pmc, *, axis, forward):
@@ -480,59 +492,6 @@ def _selected_eigenpairs(
     return np.asarray(values, dtype=np.complex128), np.asarray(
         vectors, dtype=np.complex128
     )
-
-
-def _create_s_diagonal_values(
-    *,
-    shape: tuple[int, int],
-    num_pml: tuple[int, int],
-    dlf: tuple[np.ndarray, np.ndarray],
-    dlb: tuple[np.ndarray, np.ndarray],
-    eps_tensor: np.ndarray,
-    mu_tensor: np.ndarray,
-    dmin_pml: tuple[bool, bool],
-    omega: float,
-    profile: dict[str, float | int] | None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Build inverse PML stretch vectors for every derivative stencil."""
-    nx, ny = shape
-    speeds = _average_relative_speed(shape, num_pml, eps_tensor, mu_tensor)
-    diagonals = []
-    for axis in (0, 1):
-        for direction, steps in (("f", dlf), ("b", dlb)):
-            stretch = _create_sfactor(
-                direction,
-                omega,
-                np.asarray(steps[axis], dtype=float),
-                shape[axis],
-                num_pml[axis],
-                dmin_pml[axis],
-                speeds[2 * axis : 2 * axis + 2],
-                profile,
-            )
-            # C-order flattening runs y fastest. Invert once per axis sample.
-            factors = np.asarray(
-                [1.0 / value for value in stretch], dtype=np.complex128
-            )
-            diagonals.append(
-                np.repeat(factors, ny) if axis == 0 else np.tile(factors, nx)
-            )
-    sx_f, sx_b, sy_f, sy_b = diagonals
-    return sx_f, sx_b, sy_f, sy_b
-
-
-def _average_relative_speed(
-    shape: tuple[int, int],
-    num_pml: tuple[int, int],
-    eps_tensor: np.ndarray,
-    mu_tensor: np.ndarray,
-) -> np.ndarray:
-    """Estimate relative wave speed near PML boundaries."""
-    # Average diagonal epsilon and mu on each side, then convert to relative
-    # speed for damping-strength scaling.
-    eps_avg = _pml_average_all_sides(shape, num_pml, eps_tensor)
-    mu_avg = _pml_average_all_sides(shape, num_pml, mu_tensor)
-    return 1.0 / np.sqrt(eps_avg * mu_avg)
 
 
 def _pml_average_all_sides(
