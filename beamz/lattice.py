@@ -649,40 +649,6 @@ def metric_adjacent_difference(array, axis, inverse_distance):
     return _difference(jnp.asarray(array), axis, inverse_distance, operator.mul)
 
 
-def _pad_with_boundary_ghosts(
-    array,
-    axis,
-    metallic_edges,
-    *,
-    logical_size: int | None = None,
-    periodic: bool = False,
-    periodic_phase=1.0,
-):
-    logical_size = int(array.shape[axis]) if logical_size is None else int(logical_size)
-    if logical_size <= 0 or logical_size > int(array.shape[axis]):
-        raise ValueError(
-            f"Logical boundary size {logical_size} is invalid for shape {array.shape}."
-        )
-
-    # Work on the physical span only. Padded 3D shards keep their trailing cells.
-    along = jnp.moveaxis(array, axis, 0)
-    physical = along[:logical_size]
-    low, high = physical[:1], physical[-1:]
-    if periodic:
-        low, high = high / periodic_phase, low * periodic_phase
-    if not periodic or array.ndim == 2:
-        edges = (("front", "back"), ("bottom", "top"), ("left", "right"))
-        low_edge, high_edge = edges[axis - array.ndim]
-        if low_edge in metallic_edges:
-            low = jnp.zeros_like(low)
-        if high_edge in metallic_edges:
-            high = jnp.zeros_like(high)
-    parts = (low, physical, high)
-    if array.ndim == 3:
-        parts += (along[logical_size:],)
-    return jnp.moveaxis(jnp.concatenate(parts), 0, axis)
-
-
 def h_boundary_views(
     terms,
     fields,
@@ -693,19 +659,37 @@ def h_boundary_views(
     periodic_phases=(),
 ):
     """Ghost-pad each H source along its derivative axis, in curl order."""
-    return tuple(
-        _pad_with_boundary_ghosts(
-            fields[term.source],
-            term.axis,
-            metallic_edges,
-            logical_size=None
-            if logical_shapes is None
-            else logical_shapes[term.source][term.axis],
-            periodic=term.axis in periodic_axes,
-            periodic_phase=periodic_phases[term.axis] if periodic_phases else 1.0,
-        )
-        for term in terms
-    )
+    views = []
+    for term in terms:
+        axis, array = term.axis, fields[term.source]
+        shape = array.shape if logical_shapes is None else logical_shapes[term.source]
+        size = shape[axis]
+        logical_size = int(array.shape[axis] if size is None else size)
+        if logical_size <= 0 or logical_size > int(array.shape[axis]):
+            raise ValueError(
+                f"Logical boundary size {logical_size} is invalid for shape {array.shape}."
+            )
+
+        # Work on the physical span only. Padded 3D shards keep their trailing cells.
+        along = jnp.moveaxis(array, axis, 0)
+        physical = along[:logical_size]
+        low, high = physical[:1], physical[-1:]
+        periodic = axis in periodic_axes
+        if periodic:
+            periodic_phase = periodic_phases[axis] if periodic_phases else 1.0
+            low, high = high / periodic_phase, low * periodic_phase
+        if not periodic or array.ndim == 2:
+            edges = (("front", "back"), ("bottom", "top"), ("left", "right"))
+            low_edge, high_edge = edges[axis - array.ndim]
+            if low_edge in metallic_edges:
+                low = jnp.zeros_like(low)
+            if high_edge in metallic_edges:
+                high = jnp.zeros_like(high)
+        parts = (low, physical, high)
+        if array.ndim == 3:
+            parts += (along[logical_size:],)
+        views.append(jnp.moveaxis(jnp.concatenate(parts), 0, axis))
+    return tuple(views)
 
 
 def build_h_boundary_views_for_e_3d(
