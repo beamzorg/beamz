@@ -546,9 +546,9 @@ fn constant_unit_tensor(component: SupportSpec, grid: &Grid, broadcast: bool) ->
     TensorArray::dense(shape, 1, vec![1.0; count])
 }
 
-fn compact_component_count(
-    samples: &[CellSample],
-    property: impl Fn(&CellSample) -> SymmetricTensor,
+fn compact_component_count<T>(
+    samples: &[Sample<T>],
+    property: impl Fn(&Sample<T>) -> SymmetricTensor,
     maximum_components: usize,
 ) -> usize {
     let mut components = 1;
@@ -696,257 +696,216 @@ impl RasterDomain<'_> {
         if !self.options.includes(component) {
             return std::array::from_fn(|_| omitted_tensor(component, self.grid));
         }
-        if scalar_volume {
-            raster_scalar_layer(
-                self,
-                component,
-                diagnostics,
-                properties,
-                component.logical_shape(self.grid),
-                0,
-                |volume, candidates, point| integrate_scalar(self, volume, candidates, point),
-            )
-        } else {
-            raster_material_tensors(self, component, diagnostics, properties)
-        }
-    }
-}
-
-fn raster_scalar_layer<const N: usize>(
-    domain: RasterDomain<'_>,
-    component: SupportSpec,
-    diagnostics: &mut DiagnosticSummary,
-    properties: [Property; N],
-    logical: [usize; 3],
-    offset: usize,
-    sample: impl Fn(&Aabb, &[usize], [f64; 3]) -> ScalarSample + Sync,
-) -> [TensorArray; N] {
-    let length: usize = logical.iter().product();
-    let capacity = if domain.options.broadcast_uniform {
-        1
-    } else {
-        length
-    };
-    let mut fields = properties.map(|_| Vec::with_capacity(capacity));
-    for begin in (0..length).step_by(65536) {
-        let end = (begin + 65536).min(length);
-        let (_, samples) =
-            raster_support_range(domain, component, &sample, offset + begin, offset + end);
-        let repeated = end - begin - samples.len();
-        record_diagnostics(diagnostics, &samples, end - begin);
-        for (values, kind) in fields.iter_mut().zip(properties) {
-            let property = |sample: &ScalarSample| sample.values[kind as usize];
-            if domain.options.broadcast_uniform && (values.is_empty() || values.len() < begin) {
-                let first = *values.first().unwrap_or(&property(&samples[0]));
-                if samples
-                    .iter()
-                    .all(|sample| property(sample).to_bits() == first.to_bits())
-                {
-                    if values.is_empty() {
-                        values.push(first);
-                    }
-                    continue;
-                }
-                values.resize(begin, first);
-                values.reserve_exact(length - begin);
-            }
-            if repeated > 0 {
-                values.resize(end, property(&samples[0]));
-            } else {
-                values.extend(samples.iter().map(property));
-            }
-        }
-    }
-    fields.map(|values| TensorArray::dense(logical, 1, values))
-}
-
-// Integrate in bounded batches, retaining only compact constitutive values.
-// Promotion is lossless: previous isotropic diagonals are duplicated and previous
-// absent off-diagonal components are zero-filled, exactly as the full-grid pass.
-fn raster_material_tensors<const N: usize>(
-    domain: RasterDomain<'_>,
-    component: SupportSpec,
-    diagnostics: &mut DiagnosticSummary,
-    properties: [Property; N],
-) -> [TensorArray; N] {
-    let [nx, ny, nz] = component.logical_shape(domain.grid);
-    let schedule = (domain.options.compact_planes
-        && domain.options.project_yee_diagonal
-        && domain.options.smoothing == SmoothingMode::FarjadpourDiagonal
-        && nz >= 8)
-        .then(|| planes::schedule(domain.scene, domain.grid, component, domain.options))
-        .flatten();
-    if let Some((layers, ids, counts)) = schedule {
-        let mut banks = properties.map(|_| planes::Bank::default());
-        let mut summary = DiagnosticSummary::default();
-        let mut discarded_bits = false;
-        for (representative, times) in layers.into_iter().zip(counts) {
-            let mut layer_diagnostics = DiagnosticSummary::default();
-            let tensors = raster_material_layer(
-                domain,
-                component,
-                &mut layer_diagnostics,
-                properties,
-                Some(representative),
-                &mut discarded_bits,
-            );
-            if discarded_bits {
-                break;
-            }
-            planes::accumulate(&mut summary, &layer_diagnostics, times);
-            for (bank, tensor) in banks.iter_mut().zip(tensors) {
-                bank.add(tensor);
-            }
-        }
-        // A globally promoted tensor can expose bits locally below the
-        // isotropy tolerance. Evaluate the original pass in that case.
-        if !discarded_bits {
-            planes::accumulate(diagnostics, &summary, 1);
-            return banks.map(|bank| bank.finish([nz, ny, nx], &ids));
-        }
-    }
-    raster_material_layer(domain, component, diagnostics, properties, None, &mut false)
-}
-
-fn raster_material_layer<const N: usize>(
-    domain: RasterDomain<'_>,
-    component: SupportSpec,
-    diagnostics: &mut DiagnosticSummary,
-    properties: [Property; N],
-    z: Option<usize>,
-    discarded_bits: &mut bool,
-) -> [TensorArray; N] {
-    let options = domain.options;
-    let maximum_components = if options.smoothing == SmoothingMode::FarjadpourDiagonal {
-        3
-    } else {
-        6
-    };
-    let projection = match component {
-        SupportSpec::EX | SupportSpec::HX => Some(0),
-        SupportSpec::EY | SupportSpec::HY => Some(1),
-        SupportSpec::EZ | SupportSpec::HZ => Some(2),
-        _ => None,
-    }
-    .filter(|_| {
-        options.project_yee_diagonal && options.smoothing == SmoothingMode::FarjadpourDiagonal
-    });
-    let mut logical = component.logical_shape(domain.grid);
-    let plane_size = logical[0] * logical[1];
-    let offset = z.unwrap_or(0) * plane_size;
-    if z.is_some() {
-        logical[2] = 1;
-    }
-    if let Some(axis) = projection {
-        return raster_scalar_layer(
-            domain,
+        let layer = RasterLayer {
+            domain: self,
             component,
-            diagnostics,
             properties,
-            logical,
-            offset,
-            |volume, candidates, point| {
-                let sample = integrate_material(domain, volume, candidates, point);
-                let material = sample.values;
-                ScalarSample {
-                    values: [
-                        material.epsilon_r.0[axis] as f32,
-                        material.mu_r.0[axis] as f32,
-                        material.conductivity.0[axis] as f32,
-                    ],
-                    meta: sample.meta,
+        };
+        if scalar_volume {
+            return layer.collect(
+                diagnostics,
+                None,
+                &mut false,
+                1,
+                |b, c, p| integrate_scalar(self, b, c, p),
+                scalar_tensor,
+            );
+        }
+        let [nx, ny, nz] = component.logical_shape(self.grid);
+        let options = self.options;
+        let schedule = (options.compact_planes
+            && options.project_yee_diagonal
+            && options.smoothing == SmoothingMode::FarjadpourDiagonal
+            && nz >= 8)
+            .then(|| planes::schedule(self.scene, self.grid, component, options))
+            .flatten();
+        if let Some((layers, ids, counts)) = schedule {
+            let mut banks = properties.map(|_| planes::Bank::default());
+            let mut summary = DiagnosticSummary::default();
+            let mut discarded_bits = false;
+            for (representative, times) in layers.into_iter().zip(counts) {
+                let mut layer_diagnostics = DiagnosticSummary::default();
+                let tensors = layer.material(
+                    &mut layer_diagnostics,
+                    Some(representative),
+                    &mut discarded_bits,
+                );
+                if discarded_bits {
+                    break;
                 }
-            },
-        );
+                planes::accumulate(&mut summary, &layer_diagnostics, times);
+                for (bank, tensor) in banks.iter_mut().zip(tensors) {
+                    bank.add(tensor);
+                }
+            }
+            // A globally promoted tensor can expose bits locally below the
+            // isotropy tolerance. Evaluate the original pass in that case.
+            if !discarded_bits {
+                planes::accumulate(diagnostics, &summary, 1);
+                return banks.map(|bank| bank.finish([nz, ny, nx], &ids));
+            }
+        }
+        layer.material(diagnostics, None, &mut false)
     }
-    let length: usize = logical.iter().product();
-    let initial = if options.broadcast_uniform { 0 } else { length };
-    let mut fields = properties.map(|_| vec![0.0; initial]);
-    let mut deferred = properties.map(|_| vec![Vec::<(usize, f32)>::new(); maximum_components]);
-    for begin in (0..length).step_by(65536) {
-        let end = (begin + 65536).min(length);
-        let (_, samples) = raster_support_range(
+}
+
+fn scalar_tensor(property: Property, values: &[f32; 3]) -> SymmetricTensor {
+    SymmetricTensor::isotropic(values[property as usize].into())
+}
+
+struct RasterLayer<'a, const N: usize> {
+    domain: RasterDomain<'a>,
+    component: SupportSpec,
+    properties: [Property; N],
+}
+
+impl<const N: usize> RasterLayer<'_, N> {
+    fn material(
+        &self,
+        diagnostics: &mut DiagnosticSummary,
+        z: Option<usize>,
+        discarded_bits: &mut bool,
+    ) -> [TensorArray; N] {
+        let domain = self.domain;
+        let diagonal = domain.options.smoothing == SmoothingMode::FarjadpourDiagonal;
+        let sample = |b: &Aabb, c: &[usize], p| integrate_material(domain, b, c, p);
+        let axis = match self.component {
+            SupportSpec::EX | SupportSpec::HX => Some(0),
+            SupportSpec::EY | SupportSpec::HY => Some(1),
+            SupportSpec::EZ | SupportSpec::HZ => Some(2),
+            _ => None,
+        };
+        if let Some(axis) = axis.filter(|_| diagonal && domain.options.project_yee_diagonal) {
+            let project = |b: &Aabb, c: &[usize], p| {
+                let Sample { values: m, meta } = sample(b, c, p);
+                let values = [m.epsilon_r, m.mu_r, m.conductivity].map(|t| t.0[axis] as f32);
+                ScalarSample { values, meta }
+            };
+            return self.collect(diagnostics, z, discarded_bits, 1, project, scalar_tensor);
+        }
+        self.collect(
+            diagnostics,
+            z,
+            discarded_bits,
+            if diagonal { 3 } else { 6 },
+            sample,
+            Property::tensor,
+        )
+    }
+
+    // Promotion replays deferred exceptions only if a later batch needs more planes.
+    // The sample type stays compact for scalar volumes and projected Yee sites.
+    fn collect<T: Send + Copy>(
+        &self,
+        diagnostics: &mut DiagnosticSummary,
+        z: Option<usize>,
+        discarded_bits: &mut bool,
+        maximum_components: usize,
+        sample: impl Fn(&Aabb, &[usize], [f64; 3]) -> Sample<T> + Sync,
+        tensor: impl Fn(Property, &T) -> SymmetricTensor,
+    ) -> [TensorArray; N] {
+        let Self {
             domain,
             component,
-            |volume, candidates, point| integrate_material(domain, volume, candidates, point),
-            begin + offset,
-            end + offset,
-        );
-        let repeated = end - begin - samples.len();
-        record_diagnostics(diagnostics, &samples, end - begin);
-        for ((values, missing), kind) in fields.iter_mut().zip(&mut deferred).zip(properties) {
-            let property = |sample: &CellSample| kind.tensor(&sample.values);
-            // Defer allocating a volume while this property remains spatially constant.
-            // Compare discarded components too: a later heterogeneous batch may promote
-            // this compact tensor to three or six planes, including signed zero bits.
-            if values.len() < length {
-                let first = *values
-                    .first()
-                    .unwrap_or(&(property(&samples[0]).0[0] as f32));
-                if samples.iter().all(|sample| {
-                    let t = property(sample).0;
-                    (t[0] as f32).to_bits() == first.to_bits()
-                        && t[0].to_bits() == t[1].to_bits()
-                        && t[0].to_bits() == t[2].to_bits()
-                        && t[3..maximum_components].iter().all(|v| v.to_bits() == 0)
-                }) {
-                    if values.is_empty() {
-                        values.push(first);
+            properties,
+        } = *self;
+        let options = domain.options;
+        let mut logical = component.logical_shape(domain.grid);
+        let plane_size = logical[0] * logical[1];
+        let offset = z.unwrap_or(0) * plane_size;
+        if z.is_some() {
+            logical[2] = 1;
+        }
+        let length: usize = logical.iter().product();
+        let initial = if options.broadcast_uniform { 0 } else { length };
+        let mut fields = properties.map(|_| vec![0.0; initial]);
+        let mut deferred = properties.map(|_| vec![Vec::<(usize, f32)>::new(); maximum_components]);
+        for begin in (0..length).step_by(65536) {
+            let end = (begin + 65536).min(length);
+            let (_, samples) =
+                raster_support_range(domain, component, &sample, begin + offset, end + offset);
+            let repeated = end - begin - samples.len();
+            record_diagnostics(diagnostics, &samples, end - begin);
+            for ((values, missing), kind) in fields.iter_mut().zip(&mut deferred).zip(properties) {
+                let property = |s: &Sample<T>| tensor(kind, &s.values);
+                // Defer allocating a volume while this property remains spatially constant.
+                // Compare discarded components too: a later heterogeneous batch may promote
+                // this compact tensor to three or six planes, including signed zero bits.
+                if values.len() < length {
+                    let first = *values
+                        .first()
+                        .unwrap_or(&(property(&samples[0]).0[0] as f32));
+                    if samples.iter().all(|sample| {
+                        let t = property(sample).0;
+                        (t[0] as f32).to_bits() == first.to_bits()
+                            && (maximum_components == 1
+                                || (t[0].to_bits() == t[1].to_bits()
+                                    && t[0].to_bits() == t[2].to_bits()
+                                    && t[3..maximum_components].iter().all(|v| v.to_bits() == 0)))
+                    }) {
+                        if values.is_empty() {
+                            values.push(first);
+                        }
+                        continue;
                     }
-                    continue;
+                    values.resize(length, first);
                 }
-                values.resize(length, first);
-            }
-            let previous = values.len() / length;
-            let components = previous.max(compact_component_count(
-                &samples,
-                property,
-                maximum_components,
-            ));
-            values.resize(components * length, 0.0);
-            for (axis, exceptions) in missing
-                .iter_mut()
-                .enumerate()
-                .take(components)
-                .skip(previous)
-            {
-                let offset = axis * length;
-                if axis < 3 {
-                    values.copy_within(..begin, offset);
-                }
-                for (i, value) in exceptions.drain(..) {
-                    values[offset + i] = value;
-                }
-            }
-            // Keep actual rounded values for already-promoted components, even
-            // when this batch alone would pass the compact/isotropic tolerance.
-            for (axis, plane) in values.chunks_exact_mut(length).enumerate() {
-                if repeated > 0 {
-                    plane[begin..end].fill(property(&samples[0]).0[axis] as f32);
+                let previous = values.len() / length;
+                let components = if previous == maximum_components {
+                    previous
                 } else {
-                    for (value, sample) in plane[begin..end].iter_mut().zip(&samples) {
-                        *value = property(sample).0[axis] as f32;
+                    previous.max(compact_component_count(
+                        &samples,
+                        property,
+                        maximum_components,
+                    ))
+                };
+                values.resize(components * length, 0.0);
+                for (axis, exceptions) in missing
+                    .iter_mut()
+                    .enumerate()
+                    .take(components)
+                    .skip(previous)
+                {
+                    let offset = axis * length;
+                    if axis < 3 {
+                        values.copy_within(..begin, offset);
+                    }
+                    for (i, value) in exceptions.drain(..) {
+                        values[offset + i] = value;
                     }
                 }
-            }
-            // Preserve exceptional discarded bits for a possible later promotion.
-            // Usually these lists are empty, including signed-zero-free isotropy.
-            for (c, exceptions) in missing.iter_mut().enumerate().skip(components) {
-                for (i, sample) in samples.iter().enumerate() {
-                    let tensor = property(sample).0;
-                    let value = tensor[c] as f32;
-                    let default = if c < 3 { tensor[0] as f32 } else { 0.0 };
-                    if value.to_bits() != default.to_bits() {
-                        exceptions.extend((begin + i..=begin + i + repeated).map(|j| (j, value)));
+                // Keep actual rounded values for already-promoted components, even
+                // when this batch alone would pass the compact/isotropic tolerance.
+                for (axis, plane) in values.chunks_exact_mut(length).enumerate() {
+                    if repeated > 0 {
+                        plane[begin..end].fill(property(&samples[0]).0[axis] as f32);
+                    } else {
+                        for (value, sample) in plane[begin..end].iter_mut().zip(&samples) {
+                            *value = property(sample).0[axis] as f32;
+                        }
+                    }
+                }
+                // Preserve exceptional discarded bits for a possible later promotion.
+                // Usually these lists are empty, including signed-zero-free isotropy.
+                for (c, exceptions) in missing.iter_mut().enumerate().skip(components) {
+                    for (i, sample) in samples.iter().enumerate() {
+                        let tensor = property(sample).0;
+                        let value = tensor[c] as f32;
+                        let default = if c < 3 { tensor[0] as f32 } else { 0.0 };
+                        if value.to_bits() != default.to_bits() {
+                            exceptions
+                                .extend((begin + i..=begin + i + repeated).map(|j| (j, value)));
+                        }
                     }
                 }
             }
         }
+        if z.is_some() {
+            *discarded_bits |= deferred.iter().flatten().any(|entries| !entries.is_empty());
+        }
+        fields.map(|values| TensorArray::dense(logical, (values.len() / length).max(1), values))
     }
-    if z.is_some() {
-        *discarded_bits |= deferred.iter().flatten().any(|entries| !entries.is_empty());
-    }
-    fields.map(|values| TensorArray::dense(logical, (values.len() / length).max(1), values))
 }
 
 fn raster_support<T: Send + Clone>(
