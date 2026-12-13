@@ -63,13 +63,13 @@ from beamz.lattice import _TENSOR, _axis_index
 from beamz.simulation.anisotropic import (
     InverseOperator,
     TensorPolarizationRegion,
+    _apply_inverse,
     _crop,
     _crop_inverse,
     _crop_or_fill,
     _make_box,
     _pole_fractions,
     _register_fields,
-    _scatter,
     _tensor_inverse,
     _use_native,
     apply_tensor_operator,
@@ -332,30 +332,15 @@ def apply_ccpr_region(region, fields, flat, state, native=False):
     else:
         delta, advanced = region.advance(fields, flat)
     if region.static is None:
-        source, base, sign = delta, None, -1.0
+        source, base = delta, None
     else:
         current = _crop(state, box)
         source = tuple(
             s * (c - o) - d
             for s, c, o, d in zip(region.static, current, fields, delta, strict=True)
         )
-        base, sign = fields, 1.0
-    if native:
-        state = tensor_media.apply_inverse(
-            state, box, region.inverse, source, base=base, sign=sign
-        )
-    else:
-        mapped = apply_tensor_operator(
-            source, region.inverse.diagonal, region.inverse.offdiagonal, box
-        )
-        start = _crop(state, box) if base is None else base
-        state = state._replace(
-            **_scatter(
-                state,
-                box,
-                tuple(b + sign * m for b, m in zip(start, mapped, strict=True)),
-            )
-        )
+        base = fields
+    state = _apply_inverse(state, region, source, base, native)
     change = tuple(n - o for n, o in zip(_crop(state, box), fields, strict=True))
     count = len(box.components)
     stored = tuple(

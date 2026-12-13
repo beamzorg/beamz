@@ -38,6 +38,8 @@ import warnings
 from dataclasses import dataclass
 from dataclasses import fields as dataclass_fields
 from functools import cache
+from operator import add, sub
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -383,26 +385,17 @@ def _apply_regions(regions, old_fields, state, flat, native=False):
             from beamz.simulation.ccpr import apply_ccpr_region
 
             state, advanced = apply_ccpr_region(region, fields, part, state, native)
-        elif isinstance(region, TensorPolarizationRegion) and _use_native(
-            native, region.box, state
-        ):
-            from beamz.simulation.cuda import tensor_media
-
-            delta, advanced = tensor_media.advance_poles(region, fields, part)
-            state = tensor_media.apply_inverse(
-                state, region.box, region.inverse, delta, sign=-1.0
-            )
         else:
-            delta, advanced = region.advance(fields, part)
-            correction = apply_operator(delta, region.inverse, region.box)
-            current = _crop(state, region.box)
-            state = state._replace(
-                **_scatter(
-                    state,
-                    region.box,
-                    tuple(c - d for c, d in zip(current, correction, strict=True)),
-                )
+            device = isinstance(region, TensorPolarizationRegion) and _use_native(
+                native, region.box, state
             )
+            if device:
+                from beamz.simulation.cuda import tensor_media
+
+                delta, advanced = tensor_media.advance_poles(region, fields, part)
+            else:
+                delta, advanced = region.advance(fields, part)
+            state = _apply_inverse(state, region, delta, None, device)
         new_flat.extend(advanced)
     return state, tuple(new_flat)
 
@@ -437,16 +430,32 @@ def _apply_static(plan: StaticTensorPlan, before, state, native):
     """Replace the box fields by ``F_old + (T + B)^-1 (inc - 2 B F_old)``."""
     box = plan.box
     increment = _static_increment(plan, before, _crop(state, box))
-    if _use_native(native, box, state):
+    return _apply_inverse(
+        state, plan, increment, before, _use_native(native, box, state)
+    )
+
+
+def _apply_inverse(
+    state: Any, plan: Any, increment: tuple, base: tuple | None, native: bool
+) -> Any:
+    # Plain poles subtract from the updated field. Reconstructed increments
+    # add to the pre-update snapshot, including the lossy static correction.
+    box = plan.box
+    if native:
         from beamz.simulation.cuda.tensor_media import apply_inverse
 
-        return apply_inverse(state, box, plan.inverse, increment, base=before, sign=1.0)
-    mapped = apply_operator(increment, plan.inverse, box)
-    return state._replace(
-        **_scatter(
-            state, box, tuple(b + m for b, m in zip(before, mapped, strict=True))
+        return apply_inverse(
+            state,
+            box,
+            plan.inverse,
+            increment,
+            base=base,
+            sign=-1.0 if base is None else 1.0,
         )
-    )
+    mapped = apply_operator(increment, plan.inverse, box)
+    start, apply = (_crop(state, box), sub) if base is None else (base, add)
+    values = tuple(apply(b, m) for b, m in zip(start, mapped, strict=True))
+    return state._replace(**_scatter(state, box, values))
 
 
 def update_magnetic(old, state, plan: AnisotropicPlan, tail, native=False):
@@ -524,9 +533,18 @@ def _active_components(family: str, grid) -> tuple[str, ...]:
 
 
 def _make_box(family: str, active: np.ndarray, grid, periodic) -> YeeBox:
-    bounds = _cell_bounds(active, periodic)
-    axes = "zyx"[-len(bounds) :]
-    cells = tuple(slice(*b) for b in bounds)
+    # A halo reaching a periodic seam must span the whole axis to average
+    # with the opposite edge. Determine slices and seams in storage order.
+    axes = "zyx"[-active.ndim :]
+    bounds, seams = [], []
+    for i, (a, b) in enumerate(active_bounds(active)):
+        count = active.shape[i]
+        start, stop = max(0, a - _HALO), min(count, b + _HALO)
+        if i in (periodic or {}) and (start == 0 or stop == count):
+            start, stop = 0, count
+            seams.append((axes[i], periodic[i]))
+        bounds.append(slice(start, stop))
+    cells = tuple(bounds)
     components = _active_components(family, grid)
 
     widths = None
@@ -540,12 +558,7 @@ def _make_box(family: str, active: np.ndarray, grid, periodic) -> YeeBox:
             else None
             for axis in "xyz"
         )
-    seams = tuple(
-        (axes[i], phase)
-        for i, phase in sorted((periodic or {}).items())
-        if bounds[i] == (0, active.shape[i])
-    )
-    return _yee_box(family, components, cells, widths, seams)
+    return _yee_box(family, components, cells, widths, tuple(seams))
 
 
 def _yee_box(
@@ -577,23 +590,6 @@ def _yee_box(
         widths,
         seams,
     )
-
-
-def _cell_bounds(active_cells: np.ndarray, periodic):
-    """Halo-padded bounding box; spans a periodic axis it reaches the edge of.
-
-    Averaging near a periodic seam reaches the other side of the domain, so a
-    box touching either end of a periodic axis covers the whole axis and that
-    axis becomes a seam of the box.
-    """
-    bounds = []
-    for axis, (a, b) in enumerate(active_bounds(active_cells)):
-        count = active_cells.shape[axis]
-        start, stop = max(0, a - _HALO), min(count, b + _HALO)
-        if axis in (periodic or {}) and (start == 0 or stop == count):
-            start, stop = 0, count
-        bounds.append((start, stop))
-    return tuple(bounds)
 
 
 def _support_to_cells(values: np.ndarray, component: str, cell_shape) -> np.ndarray:
@@ -947,41 +943,6 @@ def max_stable_timestep(medium, family, spacings, polarization=None) -> float:
     return pole_stability.max_stable_timestep(medium, family, spacings, polarization)
 
 
-def _compile_regions(
-    medium, fraction, family, grid, dt, periodic_axes, inverse_for_box
-) -> list:
-    from beamz.design.anisotropic import GyrotropicPole
-    from beamz.simulation import pole_stability
-
-    poles = medium.electric_poles if family == "E" else medium.magnetic_poles
-    if not poles:
-        return []
-    fraction = np.asarray(fraction, dtype=np.float64)
-    active = fraction > 1e-7
-    if not np.any(active):
-        return []
-    pole_stability.check_stability(medium, family, dt, grid)
-    tensor = [p for p in poles if not isinstance(p, GyrotropicPole)]
-    gyrotropic = [p for p in poles if isinstance(p, GyrotropicPole)]
-    box = _make_box(family, active, grid, periodic_axes)
-    inverse = inverse_for_box(box)
-    regions = []
-    if tensor:
-        region = _compile_tensor_region(tensor, fraction, box, dt, inverse)
-        if any(getattr(p, "has_edot", False) for p in tensor):
-            from beamz.simulation.ccpr import compile_ccpr_region
-
-            region = compile_ccpr_region(
-                region, tensor, fraction, grid, dt, periodic_axes
-            )
-        regions.append(region)
-    if gyrotropic:
-        regions.append(
-            _compile_gyrotropic_region(gyrotropic, fraction, box, dt, inverse)
-        )
-    return regions
-
-
 def _compile_gyrotropic_region(poles, fraction, box, dt, inverse):
     from beamz.design.anisotropic import _cross_matrix
 
@@ -1191,13 +1152,37 @@ def _compile_family(
             return _crop_inverse(diagonal, cross, box)
         return _diagonal_inverse(grid, box, dt)
 
-    regions = tuple(
-        region
-        for medium, fraction in materials.tensor_dispersion
-        for region in _compile_regions(
-            medium, fraction, family, grid, dt, periodic, inverse_for_box
-        )
-    )
+    from beamz.design.anisotropic import GyrotropicPole
+    from beamz.simulation import pole_stability
+
+    compiled = []
+    for medium, fraction in materials.tensor_dispersion:
+        poles = medium.electric_poles if family == "E" else medium.magnetic_poles
+        if not poles:
+            continue
+        fraction = np.asarray(fraction, dtype=np.float64)
+        active = fraction > 1e-7
+        if not np.any(active):
+            continue
+        pole_stability.check_stability(medium, family, dt, grid)
+        tensor = [p for p in poles if not isinstance(p, GyrotropicPole)]
+        gyrotropic = [p for p in poles if isinstance(p, GyrotropicPole)]
+        box = _make_box(family, active, grid, periodic)
+        inverse = inverse_for_box(box)
+        if tensor:
+            region = _compile_tensor_region(tensor, fraction, box, dt, inverse)
+            if any(getattr(p, "has_edot", False) for p in tensor):
+                from beamz.simulation.ccpr import compile_ccpr_region
+
+                region = compile_ccpr_region(
+                    region, tensor, fraction, grid, dt, periodic
+                )
+            compiled.append(region)
+        if gyrotropic:
+            compiled.append(
+                _compile_gyrotropic_region(gyrotropic, fraction, box, dt, inverse)
+            )
+    regions = tuple(compiled)
     permeability = not electric and full and bool(tensors)
     if not media and not permeability:
         return None, regions
