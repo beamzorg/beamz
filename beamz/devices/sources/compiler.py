@@ -295,13 +295,9 @@ def _match_shape(profile: np.ndarray, target_shape: tuple[int, ...]) -> np.ndarr
     if profile.ndim != len(target_shape):
         return np.zeros(target_shape, dtype=profile.dtype)
 
-    slices = tuple(
-        slice(0, min(profile.shape[i], target_shape[i])) for i in range(profile.ndim)
-    )
-    trimmed = profile[slices]
+    overlap = tuple(map(slice, map(min, profile.shape, target_shape)))
     out = np.zeros(target_shape, dtype=profile.dtype)
-    insert = tuple(slice(0, trimmed.shape[i]) for i in range(trimmed.ndim))
-    out[insert] = trimmed
+    out[overlap] = profile[overlap]
     return out
 
 
@@ -632,13 +628,10 @@ def _mode_launch_injection_plan(
             else:
                 material = component_material_at(ctx.fields, component, entry.index)
             denominator = material_scale * np.asarray(material) * normal_spacing
-            target = np.asarray(getattr(ctx.fields, component)[entry.index])
-            values = (
-                _match_shape(np.asarray(entry.profile), target.shape)
-                * ctx.dt
-                / denominator
-            )
-            shape = tuple(getattr(ctx.fields, component).shape)
+            field = getattr(ctx.fields, component)
+            target = np.shape(field[entry.index])
+            values = _match_shape(entry.profile, target) * ctx.dt / denominator
+            shape = tuple(field.shape)
             entries.append(
                 _injection_entry(
                     component, entry.timing, entry.index, values, waveform, shape
@@ -650,23 +643,30 @@ def _mode_launch_injection_plan(
         raise TypeError(f"Unsupported mode launch plan {type(plan).__name__}.")
     launch_scale = float(getattr(plan, "launch_amplitude_scale", 1.0) or 1.0)
     launched_power = getattr(plan, "launched_power", None)
-    return CompiledInjectionPlan(
-        tuple(
+    power = None if launched_power is None else float(launched_power)
+    return _residual_injections(plan.residuals, waveform, ctx, power, launch_scale)
+
+
+def _residual_injections(
+    residuals: tuple,
+    waveform: TemporalWaveform,
+    ctx: SourceLoweringContext,
+    power: float | None,
+    scale: float | None = None,
+) -> CompiledInjectionPlan:
+    """Bind mode and field-profile residuals to their actual Yee supports."""
+    entries = []
+    for item in residuals:
+        values = np.asarray(item.residual, dtype=np.complex128)
+        if scale is not None:
+            values = values * scale
+        shape = tuple(getattr(ctx.fields, item.component).shape)
+        entries.append(
             _injection_entry(
-                component=residual.component,
-                timing=residual.timing,
-                index=residual.index,
-                values=np.asarray(residual.residual, dtype=np.complex128)
-                * launch_scale,
-                waveform=waveform,
-                target_shape=tuple(getattr(ctx.fields, residual.component).shape),
-                launched_power=(
-                    None if launched_power is None else float(launched_power)
-                ),
+                item.component, item.timing, item.index, values, waveform, shape, power
             )
-            for residual in plan.residuals
         )
-    )
+    return CompiledInjectionPlan(tuple(entries))
 
 
 def gaussian_spatial_profile(
@@ -1166,24 +1166,11 @@ def _field_profile_injection_plan(
     power: float = 1.0,
     launched_power: float | None = None,
 ) -> CompiledInjectionPlan:
-    profile = scale_field_profile(profile, power)
-    return CompiledInjectionPlan(
-        tuple(
-            _injection_entry(
-                component=residual.component,
-                timing=residual.timing,
-                index=residual.index,
-                values=np.asarray(residual.residual, dtype=np.complex128),
-                waveform=waveform,
-                target_shape=tuple(getattr(ctx.fields, residual.component).shape),
-                launched_power=launched_power,
-            )
-            for residual in field_profile_phasor_residuals(
-                profile,
-                ctx.fields,
-                dt=ctx.dt,
-                resolution=ctx.resolution,
-                max_shift=max_shift,
-            )
-        )
+    residuals = field_profile_phasor_residuals(
+        scale_field_profile(profile, power),
+        ctx.fields,
+        dt=ctx.dt,
+        resolution=ctx.resolution,
+        max_shift=max_shift,
     )
+    return _residual_injections(residuals, waveform, ctx, launched_power)
