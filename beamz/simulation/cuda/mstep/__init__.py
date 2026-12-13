@@ -297,10 +297,13 @@ def run_mstep(
     )
     outputs = launch.call(target, attributes)
     bank = state_count if (nsteps // 2) % 2 else 0
-    result = state._replace(
-        **rt._graph_updates(outputs, field_start=bank, cpml=ctx.boundary.cpml.enabled)
+    return rt._finish_graph(
+        state,
+        outputs,
+        ctx.boundary.cpml.enabled,
+        monitor_start if count else None,
+        field_start=bank,
     )
-    return rt._replace_dft(result, outputs, monitor_start) if count else result
 
 
 def _plan_arrays(plan):

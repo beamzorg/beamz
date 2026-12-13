@@ -581,30 +581,6 @@ def _field_padding(ctx):
     return y, x
 
 
-def _replace_temporal_cpml_outputs(
-    state, outputs, nsteps, temporal_steps=1, cpml_pair=False
-):
-    field_start = 0 if nsteps % 2 == 0 else _FIELD_COUNT
-    if temporal_steps == 2 and nsteps % 4 == 2:
-        field_start = abi.TEMPORAL_E_PSI_WORKSPACE_OFFSET + _CPML_TERM_COUNT
-    swaps = (nsteps + 1) // 2 if cpml_pair and temporal_steps == 2 else nsteps
-    psi_start = (
-        abi.TEMPORAL_H_PSI_WORKSPACE_OFFSET
-        if swaps % 2
-        else abi.TEMPORAL_H_PSI_OUTPUT_OFFSET
-    )
-    fields = tuple(
-        value[tuple(slice(0, n) for n in original.shape)]
-        for value, original in zip(
-            outputs[field_start : field_start + _FIELD_COUNT],
-            _fields(state),
-            strict=True,
-        )
-    )
-    psi = outputs[psi_start : psi_start + 2 * _CPML_TERM_COUNT]
-    return state._replace(**_graph_updates((*fields, *psi)))
-
-
 def _source_group_arguments(groups, *, clamp_source_tails=False):
     if len(groups) != _SOURCE_GROUP_COUNT:
         raise ValueError("CUDA source graph requires nine phase/component groups")
@@ -736,24 +712,17 @@ def _native_schedule_flags(
 ):
     if thickness is None:
         thickness = _uniform_cpml_thickness(ctx)
-    flags = 0
-    if ctx.boundary.cpml.enabled:
-        flags |= abi.NATIVE_SCHEDULE_CPML
-    if temporal:
-        flags |= abi.NATIVE_SCHEDULE_TEMPORAL
-    if thickness > 0:
-        flags |= abi.NATIVE_SCHEDULE_UNIFORM_CPML
-    if _packed_e_material(coeffs):
-        flags |= abi.NATIVE_SCHEDULE_PACKED_MATERIAL
-    if combined:
-        flags |= abi.NATIVE_SCHEDULE_COMBINED_CPML_CORE
-    if sources:
-        flags |= abi.NATIVE_SCHEDULE_SOURCES
-    if monitors:
-        flags |= abi.NATIVE_SCHEDULE_MONITORS
-    if ctx.config.cuda_flags & abi.CUDA_GRAPH_CACHE:
-        flags |= abi.NATIVE_SCHEDULE_GRAPH_CACHE
-    return flags
+    features = (
+        (ctx.boundary.cpml.enabled, abi.NATIVE_SCHEDULE_CPML),
+        (temporal, abi.NATIVE_SCHEDULE_TEMPORAL),
+        (thickness > 0, abi.NATIVE_SCHEDULE_UNIFORM_CPML),
+        (_packed_e_material(coeffs), abi.NATIVE_SCHEDULE_PACKED_MATERIAL),
+        (combined, abi.NATIVE_SCHEDULE_COMBINED_CPML_CORE),
+        (sources, abi.NATIVE_SCHEDULE_SOURCES),
+        (monitors, abi.NATIVE_SCHEDULE_MONITORS),
+        (ctx.config.cuda_flags & abi.CUDA_GRAPH_CACHE, abi.NATIVE_SCHEDULE_GRAPH_CACHE),
+    )
+    return sum(bit for enabled, bit in features if enabled)
 
 
 def _mstep_attributes(ctx, coeffs, steps, count, masks, *, ownership=True):
@@ -795,27 +764,24 @@ def _native_schedule_plan(
     temporal_cpml = _temporal_cpml_fields_supported(
         ctx, coeffs, nsteps, state, regular=regular
     )
-    if kind == "steps" and not temporal_cpml:
-        if ctx.boundary.cpml.enabled:
-            layout = abi.PROGRAM_LAYOUT_CPML_IN_PLACE
-        elif _temporal_yee_supported(ctx, coeffs, nsteps):
-            layout = abi.PROGRAM_LAYOUT_YEE_TEMPORAL
-        else:
-            layout = abi.PROGRAM_LAYOUT_YEE_IN_PLACE
-    elif kind in {"steps", "source"}:
-        layout = (
-            abi.PROGRAM_LAYOUT_SOURCE_TEMPORAL_CPML
-            if temporal_cpml
-            else abi.PROGRAM_LAYOUT_SOURCE_IN_PLACE
-        )
-    elif kind in {"monitor", "tensor"}:
+    if kind in {"monitor", "tensor"}:
         layout = (
             abi.PROGRAM_LAYOUT_MONITOR_TEMPORAL_CPML
             if temporal_cpml
             else abi.PROGRAM_LAYOUT_MONITOR_IN_PLACE
         )
-    else:
+    elif kind not in {"steps", "source"}:
         raise ValueError(f"unknown native schedule family: {kind!r}")
+    elif temporal_cpml:
+        layout = abi.PROGRAM_LAYOUT_SOURCE_TEMPORAL_CPML
+    elif kind == "source":
+        layout = abi.PROGRAM_LAYOUT_SOURCE_IN_PLACE
+    elif ctx.boundary.cpml.enabled:
+        layout = abi.PROGRAM_LAYOUT_CPML_IN_PLACE
+    elif _temporal_yee_supported(ctx, coeffs, nsteps):
+        layout = abi.PROGRAM_LAYOUT_YEE_TEMPORAL
+    else:
+        layout = abi.PROGRAM_LAYOUT_YEE_IN_PLACE
 
     flags = _native_schedule_flags(
         ctx,
@@ -902,7 +868,6 @@ def _host_monitor_gathers(monitors, max_points, neighbors, *, ragged):
     weights = np.zeros(shape, dtype=np.float32)
     if ragged:
         offsets = indices.ravel()[: len(monitors) * 6].reshape(-1, 6)
-        offsets.fill(-1)
     start = header_rows
     for m, monitor in enumerate(monitors):
         for c, (source, weight) in enumerate(
@@ -930,20 +895,16 @@ def pack_dft_monitors(monitors, *, host=False, ragged=False):
     """Pack DFT gather plans with offsets into ragged accumulator arenas."""
     if not monitors:
         raise ValueError("CUDA DFT graph requires at least one monitor")
-    if any(
-        np.any(np.asarray(indices) > np.iinfo(np.int32).max)
-        for monitor in monitors
-        for indices in monitor.dft_flat_idx
-    ):
-        raise ValueError("Native DFT graph indices exceed int32; use a sharded run")
-    max_points = max(int(monitor.dft_point_count) for monitor in monitors)
-    max_frequencies = max(int(monitor.freq_count) for monitor in monitors)
-    max_neighbors = max(
-        int(indices.shape[1])
-        for monitor in monitors
-        for indices in monitor.dft_flat_idx
-    )
-
+    max_neighbors = 0
+    for monitor in monitors:
+        for indices in monitor.dft_flat_idx:
+            if np.any(np.asarray(indices) > np.iinfo(np.int32).max):
+                raise ValueError(
+                    "Native DFT graph indices exceed int32; use a sharded run"
+                )
+            max_neighbors = max(max_neighbors, indices.shape[1])
+    max_points = max(int(m.dft_point_count) for m in monitors)
+    max_frequencies = max(int(m.freq_count) for m in monitors)
     xp = np if host else jnp
 
     if host:
@@ -952,22 +913,18 @@ def pack_dft_monitors(monitors, *, host=False, ragged=False):
         )
     else:
 
-        def gather_rows(attribute, dtype):
-            def pad(value):
-                return jnp.pad(
-                    value,
-                    (
-                        (0, max_points - value.shape[0]),
-                        (0, max_neighbors - value.shape[1]),
-                    ),
-                )
-
-            return jnp.asarray(
-                [[pad(v) for v in getattr(m, attribute)] for m in monitors], dtype=dtype
+        def pad(value):
+            rows, columns = value.shape
+            return jnp.pad(
+                value, ((0, max_points - rows), (0, max_neighbors - columns))
             )
 
-        indices = gather_rows("dft_flat_idx", np.int32)
-        weights = gather_rows("dft_weights", np.float32)
+        indices = jnp.asarray(
+            [list(map(pad, m.dft_flat_idx)) for m in monitors], np.int32
+        )
+        weights = jnp.asarray(
+            [list(map(pad, m.dft_weights)) for m in monitors], np.float32
+        )
 
     # Each row describes one monitor. A complemented arena
     # offset selects compact storage with one-based component slots.
@@ -1056,10 +1013,13 @@ def _add_monitors(launch, state, packed, origin, offset, *, phase_steps=1, host=
     return count
 
 
-def _replace_dft(state, outputs, start):
-    return state._replace(
-        **dict(zip(_DFT, outputs[start : start + len(_DFT)], strict=True))
-    )
+def _finish_graph(state, outputs, cpml, monitor_start, *, field_start=0):
+    """Publish field, CPML and optional DFT banks in one state update."""
+    updates = _graph_updates(outputs, cpml=cpml, field_start=field_start)
+    if monitor_start is not None:
+        dft = outputs[monitor_start : monitor_start + len(_DFT)]
+        updates.update(zip(_DFT, dft, strict=True))
+    return state._replace(**updates)
 
 
 def run_native_steps(
@@ -1119,10 +1079,9 @@ def run_program_steps(
     """Execute one CUDA graph with optional slab sources and vector DFTs."""
     if nsteps < 1:
         raise ValueError("CUDA step count must be positive")
-    if tensor_payload is not None:
-        kind = "tensor"
-    elif packed_monitors is not None:
-        kind = "monitor"
+    monitored = tensor_payload is not None or packed_monitors is not None
+    if monitored:
+        kind = "tensor" if tensor_payload is not None else "monitor"
     else:
         kind = "source" if groups is not None else "steps"
     count = (
@@ -1144,11 +1103,11 @@ def run_program_steps(
         if groups is None:
             groups = (None,) * _SOURCE_GROUP_COUNT
         launch.arguments.extend(_source_group_arguments(groups))
-        if kind in {"source", "steps"}:
+        if not monitored:
             launch.arguments.append(state.current_step)
     monitor_start = len(launch.banks)
     extra = ()
-    if kind in {"monitor", "tensor"}:
+    if monitored:
         phase_steps = plan.temporal_steps
         # The CPML12 traced launcher and the temporal launcher manage their own
         # monitor phase slots.
@@ -1181,13 +1140,27 @@ def run_program_steps(
     )
     cpml = ctx.boundary.cpml.enabled
     if cpml and plan.uses_temporal_fields:
-        result = _replace_temporal_cpml_outputs(
-            state,
-            outputs,
-            nsteps,
-            plan.temporal_steps,
-            bool(ctx.config.cuda_flags & abi.CUDA_CPML_PAIR),
+        # Field banks alternate each step, paired CPML swaps every two.
+        paired = plan.temporal_steps == 2
+        field_start = _FIELD_COUNT * (nsteps % 2)
+        if paired and nsteps % 4 == 2:
+            field_start = abi.TEMPORAL_E_PSI_WORKSPACE_OFFSET + _CPML_TERM_COUNT
+        swaps = (
+            (nsteps + 1) // 2
+            if paired and ctx.config.cuda_flags & abi.CUDA_CPML_PAIR
+            else nsteps
         )
-    else:
-        result = state._replace(**_graph_updates(outputs, cpml=cpml))
-    return _replace_dft(result, outputs, monitor_start) if count else result
+        psi_start = (
+            abi.TEMPORAL_H_PSI_WORKSPACE_OFFSET
+            if swaps % 2
+            else abi.TEMPORAL_H_PSI_OUTPUT_OFFSET
+        )
+        fields = outputs[field_start : field_start + _FIELD_COUNT]
+        cropped = (
+            value[tuple(map(slice, original.shape))]
+            for value, original in zip(fields, _fields(state), strict=True)
+        )
+        psi = outputs[psi_start : psi_start + 2 * _CPML_TERM_COUNT]
+        outputs = (*cropped, *psi, *outputs[monitor_start:])
+        monitor_start = abi.CPML_GRAPH_OUTPUT_COUNT
+    return _finish_graph(state, outputs, cpml, monitor_start if count else None)
