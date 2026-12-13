@@ -14,14 +14,14 @@ from beamz.devices._immutable import (
     canonical_tuple,
     finite_tuple,
     immutable_snapshot,
+    normalize_mode_plane,
+    normalize_mode_spec,
     normalize_source_signal,
     shifted_center,
 )
 from beamz.devices.modes.specs import (
     ModeData,
     ModeSpec,
-    normalize_mode_plane,
-    snapshot_mode_spec,
 )
 
 from .time import chebyshev_frequency_nodes
@@ -60,26 +60,16 @@ class FieldProfile3D:
 SourceDirection = Literal["+", "-"]
 
 
-def _center_size(
-    value: Any,
-) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
-    center = tuple(map(float, value.center))
-    size = tuple(map(float, value.size))
-    if len(center) != 3 or len(size) != 3:
-        raise ValueError("Planar objects require three-dimensional center and size.")
-    return center, size
-
-
 def plane_axis_and_spans(plane):
     """Return the normal axis, center, and tangential extents of a plane."""
-    center, size = _center_size(plane)
-    zero_axes = np.flatnonzero(np.isclose(size, 0.0, rtol=0.0, atol=1e-15))
-    if zero_axes.size != 1:
+    center, size = tuple(map(float, plane.center)), tuple(map(float, plane.size))
+    if len(center) != 3 or len(size) != 3:
+        raise ValueError("Planar objects require three-dimensional center and size.")
+    zeros = [i for i, length in enumerate(size) if abs(length) <= 1e-15]
+    if len(zeros) != 1:
         raise ValueError("A modal plane size must contain exactly one zero extent.")
-    normal = int(zero_axes[0])
-    axis = ("x", "y", "z")[normal]
-    spans = tuple(size[index] for index in range(3) if index != normal)
-    return axis, center, spans
+    i = zeros[0]
+    return "xyz"[i], center, size[:i] + size[i + 1 :]
 
 
 class _Source:
@@ -137,24 +127,22 @@ class ModeSource(_Source):
         if freq0 is None or not np.isfinite(float(freq0)) or float(freq0) <= 0.0:
             raise ValueError("ModeSource source_time must define a positive freq0.")
         object.__setattr__(self, "source_time", source_time)
-        mode_spec = snapshot_mode_spec(self.mode_spec, "ModeSource")
-        object.__setattr__(self, "mode_spec", mode_spec)
+        normalize_mode_spec(self, "ModeSource")
         if self.band_taper is not None:
             taper = finite_tuple(self.band_taper, name="ModeSource band taper")
             if len(taper) != 2 or not taper[0] < taper[1]:
                 raise ValueError("ModeSource band_taper requires start < end.")
-            if (mode_spec.num_freqs or 1) <= 1:
+            if (self.mode_spec.num_freqs or 1) <= 1:
                 raise ValueError(
                     "ModeSource band_taper requires multiple mode frequencies."
                 )
             object.__setattr__(self, "band_taper", taper)
         object.__setattr__(self, "power", power)
-        plane_axis_and_spans(self)
 
     @property
     def axis(self) -> str:
         """Return the source-plane normal axis."""
-        return plane_axis_and_spans(self)[0]
+        return "xyz"[self.size.index(min(self.size))]
 
     @property
     def signed_direction(self) -> str:
@@ -169,8 +157,9 @@ class ModeSource(_Source):
     @property
     def transverse_size(self) -> tuple[float, float]:
         """Return the two tangential source-plane extents."""
-        spans = plane_axis_and_spans(self)[2]
-        return float(spans[0]), float(spans[1])
+        i = self.size.index(min(self.size))
+        a, b = self.size[:i] + self.size[i + 1 :]
+        return a, b
 
     def profile_frequencies(self) -> np.ndarray:
         """Return mode-profile frequencies requested by ``mode_spec``."""

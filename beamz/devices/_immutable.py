@@ -106,6 +106,32 @@ def nonnegative_finite_extents(value: Any, *, name: str) -> tuple[float, ...]:
     return values
 
 
+def normalize_mode_plane(device: Any, name: str) -> None:
+    """Normalize the signed plane shared by ports and modal sources."""
+    center = finite_tuple(device.center, name=f"{name} center")
+    size = nonnegative_finite_extents(device.size, name=f"{name} size")
+    if len(center) != 3 or len(size) != 3:
+        raise ValueError(f"{name} center and size must contain three values.")
+    direction = str(device.direction)
+    if direction not in {"+", "-"}:
+        raise ValueError(f"{name} direction must be '+' or '-'.")
+    if sum(s <= 1e-15 for s in size) != 1:
+        label = "Port" if name == "Port" else "A modal plane"
+        raise ValueError(f"{label} size must contain exactly one zero extent.")
+    object.__setattr__(device, "center", center)
+    object.__setattr__(device, "size", size)
+    object.__setattr__(device, "direction", direction)
+
+
+def normalize_mode_spec(device: Any, name: str) -> None:
+    from beamz.devices.modes.specs import ModeSpec
+
+    spec = immutable_snapshot(device.mode_spec)
+    if not isinstance(spec, ModeSpec):
+        raise TypeError(f"{name} mode_spec must be a ModeSpec.")
+    object.__setattr__(device, "mode_spec", spec)
+
+
 def shifted_center(
     center: tuple[float, ...], offset: Any, name: str
 ) -> tuple[float, ...]:

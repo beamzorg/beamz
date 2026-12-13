@@ -7,8 +7,12 @@ from typing import TYPE_CHECKING, Any, Iterable, Literal, Sequence
 
 import numpy as np
 
-from beamz.devices._immutable import shifted_center
-from beamz.devices.modes.specs import ModeSpec, normalize_mode_plane, snapshot_mode_spec
+from beamz.devices._immutable import (
+    normalize_mode_plane,
+    normalize_mode_spec,
+    shifted_center,
+)
+from beamz.devices.modes.specs import ModeSpec
 
 if TYPE_CHECKING:
     from beamz.devices.monitors import ModeMonitor
@@ -64,8 +68,6 @@ class Port:
 
     def __post_init__(self) -> None:
         normalize_mode_plane(self, "Port")
-        if sum(v <= 1e-15 for v in self.size) != 1:
-            raise ValueError("Port size must contain exactly one zero extent.")
         name = str(self.name)
         if not name:
             raise ValueError("Port name cannot be empty.")
@@ -74,9 +76,7 @@ class Port:
         if not monitor_name:
             raise ValueError("Port monitor_name cannot be empty.")
         object.__setattr__(self, "monitor_name", monitor_name)
-        object.__setattr__(
-            self, "mode_spec", snapshot_mode_spec(self.mode_spec, "Port")
-        )
+        normalize_mode_spec(self, "Port")
 
     @property
     def axis(self) -> str:
@@ -87,8 +87,7 @@ class Port:
         {"x", "y", "z"}
             Axis selected by the zero extent in :attr:`size`.
         """
-        index = min(range(3), key=lambda index: abs(self.size[index]))
-        return ("x", "y", "z")[index]
+        return "xyz"[self.size.index(min(self.size))]
 
     @property
     def signed_direction(self) -> str:

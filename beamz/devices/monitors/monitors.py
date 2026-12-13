@@ -4,7 +4,7 @@ import numpy as np
 
 from beamz._helpers import positive_integer
 from beamz.devices import _immutable, _placement
-from beamz.devices.modes.specs import ModeSpec, snapshot_mode_spec
+from beamz.devices.modes.specs import ModeSpec
 from beamz.lattice import _FIELD_COMPONENTS, yee_plane_coordinates_3d
 
 
@@ -349,9 +349,7 @@ class ModeMonitor(_FrequencyMonitor):
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        object.__setattr__(
-            self, "mode_spec", snapshot_mode_spec(self.mode_spec, "ModeMonitor")
-        )
+        _immutable.normalize_mode_spec(self, "ModeMonitor")
 
     @property
     def dft_components(self):
