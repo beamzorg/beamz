@@ -46,8 +46,9 @@ using CpmlTile = FusedTile<Width, Height, Depth, 2>;
 
 template <bool Streamed>
 struct YeePhase {
+  [[maybe_unused]] static constexpr int nterms = beamz::cuda::abi::kCpmlTermCount;
   float inv_resolution, dt_over_eps;
-  int nterms, metallic_edges, uniform_cpml_thickness;
+  int metallic_edges, uniform_cpml_thickness;
   const float* metrics[3];
   BeamzBuffer inputs[Streamed ? 37 : 12];
   BeamzBuffer outputs[Streamed ? 9 : 3];
@@ -55,7 +56,7 @@ struct YeePhase {
   YeePhase() = default;
   explicit YeePhase(const BeamzLaunch& launch)
       : inv_resolution(launch.inv_resolution), dt_over_eps(launch.dt_over_eps),
-        nterms(launch.nterms), metallic_edges(launch.metallic_edges),
+        metallic_edges(launch.metallic_edges),
         uniform_cpml_thickness(launch.uniform_cpml_thickness) {
     for (int axis = 0; axis < 3; ++axis)
       metrics[axis] = static_cast<const float*>(launch.metrics[axis].data);
@@ -268,7 +269,11 @@ __device__ __forceinline__ float CorrectCpml(float derivative, int z, int y,
   const int size = int(launch.outputs[Term / 2].dims[axis]);
   int point[3] = {z, y, x};
   int packed;
-  if (!yee::CpmlPackedCoordinate(point[axis], size, low, high, &packed)) {
+  if constexpr (UniformCpml) {
+    packed = yee::CpmlIndex(point[axis], size, low, high);
+    if (packed < 0) return sign * derivative;
+  } else if (!yee::CpmlPackedCoordinate(point[axis], size, low, high, &packed) ||
+             packed >= int(launch.outputs[3 + Term].dims[axis])) {
     // Metadata arrives in a device buffer, so the host cannot inspect its
     // values without synchronizing every launch. Invalid foreign metadata is a
     // no-op recurrence rather than an out-of-bounds packed-slab access.
@@ -277,9 +282,6 @@ __device__ __forceinline__ float CorrectCpml(float derivative, int z, int y,
 
   point[axis] = packed;
   const auto& psi = launch.outputs[3 + Term];
-  if (!BufferContains(psi, point[0], point[1], point[2])) return sign * derivative;
-  for (int profile = 0; profile < 3; ++profile)
-    if (packed >= launch.inputs[13 + 3 * Term + profile].dims[axis]) return sign * derivative;
   const int offset = LogicalIndex(psi, point[0], point[1], point[2]);
   return yee::CpmlView(launch, Term).Correct(packed, offset, sign, derivative);
 }
@@ -315,7 +317,7 @@ struct YeeUpdate {
                   (Phase == 1 && (Tensor || RecordCurl)));
     const BeamzBuffer& input = launch.inputs[Component];
     const BeamzBuffer& output = launch.outputs[Component];
-    if (z >= output.dims[0] || y >= output.dims[1] || x >= output.dims[2]) return;
+    if (z >= int(output.dims[0]) || y >= int(output.dims[1]) || x >= int(output.dims[2])) return;
     const bool zero_on_wall = HasMetallicEdges &&
         yee::PecConstrained(output, Phase, Component, launch.metallic_edges, z, y, x);
     if constexpr (!Cpml && !Tensor && !RecordCurl) {
@@ -327,8 +329,8 @@ struct YeeUpdate {
       const int coordinate = axis == 0 ? z : axis == 1 ? y : x;
       const int size = int(launch.inputs[3 + term.source_component].dims[axis]);
       const float scale = yee::MetricScale<MetricKind>(launch.metrics, launch.inv_resolution, axis, coordinate);
-      return yee::Difference<Phase, true>(term, read, scale, coordinate, size,
-                                         HasMetallicEdges ? launch.metallic_edges : 0);
+      return yee::Difference<Phase, Phase == 1>(term, read, scale, coordinate, size,
+                                               HasMetallicEdges ? launch.metallic_edges : 0);
     };
     const float first = difference(yee::FirstCurlTerm(Component));
     const float second = difference(yee::SecondCurlTerm(Component));
@@ -392,7 +394,31 @@ __device__ __forceinline__ void ForComponents(Function apply) {
   apply(std::integral_constant<int, 2>{});
 }
 
-template <int Phase, bool Scalar, int Metric, class Launch, class ReadField>
+template <int Phase, int Layout>
+__global__ void UpdateUniformCpml(const __grid_constant__ StreamedYeePhase launch,
+                                  int high_z, int high_y, int high_x) {
+  const int cell_x = blockIdx.x * blockDim.x + threadIdx.x;
+  const int cell_y = blockIdx.y * blockDim.y + threadIdx.y;
+  const int cell_z = blockIdx.z * blockDim.z + threadIdx.z;
+  const int low = launch.uniform_cpml_thickness;
+  if (cell_x >= low && cell_x < high_x && cell_y >= low && cell_y < high_y &&
+      cell_z >= low && cell_z < high_z) {
+    const FieldReader<> read{launch.inputs, cell_z, cell_y, cell_x};
+    ForComponents([&](auto tag) {
+      constexpr int component = decltype(tag)::value;
+      const float curl = yee::InteriorCurl<Phase>(component, read, launch.inv_resolution);
+      const float old = Read3D(launch.inputs[component], cell_z, cell_y, cell_x);
+      const float next = MaterialUpdate<Phase, Phase == 1, Layout>(
+          launch, component, cell_z, cell_y, cell_x, old, curl);
+      Store3D(launch.outputs[component], cell_z, cell_y, cell_x, next);
+    });
+  } else {
+    YeeUpdate<Phase, true, 0, Phase == 1, false, true, false, -1, Layout>::Apply(
+        launch, cell_z, cell_y, cell_x);
+  }
+}
+
+template <int Phase, bool Scalar, int Metric, bool SingleEntry = false, class Launch, class ReadField>
 __device__ __forceinline__ float FullPecValue(const Launch& launch, int component,
                                               int z, int y, int x, ReadField read) {
   const auto& output = launch.outputs[component];
@@ -410,11 +436,12 @@ __device__ __forceinline__ float FullPecValue(const Launch& launch, int componen
     return Scalar ? *static_cast<const float*>(value.data) : Read3D(value, z, y, x);
   };
   const float old = Read3D(launch.inputs[component], z, y, x);
+  if constexpr (SingleEntry) return yee::AdvanceYeeField<true>(Phase, old, 1.f, material(6), curl);
   const float decay = material(6), source = material(9);
   return Phase == 0 ? decay * old - source * curl : decay * old + source * curl;
 }
 
-template <int Phase>
+template <int Phase, bool SingleEntry = false>
 __global__ void UpdateFusedFullPecScalarComponents(FusedYeePhase launch) {
   const int x = blockIdx.x * blockDim.x + threadIdx.x;
   const int y = blockIdx.y * blockDim.y + threadIdx.y;
@@ -423,8 +450,8 @@ __global__ void UpdateFusedFullPecScalarComponents(FusedYeePhase launch) {
   ForComponents([&](auto tag) {
     constexpr int component = decltype(tag)::value;
     const auto& output = launch.outputs[component];
-    if (z < output.dims[0] && y < output.dims[1] && x < output.dims[2])
-      Store3D(output, z, y, x, FullPecValue<Phase, true, 0>(launch, component, z, y, x, read));
+    if (z < int(output.dims[0]) && y < int(output.dims[1]) && x < int(output.dims[2]))
+      Store3D(output, z, y, x, FullPecValue<Phase, true, 0, SingleEntry>(launch, component, z, y, x, read));
   });
 }
 
@@ -441,6 +468,25 @@ CpmlGeometry MakeCpmlGeometry(const BeamzLaunch& launch) {
   const int low = launch.uniform_cpml_thickness;
   auto high = [&](int axis) { return int(MagneticExtent(launch, axis)) - low; };
   return {Geometry(launch.outputs), low, high(0), high(1), high(2)};
+}
+
+template <int Phase>
+void LaunchUniformCpml(cudaStream_t stream, const BeamzLaunch& launch) {
+  constexpr int layout = Phase == 0 ? -1 : 2;
+  const auto geometry = MakeCpmlGeometry(launch);
+  auto volume = [](PhaseGeometry shape) { return int64_t(shape.max_z) * shape.max_y * shape.max_x; };
+  if (2 * volume(geometry.Interior()) > volume(geometry.field)) {
+    const dim3 threads(kTileX, kTileY, 1);
+    const auto blocks = geometry.field.Blocks(kTileX, kTileY, 1);
+    UpdateUniformCpml<Phase, layout><<<blocks, threads, 0, stream>>>(
+        StreamedYeePhase(launch), geometry.high_z, geometry.high_y, geometry.high_x);
+  } else {
+    using Update = YeeUpdate<Phase, true, 0, Phase == 1, false, true, false, -1, layout>;
+    const int depth = geometry.field.max_y > 65535 * (kTileY / kTileZ) ? 1 : kTileZ;
+    const dim3 threads(kTileX, kTileY / depth, depth);
+    const auto blocks = geometry.field.Blocks(threads.x, threads.y, threads.z);
+    UpdateFusedComponents<Update><<<blocks, threads, 0, stream>>>(StreamedYeePhase(launch), nullptr);
+  }
 }
 
 struct ShellPoint {
@@ -682,9 +728,19 @@ int BeamzLaunchStreamed(void* raw_stream, const BeamzLaunch& launch) {
       UpdateFusedComponents<decltype(update)><<<blocks, threads, 0, stream>>>(
           StreamedYeePhase(launch), nullptr);
     };
-    if (launch.phase == 0) WithUpdate<0, false>(launch, submit);
-    else if (BeamzHasPackedTables(launch)) WithUpdate<1, true>(launch, submit);
-    else WithUpdate<1, false>(launch, submit);
+    const bool uniform = launch.uniform_cpml_thickness && !launch.metric_kind && !launch.metallic_edges;
+    if (launch.phase == 0) {
+      if (uniform && ScalarMaterial(launch)) LaunchUniformCpml<0>(stream, launch);
+      else WithUpdate<0, false>(launch, submit);
+    } else if (BeamzHasPackedTables(launch)) {
+      const bool block = launch.inputs[9].rank == 2 && launch.inputs[10].rank == 2 &&
+                         launch.inputs[11].rank == 2;
+      if (uniform && block) LaunchUniformCpml<1>(stream, launch);
+      else if (block && !launch.nterms && !launch.metric_kind && launch.metallic_edges == 63 &&
+               launch.inputs[6].dims[0] == 1 && launch.inputs[7].dims[0] == 1 && launch.inputs[8].dims[0] == 1) {
+        UpdateFusedFullPecScalarComponents<1, true><<<blocks, threads, 0, stream>>>(FusedYeePhase(launch));
+      } else WithUpdate<1, true>(launch, submit);
+    } else WithUpdate<1, false>(launch, submit);
   }
   return static_cast<int>(cudaPeekAtLastError());
 }

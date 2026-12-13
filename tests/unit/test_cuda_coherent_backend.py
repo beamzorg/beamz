@@ -229,6 +229,74 @@ def test_single_frozen_plan_depends_on_workload_not_prior_runs():
     )
 
 
+@pytest.mark.parametrize(
+    ("size", "steps", "expected"),
+    [
+        (128, 49, 16),
+        (128, 80, 8),
+        (128, 96, 12),
+        (128, 113, 8),
+        (128, 119, 8),
+        (128, 120, 16),
+        (128, 128, 12),
+        (128, 129, 16),
+        (128, 145, 16),
+        (256, 113, 8),
+        (256, 128, 16),
+        (384, 113, 16),
+    ],
+)
+def test_short_temporal_run_pairs_macros_without_growing_storage(size, steps, expected):
+    gpu = module()
+    gpu.compiled_depths = (8, 12, 16)
+    gpu.compiled_rolling_tiles = True
+    price = gpu.moving_resource_plan
+    short_bytes = 16 << 20
+
+    def resource(inputs, *, depth, macro_slab_count, **options):
+        return dict(
+            price(inputs),
+            extra_gpu_bytes=short_bytes if depth < 16 else 32 << 20,
+            macro_slab_count=macro_slab_count,
+            macro_level_stride=depth + 1,
+        )
+
+    gpu.moving_resource_plan = resource
+    fields = packet(size)
+    plan = _choose(fields, gpu, device(), steps=steps, requested="temporal")
+    assert plan.schedule == "temporal" and plan.depth == expected
+    assert plan.macro_level_stride == expected + 1
+    if expected < 16:
+        assert plan.macro_slab_count == steps // expected
+        assert plan.macro_slab_count % 2 == 0
+        gpu.compiled_depths = (16,)
+        fallback = _choose(fields, gpu, device(), steps=steps, requested="temporal")
+        assert fallback.depth == 16
+        gpu.compiled_depths = (8, 12, 16)
+    short_bytes = 48 << 20
+    original = _choose(fields, gpu, device(), steps=steps, requested="temporal")
+    assert original.depth == 16
+    assert plan.payload_bytes + plan.reserve_bytes <= (
+        original.payload_bytes + original.reserve_bytes
+    )
+
+
+def test_short_slab_probe_cannot_displace_a_valid_plan_on_allocation_failure():
+    gpu = module()
+    gpu.compiled_depths = (8, 16)
+    gpu.compiled_rolling_tiles = True
+    price = gpu.moving_resource_plan
+
+    def resource(inputs, *, depth, macro_slab_count, **options):
+        if depth == 8:
+            raise MemoryError
+        return dict(price(inputs), macro_slab_count=macro_slab_count)
+
+    gpu.moving_resource_plan = resource
+    plan = _choose(packet(128), gpu, device(), steps=113, requested="temporal")
+    assert (plan.depth, plan.macro_slab_count) == (16, 6)
+
+
 def test_budget_rejects_temporal_before_allocating_and_never_replaces_explicit_request():
     inputs = packet()
     ordinary = _choose(inputs, module(), device(), steps=4096, requested="ordinary")

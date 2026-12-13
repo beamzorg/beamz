@@ -37,8 +37,12 @@ def interpolate_time_signal(signal, time, dt):
         ticks = times / dt
         if not np.all(np.isfinite(ticks)):
             raise ValueError("Source sample times must be finite in timestep units.")
-        interpolated = np.interp(ticks, np.arange(values.size), values, left=0.0)
-        result = np.where(ticks < values.size, interpolated, 0.0)
+        interior = (ticks >= 0) & (ticks < values.size - 1)
+        positions = ticks[interior]
+        left = positions.astype(np.intp)
+        fraction = positions - left
+        result[interior] = (1 - fraction) * values[left] + fraction * values[left + 1]
+        result[(ticks >= values.size - 1) & (ticks < values.size)] = values[-1]
     return float(result) if times.ndim == 0 else result
 
 

@@ -43,6 +43,15 @@ def test_array_interpolation_holds_the_final_sample_for_one_tick():
     )
 
 
+def test_half_steps_preserve_subnormals_and_signed_zero_for_source_tail_clamping():
+    tiny = np.nextafter(np.float32(0), np.float32(1))
+    samples = np.array([4 * tiny, 0, -0.0, -0.0, -0.0], np.float32)
+    times = np.arange(samples.size + 1) + 0.5
+    result = interpolate_time_signal(samples, times, 1.0).astype(np.float32)
+    expected = np.array([2 * tiny, 0, -0.0, -0.0, -0.0, 0], np.float32)
+    np.testing.assert_array_equal(result.view(np.uint32), expected.view(np.uint32))
+
+
 def test_source_waveform_sampling_supports_protocol_callable_and_arrays():
     sampled = SampledSignal(
         values=np.array([0.0, 1.0, 0.0]),
