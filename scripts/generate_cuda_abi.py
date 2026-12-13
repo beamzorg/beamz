@@ -46,10 +46,15 @@ def _render_python(schema: dict) -> str:
     lines.append("")
     for name, value in schema["layout"].items():
         lines.append(f"{name.upper()} = {value}")
-    # All top-level assignments in the generated module are ABI constants.
-    exports = [line.partition(" = ")[0] for line in lines if " = " in line]
-    lines[2:2] = ["__all__ = [", *(f'    "{name}",' for name in exports), "]", ""]
-    lines.append("")
+    # This constants-only module exports every public declaration in order.
+    # test_cuda_abi_exports_all_schema_constants_in_declaration_order enforces it.
+    lines.extend(
+        [
+            "",
+            "__all__ = [name for name in globals() if name.isupper()]  # pyright: ignore[reportUnsupportedDunderAll]",
+            "",
+        ]
+    )
     return "\n".join(lines)
 
 

@@ -6,7 +6,7 @@ import importlib
 import os
 from dataclasses import asdict, dataclass, replace
 from types import ModuleType
-from typing import Literal
+from typing import Literal, cast, get_args
 
 import jax
 
@@ -80,8 +80,7 @@ def cuda_flags_from_env() -> int:
     flags |= shell_tiles[shell_tile]
     from .cuda.mstep.mstep_config import variant_flags_from_env
 
-    flags |= variant_flags_from_env()
-    return flags
+    return flags | variant_flags_from_env()
 
 
 def cuda_storage_axes_from_env(*, sharded: bool = False) -> tuple[int, int, int]:
@@ -97,22 +96,11 @@ def cuda_storage_axes_from_env(*, sharded: bool = False) -> tuple[int, int, int]
 
 def _cuda_legacy_schedule_options() -> tuple[tuple[str, str], ...]:
     """Snapshot explicit compatibility schedules, including their default tiles."""
-    return tuple(
-        (name, value)
-        for name in (
-            "BEAMZ_CUDA_CPML_CORE_FUSION",
-            "BEAMZ_CUDA_CPML_PAIR_TILE",
-            "BEAMZ_CUDA_CPML_SHELL_TILE",
-            "BEAMZ_CUDA_CPML_SPATIAL",
-            "BEAMZ_CUDA_CPML_TEMPORAL",
-            "BEAMZ_CUDA_CPML_TILE",
-            "BEAMZ_CUDA_MSTEP_SEGMENT",
-            "BEAMZ_CUDA_MSTEP_TILE",
-            "BEAMZ_CUDA_PAIR_TILE",
-            "BEAMZ_CUDA_TEMPORAL_STEPS",
-        )
-        if (value := os.environ.get(name))
-    )
+    cpml = ("CORE_FUSION", "PAIR_TILE", "SHELL_TILE", "SPATIAL", "TEMPORAL", "TILE")
+    keys = ["CPML_" + name for name in cpml]
+    keys.extend(("MSTEP_SEGMENT", "MSTEP_TILE", "PAIR_TILE", "TEMPORAL_STEPS"))
+    names = ("BEAMZ_CUDA_" + key for key in keys)
+    return tuple((name, value) for name in names if (value := os.getenv(name)))
 
 
 _FIELD_PADDING = CUDA_FIELD_PAD32 | CUDA_FIELD_PAD64 | CUDA_FIELD_PAD_Y8
@@ -164,18 +152,16 @@ def cuda_graph_cache_capacity_from_env() -> int:
     value = os.environ.get("BEAMZ_CUDA_GRAPH_CACHE_CAPACITY")
     if value is None or not value.strip():
         return _DEFAULT_CUDA_GRAPH_CACHE_CAPACITY
+    message = (
+        "BEAMZ_CUDA_GRAPH_CACHE_CAPACITY must be an integer from 0 to "
+        f"{_MAX_CUDA_GRAPH_CACHE_CAPACITY}"
+    )
     try:
         capacity = int(value)
     except ValueError as exc:
-        raise ValueError(
-            "BEAMZ_CUDA_GRAPH_CACHE_CAPACITY must be an integer from 0 to "
-            f"{_MAX_CUDA_GRAPH_CACHE_CAPACITY}"
-        ) from exc
+        raise ValueError(message) from exc
     if not 0 <= capacity <= _MAX_CUDA_GRAPH_CACHE_CAPACITY:
-        raise ValueError(
-            "BEAMZ_CUDA_GRAPH_CACHE_CAPACITY must be an integer from 0 to "
-            f"{_MAX_CUDA_GRAPH_CACHE_CAPACITY}"
-        )
+        raise ValueError(message)
     return capacity
 
 
@@ -198,28 +184,19 @@ class CudaBackendStatus:
 
 def normalize_backend(backend: str | None) -> ExecutionBackend:
     value = (
-        os.environ.get("BEAMZ_EXECUTION_BACKEND", "auto")
+        os.getenv("BEAMZ_EXECUTION_BACKEND", "auto")
         if backend is None
         else str(backend)
     )
-    aliases = {
-        "auto": "auto",
-        "jax": "jax",
-        "xla": "jax",
-        "cuda": "cuda",
-        "streamed": "cuda_streamed",
-        "cuda_streamed": "cuda_streamed",
-        "cuda-streamed": "cuda_streamed",
-        "cuda_mstep": "cuda_mstep",
-        "cuda-mstep": "cuda_mstep",
-    }
-    try:
-        return aliases[value.strip().lower()]  # type: ignore[return-value]
-    except KeyError as exc:
-        choices = "auto, jax, cuda, cuda_streamed, cuda_mstep"
+    name = value.strip().lower().replace("-", "_")
+    aliases = {"xla": "jax", "streamed": "cuda_streamed"}
+    name = aliases.get(name, name)
+    choices = get_args(ExecutionBackend)
+    if name not in choices:
         raise ValueError(
-            f"Unknown execution backend {value!r}; use one of: {choices}."
-        ) from exc
+            f"Unknown execution backend {value!r}; use one of: {', '.join(choices)}."
+        )
+    return cast(ExecutionBackend, name)
 
 
 def normalize_execution_request(backend, schedule, expected_runs):
