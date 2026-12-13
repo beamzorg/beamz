@@ -48,45 +48,39 @@ class SpectralAdjoint:
 
         # Index adjoint sources only on the union of monitor stencils. The
         # component order and sorted sites also fix the column order for SVD.
-        self.sites, self.slices = {}, {}
+        self.sites = {}
         self.size = 0
         for name in self.names:
             ci = _COMPONENTS.index(name)
             points = [np.asarray(m.dft_flat_idx[ci]).ravel() for m in program.monitors]
-            sites = self.sites[name] = np.unique(np.concatenate(points))
-            self.slices[name] = slice(self.size, self.size + sites.size)
+            sites = np.unique(np.concatenate(points))
+            self.sites[name] = (sites, slice(self.size, self.size + sites.size))
             self.size += sites.size
         # Only frequencies that influence the objective require stored fields or
         # adjoint solves. The ordinary monitors can still record other frequencies.
         available = {m.name: m.freq_hz for m in program.monitors}
-        frequencies = []
-        for name, requested in problem.frequency_requests:
-            selected = (
-                available[name]
-                if requested is None
-                else np.asarray(requested, dtype=np.float32)
-            )
-            frequencies.extend(np.asarray(selected).tolist())
-        self.frequencies = np.unique(frequencies)
+        requested = (
+            available[name] if freqs is None else np.asarray(freqs, dtype=np.float32)
+            for name, freqs in problem.frequency_requests
+        )
+        self.frequencies = np.unique([float(v) for group in requested for v in group])
         mask = problem._mask.astype(jnp.float32)
-        self.design_indices = tuple(
-            jnp.asarray(
-                np.flatnonzero(
-                    _cell_centers_to_yee(mask, name.capitalize(), cfg.polarization_2d)
-                )
-            )
+        electric_masks = (
+            _cell_centers_to_yee(mask, name.capitalize(), cfg.polarization_2d)
             for name in self.e_names
         )
-        self.ctx = build_step_context(program)
-        self.kernel = kernels.select_update_kernel(self.ctx)
-        self._build_forward()
-        self._build_adjoint()
+        self.design_indices = tuple(
+            jnp.asarray(np.flatnonzero(m)) for m in electric_masks
+        )
+        self._build_solves()
 
-        def objective(re, im, weights):
-            state = problem._initial._replace(
-                dft_vec_re=re, dft_vec_im=im, dft_weight_sum=weights
+        def objective(density, beta):
+            re, im, weights = monitor_run(density, beta)
+            return reduce_objective(
+                problem._initial._replace(
+                    dft_vec_re=re, dft_vec_im=im, dft_weight_sum=weights
+                )
             )
-            return reduce_objective(state)
 
         def material_map(density, beta):
             eps = topology_yee_permittivity(
@@ -120,9 +114,7 @@ class SpectralAdjoint:
         self._monitor_run = monitor_run
         # Host orchestration permits explicit decay failures and skips zero
         # sources. Each FDTD run is JIT compiled; the whole driver is not jittable.
-        self.value_and_grad = jax.value_and_grad(
-            lambda density, beta: objective(*monitor_run(density, beta))
-        )
+        self.value_and_grad = jax.value_and_grad(objective)
 
     def _validate(self):
         program = self.program
@@ -141,11 +133,22 @@ class SpectralAdjoint:
                     "adjoint requires full-run rectangular DFT monitors sampled every timestep."
                 )
 
-    def _build_forward(self):
+    def _build_solves(self) -> None:
         problem, program = self.problem, self.program
-        ctx = self.ctx
-        frequencies = jnp.asarray(self.frequencies)
+        initial = problem._initial
+        ctx = build_step_context(program)
+        kernel = kernels.select_update_kernel(ctx)
         indices = self.design_indices
+        frequencies = jnp.asarray(self.frequencies)
+
+        def empty_dfts(count: int) -> tuple:
+            return tuple(jnp.zeros((count, idx.size), jnp.complex64) for idx in indices)
+
+        def observe(dfts: tuple, phase: jax.Array, electric: tuple) -> tuple:
+            return tuple(
+                acc + phase[:, None] * field.ravel()[idx]
+                for acc, field, idx in zip(dfts, electric, indices, strict=True)
+            )
 
         def energy(state):
             return sum(
@@ -154,13 +157,10 @@ class SpectralAdjoint:
                 for name in self.names
             )
 
-        def run(density, beta):
+        def forward(density, beta):
             eps = problem._permittivity(density, beta)
             coefficients = topology_coefficients(program, eps, problem._mask)
-            dfts = tuple(
-                jnp.zeros((frequencies.size, idx.size), dtype=jnp.complex64)
-                for idx in indices
-            )
+            dfts = empty_dfts(frequencies.size)
 
             def step(carry, _):
                 state, dfts, peak = carry
@@ -169,15 +169,13 @@ class SpectralAdjoint:
                     ctx=ctx,
                     coeffs=coefficients,
                     program=program,
-                    update_kernel=self.kernel,
+                    update_kernel=kernel,
                     observation_time=problem._initial.t
                     + (state.current_step + 1).astype(jnp.float32) * ctx.dt_scalar,
                 )
                 phase = jnp.exp(2j * jnp.pi * frequencies * state.t)
-                dfts = tuple(
-                    acc + phase[:, None] * getattr(state, name).ravel()[idx][None, :]
-                    for acc, name, idx in zip(dfts, self.e_names, indices, strict=True)
-                )
+                electric = tuple(getattr(state, name) for name in self.e_names)
+                dfts = observe(dfts, phase, electric)
                 return (state, dfts, jnp.maximum(peak, energy(state))), None
 
             (state, dfts, peak), _ = jax.lax.scan(
@@ -188,12 +186,8 @@ class SpectralAdjoint:
             )
             return state, dfts, jnp.sqrt(energy(state) / jnp.maximum(peak, 1e-30))
 
-        self._forward = jax.jit(run)
+        self._forward = jax.jit(forward)
 
-    def _build_adjoint(self):
-        problem, program = self.problem, self.program
-        ctx, kernel = self.ctx, self.kernel
-        initial = problem._initial
         dx = program.config.resolution
         # Balance the state units before transposition: E, Z0 H, dx psi_H,
         # Z0 dx psi_E. Adjoint arrays are dual variables in this scaled basis.
@@ -206,7 +200,6 @@ class SpectralAdjoint:
         nhpsi = len(h_psi)
         scales = tuple(1.0 if n in self.e_names else _IMPEDANCE for n in self.names)
         scales += (dx,) * nhpsi + (_IMPEDANCE * dx,) * len(e_psi)
-        indices = self.design_indices
 
         def transition(physics, coefficients):
             values = tuple(v / scale for v, scale in zip(physics, scales, strict=True))
@@ -215,36 +208,29 @@ class SpectralAdjoint:
                 cpml_psi_h_terms=values[nfields : nfields + nhpsi],
                 cpml_psi_e_terms=values[nfields + nhpsi :],
             )
-            state = kernel.update_h(state, ctx, coefficients)
-            state = constrain_phase(state, ctx.boundary, "h")
-            state = kernel.update_e(state, ctx, coefficients)
-            state = constrain_phase(state, ctx.boundary, "e")
+            for phase, update in (("h", kernel.update_h), ("e", kernel.update_e)):
+                state = constrain_phase(
+                    update(state, ctx, coefficients), ctx.boundary, phase
+                )
             fields = tuple(getattr(state, name) for name in self.names)
             values = fields + state.cpml_psi_h_terms + state.cpml_psi_e_terms
             return tuple(v * scale for v, scale in zip(values, scales, strict=True))
 
         def run(coefficients, compact, frequencies):
             # Expand once per solve on device, after source grouping.
-            source = (
-                tuple(
-                    field.ravel()
-                    .at[self.sites[name]]
-                    .set(compact[self.slices[name]])
-                    .reshape(field.shape)
-                    for name, field in zip(self.names, zero[:nfields], strict=True)
+            source = list(zero)
+            for i, (sites, region) in enumerate(self.sites.values()):
+                field = zero[i]
+                source[i] = (
+                    field.ravel().at[sites].set(compact[region]).reshape(field.shape)
                 )
-                + zero[nfields:]
-            )
             frequency = jnp.mean(frequencies)
             # One complex simulation is two real quadrature simulations sharing
             # the same real Maxwell operator. Normalize the pulse's measured DFT.
             transpose_step = jax.linear_transpose(
                 lambda x: transition(x, coefficients), zero
             )
-            dfts = tuple(
-                jnp.zeros((frequencies.size, idx.size), dtype=jnp.complex64)
-                for idx in indices
-            )
+            dfts = empty_dfts(frequencies.size)
             # Several cycles and a negligible leading tail reduce off-band/DC
             # excitation of slowly decaying dual CPML states. The measured pulse
             # DFT below preserves the same frequency-domain source normalization.
@@ -276,12 +262,7 @@ class SpectralAdjoint:
                     v + pulse * src
                     for v, src in zip(transpose_step(physics)[0], source, strict=True)
                 )
-                dfts = tuple(
-                    acc + phase[:, None] * field.ravel()[idx][None, :]
-                    for acc, field, idx in zip(
-                        dfts, physics[: len(self.e_names)], indices, strict=True
-                    )
-                )
+                dfts = observe(dfts, phase, physics[: len(indices)])
                 energy = sum(jnp.sum(jnp.abs(v) ** 2) for v in physics)
                 peak = jnp.maximum(peak, energy)
                 small = (energy < stopping_ratio**2 * peak) & (t > center + 8 * sigma)
@@ -310,9 +291,9 @@ class SpectralAdjoint:
     def _adjoint_sources(self, grad_re, grad_im):
         plans = []
         for mon in self.program.monitors:
-            gradients = (
-                np.asarray(grad_re[mon.dft_value_slice])
-                - 1j * np.asarray(grad_im[mon.dft_value_slice])
+            section = mon.dft_value_slice
+            grads = (
+                np.asarray(grad_re[section]) - 1j * np.asarray(grad_im[section])
             ).reshape(mon.dft_shape)
             scale = float(
                 monitor_dft_sample_scale(
@@ -323,23 +304,22 @@ class SpectralAdjoint:
                     length_unit=mon.dft_length_unit,
                 )
             )
-            for name in self.names:
+            # Resolve each frequency once per monitor, retaining its first recorded bin.
+            bins = {}
+            for i, freq in enumerate(np.asarray(mon.freq_hz)):
+                bins.setdefault(float(freq), i)
+            for name, (indices, region) in self.sites.items():
                 ci = _COMPONENTS.index(name)
-                region = self.slices[name]
-                sites = (
-                    np.searchsorted(self.sites[name], mon.dft_flat_idx[ci])
-                    + region.start
-                )
+                sites = np.searchsorted(indices, mon.dft_flat_idx[ci]) + region.start
                 weights = np.asarray(mon.dft_weights[ci])
                 mask = float(mon.dft_component_mask[ci])
-                plans.append((mon, gradients[ci], sites, weights, scale, mask, name))
+                plans.append((bins, grads[ci], sites, weights, scale, mask, name))
 
         for frequency in self.frequencies:
             rhs = np.zeros(self.size, dtype=np.complex128)
-            for mon, grad, sites, weights, scale, mask, name in plans:
-                match = np.flatnonzero(np.asarray(mon.freq_hz) == frequency)
-                if match.size:
-                    values = grad[match[0], :, None] * weights * scale * mask
+            for bins, grad, sites, weights, scale, mask, name in plans:
+                if frequency in bins:
+                    values = grad[bins[frequency], :, None] * weights * scale * mask
                     if name.startswith("h"):
                         values /= _IMPEDANCE
                     np.add.at(rhs, sites, values)
