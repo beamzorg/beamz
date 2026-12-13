@@ -92,6 +92,7 @@ _.run_sparameters
 _.plot_sparameters
 _.check_reciprocity
 _.check_passivity
+_.write_touchstone
 
 # Public inverse-design and plotting entry points are exercised by notebooks
 # and downstream callers, outside Vulture's package-only scan.

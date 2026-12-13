@@ -1,5 +1,6 @@
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from types import MappingProxyType
 
 import numpy as np
@@ -53,6 +54,38 @@ class SParameterResult:
         )
         object.__setattr__(self, "frequencies", readonly_array(self.frequencies))
         object.__setattr__(self, "diagnostics", immutable_snapshot(self.diagnostics))
+
+    def write_touchstone(
+        self,
+        path: str | Path,
+        *,
+        port_order: Sequence[str] | None = None,
+        reference_impedance: float = 50.0,
+        invalid: str = "raise",
+    ) -> Path:
+        """Write a complete Touchstone 1.0 Hz/RI S-matrix and return its path.
+
+        ``port_order`` defaults to ``diagnostics['port_order']``; otherwise it
+        is required. Frequencies are sorted without changing this result.
+        Invalid normalization samples raise by default; ``invalid='drop'``
+        removes their frequencies from every entry. Nonfinite data always fail.
+
+        Values are conjugated from BeamZ's exp(-i*omega*t) phasors to the RF
+        exp(+i*omega*t) convention (positive delay has negative phase slope).
+        ``reference_impedance`` is one positive real equivalent-network
+        resistance in ohms, not a measured optical impedance or renormalization.
+        The filename must have the matching ``.sNp`` suffix. Validation finishes
+        before the file is opened; an existing destination is overwritten.
+        """
+        from beamz.analysis.touchstone import _write_touchstone
+
+        return _write_touchstone(
+            self,
+            path,
+            port_order=port_order,
+            reference_impedance=reference_impedance,
+            invalid=invalid,
+        )
 
 
 def _port_name(port):
