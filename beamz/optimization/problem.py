@@ -132,13 +132,15 @@ class TopologyProblem:
             compile_simulation = simulation.updated_copy(
                 material_grid=self._design.compile_grid()
             )
-        self.program = compile_simulation.compile(backend=backend, sharding=sharding)
+        self.program = program = compile_simulation.compile(
+            backend=backend, sharding=sharding
+        )
         self.checkpoint_interval = (
-            _checkpoint_interval(checkpoint_interval, self.program)
+            _checkpoint_interval(checkpoint_interval, program)
             if backend == "cuda"
             else checkpoint_interval
         )
-        if self.program.sharding.layout.enabled:
+        if program.sharding.layout.enabled:
             if gradient_backend != "autodiff":
                 raise ValueError(
                     "Sharded topology requires gradient_backend='autodiff'."
@@ -151,7 +153,6 @@ class TopologyProblem:
                 )
         self._validate()
         self._distributed_solver = None
-        program = self.program
         t0 = float(simulation.time[0])
         if program.sharding.layout.enabled:
             from beamz.simulation.differentiation import DifferentiableSimulation
@@ -190,23 +191,21 @@ class TopologyProblem:
         )
         cache = {}
         reduce_objective = (
-            objective.bind(empty_results, self.program, cache)
+            objective.bind(empty_results, program, cache)
             if objective is not None
             else lambda _: jnp.asarray(0.0)
         )
-        spectra = [
-            term.bind_spectrum(empty_results, self.program, cache) for term in terms
-        ]
+        spectra = [term.bind_spectrum(empty_results, program, cache) for term in terms]
 
         def simulate(density, beta):
             if self._design is not None:
                 rho = self._physical_density(density, beta)
                 supports = self._design.supports(rho)
-                coefficients = self._design.coefficients(self.program, supports)
-                plan = self._design.plan(self.program, rho, supports)
+                coefficients = self._design.coefficients(program, supports)
+                plan = self._design.plan(program, rho, supports)
                 return scan(self._initial, coefficients, None, None, plan)
             eps = self._permittivity(density, beta)
-            coefficients = topology_coefficients(self.program, eps, self._mask)
+            coefficients = topology_coefficients(program, eps, self._mask)
             if self._distributed_solver is not None:
                 coefficients = self._distributed_solver.coefficients(
                     tuple(getattr(coefficients, f"e_permittivity_{a}") for a in "xyz")
@@ -308,15 +307,12 @@ class TopologyProblem:
 
     def _validate(self):
         sim, spec, program = self.simulation, self.topology, self.program
-        grid = program.grid
-        if not program.config.is_3d and sim.plane_2d != "xy":
+        grid, config = program.grid, program.config
+        media, mask = grid.material_grid, spec.region_mask
+        axes = tuple("xyz" if config.is_3d else "xy")
+        if not config.is_3d and sim.plane_2d != "xy":
             raise ValueError("TopologyProblem supports 2D xy or 3D simulations.")
-        if (
-            grid.geometry.metric_kind_for(
-                tuple("xyz" if program.config.is_3d else "xy")
-            )
-            != "isotropic_uniform"
-        ):
+        if grid.geometry.metric_kind_for(axes) != "isotropic_uniform":
             raise ValueError("TopologyProblem requires a uniform grid.")
         if sim.design != spec.design:
             raise ValueError(
@@ -331,13 +327,10 @@ class TopologyProblem:
             *(s.material for s in sim.design.structures),
         ]
         if any(
-            not isinstance(m, Material) or np.ndim(m.permittivity) != 0
-            for m in materials
+            not isinstance(m, Material) or np.ndim(m.permittivity) for m in materials
         ):
             raise ValueError("TopologyProblem requires scalar Material permittivity.")
-        if spec.region_mask.shape != grid.material_grid.shape or not np.any(
-            spec.region_mask
-        ):
+        if mask.shape != media.shape or not np.any(mask):
             raise ValueError(
                 "Topology mask must be nonempty and match the simulation material grid."
             )
@@ -345,30 +338,25 @@ class TopologyProblem:
             spec.resolution, sim.resolution, rtol=1e-10, atol=0
         ):
             raise ValueError("Topology and simulation resolution must agree.")
-        if (
-            not np.isfinite([spec.eps_min, spec.eps_max]).all()
-            or not 0 < spec.eps_min < spec.eps_max
-        ):
+        if not 0 < spec.eps_min < spec.eps_max < np.inf:
             raise ValueError("Require finite 0 < eps_min < eps_max.")
         if not np.isfinite(spec.beta_schedule).all() or min(spec.beta_schedule) <= 0:
             raise ValueError(
                 "The optimization beta schedule must be finite and positive."
             )
-        if not np.isfinite(spec.learning_rate) or spec.learning_rate <= 0:
+        if not 0 < spec.learning_rate < np.inf:
             raise ValueError(
                 "The optimization learning rate must be finite and positive."
             )
-        if program.config.is_3d and (
-            spec.filter_radius != 0 or spec.projection_type == "ssp"
-        ):
+        if config.is_3d and (spec.filter_radius != 0 or spec.projection_type == "ssp"):
             raise ValueError(
                 "3D low-level topology requires zero filter radius and no SSP; apply density transforms through TopologyDesignRegion."
             )
-        if not np.isfinite(spec.filter_radius) or spec.filter_radius < 0:
+        if not 0 <= spec.filter_radius < np.inf:
             raise ValueError("filter_radius must be finite and nonnegative.")
         if not 0 < spec.projection_eta < 1:
             raise ValueError("projection_eta must lie strictly between zero and one.")
-        if grid.material_grid.uses_full_permittivity and self._design is None:
+        if media.uses_full_permittivity and self._design is None:
             raise ValueError(
                 "TopologyProblem requires scalar permittivity; use TopologySpec "
                 "materials (or material_min/material_max) for anisotropic designs."
@@ -378,37 +366,28 @@ class TopologyProblem:
                 raise ValueError(
                     "TopologyProblem requires lossless materials; use CPML instead of sponge PML."
                 )
-            if not grid.material_grid.uses_magnetic_tensors and not np.allclose(
+            if not media.uses_magnetic_tensors and not np.allclose(
                 getattr(grid, f"mu_h{axis}"), 1
             ):
                 raise ValueError("TopologyProblem requires relative permeability one.")
-        _require_design_clear_of_tensor_media(
-            program, spec.region_mask, self.gradient_backend, self._design
-        )
-        if len(sim.sources) != 1 or not isinstance(
-            sim.sources[0], (ModeSource, GaussianBeamSource)
-        ):
+        self._validate_tensor_media(mask)
+        supported = (ModeSource, GaussianBeamSource)
+        if len(sim.sources) != 1 or not isinstance(sim.sources[0], supported):
             raise ValueError(
                 "TopologyProblem requires exactly one fixed ModeSource or GaussianBeamSource."
             )
-        if not all(
-            isinstance(monitor, (ModeMonitor, FieldMonitor)) for monitor in sim.monitors
-        ):
+        if not all(isinstance(m, (ModeMonitor, FieldMonitor)) for m in sim.monitors):
             raise ValueError(
                 "TopologyProblem accepts frequency-domain ModeMonitor/FieldMonitor only."
             )
-        if not program.config.is_3d and any(
-            np.argmin(m.size) == 2 for m in sim.monitors
-        ):
+        if not config.is_3d and any(np.argmin(m.size) == 2 for m in sim.monitors):
             raise ValueError("2D spectral monitors must be lines normal to x or y.")
         monitor_names = {monitor.name for monitor in sim.monitors}
         for term in () if self.objective is None else self.objective.terms:
             if term.monitor not in monitor_names:
                 raise ValueError("Objective monitor is not present in the simulation.")
-            if (
-                term.reference_monitor is not None
-                and term.reference_monitor not in monitor_names
-            ):
+            ref = term.reference_monitor
+            if ref is not None and ref not in monitor_names:
                 raise ValueError("Reference monitor is not present in the simulation.")
         # Every design material's smallest principal permittivity bounds dt.
         min_eps = min(
@@ -416,16 +395,64 @@ class TopologyProblem:
             float(np.min(grid.permittivity)),
             getattr(self._design, "min_permittivity", np.inf),
         )
-        cfl = (
-            sim.resolution
-            * np.sqrt(min_eps / (3 if program.config.is_3d else 2))
-            / LIGHT_SPEED
-        )
-        if program.config.dt > cfl * (1 + 1e-6):
+        cfl = sim.resolution * np.sqrt(min_eps / len(axes)) / LIGHT_SPEED
+        if config.dt > cfl * (1 + 1e-6):
             raise ValueError(
                 "Simulation timestep violates the CFL bound for the topology material range."
             )
         self._validate_clearance()
+
+    def _validate_tensor_media(self, mask: np.ndarray) -> None:
+        """Allow tensor permeability and tensor-pole media only outside the design.
+
+        Their corrections use static compile-time constitutive coefficients, so
+        the design density must not reach their supports. The default
+        differentiable scan differentiates through them; the spectral adjoint
+        replays bare Yee kernels and cannot.
+        """
+        design, program = self._design, self.program
+        adjoint = self.gradient_backend == "adjoint"
+        if design is not None and adjoint:
+            raise ValueError(
+                "TopologySpec design materials require the default autodiff "
+                "gradient backend."
+            )
+        plan = None if program.dispersion is None else program.dispersion.anisotropic
+        if plan is None:
+            return
+        if plan.electric is not None:
+            # Design bindings rebuild E coefficients from the grid, which would
+            # undo the vacuum coefficients the full static-tensor box relies on.
+            raise ValueError(
+                "TopologyProblem does not yet support media with non-symmetric "
+                "tensors or off-diagonal conductivity."
+            )
+        if adjoint:
+            raise ValueError(
+                "gradient_backend='adjoint' does not support tensor permeability or "
+                "tensor-pole media; use the default differentiable scan."
+            )
+        mask = np.asarray(mask, dtype=bool)
+        # The design media's own regions are rebuilt from the density each run.
+        owners = (
+            design._electric_region_owners(program)
+            if design is not None
+            else [None] * len(plan.electric_regions)
+        )
+        boxes = [
+            region.box
+            for region, owner in zip(plan.electric_regions, owners, strict=True)
+            if owner is None or owner.indices is None
+        ]
+        boxes += [region.box for region in plan.magnetic_regions]
+        if plan.magnetic is not None:
+            boxes.append(plan.magnetic.box)
+        for box in boxes:
+            if np.any(mask[box.cell_slices]):
+                raise ValueError(
+                    "TopologyProblem design regions must not overlap tensor permeability "
+                    "or tensor-pole media (including their two-cell coupling halo)."
+                )
 
     def _validate_clearance(self) -> None:
         sim = self.simulation
@@ -770,56 +797,3 @@ class TopologyProblem:
                 )
             )
         return design.updated_copy(structures=(*design.structures, *polygons))
-
-
-def _require_design_clear_of_tensor_media(
-    program, mask, gradient_backend, design=None
-) -> None:
-    """Allow tensor permeability and tensor-pole media only outside the design.
-
-    Their corrections use static compile-time constitutive coefficients, so
-    the design density must not reach their supports. The default
-    differentiable scan differentiates through them; the spectral adjoint
-    replays bare Yee kernels and cannot.
-    """
-    if design is not None and gradient_backend == "adjoint":
-        raise ValueError(
-            "TopologySpec design materials require the default autodiff "
-            "gradient backend."
-        )
-    plan = None if program.dispersion is None else program.dispersion.anisotropic
-    if plan is None:
-        return
-    if plan.electric is not None:
-        # Design bindings rebuild E coefficients from the grid, which would
-        # undo the vacuum coefficients the full static-tensor box relies on.
-        raise ValueError(
-            "TopologyProblem does not yet support media with non-symmetric "
-            "tensors or off-diagonal conductivity."
-        )
-    if gradient_backend == "adjoint":
-        raise ValueError(
-            "gradient_backend='adjoint' does not support tensor permeability or "
-            "tensor-pole media; use the default differentiable scan."
-        )
-    mask = np.asarray(mask, dtype=bool)
-    # The design media's own regions are rebuilt from the density each run.
-    owners = (
-        design._electric_region_owners(program)
-        if design is not None
-        else [None] * len(plan.electric_regions)
-    )
-    boxes = [
-        region.box
-        for region, owner in zip(plan.electric_regions, owners, strict=True)
-        if owner is None or owner.indices is None
-    ]
-    boxes += [region.box for region in plan.magnetic_regions]
-    if plan.magnetic is not None:
-        boxes.append(plan.magnetic.box)
-    for box in boxes:
-        if np.any(mask[box.cell_slices]):
-            raise ValueError(
-                "TopologyProblem design regions must not overlap tensor permeability "
-                "or tensor-pole media (including their two-cell coupling halo)."
-            )
