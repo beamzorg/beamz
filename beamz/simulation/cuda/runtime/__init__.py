@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from itertools import combinations
+from itertools import chain, combinations
 from math import prod
 from typing import Any
 
@@ -12,6 +12,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from beamz.lattice import CURL_TERMS
 from beamz.simulation import _cuda_abi as abi
 from beamz.simulation.backend import CUDA_ABI_VERSION
 from beamz.simulation.cuda.engine._contracts import (
@@ -171,9 +172,7 @@ def _phase_with_vjp(arguments, result_values, attributes):
         for component in range(3):
             needed[component] = active(6 + component)
             needed[3 + component] = False
-        for term, (source, axis) in enumerate(
-            zip((2, 1, 0, 2, 1, 0), (1, 0, 0, 2, 2, 1), strict=True)
-        ):
+        for term, (source, axis) in enumerate(chain.from_iterable(CURL_TERMS)):
             component, base = term // 2, 13 + 3 * term
             raw_needed = active(9 + component) or (
                 int(attributes["metric_kind"]) != 0 and active(13 + 4 * nterms + axis)
@@ -204,33 +203,23 @@ def _phase_with_vjp(arguments, result_values, attributes):
             if i != 12
         )
         backward = _ffi_call(abi.CUDA_ADJOINT_TARGET, gradient_values, {})
-        cotangents = tuple(
-            jnp.zeros(value.shape, value.dtype)
-            if isinstance(g, jax.custom_derivatives.SymbolicZero)
-            else g
-            for g, value in zip(cotangents, result_values, strict=True)
-        )
-        gradients = iter(
+        cotangents = _materialize_cotangents(cotangents)
+        gradients: list[Any] = list(
             backward(
                 *inputs, *cotangents, gradient_mask=np.int64(native_mask), **attributes
             )
         )
-        result = []
-        for i in range(len(inputs)):
-            if i == 12:
-                result.append(None)
-            elif i < 3:
-                _discard(gradients)
-                result.append(
-                    _target_cotangent(cotangents[i], inputs[6 + i], i, attributes)
-                    if mask.bits & (1 << i)
-                    else None
+        # The integer metadata slot has no adjoint. Restore it before applying
+        # the primal mask so indices agree across the Python and native ABIs.
+        gradients.insert(12, None)
+        for i in range(3):
+            if mask.bits & (1 << i):
+                gradients[i] = _target_cotangent(
+                    cotangents[i], inputs[6 + i], i, attributes
                 )
-            else:
-                result.append(
-                    next(gradients) if native_mask & (1 << i) else _discard(gradients)
-                )
-        return tuple(result)
+        return tuple(
+            g if mask.bits & (1 << i) else None for i, g in enumerate(gradients)
+        )
 
     phase_call.defvjp(phase_forward, phase_backward, symbolic_zeros=True)
     return phase_call(*arguments)
@@ -336,9 +325,16 @@ def reverse_material_step(
     return state, (*outputs[source], *outputs[decay]), tuple(outputs[psi])
 
 
-def _discard(values):
-    next(values)
-    return None
+def _materialize_cotangents(cotangents: Any) -> Any:
+    """Replace symbolic zeros only at the native transpose boundary."""
+
+    def materialize(gradient):
+        if isinstance(gradient, jax.custom_derivatives.SymbolicZero):
+            aval: Any = gradient.aval
+            return jnp.zeros(aval.shape, aval.dtype)
+        return gradient
+
+    return jax.tree.map(materialize, cotangents)
 
 
 def _target_cotangent(cotangent, decay, component, attributes):
@@ -550,16 +546,16 @@ def _graph_io(state, ctx, coeffs, plan: NativeSchedulePlan | None = None):
 
     if temporal_steps and not cpml.enabled:
         workspace(fields)
-    arguments.extend(_phase_materials(coeffs, _PHASE_H))
-    if cpml.enabled:
-        arguments.extend(_cpml_parameters(cpml.h_terms))
-        arguments.extend(state.cpml_psi_h_terms)
-    arguments.extend(_phase_materials(coeffs, _PHASE_E))
-    if cpml.enabled:
-        arguments.extend(_cpml_parameters(cpml.e_terms))
-        arguments.extend(state.cpml_psi_e_terms)
-    arguments.extend(_phase_metrics(ctx, _PHASE_H))
-    arguments.extend(_phase_metrics(ctx, _PHASE_E))
+    for phase, terms, psi in (
+        (_PHASE_H, cpml.h_terms, state.cpml_psi_h_terms),
+        (_PHASE_E, cpml.e_terms, state.cpml_psi_e_terms),
+    ):
+        arguments.extend(_phase_materials(coeffs, phase))
+        if cpml.enabled:
+            arguments.extend(_cpml_parameters(terms))
+            arguments.extend(psi)
+    for phase in (_PHASE_H, _PHASE_E):
+        arguments.extend(_phase_metrics(ctx, phase))
     if cpml.enabled:
         if temporal_steps:
             workspace(fields)
@@ -957,84 +953,56 @@ def pack_dft_monitors(monitors, *, host=False, ragged=False):
     else:
 
         def gather_rows(attribute, dtype):
-            return jnp.stack(
-                tuple(
-                    jnp.stack(
-                        tuple(
-                            jnp.pad(
-                                value,
-                                (
-                                    (0, max_points - value.shape[0]),
-                                    (0, max_neighbors - value.shape[1]),
-                                ),
-                            )
-                            for value in getattr(monitor, attribute)
-                        )
-                    )
-                    for monitor in monitors
+            def pad(value):
+                return jnp.pad(
+                    value,
+                    (
+                        (0, max_points - value.shape[0]),
+                        (0, max_neighbors - value.shape[1]),
+                    ),
                 )
-            ).astype(dtype, copy=False)
+
+            return jnp.asarray(
+                [[pad(v) for v in getattr(m, attribute)] for m in monitors], dtype=dtype
+            )
 
         indices = gather_rows("dft_flat_idx", np.int32)
         weights = gather_rows("dft_weights", np.float32)
-    frequencies = xp.stack(
-        tuple(
-            xp.pad(
-                xp.asarray(monitor.freq_hz),
-                (0, max_frequencies - monitor.freq_count),
-            )
-            for monitor in monitors
-        )
-    ).astype(np.float32, copy=False)
 
-    # A complemented arena offset selects compact storage. Positive mask
-    # entries then carry one-based slots while zero still means inactive.
-    def component_mask(monitor):
-        components = monitor.dft_packed_components
+    # Each row describes one monitor. A complemented arena
+    # offset selects compact storage with one-based component slots.
+    frequencies, masks, counts, codes, windows = [], [], [], [], []
+    for m in monitors:
+        freq = xp.asarray(m.freq_hz)
+        frequencies.append(xp.pad(freq, (0, max_frequencies - m.freq_count)))
+        components = m.dft_packed_components
+        offset = m.dft_value_offset
         if components is None:
-            return xp.asarray(monitor.dft_component_mask, dtype=np.float32)
-        mask = np.zeros(6, dtype=np.float32)
-        mask[list(components)] = np.arange(1, len(components) + 1)
-        return xp.asarray(mask)
-
-    component_masks = xp.stack(tuple(component_mask(monitor) for monitor in monitors))
-    counts = xp.asarray(
-        tuple(
+            masks.append(m.dft_component_mask)
+        else:
+            mask = np.zeros(6, dtype=np.float32)
+            mask[list(components)] = np.arange(1, len(components) + 1)
+            masks.append(mask)
+            offset = ~offset
+        counts.append(
             (
-                monitor.freq_count,
-                monitor.dft_point_count,
-                monitor.dft_record_interval,
-                monitor.dft_value_offset
-                if monitor.dft_packed_components is None
-                else ~monitor.dft_value_offset,
-                monitor.dft_weight_offset,
+                m.freq_count,
+                m.dft_point_count,
+                m.dft_record_interval,
+                offset,
+                m.dft_weight_offset,
             )
-            for monitor in monitors
-        ),
-        dtype=np.int32,
-    )
-    codes = xp.asarray(
-        tuple(
-            (monitor.dft_window_code, monitor.dft_normalization_code)
-            for monitor in monitors
-        ),
-        dtype=np.int32,
-    )
-    windows = xp.asarray(
-        tuple(
-            (monitor.dft_t_start, monitor.dft_t_end, monitor.dft_length_unit)
-            for monitor in monitors
-        ),
-        dtype=np.float32,
-    )
+        )
+        codes.append((m.dft_window_code, m.dft_normalization_code))
+        windows.append((m.dft_t_start, m.dft_t_end, m.dft_length_unit))
     return (
         indices,
         weights,
-        frequencies,
-        component_masks,
-        counts,
-        codes,
-        windows,
+        xp.asarray(frequencies, np.float32),
+        xp.asarray(masks, np.float32),
+        xp.asarray(counts, np.int32),
+        xp.asarray(codes, np.int32),
+        xp.asarray(windows, np.float32),
     )
 
 
