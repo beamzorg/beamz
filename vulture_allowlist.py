@@ -4,6 +4,7 @@ projection_residual
 condition_number
 plot_mode_field_components
 plot_result_field
+overlay_simulation_devices
 view_simulation_3d
 _.discretize
 _.add_task
@@ -20,6 +21,8 @@ gaussian_band_pulse
 build_material_coefficients
 build_region_materials
 attach_material_coefficients
+MaterialGrid.from_raster_result
+pad_component
 ForwardFieldChunkWriter
 _.finalize
 compute_overlap_gradient_memmap
@@ -47,6 +50,12 @@ mu_hz
 CompiledGrid.Hx
 CompiledGrid.Hy
 CompiledGrid.Hz
+MetallicPlan.ex_mask
+MetallicPlan.ey_mask
+MetallicPlan.ez_mask
+MetallicPlan.hx_mask
+MetallicPlan.hy_mask
+MetallicPlan.hz_mask
 sigma_m_hx
 sigma_m_hy
 sigma_m_hz
@@ -58,6 +67,9 @@ h_sigma_m_y
 h_decay_z
 h_source_z
 h_sigma_m_z
+UpdateCoefficients.e_decay_x
+UpdateCoefficients.e_decay_y
+UpdateCoefficients.e_decay_z
 e_conductivity_x
 e_permittivity_x
 e_inverse_diagonal_x
@@ -73,6 +85,13 @@ _.removed_unreferenced_vertices
 _.winding_or_normals_fixed
 _.remaining_issues
 _.connected_components
+MeshInspection.boundary_edges
+MeshInspection.nonmanifold_edges
+MeshInspection.inconsistent_edges
+MeshInspection.degenerate_triangles
+MeshInspection.self_intersections
+MeshInspection.topology_is_valid
+RectilinearGrid.axis_extent
 _.is_uniform
 _.is_axis_uniform
 _.uniform_spacing
@@ -104,6 +123,9 @@ _.n_group
 _.dispersion
 _.n_eff
 _.k_eff
+GaussianBeamProfile.propagation_vector
+GaussianBeamProfile.magnetic_unit_vector
+component_slices_from_cell_bounds
 
 # Public design metadata is consumed by callers and examples outside beamz/.
 _.component_name
@@ -113,6 +135,7 @@ datum_center
 outward_direction
 inward_direction
 _.port_metadata
+ComponentSimulationResults.provenance
 _.estimate_resources
 _.preview
 _.run_sparameters
@@ -129,6 +152,9 @@ _.plot_eps
 _.initial_simulation
 _.make_objective_fn
 _.eps_values
+TopologyDesignRegion.penalty_value
+DifferentiableSimulation.prepare_permittivity
+OptimizationStep.max_update
 _.gradient_norm
 _.elapsed_seconds
 _.post_process_val
@@ -170,6 +196,8 @@ inverse_operator
 inverse_magnetic_operator
 unresolved_flux
 normalized_to
+RunTermination.peak_energy
+MonitorResults.objective_value
 
 # JAX calls registered pytree protocols dynamically.
 tree_flatten
@@ -196,6 +224,12 @@ _.macro_level_stride
 _.observation_slots
 
 fused_update_h_lossy_3d_material_metric
+component_index_arrays_3d
+sample_voxel_grid_at_e_component_3d_centered
+curl_e_to_h_3d
+curl_e_to_h_3d_metric
+curl_h_to_e_3d
+curl_h_to_e_3d_metric
 tm_xy_curl_e_to_h_2d
 tm_xy_curl_e_to_h_2d_metric
 tm_xy_curl_h_to_e_2d

@@ -12,7 +12,7 @@ from beamz.devices.modes.discrete import DiscreteMode
 from beamz.devices.sources import compiler as source_compiler
 from beamz.devices.sources import mode_launch as mode_launch_module
 from beamz.devices.sources.compiler import (
-    _broadband_launch_amplitude_scales,
+    _profile_launch_scale,
     compile_source_specs,
 )
 from beamz.devices.sources.mode_launch import (
@@ -674,18 +674,18 @@ def test_mode_launch_plan_reports_scaled_net_launched_power():
 
 
 def test_broadband_launch_scales_normalize_every_profile_node():
-    nodes = np.asarray([1.0, 2.0, 3.0])
     ratios = np.asarray([1.0, 4.0, 9.0])
     plans = [
         SimpleNamespace(launch_power_ratio=ratio, launch_amplitude_scale=1.0)
         for ratio in ratios
     ]
 
-    scales = _broadband_launch_amplitude_scales(nodes, plans)
+    scales = np.asarray([_profile_launch_scale(plan) for plan in plans])
 
     np.testing.assert_allclose(scales, [1.0, 0.5, 1.0 / 3.0])
     np.testing.assert_allclose(ratios * scales**2, np.ones_like(ratios))
     assert scales[1] == pytest.approx(_launch_amplitude_scale(ratios[1]))
+    assert _profile_launch_scale(plans[1], normalize=False) == 1.0
 
 
 def test_multifrequency_source_normalization_uses_requested_waveform(monkeypatch):
