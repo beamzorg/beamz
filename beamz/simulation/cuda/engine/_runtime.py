@@ -614,7 +614,14 @@ def _dispatch(simulation: Any = "", *, backend="auto", schedule="auto", sharding
         if backend == "auto":
             return None, _Plan(binding="jax", reason=str(error))
         raise
-    cuda = backends._CudaOptions.from_env()
+    try:
+        cuda = backends._CudaOptions.from_env()
+    except ValueError:
+        if backend != "auto":
+            raise
+        # Defer to compile_program's physics selection. It reads the same
+        # options if it selects CUDA, and ignores them for JAX-only media.
+        return None, _Plan(binding="ffi", reason="defer CUDA options until backend selection")
     if cuda.requires_ffi:
         return None, _Plan(binding="ffi", reason="explicit legacy CUDA options")
     requested = {"streamed": "ordinary", "mstep": "temporal", "auto": "auto"}[schedule]
