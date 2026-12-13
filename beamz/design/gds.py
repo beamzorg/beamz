@@ -179,32 +179,25 @@ def _extend_stack_polygon(polygon, ports, bounds):
     area = ShapelyPolygon(polygon.exterior, polygon.holes)
     additions = [area]
     for port in ports:
-        x, y = port["source_center"]
-        axis = 0 if port["direction"].endswith("x") else 1
-        plane = (x, y)[axis]
-        if plane < area.bounds[axis] or plane > area.bounds[axis + 2]:
+        sign, axis = port["direction"]
+        i = "xy".index(axis)
+        plane = port["source_center"][i]
+        edge = bounds[0 if sign == "+" else 1][i]
+        if plane == edge or not area.bounds[i] <= plane <= area.bounds[i + 2]:
             continue
-        # Only take a cross section at the actual datum; never bridge a gap.
-        line = LineString(
-            [(plane, bounds[0][1]), (plane, bounds[1][1])]
-            if axis == 0
-            else [(bounds[0][0], plane), (bounds[1][0], plane)]
-        )
+        # Intersect at the actual port datum so extensions never bridge gaps.
+        start, stop = sorted((plane, edge))
+        line = LineString([(plane, p[1]) if i == 0 else (p[0], plane) for p in bounds])
         section = area.intersection(line)
-        edge = bounds[0][axis] if port["direction"].startswith("+") else bounds[1][axis]
         for part in getattr(section, "geoms", (section,)):
-            if part.geom_type != "LineString" or part.is_empty:
-                continue
-            start, stop = sorted((plane, edge))
-            if start == stop:
-                continue
-            low, high = part.bounds[1 - axis], part.bounds[3 - axis]
-            if high > low:
-                additions.append(
-                    box(start, low, stop, high)
-                    if axis == 0
-                    else box(low, start, high, stop)
-                )
+            if part.geom_type == "LineString" and not part.is_empty:
+                low, high = part.bounds[1 - i :: 2]
+                if high > low:
+                    additions.append(
+                        box(start, low, stop, high)
+                        if i == 0
+                        else box(low, start, high, stop)
+                    )
     return _shapely_polygons(unary_union(additions))
 
 
@@ -235,38 +228,34 @@ def _import_stack(
     extent = np.subtract(bounds[1], origin)
     raw_ports = _local_ports(ports, origin[:2])
     levels = {level.name: level for level in levels}
-    port_levels = dict(port_levels or {})
+    port_levels = port_levels or {}
     if set(port_levels) - {p["name"] for p in raw_ports}:
         raise ValueError("port_levels contains unknown optical port names.")
     ports, selected = [], []
     associations = {}
     included = [r for r in report if r["status"] == "included"]
     for port in raw_ports:
-        if port["name"] in port_levels:
-            level = port_levels[port["name"]]
-            candidates = [e for e in included if e["name"] == level]
+        key = port["name"]
+        if key in port_levels:
+            candidates = [e for e in included if e["name"] == port_levels[key]]
         else:
             candidates = [
                 e for e in included if port["layer"] in levels[e["name"]].port_layers
             ]
         if not candidates:
-            raise ValueError(
-                f"Port {port['name']!r} has no physical level; set port_levels."
-            )
+            raise ValueError(f"Port {key!r} has no physical level; set port_levels.")
         # Overlapping core/slab levels share a port: the winning level supplies
         # its datum. Vertically separated levels require an explicit selection.
         if max(entry["z_bounds"][0] for entry in candidates) >= min(
             entry["z_bounds"][1] for entry in candidates
         ):
-            raise ValueError(
-                f"Port {port['name']!r} maps to multiple heights; set port_levels."
-            )
+            raise ValueError(f"Port {key!r} maps to multiple heights; set port_levels.")
         entry = min(reversed(candidates), key=lambda entry: entry["mesh_order"])
-        associations.setdefault(entry["name"], []).append(port["name"])
+        associations.setdefault(entry["name"], []).append(key)
         z = np.mean(entry["z_bounds"]) - origin[2]
         x, y = port["center"]
         if not (0 <= x <= extent[0] and 0 <= y <= extent[1] and 0 <= z <= extent[2]):
-            raise ValueError(f"Port {port['name']!r} lies outside bounds.")
+            raise ValueError(f"Port {key!r} lies outside bounds.")
         low, high = entry["z_bounds"]
         center = 0.5 * ((low - origin[2]) + (high - origin[2]))
         ports.append(_optical_port(port, center, 0, extent[2]))
@@ -318,13 +307,8 @@ def _import_stack(
     from types import MappingProxyType
 
     report = tuple(
-        MappingProxyType(
-            {
-                **entry,
-                "ports": tuple(associations.get(entry["name"], ())),
-            }
-        )
-        for entry in report
+        MappingProxyType(dict(r, ports=tuple(associations.get(r["name"], ()))))
+        for r in report
     )
     return ImportedComponent(
         design,
