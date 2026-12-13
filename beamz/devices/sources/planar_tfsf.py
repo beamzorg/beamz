@@ -689,50 +689,6 @@ def advance_incident_e_3d(
     return dict(zip(_E_COMPONENTS_3D, map(np.asarray, updated), strict=True))
 
 
-def _incident_targets(
-    field_profile: FieldProfile3D,
-    fields,
-    dt: float,
-    resolution: float,
-    max_shift: int,
-    electric: bool,
-    dtype: DTypeLike = np.complex128,
-) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, np.ndarray]]:
-    """Project the required unrestricted half-steps before allocating the masked fields."""
-
-    def incident(masked):
-        return build_incident_3d_phasor_state(
-            field_profile,
-            fields,
-            resolution=resolution,
-            t_e=0.0,
-            dtype=dtype,
-            t_h=-0.5 * dt,
-            masked=masked,
-            max_shift=max_shift,
-        )
-
-    def launched(state):
-        return mask_incident_3d_state_to_launched_side(
-            field_profile, state, resolution=resolution
-        )
-
-    full = incident(False)
-    h_full = advance_incident_h_3d(fields, full, dt, resolution=resolution)
-    e_target = {}
-    if electric:
-        for component in _H_COMPONENTS_3D:
-            del full[component]
-        e_target = launched(
-            advance_incident_e_3d(fields, full, h_full, dt, resolution=resolution)
-        )
-    del full
-    h_target = launched(h_full)
-    del h_full
-
-    return incident(True), h_target, e_target
-
-
 def compute_discrete_3d_phasor_residuals(
     field_profile: FieldProfile3D,
     fields,
@@ -776,28 +732,42 @@ def _incident_residuals(
             component_indices=component_indices,
         )
 
-    masked, h_target, e_target = _incident_targets(
-        field_profile,
-        fields,
-        dt,
-        resolution,
-        max_shift,
-        electric,
-        jax.dtypes.canonicalize_dtype(np.complex128),
+    # Project the unrestricted half-steps before allocating the masked fields.
+    def incident(masked):
+        return build_incident_3d_phasor_state(
+            field_profile,
+            fields,
+            resolution=resolution,
+            t_e=0.0,
+            dtype=jax.dtypes.canonicalize_dtype(np.complex128),
+            t_h=-0.5 * dt,
+            masked=masked,
+            max_shift=max_shift,
+        )
+
+    launched = partial(
+        mask_incident_3d_state_to_launched_side, field_profile, resolution=resolution
     )
+    advance_h = partial(advance_incident_h_3d, fields, dt=dt, resolution=resolution)
+    advance_e = partial(advance_incident_e_3d, fields, dt=dt, resolution=resolution)
+
+    full = incident(False)
+    h_full = advance_h(full)
+    e_target = {}
+    if electric:
+        for component in _H_COMPONENTS_3D:
+            del full[component]
+        e_target = launched(advance_e(full, h_full))
+    del full
+    h_target = launched(h_full)
+    del h_full
+
+    masked = incident(True)
     result = ()
     if magnetic:
-        result = residuals(
-            h_target,
-            advance_incident_h_3d(fields, masked, dt, resolution=resolution),
-            "h",
-        )
+        result = residuals(h_target, advance_h(masked), "h")
     if electric:
         for component in _H_COMPONENTS_3D:
             del masked[component]
-        result += residuals(
-            e_target,
-            advance_incident_e_3d(fields, masked, h_target, dt, resolution=resolution),
-            "e",
-        )
+        result += residuals(e_target, advance_e(masked, h_target), "e")
     return result, context
