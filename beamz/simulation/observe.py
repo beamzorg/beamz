@@ -276,7 +276,7 @@ def monitor_dft_flux(monitor):
         ) * np.conjugate(field("Hx"))
 
     integration_weights = np.asarray(
-        getattr(monitor, "integration_weights", ()), dtype=float
+        getattr(monitor, "integration_weights", ()), float
     ).reshape(-1)
     if integration_weights.size == component.shape[1]:
         return 0.5 * np.real(
@@ -373,9 +373,7 @@ def renormalize_result(result, source: int | None):
     normalized = dict(raw_monitors)
     for name, normalization in calibrations.items():
         monitor = raw_monitors[name]
-        field_scale = np.asarray(
-            normalization.field_amplitude_norm, dtype=np.complex128
-        )
+        field_scale = np.asarray(normalization.field_amplitude_norm, np.complex128)
         normalized[name] = replace(
             monitor,
             dft_fields=_OwnedFields(

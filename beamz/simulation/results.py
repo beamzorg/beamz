@@ -77,7 +77,7 @@ class SimulationPerformance:
 
     def __post_init__(self) -> None:
         runtime_s = float(self.runtime_s)
-        if not np.isfinite(runtime_s) or runtime_s <= 0.0:
+        if not 0.0 < runtime_s < np.inf:
             raise ValueError(
                 "SimulationPerformance.runtime_s must be positive and finite."
             )
@@ -236,10 +236,8 @@ class MaterialRegion:
     def __post_init__(self):
         object.__setattr__(self, "permittivity", readonly_array(self.permittivity))
         object.__setattr__(self, "permeability", readonly_array(self.permeability))
-        object.__setattr__(self, "origin", tuple(int(value) for value in self.origin))
-        object.__setattr__(
-            self, "full_shape", tuple(int(value) for value in self.full_shape)
-        )
+        object.__setattr__(self, "origin", tuple(map(int, self.origin)))
+        object.__setattr__(self, "full_shape", tuple(map(int, self.full_shape)))
         for name in (
             "material_tensors",
             "yee_materials",
@@ -410,13 +408,13 @@ class FieldMetadata:
             raise TypeError("FieldMetadata.materials must be a MaterialRegion or None.")
         if not isinstance(self.component_shapes, Mapping):
             raise TypeError("FieldMetadata.component_shapes must be a mapping.")
-        object.__setattr__(self, "grid_shape", tuple(int(v) for v in self.grid_shape))
+        object.__setattr__(self, "grid_shape", tuple(map(int, self.grid_shape)))
         object.__setattr__(
             self,
             "component_shapes",
             MappingProxyType(
                 {
-                    str(name): tuple(int(v) for v in shape)
+                    str(name): tuple(map(int, shape))
                     for name, shape in self.component_shapes.items()
                 }
             ),
@@ -498,7 +496,7 @@ class SimulationMetadata:
             raise TypeError("SimulationMetadata.fields must be FieldMetadata.")
         if self.grid is not None and not isinstance(self.grid, RectilinearGrid):
             raise TypeError("SimulationMetadata.grid must be RectilinearGrid or None.")
-        offset = tuple(float(value) for value in self.coordinate_offset)
+        offset = tuple(map(float, self.coordinate_offset))
         if len(offset) != 3:
             raise ValueError(
                 "SimulationMetadata.coordinate_offset must have three values."
@@ -971,12 +969,8 @@ class MonitorResults:
                 power_history=np.empty(0),
                 power_timestamps=np.empty(0),
                 power_spectrum=np.empty(0, dtype=np.complex64),
-                field_times=np.asarray(
-                    state.recorded_times[recorder][:stop], dtype=float
-                ),
-                field_steps=np.asarray(
-                    state.recorded_steps[recorder][:stop], dtype=int
-                ),
+                field_times=np.asarray(state.recorded_times[recorder][:stop], float),
+                field_steps=np.asarray(state.recorded_steps[recorder][:stop], int),
                 sample_region=spec.sample_region,
             )
         count = int(np.asarray(state.counts)[i])
@@ -988,7 +982,7 @@ class MonitorResults:
         spectrum = np.empty(0, dtype=np.complex64)
         if spec.accumulate_frequency and fc > 0:
             spectrum = np.asarray(
-                state.freq_flux_re[i, :fc], dtype=np.float32
+                state.freq_flux_re[i, :fc], np.float32
             ) + 1j * np.asarray(state.freq_flux_im[i, :fc], dtype=np.float32)
         frequencies = np.asarray(monitor.freqs, dtype=float).reshape(-1)
         if frequencies.size < fc:

@@ -66,7 +66,7 @@ def _axis_name(axis: Axis | int) -> Axis:
 def _positive_counts(shape) -> tuple[int, int, int]:
     if len(shape) != 3:
         raise ValueError("Grid shape must contain three positive integer counts.")
-    counts = tuple(int(value) for value in shape)
+    counts = tuple(map(int, shape))
     if any(
         count <= 0 or value != count for value, count in zip(shape, counts, strict=True)
     ):
@@ -156,11 +156,9 @@ class RectilinearGrid:
             if isinstance(spacing, tuple)
             else (float(spacing),) * 3
         )
-        if len(spacings) != 3 or any(
-            not np.isfinite(value) or value <= 0.0 for value in spacings
-        ):
+        if len(spacings) != 3 or any((not 0.0 < value < np.inf) for value in spacings):
             raise ValueError("Grid spacing must contain three positive finite values.")
-        lower = tuple(float(value) for value in origin)
+        lower = tuple(map(float, origin))
         if len(lower) != 3 or not np.all(np.isfinite(lower)):
             raise ValueError("Grid origin must contain three finite coordinates.")
         return cls(
@@ -293,7 +291,7 @@ class RectilinearGrid:
 
     def translated(self, offset: tuple[float, float, float]) -> RectilinearGrid:
         """Return the same cell widths in a translated coordinate frame."""
-        shift = tuple(float(value) for value in offset)
+        shift = tuple(map(float, offset))
         if len(shift) != 3 or not np.all(np.isfinite(shift)):
             raise ValueError("Grid translation must contain three finite values.")
         return type(self)(

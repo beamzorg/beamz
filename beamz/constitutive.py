@@ -92,7 +92,7 @@ def lossy_tensor_inverse(support, shared_tensor, losses, shared):
                     collocate_yee_component(
                         jnp.asarray(loss), component, target, shape
                     ),
-                    dtype=np.float64,
+                    np.float64,
                 )
             index = "xyz".index(component[-1].lower())
             out[index] = out[index] + loss
@@ -226,9 +226,7 @@ def advance_e_tensor_dense(
     seams=(),
 ):
     """Apply the lossless dense Yee tensor update shared by sources and propagation."""
-    scale = jnp.asarray(dt, dtype=fields[0].dtype) / jnp.asarray(
-        EPS_0, dtype=fields[0].dtype
-    )
+    scale = jnp.asarray(dt, dtype=fields[0].dtype) / jnp.asarray(EPS_0, fields[0].dtype)
     coupled = apply_tensor_dense(
         curls,
         inverse_diagonals,

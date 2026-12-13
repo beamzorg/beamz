@@ -63,8 +63,8 @@ SourceDirection = Literal["+", "-"]
 def _center_size(
     value: Any,
 ) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
-    center = tuple(float(item) for item in value.center)
-    size = tuple(float(item) for item in value.size)
+    center = tuple(map(float, value.center))
+    size = tuple(map(float, value.size))
     if len(center) != 3 or len(size) != 3:
         raise ValueError("Planar objects require three-dimensional center and size.")
     return center, size
@@ -128,7 +128,7 @@ class ModeSource(_Source):
     def __post_init__(self) -> None:
         normalize_mode_plane(self, "ModeSource")
         power = float(self.power)
-        if not np.isfinite(power) or power < 0.0:
+        if not 0.0 <= power < np.inf:
             raise ValueError("ModeSource power must be non-negative and finite.")
         source_time = immutable_snapshot(self.source_time)
         if source_time is None or not hasattr(source_time, "sample"):
@@ -229,7 +229,7 @@ class ModeSource(_Source):
             return None
         return np.asarray(
             self.source_time.spectrum(frequency, normalize=normalize),
-            dtype=np.complex128,
+            np.complex128,
         )
 
     def launch_power_normalization_spectrum(self, freqs, *, fields=None, dt=None):
@@ -276,7 +276,7 @@ class GaussianSource(_Source):
         if len(position) not in {2, 3}:
             raise ValueError("GaussianSource position must be a 2D or 3D coordinate.")
         width = float(self.width)
-        if not np.isfinite(width) or width <= 0.0:
+        if not 0.0 < width < np.inf:
             raise ValueError("GaussianSource width must be a positive finite value.")
         object.__setattr__(self, "position", position)
         object.__setattr__(self, "width", width)
@@ -294,7 +294,7 @@ class GaussianSource(_Source):
         offset : tuple of float
             Cartesian translation in metres.
         """
-        offset = tuple(float(v) for v in offset)
+        offset = tuple(map(float, offset))
         if len(offset) != len(self.position):
             raise ValueError(
                 "GaussianSource offset dimensionality must match its position."
@@ -389,7 +389,7 @@ class GaussianBeamSource(_Source):
             if value is not None:
                 object.__setattr__(self, name, float(value))
         power_value = float(self.power)
-        if not np.isfinite(power_value) or power_value < 0.0:
+        if not 0.0 <= power_value < np.inf:
             raise ValueError(
                 "GaussianBeamSource power must be a non-negative finite value, "
                 f"got {self.power!r}."
@@ -429,13 +429,13 @@ class GaussianBeamSource(_Source):
         if normalize and hasattr(source_time, "dft_normalization_spectrum"):
             return np.asarray(
                 source_time.dft_normalization_spectrum(freq_arr),
-                dtype=np.complex128,
+                np.complex128,
             )
         if hasattr(source_time, "spectrum"):
             try:
                 return np.asarray(
                     source_time.spectrum(freq_arr, normalize=normalize),
-                    dtype=np.complex128,
+                    np.complex128,
                 )
             except TypeError:
                 return np.asarray(source_time.spectrum(freq_arr), dtype=np.complex128)
@@ -479,9 +479,7 @@ class CustomSource(_Source):
         object.__setattr__(self, "timing", str(self.timing))
         for name in ("index", "coeff", "waveform"):
             object.__setattr__(self, name, immutable_snapshot(getattr(self, name)))
-        object.__setattr__(
-            self, "target_shape", tuple(int(v) for v in self.target_shape)
-        )
+        object.__setattr__(self, "target_shape", tuple(map(int, self.target_shape)))
 
     def shifted(self, offset):
         """Keep grid-indexed injections unchanged by coordinate normalization."""

@@ -122,9 +122,7 @@ class _BoundaryGrid:
             for name, value in material_grid.yee_materials.items()
         }
         for component, shape in component_shapes.items():
-            setattr(
-                self, component, SimpleNamespace(shape=tuple(int(v) for v in shape))
-            )
+            setattr(self, component, SimpleNamespace(shape=tuple(map(int, shape))))
 
 
 def resolve_metallic_edges(boundaries, is_3d: bool) -> frozenset[str]:
@@ -693,7 +691,7 @@ def lower_boundaries(
         contribution = compile_absorber_regions(
             boundary,
             workspace,
-            tuple(float(value) for value in domain_size),
+            tuple(map(float, domain_size)),
             material_grid.resolution,
             dt,
         )

@@ -587,8 +587,7 @@ class TopologyProblem:
         makes transmission, reflection, and crosstalk individually inspectable.
         """
         values = tuple(
-            np.asarray(v)
-            for v in self._spectra(self._density(density), self._beta(beta))
+            map(np.asarray, self._spectra(self._density(density), self._beta(beta)))
         )
         if not all(np.isfinite(v).all() for v in values):
             raise FloatingPointError(

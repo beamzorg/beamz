@@ -22,7 +22,7 @@ _EQUIVALENT_ENVELOPE_RATIO = 1.05
 
 
 def _xyz(values, name: str, *, fill: float) -> tuple[float, float, float]:
-    result = tuple(float(value) for value in values)
+    result = tuple(map(float, values))
     if len(result) == 2:
         result = (*result, fill)
     if len(result) != 3:
@@ -65,8 +65,7 @@ class MeshOverride:
                 tuple(None if value is None else float(value) for value in raw),
             )
         if all(value is None for value in spacing) or any(
-            value is not None and (not np.isfinite(value) or value <= 0.0)
-            for value in spacing
+            value is not None and (not 0.0 < value < np.inf) for value in spacing
         ):
             raise ValueError("MeshOverride dl must contain a positive spacing.")
         object.__setattr__(self, "center", center)
@@ -394,7 +393,7 @@ def _material_index(material: Any) -> float:
     if maximum is None:
         raise ValueError("Automatic meshing requires finite material permittivity.")
     value = float(np.real(maximum))
-    if not np.isfinite(value) or value <= 0.0:
+    if not 0.0 < value < np.inf:
         raise ValueError("Automatic meshing requires positive material permittivity.")
     return float(np.sqrt(max(value, 1.0)))
 
@@ -409,7 +408,7 @@ def _realize_uniform_grid(
 ) -> RectilinearGrid:
     """Cover a design with the exact isotropic spacing used by scalar rasterization."""
     spacing = float(resolution)
-    if not np.isfinite(spacing) or spacing <= 0.0:
+    if not 0.0 < spacing < np.inf:
         raise ValueError("Uniform grid resolution must be positive and finite.")
 
     def count(extent: float) -> int:
@@ -504,7 +503,7 @@ def _polygon_opposing_features(structure: Polygon) -> list[_OpposingFeature]:
         widths = np.asarray([float(np.ptp(coordinates @ normal)) for normal in normals])
         index = int(np.argmin(widths))
         width = float(widths[index])
-        if not np.isfinite(width) or width <= 0.0:
+        if not 0.0 < width < np.inf:
             return []
         bounds = tuple(map(float, geometry.bounds))
         return [

@@ -23,11 +23,9 @@ class SnappedInterval:
         object.__setattr__(self, "stop", int(self.stop))
         object.__setattr__(self, "step", float(self.step))
         if self.edges is not None:
-            object.__setattr__(
-                self, "edges", tuple(float(value) for value in self.edges)
-            )
+            object.__setattr__(self, "edges", tuple(map(float, self.edges)))
         if self.physical_bounds is not None:
-            raw_bounds = tuple(float(value) for value in self.physical_bounds)
+            raw_bounds = tuple(map(float, self.physical_bounds))
             if len(raw_bounds) != 2 or not np.all(np.isfinite(raw_bounds)):
                 raise ValueError(
                     "SnappedInterval physical_bounds must contain two finite values."
@@ -226,7 +224,7 @@ def snap_rectilinear_edge_interval(
         int(start),
         int(stop),
         representative,
-        tuple(float(value) for value in edge_array),
+        tuple(map(float, edge_array)),
     )
 
 

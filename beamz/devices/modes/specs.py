@@ -98,9 +98,7 @@ class ModeSpec:
             )
         if any(value < 0 for value in values):
             raise ValueError("solver_padding_cells must be nonnegative")
-        object.__setattr__(
-            self, "solver_padding_cells", tuple(int(value) for value in values)
-        )
+        object.__setattr__(self, "solver_padding_cells", tuple(map(int, values)))
         fraction = self.min_aperture_fraction
         if fraction is not None and not 0 <= fraction <= 1:
             raise ValueError(
@@ -257,7 +255,7 @@ class ModeData:
             object.__setattr__(self, "transverse_axes", axes)
         object.__setattr__(self, "diagnostics", immutable_snapshot(self.diagnostics))
         if self.center is not None:
-            object.__setattr__(self, "center", tuple(float(v) for v in self.center[:3]))
+            object.__setattr__(self, "center", tuple(map(float, self.center[:3])))
 
     def _frequency_index(self, f=None) -> int:
         if self.frequencies.size == 0:

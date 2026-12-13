@@ -47,7 +47,7 @@ class TopologyState:
     def __post_init__(self):
         object.__setattr__(self, "density", _readonly_array(self.density, float))
         object.__setattr__(
-            self, "objective_history", tuple(float(v) for v in self.objective_history)
+            self, "objective_history", tuple(map(float, self.objective_history))
         )
 
     def with_objective(self, value: float) -> "TopologyState":
@@ -223,9 +223,7 @@ class TopologySpec:
         object.__setattr__(self, "projection_type", projection_type)
         object.__setattr__(self, "ssp_smoothing_radius", ssp_smoothing_radius)
         object.__setattr__(self, "resolution", resolution)
-        object.__setattr__(
-            self, "beta_schedule", tuple(float(v) for v in self.beta_schedule)
-        )
+        object.__setattr__(self, "beta_schedule", tuple(map(float, self.beta_schedule)))
         object.__setattr__(self, "fixed_structure_mask", _readonly_array(fixed, bool))
         object.__setattr__(
             self,
@@ -464,7 +462,7 @@ def fold_high_side_yee_padding_to_shape(
     """
 
     out = np.asarray(grad, dtype=float)
-    target_shape = tuple(int(v) for v in target_shape)
+    target_shape = tuple(map(int, target_shape))
     if out.shape == target_shape:
         return out
     if out.ndim != len(target_shape):

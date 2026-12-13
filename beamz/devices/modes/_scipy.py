@@ -178,12 +178,12 @@ def _solve_reference(
             np.linalg.norm(operator @ v - value * v)
             for value, v in zip(values, vectors.T, strict=True)
         ],
-        dtype=float,
+        float,
     )
     residuals /= np.maximum(np.linalg.norm(vectors, axis=0), np.finfo(float).eps)
     neff = np.asarray(
         [np.sqrt(-value + 0j) if diagonal else value for value in values],
-        dtype=np.complex128,
+        np.complex128,
     )
     order = np.argsort(-neff.real, kind="stable")
 
@@ -202,7 +202,7 @@ def _solve_reference(
             hy = np.asarray(h_field[n:] / denom, dtype=np.complex128)
             # Only the electric block contributes to the longitudinal E curl.
             partial = np.asarray(
-                (cast(Any, blocks["q_ep"]) @ vector) / denom, dtype=np.complex128
+                (cast(Any, blocks["q_ep"]) @ vector) / denom, np.complex128
             )
             ez_source = dxb @ partial[n:] - dyb @ partial[:n]
         else:
@@ -301,9 +301,7 @@ def _create_derivative_matrices(
                     pml_profile,
                 )
                 # C-order flattening runs y fastest. Scale each stencil as built.
-                factors = np.asarray(
-                    [1.0 / value for value in stretch], dtype=np.complex128
-                )
+                factors = np.asarray([1.0 / value for value in stretch], np.complex128)
                 values = (
                     np.repeat(factors, shape[1])
                     if axis == 0
@@ -489,9 +487,7 @@ def _selected_eigenpairs(
             **shift_inverse(spla, mat, sigma, component_shapes),
             tol=1e-10,
         )
-    return np.asarray(values, dtype=np.complex128), np.asarray(
-        vectors, dtype=np.complex128
-    )
+    return np.asarray(values, dtype=np.complex128), np.asarray(vectors, np.complex128)
 
 
 def _pml_average_all_sides(
@@ -589,11 +585,11 @@ def _lorentz_orthogonalize_and_normalize(
 
     # Diagnostics expose both power normalization and residual Lorentz coupling.
     power_norms = np.asarray(
-        [abs(_transverse_power(mode, cell_areas)) for mode in modes], dtype=float
+        [abs(_transverse_power(mode, cell_areas)) for mode in modes], float
     )
     lorentz_norms = np.asarray(
         [_lorentz_overlap(mode, mode, cell_areas) for mode in modes],
-        dtype=np.complex128,
+        np.complex128,
     )
     error = 0.0
     for left_index, left in enumerate(modes):

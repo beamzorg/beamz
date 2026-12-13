@@ -106,7 +106,7 @@ def grid_vector_to_physical_2d(
     values: tuple[float, float, float], plane: str
 ) -> tuple[float, float, float]:
     """Permute a stored-grid vector into public physical ``(x, y, z)`` order."""
-    stored = tuple(float(value) for value in values)
+    stored = tuple(map(float, values))
     if len(stored) != 3:
         raise ValueError("A stored-grid vector must contain three values.")
     physical = dict.fromkeys("xyz", 0.0)
@@ -198,9 +198,7 @@ def common_grid_shape_3d(fields) -> tuple[int, int, int]:
             for name in _FIELD_COMPONENTS
             if hasattr(fields, name)
         }
-    rank3 = [
-        tuple(int(v) for v in shape) for shape in shapes.values() if len(shape) == 3
-    ]
+    rank3 = [tuple(map(int, shape)) for shape in shapes.values() if len(shape) == 3]
     if not rank3:
         fallback = getattr(fields, "grid_shape", np.asarray(fields.permittivity).shape)
         if len(fallback) != 3:
@@ -235,8 +233,8 @@ def _uniform_axis_centers(lower: float, upper: float, count: int) -> np.ndarray:
 
 def yee_plane_coordinates_3d(center, size, normal_axis: str, region, grid=None):
     """Return tangential cell-center coordinates for a snapped physical plane."""
-    center = tuple(float(value) for value in center)
-    size = tuple(float(value) for value in size)
+    center = tuple(map(float, center))
+    size = tuple(map(float, size))
     axis0, axis1 = plane_axes_3d(normal_axis)
     axis_position = {"x": 0, "y": 1, "z": 2}
     coordinates = []

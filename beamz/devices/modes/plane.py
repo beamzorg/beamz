@@ -210,7 +210,7 @@ def solve_modes(
     result = collocate_result(
         result,
         solver_axes[: eps_array.ndim],
-        tuple(np.asarray(e) for e in edges[: eps_array.ndim]),
+        tuple(map(np.asarray, edges[: eps_array.ndim])),
     )
     axes = solver_axes[::-1] if is_plane else solver_axes
     fields = _mode_planes(result, axis, axes)
@@ -703,9 +703,7 @@ def _local_component_materials(
     if magnetic:
         for i, a in enumerate("xyz"):
             packed = magnetic["mu_h" + a]
-            samples["H" + a] = np.asarray(
-                packed[0 if len(packed) == 1 else i], dtype=float
-            )
+            samples["H" + a] = np.asarray(packed[0 if len(packed) == 1 else i], float)
     return tuple({k: v for k, v in samples.items() if k[0] == kind} for kind in "EH")
 
 

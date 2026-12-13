@@ -20,8 +20,8 @@ def _grid_shape(sim):
     fields = static_fields(sim)
     shape = getattr(fields, "grid_shape", None)
     if shape is not None:
-        return tuple(int(v) for v in shape)
-    return tuple(int(v) for v in np.asarray(fields.permittivity).shape)
+        return tuple(map(int, shape))
+    return tuple(map(int, np.asarray(fields.permittivity).shape))
 
 
 def _analysis_grid(sim):
@@ -81,22 +81,20 @@ def _modal_projection_plane_delay_s(sim, spec, frequency, mode_neff):
         return 0.0
     freq = float(frequency)
     neff = float(np.real(np.asarray(mode_neff)))
-    if (not np.isfinite(freq)) or freq <= 0.0:
+    if not 0.0 < freq < np.inf:
         return 0.0
-    if (not np.isfinite(neff)) or neff <= 0.0:
+    if not 0.0 < neff < np.inf:
         return 0.0
     grid = _analysis_grid(sim)
     if grid is not None and grid.metric_kind_for(("x", "y")) != "isotropic_uniform":
         axis = cast(Axis, str(getattr(spec, "axis", "x")))
-        center = tuple(
-            float(value) for value in getattr(spec, "center", (0.0, 0.0, 0.0))
-        )
+        center = tuple(map(float, getattr(spec, "center", (0.0, 0.0, 0.0))))
         coordinate = center[{"x": 0, "y": 1, "z": 2}[axis]]
         index = int(np.argmin(np.abs(np.asarray(grid.centers(axis)) - coordinate)))
         d_axis = float(grid.cell_widths(axis)[index])
     else:
         d_axis = float(getattr(sim, "resolution", 0.0) or 0.0)
-    if (not np.isfinite(d_axis)) or d_axis <= 0.0:
+    if not 0.0 < d_axis < np.inf:
         return 0.0
 
     return 0.5 * d_axis * neff / LIGHT_SPEED
@@ -148,8 +146,8 @@ def _component_shape(sim, component):
     fields = static_fields(sim)
     shapes = getattr(fields, "component_shapes", None)
     if shapes is not None:
-        return tuple(int(v) for v in shapes[component])
-    return tuple(int(v) for v in np.asarray(getattr(fields, component)).shape)
+        return tuple(map(int, shapes[component]))
+    return tuple(map(int, np.asarray(getattr(fields, component)).shape))
 
 
 def _monitor_indices(sim: Any, monitor: Any, component: str) -> tuple:
