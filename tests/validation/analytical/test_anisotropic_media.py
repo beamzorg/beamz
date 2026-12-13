@@ -1376,3 +1376,26 @@ def test_tensor_media_lower_to_jax_or_streamed_cuda_only():
         setup_device="cpu",
     ).compile(backend="jax")
     assert "xla_gpu_enable_command_buffer" not in scan_compiler_options(static)
+
+
+def test_tensor_compiler_selects_static_media_once_per_family(monkeypatch):
+    from beamz.simulation import anisotropic
+
+    pole = bz.TensorPole.drude(1e15, damping=0.0)
+    medium = bz.AnisotropicMedium(electric_poles=[pole], magnetic_poles=[pole])
+    _, program, dt = _program(medium, "te", width=1.2e-6, cells=12, smoothing="volume")
+    selected = []
+    select = anisotropic.static_media
+
+    def track(grid, family):
+        selected.append(family)
+        return select(grid, family)
+
+    monkeypatch.setattr(anisotropic, "static_media", track)
+    plan = anisotropic.compile_anisotropic(program.grid, dt)
+    assert sorted(selected) == ["E", "H"]
+    cloned = jax.tree.map(lambda value: value, plan)
+    assert len(cloned.electric_regions) == len(cloned.magnetic_regions) == 1
+    for original, copy in zip(plan.regions, cloned.regions, strict=True):
+        assert original.box == copy.box
+        assert original.state_shapes == copy.state_shapes
