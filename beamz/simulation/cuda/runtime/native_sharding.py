@@ -261,14 +261,10 @@ def _local_scatters(sources, part: _Partition):
 
 
 def _local_recorders(monitors, state, part: _Partition, window):
-    from beamz.simulation.cuda.engine._prepare import (
-        _recorder_channels,
-        _recorder_packet,
-        _recording_bytes,
-    )
+    from beamz.simulation.cuda.engine import _prepare as host
 
     plans, outputs = [], []
-    for name, interval, sign, index, raw, weights in _recorder_channels(monitors):
+    for name, interval, sign, index, raw, weights in host._recorder_channels(monitors):
         if not np.size(raw):
             axis = part.axis
             shape = part.logical[name]
@@ -297,9 +293,11 @@ def _local_recorders(monitors, state, part: _Partition, window):
             weights = np.where(keep, weights[rows], 0)
         count = state.recorded_fields[index].shape[0]
         history = np.zeros((count, rows.size), dtype=np.float32)
-        plans.append(_recorder_packet(name, interval, sign, indices, weights, history))
+        plans.append(
+            host._recorder_packet(name, interval, sign, indices, weights, history)
+        )
         outputs.append((index, rows, history, interval))
-    return plans, outputs, _recording_bytes(plans, window)
+    return plans, outputs, host._recording_bytes(plans, window)
 
 
 def _local_coefficients(
@@ -310,31 +308,30 @@ def _local_coefficients(
 
     axis, lo, logical = part.axis, part.lo, part.logical
     changes = {}
-    for name in _FIELDS:
-        hi = part.interval(logical[name][axis]).stop
-        h_or_e, component = name
-        decay_name = f"{h_or_e}_decay_{component}"
-        source_name = f"{h_or_e}_source_{component}"
-        if h_or_e == "e" and pack_lossless:
-            conductivity = getattr(program.grid, "sig_" + component)
-            if uniform_value(conductivity) == 0:
-                value = getattr(program.grid, "eps_" + name)
-                if value.shape == logical[name]:
-                    epsilon = _material_slice(value, axis, lo, hi)
-                else:
-                    epsilon = np.broadcast_to(np.asarray(value), logical[name])[
-                        _slice(axis, lo, hi)
-                    ]
-                packed = _pack_epsilon(
-                    (epsilon,),
-                    program.config.dt,
-                    coefficient_table,
-                    prod(epsilon.shape) * 4,
-                )
-                if packed is not None:
-                    changes[decay_name], codes = packed
-                    changes[source_name] = codes[0]
-                    continue
+    for name, shape in logical.items():
+        hi = part.interval(shape[axis]).stop
+        phase, component = name
+        decay_name = f"{phase}_decay_{component}"
+        source_name = f"{phase}_source_{component}"
+        if (
+            phase == "e"
+            and pack_lossless
+            and uniform_value(getattr(program.grid, "sig_" + component)) == 0
+        ):
+            value = getattr(program.grid, "eps_" + name)
+            if value.shape != shape:
+                value = np.broadcast_to(np.asarray(value), shape)
+            epsilon = _material_slice(value, axis, lo, hi)
+            packed = _pack_epsilon(
+                (epsilon,),
+                program.config.dt,
+                coefficient_table,
+                prod(epsilon.shape) * 4,
+            )
+            if packed is not None:
+                changes[decay_name], codes = packed
+                changes[source_name] = codes[0]
+                continue
         for kind in (decay_name, source_name):
             value = getattr(program.coefficients, kind)
             if value.ndim == 3 and value.shape[axis] != 1:
@@ -377,7 +374,7 @@ def _local_term(term, support, packed, transparent):
     )
 
 
-def _shard_graph(context, part: _Partition, owned, *, compact, fixed, transparent):
+def _shard_graph(context, part: _Partition, owned, compact, fixed, transparent):
     axis, lo, logical = part.axis, part.lo, part.logical
     cpml = context.boundary.cpml
     memory, geometry, profiles, metrics = {}, [], {}, {}
@@ -458,8 +455,8 @@ def _local_packet(
     initial,
     module,
     part: _Partition,
-    staged=(True, True),
-    coefficient_table=None,
+    staged,
+    coefficient_table,
     fixed_cpml=False,
     window=0,
     tensor_payload=(),
@@ -467,7 +464,7 @@ def _local_packet(
 ):
     from beamz.simulation import execute
     from beamz.simulation.cuda import runtime as rt
-    from beamz.simulation.cuda.engine._prepare import _host_program, _spectral
+    from beamz.simulation.cuda.engine import _prepare as host
 
     cpml = program.boundary.cpml
     axis, lo, hi = part.axis, part.lo, part.hi
@@ -476,16 +473,13 @@ def _local_packet(
     if any(min(shape) < 1 for shape in owned.values()):
         raise _Unsupported("native shard count leaves an empty Yee component")
     compact = bool(window) and not fixed_cpml
-    transparent = fixed_cpml and getattr(module, "compiled_transparent_halos", False)
+    transparent = ()
+    if fixed_cpml and getattr(module, "compiled_transparent_halos", False):
+        transparent = (lo > 0, hi < part.length)
     graph_context, relative, geometry = _shard_graph(
-        context,
-        part,
-        owned,
-        compact=compact,
-        fixed=fixed_cpml,
-        transparent=(lo > 0, hi < part.length) if transparent else (),
+        context, part, owned, compact, fixed_cpml, transparent
     )
-    specs, scatter = _local_monitors(_spectral(program), part)
+    specs, scatter = _local_monitors(host._spectral(program), part)
     local_program = replace(program, monitors=specs)
     state = initial._replace(
         **{
@@ -497,14 +491,11 @@ def _local_packet(
         ),
     )
     coefficients = _local_coefficients(
-        program,
-        coefficient_table or module.electric_coefficient_table,
-        part,
-        pack_lossless=not tensor_payload,
+        program, coefficient_table, part, pack_lossless=not tensor_payload
     )
     graph = rt._graph_io(state, graph_context, coefficients)
     sources = _local_sources(groups, axis, lo, stops, rt)
-    buffers, attributes = _host_program(
+    buffers, attributes = host._host_program(
         module,
         state,
         context,
@@ -554,24 +545,6 @@ def _local_packet(
     payload = sum(a.nbytes for a in buffers) + surface_bytes
     payload += 4 + sum(x.nbytes for x in geometry)
     return packet, ((), (), (), ()), payload
-
-
-def _download_dft(session, specs, scatter, cpml, target, temporal=False):
-    if not specs:
-        return
-    value_count, weight_count = dft_sizes(specs)
-    parts = tuple(
-        np.empty(n, dtype=np.float32) for n in (value_count, value_count, weight_count)
-    )
-    offset = abi.CPML_GRAPH_OUTPUT_COUNT if cpml else abi.YEE_GRAPH_OUTPUT_COUNT
-    if temporal:
-        offset += 12
-    for i, part in enumerate(parts):
-        session.download_into(offset + i, part)
-    for local, (full, points) in zip(specs, scatter, strict=True):
-        for dst, src in zip(target[:2], parts[:2], strict=True):
-            full.dft_view(dst)[:, :, points] += local.dft_view(src)
-        target[2][full.dft_weight_slice] = parts[2][local.dft_weight_slice]
 
 
 @dataclass
@@ -741,24 +714,32 @@ class _ShardStepper:
             np.zeros(getattr(self.initial, name).shape, np.float32) for name in _DFT
         )
         elapsed = self._completed - self.observation_step
+        layout = _CPML if self.program.boundary.cpml.enabled else _YEE
+        offset = (
+            layout.outputs[_DFT[0]]
+            if self.temporal
+            else layout.outputs[_DFT[0]] - 2 * abi.FIELD_COUNT
+        )
         for ordinal, owner, specs, scatter in self.shards:
             with _on_device(self.module, ordinal):
                 clocks = owner.clocks()
-                if (
-                    clocks["current_step"] != self._completed
-                    or clocks["elapsed_steps"] != elapsed
+                if (clocks["current_step"], clocks["elapsed_steps"]) != (
+                    self._completed,
+                    elapsed,
                 ):
                     raise RuntimeError(
                         "native shards diverged in their physical clocks"
                     )
-                _download_dft(
-                    owner,
-                    specs,
-                    scatter,
-                    self.program.boundary.cpml.enabled,
-                    dft,
-                    bool(self.temporal),
-                )
+                if not specs:
+                    continue
+                count, weights = dft_sizes(specs)
+                parts = [np.empty(n, np.float32) for n in (count, count, weights)]
+                for index, values in enumerate(parts, offset):
+                    owner.download_into(index, values)
+                for local, (full, points) in zip(specs, scatter, strict=True):
+                    for dst, src in zip(dft[:2], parts[:2], strict=True):
+                        full.dft_view(dst)[:, :, points] += local.dft_view(src)
+                    dft[2][full.dft_weight_slice] = parts[2][local.dft_weight_slice]
         if self.prefix is not None:
             for name, values in zip(_DFT, dft, strict=True):
                 values += np.asarray(getattr(self.prefix, name))
@@ -854,13 +835,7 @@ def _prepare_shards(
 ):
     from beamz.simulation import execute
     from beamz.simulation.compile import compile_program
-    from beamz.simulation.cuda.engine._prepare import (
-        _coefficient_table,
-        _diagnostic_inputs,
-        _host_sources,
-        _host_tensor,
-        _initial_state,
-    )
+    from beamz.simulation.cuda.engine import _prepare as host
 
     program = compile_program(
         simulation,
@@ -880,12 +855,12 @@ def _prepare_shards(
             raise _Unsupported(
                 "Sharded tensor CUDA requires a tensor-capable temporal component"
             )
-        coeffs, tensor_payload = _host_tensor(context, program.coefficients)
+        coeffs, tensor_payload = host._host_tensor(context, program.coefficients)
         local_program = replace(program, coefficients=coeffs)
     logical = {
         name: tuple(getattr(program.grid, name.capitalize()).shape) for name in _FIELDS
     }
-    groups, scatter_sources = _host_sources(
+    groups, scatter_sources = host._host_sources(
         context, logical.__getitem__, index_dtype=np.int64
     )
     length = (min if temporal else max)(shape[axis] for shape in logical.values())
@@ -917,7 +892,7 @@ def _prepare_shards(
         _Partition(logical, axis, length, a, b, exchange + guard)
         for a, b in pairwise(edges)
     )
-    initial = _initial_state(simulation, program, logical=logical)
+    initial = host._initial_state(simulation, program, logical=logical)
     shards, payloads = [], []
     domain_measure = 0.0
     reserve = 512 << 20
@@ -981,6 +956,7 @@ def _prepare_shards(
         with _on_device(module, device):
             owner.close()
 
+    table = host._coefficient_table(simulation, module)
     ranks = (-1, *devices, -1)
     for rank, (ordinal, part) in enumerate(zip(devices, parts, strict=True)):
         with _on_device(module, ordinal):
@@ -999,7 +975,7 @@ def _prepare_shards(
                 module,
                 part,
                 staged,
-                coefficient_table=_coefficient_table(simulation, module),
+                table,
                 fixed_cpml=fast_cpml,
                 window=window,
                 tensor_payload=tensor_payload,
@@ -1009,7 +985,9 @@ def _prepare_shards(
             local_tensor, scatters, recorders, outputs = effects
             shard_recordings.extend(outputs)
             diagnostics = (
-                _diagnostic_inputs(program, part, tensor=tensor) if adaptive else None
+                host._diagnostic_inputs(program, part, tensor=tensor)
+                if adaptive
+                else None
             )
             if diagnostics is not None:
                 payload += diagnostics[3]
