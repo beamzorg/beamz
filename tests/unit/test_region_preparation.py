@@ -187,6 +187,21 @@ with native_cpu_backend():
                 final = sim.advance(state=first.state, num_steps=6, backend=backend, sharding=cfg, performance=False)
             assert_state_close(reference, final.state)
 print("public mode source/monitor preparation and continuation passed")
+
+# With PEC even the zero loss is a lazy sample recipe. Neither validating
+# reverse mode nor placing its fixed electric coefficients may expand it.
+from tests.integration.test_differentiable_simulation import make_simulation, _with_conductivity
+sim, eps = make_simulation(cpml=False, monitors=True, sources=True)
+sim = _with_conductivity(sim, 0)
+cfg = dict(axis="x", num_devices=2, backend="cpu")
+with patch.object(RegionArray, "__array__", side_effect=AssertionError("global materialization")):
+    solver = sim.differentiable(backend="jax", checkpoint_interval=3, sharding=cfg)
+    assert isinstance(solver.program.grid.sig_x, RegionArray)
+    fixed = solver.coefficients()
+    bound = solver.coefficients(solver.prepare_permittivity(eps))
+    for axis in "xyz":
+        key = "e_permittivity_" + axis
+        np.testing.assert_array_equal(getattr(fixed, key), getattr(bound, key))
 """,
         ],
         env=dict(

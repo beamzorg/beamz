@@ -13,7 +13,7 @@ from numpy.typing import DTypeLike
 
 from beamz import lattice
 from beamz._plane_array import physical_crop
-from beamz._region_array import active_bounds
+from beamz._region_array import active_bounds, any_nonzero
 from beamz.design.grid import RectilinearGrid
 from beamz.devices._immutable import readonly_array
 from beamz.devices.modes.discrete import ComponentIndex
@@ -640,7 +640,7 @@ def advance_incident_e_3d(
     if coupled:
         from beamz.constitutive import electric_tensor_coefficients
 
-        if any(np.any(np.asarray(getattr(fields, "sig_" + a)) != 0) for a in "xyz"):
+        if any(any_nonzero(getattr(fields, "sig_" + a)) for a in "xyz"):
             raise ValueError("Tensor incident fields require lossless electric updates")
         diagonal, cross = electric_tensor_coefficients(tensors)
         materials = (tuple(jnp.asarray(v) for v in diagonal), jnp.asarray(cross))

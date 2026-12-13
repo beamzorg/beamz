@@ -6,7 +6,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from beamz.lattice import component_axis_offsets_3d
+from beamz._region_array import any_nonzero, uniform_value
+from beamz.lattice import _FIELD_COMPONENTS, component_axis_offsets_3d
 from beamz.simulation import distributed_monitors, sharding
 from beamz.simulation.distributed import (
     MESH_AXIS,
@@ -32,16 +33,16 @@ def validate(program):
         )
         or any(
             np.dtype(getattr(grid, c).dtype) != np.dtype("float32")
-            for c in ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
+            for c in _FIELD_COMPONENTS
         )
     ):
         raise ValueError(
             "Sharded autodiff requires single-host FP32 uniform 3D scalar Yee physics with PEC/CPML boundaries"
         )
     if any(
-        np.any(np.asarray(getattr(grid, f"sig_{a}")) != 0)
-        or np.any(np.asarray(getattr(grid, f"sigma_m_h{a}")) != 0)
-        or np.any(np.asarray(getattr(grid, f"mu_h{a}")) != 1)
+        any_nonzero(getattr(grid, f"sig_{a}"))
+        or any_nonzero(getattr(grid, f"sigma_m_h{a}"))
+        or uniform_value(getattr(grid, f"mu_h{a}")) != 1
         for a in "xyz"
     ):
         raise ValueError(

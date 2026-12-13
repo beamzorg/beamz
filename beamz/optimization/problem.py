@@ -10,6 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.core import Tracer
 
+from beamz._region_array import any_nonzero
 from beamz.const import LIGHT_SPEED
 from beamz.design.materials import Material
 from beamz.devices.monitors import FieldMonitor, ModeMonitor
@@ -18,6 +19,7 @@ from beamz.simulation.differentiable import (
     TOPOLOGY_NUMERICS_VERSION,
     topology_coefficients,
     topology_material_grid,
+    topology_yee_permittivity,
 )
 from beamz.simulation.differentiation import (
     _checkpoint_interval,
@@ -205,11 +207,11 @@ class TopologyProblem:
                 plan = self._design.plan(program, rho, supports)
                 return scan(self._initial, coefficients, None, None, plan)
             eps = self._permittivity(density, beta)
-            coefficients = topology_coefficients(program, eps, self._mask)
-            if self._distributed_solver is not None:
-                coefficients = self._distributed_solver.coefficients(
-                    tuple(getattr(coefficients, f"e_permittivity_{a}") for a in "xyz")
-                )
+            if self._distributed_solver is None:
+                coefficients = topology_coefficients(program, eps, self._mask)
+            else:
+                supports = topology_yee_permittivity(program, eps, self._mask)
+                coefficients = self._distributed_solver.coefficients(supports)
             return scan(self._initial, coefficients)
 
         def evaluate(density, beta):
@@ -362,7 +364,7 @@ class TopologyProblem:
                 "materials (or material_min/material_max) for anisotropic designs."
             )
         for axis in "xyz":
-            if np.any(np.asarray(getattr(grid, f"sig_{axis}")) != 0):
+            if any_nonzero(getattr(grid, f"sig_{axis}")):
                 raise ValueError(
                     "TopologyProblem requires lossless materials; use CPML instead of sponge PML."
                 )

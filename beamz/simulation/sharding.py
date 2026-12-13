@@ -320,7 +320,7 @@ def _trace_placement(path, value, target, operation):
     return placed
 
 
-def _place_padded_host_array(value, shape, target):
+def _place_padded_host_array(value, shape, target, *, fill: float = 0):
     """Crop/pad only destination shards, never a full global field copy."""
     host = np.asarray(value)
 
@@ -328,33 +328,38 @@ def _place_padded_host_array(value, shape, target):
         bounds = [part.indices(size) for part, size in zip(index, shape, strict=True)]
         if any(step != 1 for _, _, step in bounds):
             raise ValueError("Host padding requires contiguous shard indices")
-        slices = tuple(
-            slice(min(lo, size), min(hi, size))
-            for (lo, hi, _), size in zip(bounds, host.shape, strict=True)
-        )
-        local = host[slices]
-        padding = tuple(
-            (0, hi - lo - size)
-            for (lo, hi, _), size in zip(bounds, local.shape, strict=True)
-        )
-        return np.pad(local, padding) if any(high for _, high in padding) else local
+        # Normal NumPy slicing clips to the available host data. Only the
+        # destination shard needs padding, including a wholly empty tail.
+        local_shape = tuple(hi - lo for lo, hi, _ in bounds)
+        return _fit_shape(host[index], local_shape, np, fill)
 
     return jax.make_array_from_callback(shape, target, shard)
 
 
-def _prepare_component(program, component, value):
+def _prepare_component(program, component, value, *, fill: float = 0):
     layout = program.sharding.layout
+    shape = layout.padded_shapes[component]
     if layout.enabled and _is_host_array(value):
-        shape = layout.padded_shapes[component]
         padded = jax.ShapeDtypeStruct(shape, value.dtype)
         target = _array_sharding(program, padded, program.sharding.mesh)
         return _trace_placement(
             f"padded.{component}",
             value,
             target,
-            lambda: _place_padded_host_array(value, shape, target),
+            lambda: _place_padded_host_array(value, shape, target, fill=fill),
         )
+    if fill:
+        return _pad_high_to_shape(value, shape, pad_value=fill)
     return pad_component(program, component, value)
+
+
+def _place_electric(program, values: tuple, *, fill: float = 0) -> tuple:
+    """Place all three Yee supports directly in their padded layouts."""
+    padded = tuple(
+        _prepare_component(program, "E" + a, value, fill=fill)
+        for a, value in zip("xyz", values, strict=True)
+    )
+    return place_tree(program, padded)
 
 
 @lru_cache(maxsize=128)

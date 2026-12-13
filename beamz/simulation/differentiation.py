@@ -17,6 +17,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from beamz._region_array import any_nonzero
 from beamz.const import EPS_0, MU_0
 from beamz.lattice import (
     _material_conductivities,
@@ -30,6 +31,7 @@ from beamz.simulation.backend import (
     cuda_storage_axes_from_env,
     resolve_backend,
 )
+from beamz.simulation.differentiable import _fixed_electric
 from beamz.simulation.execute import (
     CUDA_GRAPH_MAX_STEPS,
     _scan_layout,
@@ -309,7 +311,8 @@ class DifferentiableSimulation:
     def __init__(self, program: CompiledProgram, *, t0=0.0, checkpoint_interval=None):
         self.program = program
         self._fixed_lossless_e = tuple(
-            bool(np.all(np.asarray(getattr(program.grid, f"sig_{axis}")) == 0))
+            program.sharding.layout.enabled
+            or not any_nonzero(getattr(program.grid, f"sig_{axis}"))
             for axis in "xyz"
         )
         self.run_coefficients, self._execution_plan = _build_differentiable_scan(
@@ -335,42 +338,35 @@ class DifferentiableSimulation:
         Distributed arrays include storage padding; returned material gradients
         use the same placement and have zero sensitivity in that padding.
         """
+        program = self.program
+        distributed = program.sharding.layout.enabled
         if isinstance(values, tuple):
             if len(values) != 3:
                 raise ValueError("Yee materials require three component arrays")
-            return tuple(
-                sharding.place_tree(
-                    self.program,
-                    sharding._prepare_component(self.program, f"E{a}", value),
-                )
-                if self.program.sharding.layout.enabled
-                else jnp.asarray(value, dtype=jnp.float32)
-                for a, value in zip("xyz", values, strict=True)
-            )
-        if self.program.sharding.layout.enabled:
-            from beamz.simulation.distributed_differentiation import place_parameter
+            if distributed:
+                return sharding._place_electric(program, values)
+            return tuple(jnp.asarray(v, dtype=jnp.float32) for v in values)
+        if not distributed:
+            return jnp.asarray(values, dtype=jnp.float32)
+        from beamz.simulation.distributed_differentiation import place_parameter
 
-            if not isinstance(values, jax.Array):
-                values = np.asarray(values, dtype=np.float32)
-            return place_parameter(self.program, values)
-        return jnp.asarray(values, dtype=jnp.float32)
+        if not isinstance(values, jax.Array):
+            values = np.asarray(values, dtype=np.float32)
+        return place_parameter(program, values)
 
     def _sample(self, values, components):
-        grid = self.program.grid
-        if self.program.sharding.layout.enabled:
+        program = self.program
+        if program.sharding.layout.enabled:
             from beamz.simulation.distributed_differentiation import sample_material
 
-            return tuple(sample_material(self.program, values, c) for c in components)
-        if self.program.config.is_3d:
+            return tuple(sample_material(program, values, c) for c in components)
+        if program.config.is_3d:
             return tuple(
-                sample_voxel_grid_at_component_3d(values, component)
-                for component in components
+                sample_voxel_grid_at_component_3d(values, c) for c in components
             )
+        pol = program.grid.polarization_2d
         return tuple(
-            sample_voxel_grid_at_component_2d(
-                values, component, "xy", grid.polarization_2d
-            )
-            for component in components
+            sample_voxel_grid_at_component_2d(values, c, "xy", pol) for c in components
         )
 
     def _cells(self, value):
@@ -382,26 +378,20 @@ class DifferentiableSimulation:
 
     def _electric_material(self, value, prefix):
         grid, layout = self.program.grid, self.program.sharding.layout
-        fixed = tuple(getattr(grid, f"{prefix}_{a}") for a in "xyz")
-        shapes = (
-            tuple(layout.padded_shapes[f"E{a}"] for a in "xyz")
-            if layout.enabled
-            else tuple(x.shape for x in fixed)
-        )
         if value is None:
-            if not layout.enabled:
-                return tuple(map(jnp.asarray, fixed))
-            padded = tuple(
-                sharding._pad_high_to_shape(x, shape, pad_value=int(prefix == "eps"))
-                for x, shape in zip(fixed, shapes, strict=True)
-            )
-            return sharding.place_tree(self.program, padded)
+            return tuple(map(jnp.asarray, _fixed_electric(self.program, prefix)))
         if isinstance(value, tuple):
             if len(value) != 3:
                 raise ValueError(
                     "Yee materials require a tuple of three component arrays"
                 )
             values = tuple(jnp.asarray(x, dtype=jnp.float32) for x in value)
+            shapes = tuple(
+                layout.padded_shapes["E" + a]
+                if layout.enabled
+                else getattr(grid, f"{prefix}_{a}").shape
+                for a in "xyz"
+            )
             if tuple(x.shape for x in values) != shapes:
                 raise ValueError(f"Yee material component shapes must be {shapes}")
             return values

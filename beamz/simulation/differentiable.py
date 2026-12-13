@@ -9,6 +9,7 @@ import numpy as np
 from beamz.constitutive import collocate_yee_component
 from beamz.lattice import component_shapes
 from beamz.simulation.kernels import precompute_e_update_coefficients
+from beamz.simulation.model import CompiledProgram
 
 # Histories created before the material/source/projection and observation-clock
 # corrections, physical-thickness CPML default, or frequency-aligned reference
@@ -25,6 +26,17 @@ def _cell_centers_to_yee(values, component, polarization):
     return collocate_yee_component(values, "Cell", component, shape)
 
 
+def _fixed_electric(program: CompiledProgram, prefix: str = "eps") -> tuple:
+    """Place fixed Yee samples once, even while tracing a density transform."""
+    from beamz.simulation import sharding
+
+    fixed = tuple(getattr(program.grid, f"{prefix}_{a}") for a in "xyz")
+    if not program.sharding.layout.enabled:
+        return fixed
+    with jax.ensure_compile_time_eval():
+        return sharding._place_electric(program, fixed, fill=int(prefix == "eps"))
+
+
 def topology_yee_permittivity(program, permittivity, mask):
     """Paint design cells onto Yee supports, preserving fixed raster interfaces.
 
@@ -33,7 +45,6 @@ def topology_yee_permittivity(program, permittivity, mask):
     preserves reflection symmetry and positive material bounds; JAX applies its
     exact transpose when returning gradients to design cells.
     """
-    from beamz.simulation import sharding
     from beamz.simulation.distributed_differentiation import sample_material
 
     layout = program.sharding.layout
@@ -46,15 +57,8 @@ def topology_yee_permittivity(program, permittivity, mask):
         return _cell_centers_to_yee(values, component, program.config.polarization_2d)
 
     values = []
-    for axis in "xyz":
+    for axis, fixed in zip("xyz", _fixed_electric(program), strict=True):
         component = "E" + axis
-        fixed = getattr(program.grid, "eps_" + axis)
-        if layout.enabled:
-            # Place the fixed host recipe eagerly, even during tracing.
-            with jax.ensure_compile_time_eval():
-                shape = layout.padded_shapes[component]
-                padded = sharding._pad_high_to_shape(fixed, shape, pad_value=1)
-                fixed = sharding.place_tree(program, padded)
         fraction = sample(selected, component)
         values.append(sample(weighted, component) + (1.0 - fraction) * fixed)
     return tuple(values)
