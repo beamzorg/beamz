@@ -12,6 +12,7 @@ from jax.core import Tracer
 
 from beamz._region_array import any_nonzero
 from beamz.const import LIGHT_SPEED
+from beamz.design.discretization import _allclose_bounded
 from beamz.design.materials import Material
 from beamz.devices.monitors import FieldMonitor, ModeMonitor
 from beamz.devices.sources import GaussianBeamSource, ModeSource
@@ -368,7 +369,7 @@ class TopologyProblem:
                 raise ValueError(
                     "TopologyProblem requires lossless materials; use CPML instead of sponge PML."
                 )
-            if not media.uses_magnetic_tensors and not np.allclose(
+            if not media.uses_magnetic_tensors and not _allclose_bounded(
                 getattr(grid, f"mu_h{axis}"), 1
             ):
                 raise ValueError("TopologyProblem requires relative permeability one.")

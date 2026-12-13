@@ -276,6 +276,27 @@ def test_native_energy_material_runs_join_across_bounded_reads(monkeypatch):
     assert packed["ends"].dtype == np.int32
 
 
+def test_material_comparisons_keep_scalar_precision_and_bound_recipe_reads(monkeypatch):
+    from beamz.design.discretization import _allclose_bounded, _has_cross_terms
+
+    monkeypatch.setattr("beamz._region_array.TILE_BYTES", 64)
+    values = np.ones((5, 6, 8), np.float32)
+
+    def read(index):
+        block = values[index]
+        assert block.nbytes <= 64
+        return block
+
+    samples = RegionArray(values.shape, values.dtype, read)
+    for target in (1.00001, np.float32(1.00001), 1.01):
+        expected = np.allclose(values, np.asarray(target))
+        assert _allclose_bounded(samples, target) == expected
+    tensor = np.zeros((6, *values.shape), np.float32)
+    tensor[-1, -1, -1, -1] = 1e-10
+    assert not _has_cross_terms((tensor,))
+    assert _has_cross_terms((tensor,), dtype=np.float64)
+
+
 def test_region_basic_negative_and_strided_slices():
     value = np.arange(9 * 7 * 11).reshape(9, 7, 11)
     recipe = RegionArray(value.shape, value.dtype, value.__getitem__)

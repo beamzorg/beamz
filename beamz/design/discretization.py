@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import InitVar, dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal
@@ -10,8 +10,8 @@ import numpy.typing as npt
 
 from beamz import lattice
 from beamz._cache_tokens import HashToken, dataclass_cache_spec
-from beamz._plane_array import material_planes, mean_diagonal, plane_owner
-from beamz._region_array import broadcast_base, tiles
+from beamz._plane_array import mean_diagonal, plane_owner
+from beamz._region_array import _material_tiles, broadcast_base
 from beamz.design.grid import RectilinearGrid
 from beamz.devices._immutable import readonly_array
 
@@ -79,21 +79,30 @@ def _cell_mean(tensor: np.ndarray, family: str, plane: str | None) -> np.ndarray
     return np.broadcast_to(mean, diagonal.shape[1:])
 
 
-def _has_cross_terms(tensors: Mapping[str, Any]) -> bool:
-    return any(np.any(np.abs(np.asarray(t)[3:]) > 1e-10) for t in tensors.values())
+def _has_cross_terms(tensors: Iterable[Any], *, dtype: Any = None) -> bool:
+    """Check only the packed cross terms, without expanding diagonal tensors."""
+    return any(
+        np.any(np.abs(np.asarray(block, dtype=dtype)) > 1e-10)
+        for tensor in tensors
+        for block in _material_tiles(_tensor_off_diagonal(tensor))
+    )
 
 
 def _allclose_bounded(
     values: Any = "", target: Any = "", *, rtol: float = 1e-5, atol: float = 1e-8
 ) -> bool:
+    if np.ndim(target) == 0:
+        # Match the dtype promotion of the broadcast comparison. Mapped
+        # planes historically compare directly to the supplied scalar.
+        if plane_owner(values) is None:
+            target = np.asarray(target)
+        return all(
+            np.allclose(block, target, rtol=rtol, atol=atol)
+            for block in _material_tiles(values)
+        )
     array = np.asarray(values)
     if not array.size:
         return True
-    source_planes = material_planes(array, unique=True)
-    if source_planes is not None and np.ndim(target) == 0:
-        return all(
-            np.allclose(plane, target, rtol=rtol, atol=atol) for plane in source_planes
-        )
     array, reference = np.broadcast_arrays(array, np.asarray(target))
     # An axis repeated in both operands contributes a single comparison.
     compact = tuple(
@@ -114,15 +123,9 @@ def _allclose_bounded(
 
 
 def _validate_permeability(values) -> None:
-    array = np.asarray(values)
-    physical = material_planes(array, unique=True)
-    checks = (broadcast_base(array),) if physical is None else physical
-    if any(
-        not np.all(np.isfinite(check[part]) & (check[part] > 0))
-        for check in checks
-        for part in tiles(check.shape, check.dtype)
-    ):
-        raise ValueError("MaterialGrid permeability must be finite and positive.")
+    for block in _material_tiles(values):
+        if not np.all(np.isfinite(block) & (block > 0)):
+            raise ValueError("MaterialGrid permeability must be finite and positive.")
 
 
 def _material_snapshot(value, *, owned=False) -> np.ndarray:
@@ -140,16 +143,9 @@ def _material_snapshot(value, *, owned=False) -> np.ndarray:
         itemsize = array.dtype.itemsize
         bit_type = np.dtype(f"u{itemsize}" if itemsize <= 8 else f"V{itemsize}")
         bits = scalar.reshape(1).view(bit_type)[0]
-        chunks = np.nditer(
-            array,
-            flags=["external_loop", "buffered"],
-            op_flags=["readonly"],
-            buffersize=262144,
-            order="K",
-        )
         if all(
             np.all(np.ascontiguousarray(chunk).view(bit_type) == bits)
-            for chunk in chunks
+            for chunk in _material_tiles(array)
         ):
             scalar.setflags(write=False)
             return np.broadcast_to(scalar, array.shape)
@@ -509,7 +505,7 @@ class MaterialGrid:
         epsilon_tensor = np.asarray(tensors["epsilon"])
         mu_tensor = np.asarray(tensors["mu"])
         conductivity_tensor = np.asarray(tensors["conductivity"])
-        if np.any(np.abs(_tensor_off_diagonal(conductivity_tensor)) > 1e-10):
+        if _has_cross_terms((conductivity_tensor,)):
             raise ValueError(
                 "BeamZ's full-tensor update does not support off-diagonal "
                 "conductivity. Use diagonal conductivity coefficients."
@@ -522,7 +518,7 @@ class MaterialGrid:
             raise ValueError(
                 "A 2D simulation requires permittivity without xz or yz coupling."
             )
-        if plane != "tm" and _has_cross_terms(yee_tensors):
+        if plane != "tm" and _has_cross_terms(yee_tensors.values()):
             if "epsilon_node" not in support_tensors:
                 raise ValueError(
                     "Full-tensor permittivity requires the node-centered "
@@ -600,7 +596,7 @@ class MaterialGrid:
     def uses_full_permittivity(self) -> bool:
         """Return whether propagation needs off-diagonal electric coupling."""
 
-        return _has_cross_terms(self.yee_tensors)
+        return _has_cross_terms(self.yee_tensors.values())
 
     @property
     def uses_magnetic_tensors(self) -> bool:

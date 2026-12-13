@@ -4,6 +4,7 @@ A recipe is not runtime state. Indexing evaluates only the requested bounding
 region; explicit NumPy/JAX conversion materializes it for small-grid diagnostics.
 """
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from itertools import product
 from typing import Callable
@@ -74,15 +75,24 @@ def broadcast_base(array):
     ]
 
 
+def _material_tiles(value: object) -> Iterator[np.ndarray]:
+    """Visit independent material samples in bounded blocks for reductions."""
+    if isinstance(value, RegionArray):
+        arrays = (value,)
+    else:
+        array = np.asarray(value)
+        arrays = material_planes(array, unique=True) or (broadcast_base(array),)
+    for array in arrays:
+        # Limit the element count as well as bytes. A floating-point
+        # comparison can need several larger intermediates per input.
+        budget = min(TILE_BYTES, 262144 * array.dtype.itemsize)
+        for index in tiles(array.shape, array.dtype, budget):
+            yield np.asarray(array[index])
+
+
 def any_nonzero(value):
     """Check for nonzero material values without expanding repeated volumes."""
-    if isinstance(value, RegionArray):
-        return any(np.any(value[tile]) for tile in tiles(value.shape, value.dtype))
-    array = np.asarray(value)
-    physical = material_planes(array, unique=True)
-    if physical is not None:
-        return any(np.any(plane) for plane in physical)
-    return bool(np.any(broadcast_base(array)))
+    return any(np.any(block) for block in _material_tiles(value))
 
 
 def uniform_value(value):
@@ -92,21 +102,15 @@ def uniform_value(value):
     temporary is created. Mixed signed zeros count as uniform and return the first
     element's sign; any NaN keeps the array non-uniform. Empty arrays return ``None``.
     """
-    source = (
-        value if isinstance(value, RegionArray) else broadcast_base(np.asarray(value))
-    )
-    if not source.size:
+    array = value if isinstance(value, RegionArray) else np.asarray(value)
+    if not array.size:
         return None
-    first = np.asarray(source[(0,) * source.ndim])
-    if isinstance(source, np.ndarray) and not any(source.strides):
-        return first if bool(first == first) else None
-    physical = material_planes(source, unique=True)
-    if physical is not None:
-        return first if all(np.all(plane == first) for plane in physical) else None
-    for tile in tiles(source.shape, source.dtype):
-        if not np.all(source[tile] == first):
-            return None
-    return first
+    first = np.asarray(array[(0,) * array.ndim])
+    return (
+        first
+        if all(np.all(block == first) for block in _material_tiles(array))
+        else None
+    )
 
 
 @dataclass(frozen=True, eq=False)
@@ -138,12 +142,15 @@ class RegionArray:
         bounds, local = [], []
         for k, n in zip(key, self.shape, strict=True):
             if isinstance(k, slice):
-                start, stop, step = k.indices(n)
-                if step == 1:
-                    bounds.append(slice(start, max(start, stop)))
+                # A strided slice is an arithmetic progression. Its endpoints
+                # give the read window without allocating an array of indices.
+                selected = range(*k.indices(n))
+                if not selected:
+                    bounds.append(slice(0, 0))
                     local.append(slice(None))
                     continue
-                indices = np.arange(start, stop, step)
+                lo, hi = sorted((selected[0], selected[-1]))
+                local.append(slice(None, None, selected.step))
             else:
                 indices = np.asarray(k)
                 if indices.dtype.kind not in "iu":
@@ -151,19 +158,13 @@ class RegionArray:
                 indices = np.where(indices < 0, indices + n, indices)
                 if np.any((indices < 0) | (indices >= n)):
                     raise IndexError("Region array index out of bounds")
-            lo = int(indices.min()) if indices.size else 0
-            hi = int(indices.max()) + 1 if indices.size else 0
-            bounds.append(slice(lo, hi))
-            if isinstance(k, slice):
-                if not indices.size:
-                    local.append(slice(0, 0))
-                else:
-                    end = int(indices[-1] - lo) + (1 if step > 0 else -1)
-                    local.append(
-                        slice(int(indices[0] - lo), None if end == -1 else end, step)
-                    )
-            else:
+                lo, hi = (
+                    (int(indices.min()), int(indices.max()))
+                    if indices.size
+                    else (0, -1)
+                )
                 local.append(indices - lo)
+            bounds.append(slice(lo, hi + 1))
         value = np.asarray(self.reader(tuple(bounds)), dtype=self.dtype)
         return value[tuple(local)]
 

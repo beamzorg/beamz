@@ -59,6 +59,7 @@ from beamz.constitutive import (
     expand_packed,
     inverse_permittivity_components,
 )
+from beamz.design.discretization import _has_cross_terms
 from beamz.lattice import _TENSOR, _axis_index
 from beamz.simulation.anisotropic import (
     InverseOperator,
@@ -272,9 +273,8 @@ def compile_ccpr_region(region, poles, fraction, grid, dt, periodic):
             "use a 3D simulation for out-of-plane coupling."
         )
     material_grid = grid.material_grid
-    if box.family == "H" and any(
-        np.any(np.abs(expand_packed(v)[3:]) > 1e-10)
-        for v in material_grid.magnetic_tensors.values()
+    if box.family == "H" and _has_cross_terms(
+        material_grid.magnetic_tensors.values(), dtype=np.float64
     ):
         raise ValueError(
             "Magnetic CCPR poles with an E' (b != 0) term are not supported "

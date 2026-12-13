@@ -46,6 +46,7 @@ from beamz.design.anisotropic import (
     TensorPole,
     packed_to_matrix,
 )
+from beamz.design.discretization import _has_cross_terms
 from beamz.design.materials import Material
 
 
@@ -276,7 +277,7 @@ class AnisotropicDesignBinding:
         yee_materials = dict(grid.yee_materials)
         for c in self.components:
             yee_materials[lattice._TENSOR[c]] = supports[c][lattice._axis_index(c)]
-        full = any(np.any(np.abs(v[3:]) > 1e-10) for v in supports.values())
+        full = _has_cross_terms(supports.values())
         yee_tensors = dict(grid.yee_tensors)
         if full:
             yee_tensors.update({lattice._TENSOR[c]: v for c, v in supports.items()})
