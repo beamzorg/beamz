@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from functools import singledispatch
-from typing import Any, Literal, cast
+from typing import Any, cast, get_args
 
 import jax.numpy as jnp
 import numpy as np
@@ -30,6 +30,7 @@ from .mode_launch import (
 from .planar_tfsf import compute_discrete_3d_phasor_residuals
 from .specs import (
     CustomSource,
+    Direction3D,
     FieldAxis3D,
     FieldProfile3D,
     GaussianBeamSource,
@@ -679,82 +680,38 @@ def gaussian_spatial_profile(
     grid=None,
 ):
     """Compute a Gaussian source profile from semantic source data."""
-    if grid is not None:
-        offsets = (
-            component_axis_offsets_3d(component)
-            if is_3d
-            else {
-                "Ez": {"y": 0.0, "x": 0.0},
-                "Hx": {"y": 0.5, "x": 0.0},
-                "Hy": {"y": 0.0, "x": 0.5},
-                "Ex": {"y": 0.0, "x": 0.5},
-                "Ey": {"y": 0.5, "x": 0.0},
-                "Hz": {"y": 0.5, "x": 0.5},
-            }[component]
-        )
-        axes = ("z", "y", "x") if is_3d else ("y", "x")
-        positions = tuple(float(value) for value in source.position)
-        centers = dict(zip(("x", "y", "z"), positions, strict=False))
-        coordinates = {
-            axis: np.asarray(
-                grid.axis_edges(axis) if offsets[axis] == 0.0 else grid.centers(axis)
-            )
-            for axis in axes
-        }
-        slices = []
-        selected = []
-        for axis in axes:
-            values = coordinates[axis]
-            center = centers[axis]
-            active = np.flatnonzero(np.abs(values - center) <= 4.0 * source.width)
+    axes = "zyx" if is_3d else "yx"
+    positions = source.position if is_3d else source.position[:2]
+    slices, squared = [], []
+    # Each squared distance is separable. Keep vectors sparse until the sum,
+    # in the original x-first (uniform) or storage (rectilinear) order.
+    if grid is None:
+        radius = int(np.ceil(4 * (source.width / resolution)))
+        offset = 0.0 if not is_3d and plane_2d == "xy" else 0.5
+    else:
+        offsets = component_axis_offsets_3d(component)
+    for d, (axis, center) in enumerate(zip(axes, reversed(positions), strict=True)):
+        if grid is None:
+            size = ez_shape[d]
+            cell = int(round(center / resolution))
+            start, stop = max(0, cell - radius), min(size, cell + radius + 1)
+            samples = (jnp.arange(start, stop) + offset) * resolution
+        else:
+            values = grid.centers(axis) if offsets[axis] else grid.axis_edges(axis)
+            distance = np.abs(np.asarray(values) - center)
+            active = np.flatnonzero(distance <= 4.0 * source.width)
             if active.size:
                 start, stop = int(active[0]), int(active[-1] + 1)
             else:
-                nearest = int(np.argmin(np.abs(values - center)))
-                start, stop = nearest, nearest + 1
-            slices.append(slice(start, stop))
-            selected.append(jnp.asarray(values[start:stop]))
-        mesh = jnp.meshgrid(*selected, indexing="ij")
-        distance_sq = sum(
-            (values - centers[axis]) ** 2
-            for axis, values in zip(axes, mesh, strict=True)
-        )
-        return tuple(slices), jnp.exp(-distance_sq / (2 * source.width**2))
-
-    sigma_grid = source.width / resolution
-    radius_grid = int(np.ceil(4 * sigma_grid))
-
-    if is_3d:
-        x0, y0, z0 = source.position
-        nz, ny, nx = ez_shape
-        cx, cy, cz = (int(round(c / resolution)) for c in (x0, y0, z0))
-        x0i, x1i = max(0, cx - radius_grid), min(nx, cx + radius_grid + 1)
-        y0i, y1i = max(0, cy - radius_grid), min(ny, cy + radius_grid + 1)
-        z0i, z1i = max(0, cz - radius_grid), min(nz, cz + radius_grid + 1)
-        idx = (slice(z0i, z1i), slice(y0i, y1i), slice(x0i, x1i))
-        z, y, x = jnp.meshgrid(
-            (jnp.arange(z0i, z1i) + 0.5) * resolution,
-            (jnp.arange(y0i, y1i) + 0.5) * resolution,
-            (jnp.arange(x0i, x1i) + 0.5) * resolution,
-            indexing="ij",
-        )
-        distance_sq = (x - x0) ** 2 + (y - y0) ** 2 + (z - z0) ** 2
-    else:
-        x0, y0 = source.position[:2]
-        ny, nx = ez_shape
-        cx, cy = int(round(x0 / resolution)), int(round(y0 / resolution))
-        x0i, x1i = max(0, cx - radius_grid), min(nx, cx + radius_grid + 1)
-        y0i, y1i = max(0, cy - radius_grid), min(ny, cy + radius_grid + 1)
-        idx = (slice(y0i, y1i), slice(x0i, x1i))
-        offset = 0.0 if plane_2d == "xy" else 0.5
-        x, y = jnp.meshgrid(
-            (jnp.arange(x0i, x1i) + offset) * resolution,
-            (jnp.arange(y0i, y1i) + offset) * resolution,
-            indexing="xy",
-        )
-        distance_sq = (x - x0) ** 2 + (y - y0) ** 2
-
-    return idx, jnp.exp(-distance_sq / (2 * source.width**2))
+                start = int(np.argmin(distance))
+                stop = start + 1
+            samples = jnp.asarray(values[start:stop])
+        slices.append(slice(start, stop))
+        shape = [1] * len(axes)
+        shape[d] = samples.size
+        squared.append(((samples - center) ** 2).reshape(shape))
+    distance_sq = sum(reversed(squared) if grid is None else squared)
+    return tuple(slices), jnp.exp(-distance_sq / (2 * source.width**2))
 
 
 def _source_requires_rectilinear_operator(ctx: SourceLoweringContext) -> bool:
@@ -765,22 +722,9 @@ def _source_requires_rectilinear_operator(ctx: SourceLoweringContext) -> bool:
     return ctx.grid.metric_kind_for(axes) != "isotropic_uniform"
 
 
-Direction3D = Literal["+x", "-x", "+y", "-y", "+z", "-z"]
-
-
 _AXES: tuple[FieldAxis3D, FieldAxis3D, FieldAxis3D] = ("x", "y", "z")
-
-
-_INDEX_AXES: tuple[FieldAxis3D, FieldAxis3D, FieldAxis3D] = ("z", "y", "x")
-
-
-_AXIS_TO_VECTOR: dict[FieldAxis3D, np.ndarray] = {
-    "x": np.asarray([1.0, 0.0, 0.0], dtype=np.float64),
-    "y": np.asarray([0.0, 1.0, 0.0], dtype=np.float64),
-    "z": np.asarray([0.0, 0.0, 1.0], dtype=np.float64),
-}
-
-
+_INDEX_AXES = _AXES[::-1]
+_AXIS_TO_VECTOR = dict(zip(_AXES, np.eye(3), strict=True))
 _TRANSVERSE_AXES: dict[FieldAxis3D, tuple[FieldAxis3D, FieldAxis3D]] = {
     "x": ("y", "z"),
     "y": ("z", "x"),
@@ -837,7 +781,7 @@ def gaussian_beam_field_profile(
 
 
 def _parse_direction(direction: str) -> tuple[FieldAxis3D, float]:
-    if direction not in {"+x", "-x", "+y", "-y", "+z", "-z"}:
+    if direction not in get_args(Direction3D):
         raise ValueError(f"Unsupported Gaussian beam direction {direction!r}.")
     return cast(FieldAxis3D, direction[1]), (1.0 if direction[0] == "+" else -1.0)
 
@@ -852,15 +796,6 @@ def _normalize(vector: np.ndarray, *, name: str) -> np.ndarray:
     if not np.isfinite(norm) or norm <= 1e-30:
         raise ValueError(f"{name} must have non-zero finite norm.")
     return arr / norm
-
-
-def _as_xyz(value, *, name: str) -> tuple[float, float, float]:
-    arr = np.asarray(value, dtype=np.float64).reshape(-1)
-    if arr.size != 3:
-        raise ValueError(f"{name} must contain exactly three values.")
-    if not np.all(np.isfinite(arr)):
-        raise ValueError(f"{name} must contain finite values.")
-    return (float(arr[0]), float(arr[1]), float(arr[2]))
 
 
 @dataclass(frozen=True)
@@ -880,7 +815,7 @@ class GaussianBeamProfile:
     power: float = 1.0
 
     def __post_init__(self):
-        _as_xyz(self.center, name="center")
+        self._center_xyz()
         for name in (
             "angle_theta",
             "angle_phi",
@@ -896,16 +831,21 @@ class GaussianBeamProfile:
                 name == "waist_radius" and value == np.inf
             ):
                 raise ValueError(f"{name} must be finite.")
-        if float(self.waist_radius) <= 0.0:
-            raise ValueError("waist_radius must be positive.")
-        if float(self.wavelength) <= 0.0:
-            raise ValueError("wavelength must be positive.")
-        if float(self.background_index) <= 0.0:
-            raise ValueError("background_index must be positive.")
+        for name in ("waist_radius", "wavelength", "background_index"):
+            if float(getattr(self, name)) <= 0.0:
+                raise ValueError(f"{name} must be positive.")
         if float(self.power) < 0.0:
             raise ValueError("power must be non-negative.")
         _parse_direction(self.direction)
         self._transverse_extents()
+
+    def _center_xyz(self) -> dict[FieldAxis3D, float]:
+        values = np.asarray(self.center, dtype=float).reshape(-1)
+        if values.size != 3:
+            raise ValueError("center must contain exactly three values.")
+        if not np.all(np.isfinite(values)):
+            raise ValueError("center must contain finite values.")
+        return dict(zip(_AXES, map(float, values), strict=True))
 
     @property
     def axis(self) -> FieldAxis3D:
@@ -926,9 +866,7 @@ class GaussianBeamProfile:
     def propagation_unit_vector(self) -> np.ndarray:
         axis = self.axis
         normal = self.direction_sign * _unit_vector(axis)
-        t1_axis, t2_axis = _TRANSVERSE_AXES[axis]
-        t1 = _unit_vector(t1_axis)
-        t2 = _unit_vector(t2_axis)
+        t1, t2 = map(_unit_vector, _TRANSVERSE_AXES[axis])
         theta = float(self.angle_theta)
         phi = float(self.angle_phi)
         return _normalize(
@@ -942,9 +880,7 @@ class GaussianBeamProfile:
 
     def electric_unit_vector(self) -> np.ndarray:
         axis = self.axis
-        t1_axis, t2_axis = _TRANSVERSE_AXES[axis]
-        t1 = _unit_vector(t1_axis)
-        t2 = _unit_vector(t2_axis)
+        t1, t2 = map(_unit_vector, _TRANSVERSE_AXES[axis])
         seed = np.cos(float(self.pol_angle)) * t1 + np.sin(float(self.pol_angle)) * t2
         k_hat = self.propagation_unit_vector()
         projected = seed - float(np.dot(seed, k_hat)) * k_hat
@@ -978,17 +914,15 @@ class GaussianBeamProfile:
             raise ValueError("Gaussian beam grid and field shape must match.")
 
         axis = self.axis
-        center = dict(zip(_AXES, _as_xyz(self.center, name="center"), strict=True))
+        center = self._center_xyz()
         aperture = self._transverse_slices(resolution, grid_shape, grid=grid)
         normal = _AXES.index(axis)
         k_hat = self.propagation_unit_vector()
         k = self.propagation_vector()
         electric = self.electric_unit_vector()
-        magnetic = (
-            float(self.background_index)
-            / float(np.sqrt(MU_0 / EPS_0))
-            * np.cross(k_hat, electric)
-        )
+        transverse = np.cross(k_hat, electric)
+        magnetic = float(self.background_index) / np.sqrt(MU_0 / EPS_0) * transverse
+        envelope = self._envelope(k, electric, transverse)
         amplitude = self._power_amplitude_scale(
             resolution, aperture, grid=grid, k_normal_abs=abs(float(k_hat[normal]))
         )
@@ -1034,7 +968,7 @@ class GaussianBeamProfile:
                     * resolution
                 )
                 coords[a] = samples[:, None] if len(coords) == 1 else samples[None, :]
-            values = self._scalar_profile(coords, center_xyz=center, k_vector=k)
+            values = envelope([coords[a] - center[a] for a in _AXES])
             vector = electric if component[0] == "E" else magnetic
             values *= amplitude * float(vector["xyz".index(component[1])])
             components[component] = values
@@ -1055,13 +989,12 @@ class GaussianBeamProfile:
     def _transverse_extents(self) -> tuple[float, float]:
         values = np.asarray(self.size, dtype=np.float64).reshape(-1)
         if values.size == 1:
-            out = (float(values[0]), float(values[0]))
+            out = float(values[0]), float(values[0])
         elif values.size == 2:
             out = (float(values[0]), float(values[1]))
         elif values.size == 3:
-            extents: dict[FieldAxis3D, float] = dict(zip(_AXES, values, strict=True))
-            t1_axis, t2_axis = _TRANSVERSE_AXES[self.axis]
-            out = (float(extents[t1_axis]), float(extents[t2_axis]))
+            i, j = map(_AXES.index, _TRANSVERSE_AXES[self.axis])
+            out = float(values[i]), float(values[j])
         else:
             raise ValueError("size must be a scalar, 2-tuple, or 3-tuple.")
         if any((not np.isfinite(v)) or v <= 0.0 for v in out):
@@ -1075,9 +1008,7 @@ class GaussianBeamProfile:
         *,
         grid: RectilinearGrid | None = None,
     ) -> dict[FieldAxis3D, slice]:
-        center_xyz: dict[FieldAxis3D, float] = dict(
-            zip(_AXES, _as_xyz(self.center, name="center"), strict=True)
-        )
+        center_xyz = self._center_xyz()
         extents = self._transverse_extents()
         out: dict[FieldAxis3D, slice] = {}
         dims = {"z": grid_shape[0], "y": grid_shape[1], "x": grid_shape[2]}
@@ -1096,46 +1027,42 @@ class GaussianBeamProfile:
             out[axis_name] = slice(start, stop)
         return out
 
-    def _scalar_profile(
-        self,
-        coords: Mapping[FieldAxis3D, np.ndarray],
-        *,
-        center_xyz: Mapping[FieldAxis3D, float],
-        k_vector: np.ndarray,
-    ) -> np.ndarray:
-        # Keep coordinates as broadcastable 1D axes. Dense coordinate stacks
-        # and BLAS calls are unnecessary for these three-term projections.
-        r = [coords[axis] - float(center_xyz[axis]) for axis in _AXES]
-        first, second = (_AXES.index(axis) for axis in _TRANSVERSE_AXES[self.axis])
-        a, b = r[first], r[second]
+    def _envelope(
+        self, k: np.ndarray, electric: np.ndarray, transverse: np.ndarray
+    ) -> Callable[[list[np.ndarray]], np.ndarray]:
+        """Resolve the beam frame once for all six staggered component grids."""
+        i, j = map(_AXES.index, _TRANSVERSE_AXES[self.axis])
         radius, curvature, gouy = self._beam_radius_curvature_gouy()
         radius2 = max(radius**2, 1e-300)
-        curvature_phase = (
+        phase = (
             -self.medium_wavenumber / (2.0 * curvature)
             if np.isfinite(curvature)
             else 0.0
         )
         if self.angle_theta == 0.0:
-            # The transverse radius squared is a sum of two independent
-            # squares, so exponentiate only the two 1D sample axes.
-            coefficient = complex(-1.0 / radius2, curvature_phase)
-            return np.exp(coefficient * a**2 + 1j * gouy) * np.exp(coefficient * b**2)
+            # At normal incidence the two transverse exponentials are separable.
+            c = complex(-1.0 / radius2, phase)
+            return lambda r: np.exp(c * r[i] ** 2 + 1j * gouy) * np.exp(c * r[j] ** 2)
 
-        e_hat = self.electric_unit_vector()
-        v_hat = self.magnetic_unit_vector()
-        u_coord = sum(weight * value for weight, value in zip(e_hat, r, strict=True))
-        v_coord = sum(weight * value for weight, value in zip(v_hat, r, strict=True))
-        rho2 = u_coord**2 + v_coord**2
-        # Axial phase is applied later when the sampled profile is extended
-        # from its reference plane. A flat wavefront has separable phase.
-        phase_a = -k_vector[first] * a + gouy
-        phase_b = -k_vector[second] * b
-        if curvature_phase == 0.0:
-            phasor = np.exp(1j * phase_a) * np.exp(1j * phase_b)
-        else:
-            phasor = np.exp(1j * (phase_a + phase_b + curvature_phase * rho2))
-        phasor *= np.exp(-rho2 / radius2)
-        return phasor
+        magnetic = _normalize(transverse, name="magnetic polarization")
+
+        def oblique(r: list[np.ndarray]) -> np.ndarray:
+            u, v = (
+                sum(w * x for w, x in zip(vector, r, strict=True))
+                for vector in (electric, magnetic)
+            )
+            rho2 = u**2 + v**2
+            # Axial phase is applied later, when the sheet is extended.
+            a, b = -k[i] * r[i] + gouy, -k[j] * r[j]
+            phasor = (
+                np.exp(1j * a) * np.exp(1j * b)
+                if not phase
+                else np.exp(1j * (a + b + phase * rho2))
+            )
+            phasor *= np.exp(-rho2 / radius2)
+            return phasor
+
+        return oblique
 
     def _beam_radius_curvature_gouy(self) -> tuple[float, float, float]:
         waist = float(self.waist_radius)
@@ -1159,9 +1086,7 @@ class GaussianBeamProfile:
     ) -> float:
         if float(self.power) == 0.0:
             return 0.0
-        center_xyz: dict[FieldAxis3D, float] = dict(
-            zip(_AXES, _as_xyz(self.center, name="center"), strict=True)
-        )
+        center_xyz = self._center_xyz()
         t_axes = _TRANSVERSE_AXES[self.axis]
         coords = []
         for axis_name in t_axes:

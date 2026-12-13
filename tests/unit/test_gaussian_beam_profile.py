@@ -331,3 +331,33 @@ def test_gaussian_phasor_matches_dense_formula_on_graded_grid(
         np.testing.assert_allclose(
             values, expected.squeeze(axis=2 - normal), rtol=2e-13, atol=2e-14
         )
+
+
+@pytest.mark.parametrize("component", ["Ex", "Ey", "Ez", "Hx", "Hy", "Hz"])
+@pytest.mark.parametrize("is_3d", [False, True])
+def test_gaussian_point_source_respects_staggered_grid(component, is_3d):
+    from beamz.devices.sources.compiler import gaussian_spatial_profile
+    from beamz.devices.sources.specs import GaussianSource
+
+    grid = RectilinearGrid([0, 0.1, 0.6, 1], [0, 0.3, 0.7, 0.8, 1], [0, 0.2, 1])
+    center = (0.32, 0.57, 0.41) if is_3d else (0.32, 0.57)
+    source = GaussianSource(position=center, width=0.12, signal=(1.0,))
+    index, profile = gaussian_spatial_profile(
+        source,
+        ez_shape=grid.shape_zyx[-len(center) :],
+        resolution=0.1,
+        is_3d=is_3d,
+        plane_2d=None if is_3d else "xy",
+        component=component,
+        grid=grid,
+    )
+    coords = []
+    for axis, location in zip("xyz", center, strict=False):
+        centered = (axis == component[1]) == (component[0] == "E")
+        values = grid.centers(axis) if centered else grid.axis_edges(axis)
+        coords.append(values[np.abs(values - location) <= 4 * source.width] - location)
+    expected = sum(a**2 for a in np.meshgrid(*coords[::-1], indexing="ij"))
+    assert tuple(s.stop - s.start for s in index) == expected.shape
+    np.testing.assert_allclose(
+        profile, np.exp(-expected / (2 * source.width**2)), rtol=4e-6
+    )
