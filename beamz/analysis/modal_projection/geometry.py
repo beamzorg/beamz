@@ -12,6 +12,7 @@ from beamz.const import LIGHT_SPEED, µm
 from beamz.design.grid import Axis
 from beamz.devices._placement import snap_plane_region_grid
 from beamz.lattice import (
+    plane_axes_3d,
     yee_plane_coordinates_3d,
 )
 
@@ -101,9 +102,7 @@ def _modal_projection_plane_delay_s(sim, spec, frequency, mode_neff):
     if (not np.isfinite(d_axis)) or d_axis <= 0.0:
         return 0.0
 
-    direction_sign = +1.0
-    delta_s = direction_sign * 0.5 * d_axis
-    return float(delta_s * neff / LIGHT_SPEED)
+    return 0.5 * d_axis * neff / LIGHT_SPEED
 
 
 def _apply_modal_projection_spatial_phase(component, values, frequency, projection):
@@ -117,49 +116,23 @@ def _apply_modal_projection_spatial_phase(component, values, frequency, projecti
 
 def _mode_components_for_port(spec):
     axis = spec.axis
-    tm_map = {
-        "x": ("Ez", "Hy", 2, 1, -1.0),
-        "y": ("Ez", "Hx", 2, 0, 1.0),
-        "z": ("Ey", "Hx", 1, 0, -1.0),
-    }
-    te_map = {
-        "x": ("Ey", "Hz", 1, 2, 1.0),
-        "y": ("Ex", "Hz", 0, 2, -1.0),
-        "z": ("Ex", "Hy", 0, 1, 1.0),
-    }
     if axis not in {"x", "y", "z"}:
         raise ValueError(f"Unsupported port axis '{axis}'.")
-    e_comp, h_comp, e_idx, h_idx, sign = (
-        tm_map[axis] if spec.polarization == "tm" else te_map[axis]
-    )
-    proj_components_3d = {
-        "x": ("Ey", "Ez", "Hy", "Hz"),
-        "y": ("Ex", "Ez", "Hx", "Hz"),
-        "z": ("Ex", "Ey", "Hx", "Hy"),
-    }[axis]
+    high, low = plane_axes_3d(axis)
+    e, h = (high, low) if spec.polarization == "tm" else (low, high)
+    e_comp, h_comp = "E" + e, "H" + h
+    # E cross H points along the normal for cyclic permutations of xyz.
+    sign = 1.0 if axis + e + h in ("xyz", "yzx", "zxy") else -1.0
     return {
         "axis": axis,
         "e_component": e_comp,
         "h_component": h_comp,
-        "e_mode_index": e_idx,
-        "h_mode_index": h_idx,
+        "e_mode_index": "xyz".index(e),
+        "h_mode_index": "xyz".index(h),
         "signed_flux_sign": sign,
         "projection_components": (e_comp, h_comp),
-        "projection_components_3d": proj_components_3d,
+        "projection_components_3d": ("E" + low, "E" + high, "H" + low, "H" + high),
     }
-
-
-def _plane_axes_for_port_axis(axis: str) -> tuple[str, str]:
-    axis = str(axis).lower()
-    mapping = {
-        "x": ("z", "y"),
-        "y": ("z", "x"),
-        "z": ("y", "x"),
-    }
-    try:
-        return mapping[axis]
-    except KeyError as exc:
-        raise ValueError(f"Unsupported port axis {axis!r}.") from exc
 
 
 def _clamp_monitor_grid_index(idx, limit):
@@ -182,105 +155,86 @@ def _component_shape(sim, component):
     return tuple(int(v) for v in np.asarray(getattr(fields, component)).shape)
 
 
-def _monitor_common_plane_shape_3d(sim, monitor) -> tuple[int, int]:
-    dims = []
-    for component in ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz"):
-        shape = _component_shape(sim, component)
-        indices = monitor.get_grid_slice_3d(
-            sim.resolution, sim.resolution, sim.resolution, shape
-        )
-        indices = tuple(
-            _clamp_monitor_grid_index(index, limit)
-            for index, limit in zip(indices, shape, strict=True)
-        )
-        sample = np.asarray(np.zeros(shape, dtype=np.float32)[indices])
-        dims.append(tuple(int(v) for v in np.atleast_2d(sample).shape[:2]))
-    return int(min(dim[0] for dim in dims)), int(min(dim[1] for dim in dims))
+def _monitor_indices(sim: Any, monitor: Any, component: str) -> tuple:
+    shape = _component_shape(sim, component)
+    indices = monitor.get_grid_slice_3d(*[sim.resolution] * 3, shape)
+    return tuple(
+        _clamp_monitor_grid_index(index, limit)
+        for index, limit in zip(indices, shape, strict=True)
+    )
+
+
+def _indexed_coordinates(
+    sim: Any, component: str, index: tuple, axis: str, grid: Any
+) -> tuple[np.ndarray, np.ndarray]:
+    coords = _component_coordinates(
+        component, _grid_shape(sim), float(sim.resolution / µm), grid
+    )
+    first, second = plane_axes_3d(axis)
+
+    def samples(name: str) -> np.ndarray:
+        values = coords[name][index["zyx".index(name)]]
+        return np.asarray(values, dtype=float).ravel()
+
+    return samples(first), samples(second)
 
 
 def _monitor_analysis_plane_3d(
     sim,
     monitor,
     axis: str,
+    component: str | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
+    """Resolve canonical samples, or crop raw Yee planes to their common support."""
     grid = _analysis_grid(sim)
+    step = sim.resolution
+    method = getattr(monitor, "get_analysis_plane_coords_3d", None)
     if grid is not None and grid.metric_kind != "isotropic_uniform":
         snapped = snap_plane_region_grid(
-            center=monitor.center,
-            size=monitor.size,
-            plane_normal=axis,
-            grid=grid,
+            center=monitor.center, size=monitor.size, plane_normal=axis, grid=grid
         )
-        coord0, coord1 = yee_plane_coordinates_3d(
+        a, b = yee_plane_coordinates_3d(
             monitor.center, monitor.size, axis, snapped, grid=grid
         )
-        return (
-            np.asarray(coord0, dtype=np.float64),
-            np.asarray(coord1, dtype=np.float64),
+    elif callable(method):
+        a, b = cast(Any, method)(
+            dx=step, dy=step, dz=step, field_shape=_grid_shape(sim)
         )
-    coordinate_method = getattr(monitor, "get_analysis_plane_coords_3d", None)
-    if callable(coordinate_method):
-        coord0, coord1 = cast(Any, coordinate_method)(
-            dx=sim.resolution,
-            dy=sim.resolution,
-            dz=sim.resolution,
-            field_shape=_grid_shape(sim),
-        )
-        return np.asarray(coord0, dtype=np.float64), np.asarray(
-            coord1, dtype=np.float64
-        )
-
-    snapped = monitor.get_snapped_region(
-        dx=sim.resolution,
-        dy=sim.resolution,
-        dz=sim.resolution,
-        field_shape=_grid_shape(sim),
-    )
-    if snapped is None:
-        raise ValueError(f"Monitor '{monitor.name}' has no snapped 3D region.")
-    axis0, axis1 = _plane_axes_for_port_axis(axis)
-    interval0, interval1 = snapped.axis_interval(axis0), snapped.axis_interval(axis1)
-    if interval0 is None or interval1 is None:
-        raise ValueError(
-            f"Monitor '{monitor.name}' is missing tangential intervals for axis '{axis}'."
-        )
-    coord0 = (
-        np.arange(int(interval0.start), int(interval0.stop), dtype=np.float64) + 0.5
-    ) * float(sim.resolution)
-    coord1 = (
-        np.arange(int(interval1.start), int(interval1.stop), dtype=np.float64) + 0.5
-    ) * float(sim.resolution)
-    common0, common1 = _monitor_common_plane_shape_3d(sim, monitor)
-    return coord0[:common0], coord1[:common1]
+    else:
+        indices = {
+            name: _monitor_indices(sim, monitor, name)
+            for name in ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
+        }
+        if component is None:
+            snapped = monitor.get_snapped_region(
+                dx=step, dy=step, dz=step, field_shape=_grid_shape(sim)
+            )
+            if snapped is None:
+                raise ValueError(f"Monitor '{monitor.name}' has no snapped 3D region.")
+            coords = []
+            for name in plane_axes_3d(axis):
+                span = snapped.axis_interval(name)
+                if span is None:
+                    raise ValueError(
+                        f"Monitor '{monitor.name}' is missing tangential intervals for axis '{axis}'."
+                    )
+                coords.append(
+                    (np.arange(span.start, span.stop, dtype=float) + 0.5) * step
+                )
+            a, b = coords
+        else:
+            a, b = _indexed_coordinates(sim, component, indices[component], axis, grid)
+        # Clamped tangential slices already encode the two plane dimensions.
+        lengths = [
+            [s.stop - s.start for s in index if isinstance(s, slice)]
+            for index in indices.values()
+        ]
+        a = a[: min(row[0] for row in lengths)]
+        b = b[: min(row[1] for row in lengths)]
+    return np.asarray(a, dtype=float), np.asarray(b, dtype=float)
 
 
 def _monitor_component_plane_coords_3d(
-    sim,
-    monitor,
-    component: str,
-    axis: str,
+    sim, monitor, component: str, axis: str
 ) -> tuple[np.ndarray, np.ndarray]:
-    grid = _analysis_grid(sim)
-    if grid is not None and grid.metric_kind != "isotropic_uniform":
-        return _monitor_analysis_plane_3d(sim, monitor, axis)
-    coordinate_method = getattr(monitor, "get_analysis_plane_coords_3d", None)
-    if callable(coordinate_method):
-        return _monitor_analysis_plane_3d(sim, monitor, axis)
-
-    field_shape = _component_shape(sim, component)
-    indices = monitor.get_grid_slice_3d(
-        sim.resolution, sim.resolution, sim.resolution, field_shape
-    )
-    indices = tuple(
-        _clamp_monitor_grid_index(index, limit)
-        for index, limit in zip(indices, field_shape, strict=True)
-    )
-    coords = _component_coordinates(
-        component, _grid_shape(sim), float(sim.resolution / µm), grid
-    )
-    axis0, axis1 = _plane_axes_for_port_axis(axis)
-    axis_slices: dict[str, Any] = dict(zip(("z", "y", "x"), indices, strict=True))
-    common0, common1 = _monitor_common_plane_shape_3d(sim, monitor)
-    coord0 = np.asarray(coords[axis0][axis_slices[axis0]], dtype=np.float64)
-    coord1 = np.asarray(coords[axis1][axis_slices[axis1]], dtype=np.float64)
-    return coord0[:common0], coord1[:common1]
+    return _monitor_analysis_plane_3d(sim, monitor, axis, component)

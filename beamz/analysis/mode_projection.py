@@ -4,7 +4,7 @@ import numpy as np
 
 from beamz.analysis.data import AnalysisData
 from beamz.analysis.modal_projection.colocation import (
-    _discrete_mode_projection_grids_3d,
+    _discrete_mode_samples,
     _sample_modal_basis_normal_3d,
 )
 from beamz.analysis.modal_projection.diagnostics import (
@@ -18,6 +18,7 @@ from beamz.analysis.modal_projection.geometry import (
 )
 from beamz.devices._placement import (
     line_region_points,
+    plane_region_slices,
     snap_plane_region_grid,
 )
 from beamz.devices.modes.discrete import DISCRETE_MODE_CONTRACT
@@ -41,28 +42,24 @@ from beamz.devices.monitors.monitors import ModeMonitor
 from beamz.lattice import yee_plane_area_weights
 
 
-def _material_arrays(sim):
+def _material_region(sim: AnalysisData):
     if not isinstance(sim, AnalysisData):
         raise TypeError("Modal projection requires AnalysisData.")
-    region = sim.materials
-    if region is None:
-        return None
-    return (
-        np.asarray(region.permittivity),
-        np.asarray(region.permeability),
-        tuple(int(v) for v in region.origin),
-        tuple(int(v) for v in region.full_shape),
-    )
+    return sim.materials
 
 
 def _monitor_profile_slice(sim, monitor, axis, mode_spec=None):
-    materials = _material_arrays(sim)
+    materials = _material_region(sim)
     if materials is None:
         raise RuntimeError(
             "Detached modal analysis requires a monitor material region or "
             "store_full_materials=True."
         )
-    perm, _mu, origin, full_shape = materials
+    perm, origin, full_shape = (
+        materials.permittivity,
+        materials.origin,
+        materials.full_shape,
+    )
     if perm.ndim == 3:
         indices = monitor.get_grid_slice_3d(*([sim.resolution] * 3), full_shape)
         local = []
@@ -93,7 +90,7 @@ def _monitor_profile_slice(sim, monitor, axis, mode_spec=None):
         grid=grid,
         origin=origin,
         full_shape=full_shape,
-        permeability=cell_permeability(sim.materials),
+        permeability=cell_permeability(materials),
     )
     # Acquisition samples retain their own Yee support; they do not redefine
     # the cell-material eigenproblem or add an independent solve halo.
@@ -129,14 +126,14 @@ def _build_discrete_port_projection_3d(
 ):
     if not isinstance(monitor, ModeMonitor):
         raise TypeError("3D modal projection requires a canonical ModeMonitor.")
-    materials = _material_arrays(sim)
+    materials = _material_region(sim)
     if materials is None:
         raise RuntimeError(
             "3D modal projection requires monitor-local materials or "
             "store_full_materials=True."
         )
-    perm, permeability, origin, full_shape = materials
-    if perm.ndim != 3:
+    full_shape = materials.full_shape
+    if materials.permittivity.ndim != 3:
         raise ValueError("The discrete 3D modal contract requires 3D materials.")
 
     axis = parts["axis"]
@@ -158,7 +155,8 @@ def _build_discrete_port_projection_3d(
         snapped_region = monitor.get_snapped_region(
             dx=dx, dy=dx, dz=dx, field_shape=full_shape
         )
-        normal = monitor.get_grid_slice_3d(dx, dx, dx, full_shape)[axis_index]
+        assert snapped_region is not None
+        normal = plane_region_slices(snapped_region)[axis_index]
         count = full_shape[axis_index]
         if isinstance(normal, slice):
             start = int(normal.start or 0)
@@ -179,12 +177,12 @@ def _build_discrete_port_projection_3d(
     # The scalar raster alone cannot reproduce smoothed or anisotropic Yee
     # coefficients. Use the same retained constitutive data as the source solve.
     discrete_mode = solve_mode_plane_3d(
-        perm,
-        permeability,
-        material_tensors=sim.materials.material_tensors,
-        yee_materials=sim.materials.yee_materials,
-        yee_tensors=sim.materials.yee_tensors,
-        magnetic_tensors=sim.materials.magnetic_tensors,
+        materials.permittivity,
+        materials.permeability,
+        material_tensors=materials.material_tensors,
+        yee_materials=materials.yee_materials,
+        yee_tensors=materials.yee_tensors,
+        magnetic_tensors=materials.magnetic_tensors,
         frequency=frequency,
         resolution=sim.resolution,
         dt=sim.dt,
@@ -206,7 +204,7 @@ def _build_discrete_port_projection_3d(
         solver_padding_cells=mode_spec.solver_padding_cells,
         num_modes=num_modes,
         snapped_region=snapped_region,
-        material_origin_zyx=origin,
+        material_origin_zyx=materials.origin,
         solver=solve_beamz_mode,
         grid=metric_grid,
     )
@@ -216,8 +214,6 @@ def _build_discrete_port_projection_3d(
     # Match the flux monitor's cell-center aperture quadrature.
     d_area = width * height / max(analysis_coords0.size * analysis_coords1.size, 1)
     if metric_grid is not None:
-        if snapped_region is None:
-            raise RuntimeError("Rectilinear mode projection requires a snapped region.")
         integration_weights = yee_plane_area_weights(
             center=center, size=size, normal_axis=axis, region=snapped_region, grid=grid
         )
@@ -225,24 +221,14 @@ def _build_discrete_port_projection_3d(
         integration_weights = float(d_area)
 
     def measured(profiles: dict, direction: int) -> dict:
-        _, values = _discrete_mode_projection_grids_3d(
+        fields = _discrete_mode_samples(
             sim,
             discrete_mode,
             profiles,
-            monitor=monitor,
-            axis=axis,
-            components=proj_components,
-            analysis_coords0=analysis_coords0,
-            analysis_coords1=analysis_coords1,
+            axis,
+            proj_components,
+            (analysis_coords0, analysis_coords1),
         )
-        missing = [name for name in proj_components if name not in values]
-        if missing:
-            raise RuntimeError(
-                "Discrete mode is missing projection components: " + ", ".join(missing)
-            )
-        fields = {
-            k: np.asarray(values[k], dtype=np.complex128) for k in proj_components
-        }
         if discrete_mode.diagnostics.get("full_tensor_operator", False):
             # Launch and DFT both use exp(+i omega t), so the measured phasor
             # is the conjugate of the launch phasor.
@@ -327,12 +313,10 @@ def _build_port_projection_2d(
         getattr(monitor, "mode_spec", spec.mode_spec), mode_index=spec.mode_index
     )
     profile_slice = _monitor_profile_slice(sim, monitor, parts["axis"], mode_spec)
-    if len(profile_slice) == 4:
-        eps_profile, local_idx, dl, context = profile_slice
-        grid_edges = context.edges
+    eps_profile, local_idx, dl, *prepared = profile_slice
+    if prepared:
+        context = prepared[0]
     else:
-        eps_profile, local_idx, dl = profile_slice
-        grid_edges = None
         context = ModeLineContext(
             np.asarray(eps_profile),
             slice(0, len(eps_profile)),
@@ -341,7 +325,6 @@ def _build_port_projection_2d(
             None,
             "y" if parts["axis"] == "x" else "x",
         )
-    edges = context.edges
     neffs, e_fields, h_fields = solve_mode_line(
         context,
         spec=mode_spec,
@@ -350,49 +333,40 @@ def _build_port_projection_2d(
         direction=spec.projection_direction,
         polarization=spec.polarization,
         solver=solve_modes,
-        use_grid_edges=grid_edges is not None,
+        use_grid_edges=bool(prepared),
     )
     mode_index = int(spec.mode_index)
-    e_profile = np.asarray(
-        np.squeeze(e_fields[mode_index][parts["e_mode_index"]]),
-        dtype=np.complex128,
+
+    def profile(fields: np.ndarray, index: int) -> np.ndarray:
+        values = np.asarray(fields[mode_index][index], dtype=complex).squeeze()
+        return values[:, 0] if values.ndim > 1 else values
+
+    profiles = (
+        profile(e_fields, parts["e_mode_index"]),
+        profile(h_fields, parts["h_mode_index"]),
     )
-    h_profile = np.asarray(
-        np.squeeze(h_fields[mode_index][parts["h_mode_index"]]),
-        dtype=np.complex128,
-    )
-    if e_profile.ndim > 1:
-        e_profile = e_profile[:, 0]
-    if h_profile.ndim > 1:
-        h_profile = h_profile[:, 0]
-    if grid_edges is not None:
+    if prepared:
+        edges = context.edges
         centers = 0.5 * (edges[:-1] + edges[1:])
         grid = sim.coordinates.grid
-        metric_grid = (
-            grid is not None and grid.metric_kind_for(("x", "y")) != "isotropic_uniform"
-        )
-        global_indices = np.asarray(local_idx) + context.crop.start
-        # Uniform acquisition uses direct Yee indices; rectilinear acquisition
-        # interpolates both polarizations onto transverse cell centres.
-        if metric_grid and grid is not None:
-            targets = np.asarray(grid.centers(1 if parts["axis"] == "x" else 0))[
-                global_indices
-            ]
-            valid = np.ones(global_indices.size, dtype=bool)
+        indices = np.asarray(local_idx) + context.crop.start
+        # Both polarizations use cell centres on rectilinear grids. Uniform
+        # acquisition uses staggered Yee samples with a polarization-specific end.
+        if grid is not None and grid.metric_kind_for(("x", "y")) != "isotropic_uniform":
+            targets = np.asarray(grid.centers(context.transverse_axis))[indices]
+            valid = True
         else:
             targets = (
-                global_indices + (0.5 if spec.polarization == "te" else 0.0)
+                indices + (0.5 if spec.polarization == "te" else 0.0)
             ) * sim.resolution
-            assert sim.materials is not None
             count = sim.materials.full_shape[0 if parts["axis"] == "x" else 1]
             upper = count if spec.polarization == "tm" else count - 1
-            valid = (global_indices >= 0) & (global_indices <= upper)
-        e_profile = np.interp(targets, centers, e_profile) * valid
-        h_profile = np.interp(targets, centers, h_profile) * valid
-
+            valid = (indices >= 0) & (indices <= upper)
+        e_profile, h_profile = (
+            np.interp(targets, centers, p) * valid for p in profiles
+        )
     else:
-        e_profile = e_profile[local_idx]
-        h_profile = h_profile[local_idx]
+        e_profile, h_profile = (p[local_idx] for p in profiles)
 
     measure = np.asarray(dl, dtype=float)
     weights = measure if measure.ndim == 0 else measure.reshape(-1)[: e_profile.size]
@@ -421,17 +395,6 @@ def _build_port_projection_2d(
             np.concatenate([e_forward * phase, -h_forward]),
         ]
     )
-    if np.ndim(weights) == 0:
-        projection_weights = None
-        measure_scale = np.ones(mode_matrix.shape[0])
-    else:
-        projection_weights = np.concatenate(
-            [
-                np.broadcast_to(np.sqrt(weights), e_forward.shape),
-                np.broadcast_to(np.sqrt(weights), h_forward.shape),
-            ]
-        )
-        measure_scale = projection_weights
     # Lorentz overlaps pair measured E with modal H, and measured H with modal
     # E. These reject power-orthogonal fields; a Euclidean fit dominated by E's
     # SI scale can mix radiation into the extracted TE mode and break reciprocity.
@@ -439,19 +402,23 @@ def _build_port_projection_2d(
     count = e_forward.size
     overlap[0, :count] = np.conjugate(h_forward)
     overlap[1, count:] = np.conjugate(e_forward)
-    overlap *= measure_scale[None, :]
-    pinv = np.linalg.pinv(overlap @ (measure_scale[:, None] * mode_matrix)) @ overlap
+    basis = mode_matrix
+    scale = None
+    if weights.ndim:
+        scale = np.tile(np.broadcast_to(np.sqrt(weights), e_forward.shape), 2)
+        overlap *= scale
+        basis = scale[:, None] * mode_matrix
     projection = {
         "e_component": parts["e_component"],
         "h_component": parts["h_component"],
         "components": (parts["e_component"], parts["h_component"]),
         "mode_matrix": mode_matrix,
         "condition_number": float(np.linalg.cond(mode_matrix)),
-        "pinv": pinv,
+        "pinv": np.linalg.pinv(overlap @ basis) @ overlap,
         "mode_neff": mode_neff,
     }
-    if projection_weights is not None:
-        projection["projection_weights"] = projection_weights
+    if scale is not None:
+        projection["projection_weights"] = scale
     # Spatial phase is already in each basis column, including its direction.
     projection["modal_plane_delay_s"] = 0.0
     return projection
