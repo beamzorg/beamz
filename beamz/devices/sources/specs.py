@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, cast
+from typing import Any, Literal, cast, get_args
 
 import numpy as np
 
+from beamz._helpers import positive_float
 from beamz.devices._immutable import (
+    _wavevector,
     canonical_tuple,
     finite_tuple,
     immutable_snapshot,
@@ -303,23 +305,6 @@ class GaussianSource(_Source):
         )
 
 
-_VALID_DIRECTIONS_3D = {"+x", "-x", "+y", "-y", "+z", "-z"}
-
-
-def _as_xyz(value, *, name: str) -> tuple[float, float, float]:
-    values = tuple(float(v) for v in value)
-    if len(values) != 3:
-        raise ValueError(f"GaussianBeamSource {name} must be a 3D coordinate.")
-    return (values[0], values[1], values[2])
-
-
-def _as_direction(value) -> Direction3D:
-    direction = str(value)
-    if direction not in _VALID_DIRECTIONS_3D:
-        raise ValueError(f"Unsupported GaussianBeamSource direction {direction!r}.")
-    return cast(Direction3D, direction)
-
-
 @dataclass(frozen=True, slots=True)
 class GaussianBeamSource(_Source):
     """Launch an angled 3D Gaussian beam through a planar TF/SF boundary.
@@ -381,10 +366,16 @@ class GaussianBeamSource(_Source):
     max_shift: int = 1
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "center", _as_xyz(self.center, name="center"))
+        center = tuple(map(float, self.center))
+        if len(center) != 3:
+            raise ValueError("GaussianBeamSource center must be a 3D coordinate.")
+        object.__setattr__(self, "center", center)
         object.__setattr__(self, "size", canonical_tuple(self.size, dtype=float))
         object.__setattr__(self, "source_time", immutable_snapshot(self.source_time))
-        object.__setattr__(self, "direction", _as_direction(self.direction))
+        direction = str(self.direction)
+        if direction not in get_args(Direction3D):
+            raise ValueError(f"Unsupported GaussianBeamSource direction {direction!r}.")
+        object.__setattr__(self, "direction", direction)
         for name in (
             "angle_theta",
             "angle_phi",
@@ -516,17 +507,8 @@ class PlaneWaveSource(GaussianBeamSource):
 
     def __post_init__(self):
         GaussianBeamSource.__post_init__(self)
-        if not np.isfinite(self.power) or self.power < 0:
-            raise ValueError("PlaneWaveSource power must be finite and nonnegative.")
-        if not np.isfinite(self.background_index) or self.background_index <= 0:
-            raise ValueError(
-                "PlaneWaveSource background_index must be positive and finite."
-            )
-        vector = tuple(float(k) for k in self.transverse_wavevector)
-        if len(vector) != 3 or not all(np.isfinite(k) for k in vector):
-            raise ValueError(
-                "transverse_wavevector must contain three finite values in rad/m."
-            )
+        positive_float(self.background_index, name="PlaneWaveSource background_index")
+        vector = _wavevector(self.transverse_wavevector, "transverse_wavevector")
         if vector["xyz".index(self.direction[-1])] != 0:
             raise ValueError(
                 "transverse_wavevector must be zero along the source normal."

@@ -85,6 +85,13 @@ def canonical_tuple(value: Any, *, dtype=float) -> tuple:
     return tuple(dtype(v) for v in value)
 
 
+def _wavevector(value: Any, name: str) -> tuple[float, ...]:
+    vector = tuple(map(float, value))
+    if len(vector) != 3 or not all(np.isfinite(vector)):
+        raise ValueError(f"{name} must contain three finite values in rad/m.")
+    return vector
+
+
 def finite_tuple(value: Any, *, name: str) -> tuple[float, ...]:
     values = tuple(float(item) for item in value)
     if any(not np.isfinite(item) for item in values):
