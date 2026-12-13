@@ -55,36 +55,26 @@ def _encode_diagnostic_material(material, shape=None):
     return {"values": coefficients, "ends": ends}
 
 
-def _diagnostic_inputs(program, partition=None, *, owned=None):
-    """Lossless materials and separable Yee measures; no volume-sized weights."""
+def _diagnostic_inputs(program, partition=None, *, tensor=False):
     from beamz.lattice import component_axis_offsets_3d
     from beamz.simulation.execute import _axis_integration_weights
 
     materials, axes = [], []
-    if owned is not None and partition is None:
-        raise ValueError("Owned diagnostic coordinates require a local partition")
-
     def region(shape):
-        if owned is None:
-            return selection
-        # The local Yee cell interval uses the staggered high sample only
-        # when the corresponding global component has it.
-        stop = hi + int(shape[dimension] > program.grid.geometry.shape_zyx[dimension])
-        return tuple(slice(lo, stop) if a == dimension else slice(None) for a in range(3))
+        if partition is None: return (slice(None),)*3
+        axis = partition.axis
+        span = partition.interval(shape[axis], owned=not tensor)
+        return (slice(None),)*axis + (span,) + (slice(None),)*(2-axis)
 
     def measure(edges, offset, count, axis, crop):
         widths = _axis_integration_weights(edges, offset, count)[crop[axis]]
-        if owned is not None and axis == dimension:
+        if tensor and partition is not None and axis == partition.axis:
+            owned = partition.interval(count, owned=True)
             widths = np.array(widths, copy=True)
-            widths[:owned[0] - lo] = 0
-            widths[owned[1] - lo:] = 0
+            widths[:owned.start - partition.lo] = 0
+            widths[owned.stop - partition.lo:] = 0
         return widths
 
-    if partition is None:
-        selection = (slice(None),) * 3
-    else:
-        dimension, lo, hi = partition
-        selection = tuple(slice(lo, hi) if i == dimension else slice(None) for i in range(3))
     for name in _FIELDS:
         component = name.capitalize()
         shape = getattr(program.grid, component).shape
@@ -101,18 +91,19 @@ def _diagnostic_inputs(program, partition=None, *, owned=None):
             for index, (axis, count) in enumerate(zip("zyx", shape, strict=True))
         ))
     if getattr(program.grid.material_grid, "uses_full_permittivity", False):
-        if partition is not None and owned is None:
+        if partition is not None and not tensor:
             raise _Unsupported("Native tensor diagnostics require complete local Yee supports")
-        tensor = program.grid.material_grid.yee_tensors["eps_node"]
-        crop = region(tensor.shape[1:])
+        nodes = program.grid.material_grid.yee_tensors["eps_node"]
+        crop = region(nodes.shape[1:])
         node_widths = tuple(
             measure(getattr(program.grid.geometry, axis + "_edges"), 0.0, count, index, crop)
-            for index, (axis, count) in enumerate(zip("zyx", tensor.shape[1:], strict=True))
+            for index, (axis, count) in enumerate(zip("zyx", nodes.shape[1:], strict=True))
         )
-        for entry in tensor[3:6]:
+        for entry in nodes[3:6]:
             materials.append(_encode_diagnostic_material(np.asarray(entry[crop])))
             axes.append(node_widths)
-    if owned is not None and len(materials) == 9:
+    if tensor and partition is not None and len(materials) == 9:
+        selection = region(program.grid.geometry.shape_zyx)
         interpolation = tuple(
             _axis_integration_weights(
                 getattr(program.grid.geometry, "zyx"[2 - component] + "_edges"),
@@ -127,7 +118,7 @@ def _diagnostic_inputs(program, partition=None, *, owned=None):
     # Bound device partials and kernel bookkeeping before selecting a schedule.
     required = sum(a.nbytes for spec in materials for a in spec.values()) + sum(a.nbytes for weights in axes for a in weights) + (1 << 20)
     result = materials, axes, domain_measure, required + sum(a.nbytes for a in interpolation)
-    return (*result, interpolation) if owned is not None else result
+    return (*result, interpolation) if tensor and partition is not None else result
 
 
 def _coefficient_table(simulation, module):
