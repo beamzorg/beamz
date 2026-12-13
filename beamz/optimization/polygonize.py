@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-
 import numpy as np
 from scipy.ndimage import map_coordinates
-from shapely.geometry import GeometryCollection, box
+from shapely import STRtree, box
 from shapely.geometry import Polygon as ShapelyPolygon
 from shapely.ops import unary_union
 from skimage.measure import find_contours
@@ -12,12 +10,6 @@ from skimage.measure import find_contours
 from beamz.design.structures import Polygon
 
 from ._validation import fixed_density_masks
-
-
-@dataclass
-class _ContourNode:
-    polygon: ShapelyPolygon
-    children: list[int] = field(default_factory=list)
 
 
 def _iter_shapely_polygons(geometry):
@@ -31,47 +23,14 @@ def _iter_shapely_polygons(geometry):
             yield from _iter_shapely_polygons(part)
 
 
-def _build_parent_map(polygons):
-    parents: list[int | None] = [None] * len(polygons)
-    for idx, polygon in enumerate(polygons):
-        point = polygon.representative_point()
-        best_parent = None
-        best_area = None
-        for parent_idx in range(idx + 1, len(polygons)):
-            candidate = polygons[parent_idx]
-            if not candidate.covers(point):
-                continue
-            area = candidate.area
-            if best_area is None or area < best_area:
-                best_parent = parent_idx
-                best_area = area
-        parents[idx] = best_parent
-    return parents
-
-
-def _build_occupied_geometry(nodes, node_idx):
-    geometry = nodes[node_idx].polygon
-    if not nodes[node_idx].children:
-        return geometry
-    child_geometry = unary_union(
-        [
-            _build_occupied_geometry(nodes, child_idx)
-            for child_idx in nodes[node_idx].children
-        ]
-    )
-    return geometry.difference(child_geometry).buffer(0)
-
-
 def _pixel_geometry(mask, *, x0, y0, dx, dy):
-    """Union horizontal runs instead of allocating a polygon for every cell."""
-    rectangles = []
-    for row, values in enumerate(mask):
-        edges = np.flatnonzero(np.diff(np.pad(values.astype(np.int8), 1)))
-        for start, stop in edges.reshape(-1, 2):
-            rectangles.append(
-                box(x0 + start * dx, y0 + row * dy, x0 + stop * dx, y0 + (row + 1) * dy)
-            )
-    return unary_union(rectangles)
+    # Each padded row yields alternating start and stop edges, even at the boundary.
+    edges = np.diff(np.pad(mask, ((0, 0), (1, 1))), axis=1)
+    rows, cols = np.nonzero(edges)
+    y = rows[::2]
+    return unary_union(
+        box(x0 + cols[::2] * dx, y0 + y * dy, x0 + cols[1::2] * dx, y0 + (y + 1) * dy)
+    )
 
 
 def _contour_geometry(array, *, level, x0, y0, dx, dy, sample_spacing):
@@ -96,44 +55,34 @@ def _contour_geometry(array, *, level, x0, y0, dx, dy, sample_spacing):
     for contour in contours:
         if contour.shape[0] < 3:
             continue
-        coords = [
-            (x0 + ((col - 1) / fx - 0.5) * dx, y0 + ((row - 1) / fy - 0.5) * dy)
-            for row, col in contour
-        ]
-        polygons.extend(_iter_shapely_polygons(ShapelyPolygon(coords).buffer(0)))
-    if not polygons:
-        return GeometryCollection()
-    polygons.sort(key=lambda polygon: polygon.area)
-    parents = _build_parent_map(polygons)
-    nodes = [_ContourNode(polygon=polygon) for polygon in polygons]
+        row, col = contour.T
+        x = x0 + ((col - 1) / fx - 0.5) * dx
+        y = y0 + ((row - 1) / fy - 0.5) * dy
+        ring = ShapelyPolygon(np.column_stack((x, y)))
+        polygons.extend(_iter_shapely_polygons(ring.buffer(0)))
+
+    # Visit inner rings first. The smallest enclosing original ring receives
+    # the filled child after its own holes and islands have been resolved.
+    polygons.sort(key=lambda p: p.area)
+    tree = STRtree(polygons)
+    children = [[] for _ in polygons]
     roots = []
-    for idx, parent_idx in enumerate(parents):
-        if parent_idx is None:
-            roots.append(idx)
-        else:
-            nodes[parent_idx].children.append(idx)
-    geometry = unary_union(
-        [_build_occupied_geometry(nodes, root_idx) for root_idx in roots]
-    )
+    for i, polygon in enumerate(polygons):
+        candidates = tree.query(polygon.representative_point(), predicate="covered_by")
+        parent = min((j for j in candidates if j > i), default=None)
+        if children[i]:
+            polygon = polygon.difference(unary_union(children[i])).buffer(0)
+        (roots if parent is None else children[parent]).append(polygon)
+    geometry = unary_union(roots)
     ny, nx = array.shape
     return geometry.intersection(box(x0, y0, x0 + nx * dx, y0 + ny * dy))
 
 
-def _filter_area(geometry, min_area):
-    polygons = []
-    for poly in _iter_shapely_polygons(geometry):
-        if poly.area >= min_area:
-            polygons.append(
-                ShapelyPolygon(
-                    poly.exterior,
-                    [
-                        ring
-                        for ring in poly.interiors
-                        if ShapelyPolygon(ring).area >= min_area
-                    ],
-                )
-            )
-    return unary_union(polygons)
+def _rings_above_area(geometry, minimum: float):
+    for polygon in _iter_shapely_polygons(geometry):
+        if polygon.area >= minimum:
+            holes = [r for r in polygon.interiors if ShapelyPolygon(r).area >= minimum]
+            yield polygon.exterior, holes
 
 
 def density_to_shapely_geometry(
@@ -200,7 +149,12 @@ def density_to_shapely_geometry(
             array, level=level, sample_spacing=sample_spacing, **grid
         )
     if min_area:
-        geometry = _filter_area(geometry, min_area)
+        geometry = unary_union(
+            [
+                ShapelyPolygon(outer, holes)
+                for outer, holes in _rings_above_area(geometry, min_area)
+            ]
+        )
     if solid is not None:
         geometry = geometry.union(_pixel_geometry(solid, **grid))
     if void is not None:
@@ -239,18 +193,13 @@ def _extrude(
     minimum = float(max(0.0, min_area))
     return [
         Polygon(
-            vertices=tuple(p.exterior.coords[:-1]),
+            vertices=tuple(outer.coords[:-1]),
             material=material,
             z=z,
             depth=depth,
-            interiors=tuple(
-                tuple(ring.coords[:-1])
-                for ring in p.interiors
-                if ShapelyPolygon(ring).area >= minimum
-            ),
+            interiors=tuple(tuple(ring.coords[:-1]) for ring in holes),
         )
-        for p in _iter_shapely_polygons(geometry)
-        if p.area >= minimum
+        for outer, holes in _rings_above_area(geometry, minimum)
     ]
 
 
