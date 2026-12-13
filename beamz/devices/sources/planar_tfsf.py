@@ -745,6 +745,21 @@ def compute_discrete_3d_phasor_residuals(
     masked_state: dict[str, np.ndarray] | None = None,
 ) -> tuple[ModeSource3DResidual, ...]:
     """Compute launched-side residuals, sharing the incident H half-step."""
+    return _incident_residuals(**locals())[0]
+
+
+def _incident_residuals(
+    field_profile,
+    fields,
+    *,
+    resolution,
+    max_shift,
+    dt,
+    magnetic=True,
+    electric=True,
+    masked_state=None,
+):
+    # Keep the actual solve window with its masked half-steps for launch power.
     context = local_3d_phasor_context(
         field_profile, fields, resolution=resolution, max_shift=max_shift
     )
@@ -785,4 +800,4 @@ def compute_discrete_3d_phasor_residuals(
             advance_incident_e_3d(fields, masked, h_target, dt, resolution=resolution),
             "e",
         )
-    return result
+    return result, context

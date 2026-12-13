@@ -447,7 +447,7 @@ def _plan_3d_mode_source(
         power_weights=discrete_mode.integration_weights,
     )
     masked_state = {}
-    residuals = planar_tfsf.compute_discrete_3d_phasor_residuals(
+    residuals, context = planar_tfsf._incident_residuals(
         field_profile,
         fields,
         resolution=float(resolution),
@@ -462,7 +462,7 @@ def _plan_3d_mode_source(
         fields,
         resolution=resolution,
         dt=dt,
-        requested_power=source.power,
+        context=context,
         masked_state=masked_state,
     )
     return Mode3DLaunchPlan(
@@ -471,44 +471,8 @@ def _plan_3d_mode_source(
 
 
 def _launch_amplitude_scale(launch_power_ratio: float | None) -> float:
-    if launch_power_ratio is None:
-        return 1.0
-    ratio = float(launch_power_ratio)
-    if (not np.isfinite(ratio)) or ratio <= 1e-24:
-        return 1.0
-    return float(1.0 / np.sqrt(ratio))
-
-
-def _reconstructed_3d_launch_phasor_state(
-    field_profile: FieldProfile3D,
-    residuals: tuple[planar_tfsf.ModeSource3DResidual, ...],
-    fields,
-    *,
-    resolution: float,
-    dt: float,
-) -> dict[str, np.ndarray]:
-    """Reconstruct the first complete incident Yee state produced by a launch."""
-
-    masked, h_target, _ = planar_tfsf._incident_targets(
-        field_profile, fields, dt, resolution, 12, electric=False
-    )
-    state = planar_tfsf.advance_incident_h_3d(fields, masked, dt, resolution=resolution)
-    for component in state:
-        del masked[component]
-    state.update(
-        planar_tfsf.advance_incident_e_3d(
-            fields, masked, h_target, dt, resolution=resolution
-        )
-    )
-    # The launch correction lives on a few Yee planes. Add it directly to
-    # the reconstructed fields without materializing six zero-filled volumes.
-    state = {
-        component: np.array(values, dtype=np.complex128)
-        for component, values in state.items()
-    }
-    for residual in residuals:
-        state[residual.component][residual.index] += residual.residual
-    return state
+    ratio = float(launch_power_ratio or 0.0)
+    return float(1.0 / np.sqrt(ratio)) if 1e-24 < ratio < np.inf else 1.0
 
 
 def _launch_power_diagnostics_3d(
@@ -519,33 +483,26 @@ def _launch_power_diagnostics_3d(
     *,
     resolution: float,
     dt: float | None,
-    requested_power: float,
-    masked_state: dict[str, np.ndarray] | None = None,
+    context: tuple | None,
+    masked_state: dict[str, np.ndarray],
 ) -> tuple[float | None, float | None]:
-    if (not np.isfinite(requested_power)) or requested_power <= 1e-30:
+    requested_power = float(source.power)
+    if not 1e-30 < requested_power < np.inf:
         return None, None
     launched_power = None
     if dt is not None and float(dt) > 0.0 and residuals:
         try:
-            # The launch is local: one Yee update and a plane quadrature do not
-            # need complex fields spanning the simulation volume. Reuse the
-            # residual compiler's stagger-aware crop (including its halo).
-            context = planar_tfsf.local_3d_phasor_context(
-                field_profile, fields, resolution=float(resolution), max_shift=12
-            )
+            # Reuse the solver's material crop and masked half-steps.
             if context is not None:
                 field_profile_local, local_fields, slices = context
-                residuals = tuple(
-                    replace(
-                        r,
-                        index=planar_tfsf.shift_3d_component_index_to_local(
-                            r.index,
-                            slices[r.component],
-                            getattr(fields, r.component).shape,
-                        ),
+                local = []
+                for item in residuals:
+                    c = item.component
+                    index = planar_tfsf.shift_3d_component_index_to_local(
+                        item.index, slices[c], getattr(fields, c).shape
                     )
-                    for r in residuals
-                )
+                    local.append(replace(item, index=index))
+                residuals = tuple(local)
                 if getattr(local_fields, "geometry", None) is None:
                     origin = tuple(s.start or 0 for s in reversed(slices["Ex"]))
                     source = source.shifted(
@@ -553,19 +510,9 @@ def _launch_power_diagnostics_3d(
                     )
             else:
                 field_profile_local, local_fields = field_profile, fields
-            state = masked_state
-            if state is None:
-                state = _reconstructed_3d_launch_phasor_state(
-                    field_profile_local,
-                    residuals,
-                    local_fields,
-                    resolution=resolution,
-                    dt=dt,
-                )
-                residuals = ()
             profiles = planar_tfsf.deembed_3d_phasor_profiles(
                 field_profile_local,
-                state,
+                masked_state,
                 local_fields,
                 resolution=resolution,
                 t_e=dt,
@@ -590,12 +537,11 @@ def _launch_power_diagnostics_3d(
             measure=weights,
             direction_sign=float(field_profile.direction_sign),
         )
-    ratio = float(launched_power / float(requested_power))
-    if (not np.isfinite(ratio)) or ratio <= 1e-24:
-        ratio = None
-    if (not np.isfinite(launched_power)) or launched_power <= 1e-24:
-        launched_power = None
-    return ratio, launched_power
+    ratio = float(launched_power / requested_power)
+    return (
+        ratio if 1e-24 < ratio < np.inf else None,
+        launched_power if 1e-24 < launched_power < np.inf else None,
+    )
 
 
 def _yee_plane_power_3d(
@@ -683,42 +629,26 @@ def plan_mode_source_launch(
         hash(key)
         reference = weakref.ref(fields, lambda _, key=key: _LAUNCH_PLANS.pop(key, None))
     except TypeError:
-        return _plan_mode_source_launch(
-            source, fields, resolution=resolution, dt=dt, grid=grid
-        )
-    cached = _LAUNCH_PLANS.get(key)
-    if cached is not None and cached[0]() is fields and cached[1] is grid:
-        return cached[2]
-    plan = _plan_mode_source_launch(
-        source, fields, resolution=resolution, dt=dt, grid=grid
-    )
-    _LAUNCH_PLANS[key] = (reference, grid, plan)
-    return plan
-
-
-def _plan_mode_source_launch(
-    source: ModeSource,
-    fields,
-    *,
-    resolution: float,
-    dt: float | None,
-    grid=None,
-) -> ModeLaunchPlan:
-    ndim = np.ndim(fields.permittivity)
-    if ndim == 3:
-        plan_source = _plan_3d_mode_source
-    elif ndim == 2:
-        plan_source = _plan_2d_mode_source
+        reference = None
     else:
+        cached = _LAUNCH_PLANS.get(key)
+        if cached is not None and cached[0]() is fields and cached[1] is grid:
+            return cached[2]
+
+    ndim = np.ndim(fields.permittivity)
+    if ndim not in (2, 3):
         raise ValueError("ModeSource expects a 2D or 3D permittivity grid.")
     if any_nonzero(fields.conductivity):
         raise ValueError(
             "ModeSource does not yet support conductive material profiles; the "
             "mode solve would not match lossy FDTD propagation."
         )
-    if grid is None:
-        grid = getattr(fields, "geometry", None)
-    return plan_source(source, fields, float(resolution), dt, grid=grid)
+    solve = _plan_3d_mode_source if ndim == 3 else _plan_2d_mode_source
+    geometry = getattr(fields, "geometry", None) if grid is None else grid
+    plan = solve(source, fields, float(resolution), dt, grid=geometry)
+    if reference is not None:
+        _LAUNCH_PLANS[key] = (reference, grid, plan)
+    return plan
 
 
 __all__ = [
