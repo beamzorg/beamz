@@ -160,20 +160,16 @@ def _permeable_h_coefficients(
     ):
         shape = mu.shape if mu.ndim else sigma.shape
         base = np.asarray(ops.precompute_h_update_coefficients(np.float32(0), dt)[1])
-        alpha = region_materials.mapped_material(
-            shape,
-            lambda a, b: (a / b) * np.float32(dt) / np.float32(2 * ops.MU_0),
-            sigma,
-            mu,
-        )
-        return (
-            region_materials.mapped_material(
-                shape, lambda a: (np.float32(1) - a) / (np.float32(1) + a), alpha
-            ),
-            region_materials.mapped_material(
-                shape, lambda a, b: (base / b) / (np.float32(1) + a), alpha, mu
-            ),
-        )
+
+        def alpha(a: Any, b: Any) -> Any:
+            # The tiled H operator rounds the loss once before both updates.
+            loss = a / b * np.float32(dt) / np.float32(2 * ops.MU_0)
+            return np.asarray(loss, dtype=np.float32)
+
+        def drive(a: Any, b: Any) -> Any:
+            return base / b / (np.float32(1) + alpha(a, b))
+
+        return region_materials._lossy_pair(shape, alpha, drive, sigma, mu)
     decay, source = precompute(sigma / mu, dt)
     return decay, source / mu
 
@@ -227,32 +223,28 @@ def _pack_below_byte_bound(sources):
 def _pack_cuda_lossless_e_coefficients(decays, sources, *, blocks=False):
     """Return table/ID material buffers for a lossless low-cardinality E update."""
 
-    decay_arrays = tuple(np.asarray(value) for value in decays)
-    if not all(
-        value.ndim == 0 and np.float32(value) == np.float32(1.0)
-        for value in decay_arrays
-    ):
+    if not all(np.ndim(d) == 0 and np.float32(d) == 1 for d in decays):
         return None
-    if blocks:
-        tiled = _pack_below_byte_bound(sources)
-        if tiled is not None:
-            return tiled
-    packed = tuple(_pack_cuda_coefficient_ids(value) for value in sources)
-    values = tuple(value for value in packed if value is not None)
+    if blocks and (tiled := _pack_below_byte_bound(sources)) is not None:
+        return tiled
+
+    # A CUDA launch uses a single encoding. Stop building codebooks as soon
+    # as a stagger cannot be encoded and compare blocks with dense storage.
+    encoded = []
+    for source in sources:
+        pair = _pack_cuda_coefficient_ids(source)
+        if pair is None:
+            encoded.clear()
+            break
+        encoded.append(pair)
     if blocks:
         from .cuda.storage.material_blocks import pack_material_blocks
 
-        baseline_bytes = (
-            sum(a.nbytes + b.nbytes for a, b in values)
-            if len(values) == len(packed)
-            else sum(value.nbytes for value in sources)
-        )
-        tiled = pack_material_blocks(sources, max_bytes=0.75 * baseline_bytes)
-        if tiled is not None:
+        buffers = (v for pair in encoded for v in pair) if encoded else sources
+        budget = 0.75 * sum(v.nbytes for v in buffers)
+        if (tiled := pack_material_blocks(sources, max_bytes=budget)) is not None:
             return tiled
-    if any(value is None for value in packed):
-        return None
-    return tuple(value[0] for value in values), tuple(value[1] for value in values)
+    return tuple(zip(*encoded, strict=True)) if encoded else None
 
 
 def _compile_derivative_metrics(
@@ -268,18 +260,13 @@ def _compile_derivative_metrics(
         for i, axis in enumerate("xyz"[:ndim]):
             widths = material_grid.grid.cell_widths(axis)
             if kind == "axis_uniform":
-                forward[i] = backward[i] = jnp.asarray(
-                    1.0 / float(widths[0]), dtype=jnp.float32
-                )
-            else:
-                periodic = ndim - i - 1 in periodic_axes
-                forward[i] = jnp.asarray(
-                    _inverse_distances(widths, backward=False), dtype=jnp.float32
-                )
-                backward[i] = jnp.asarray(
-                    _inverse_distances(widths, backward=True, periodic=periodic),
-                    dtype=jnp.float32,
-                )
+                metric = jnp.asarray(1.0 / float(widths[0]), dtype=jnp.float32)
+                forward[i] = backward[i] = metric
+                continue
+            periodic = ndim - i - 1 in periodic_axes
+            for reverse, metrics in ((False, forward), (True, backward)):
+                values = _inverse_distances(widths, backward=reverse, periodic=periodic)
+                metrics[i] = jnp.asarray(values, dtype=jnp.float32)
     return DerivativeMetricPlan(*forward, *backward)
 
 
@@ -624,10 +611,14 @@ def _validate_media(
 
 
 def _electric_pairs(
-    fields: CompiledGrid, config: RunConfig, *, region_setup, native, full_tensor
+    fields: CompiledGrid,
+    config: RunConfig,
+    *,
+    region_setup: bool,
+    compact: bool,
+    full_tensor: bool,
 ):
     """Prepare one stagger at a time, then enforce a common CUDA encoding."""
-    compact = config.is_3d and not native
     pack = compact and not config.sharding.enabled and not full_tensor
     blocks = (
         pack
@@ -635,23 +626,20 @@ def _electric_pairs(
         and config.cuda_storage_axes == (0, 1, 2)
     )
 
-    def component(shape, sigma, epsilon, region):
-        pair = (
-            region_materials.electric_coefficients(shape, sigma, epsilon, config.dt)
-            if region_setup
-            else ops.precompute_e_update_coefficients(
-                shape, sigma, epsilon, config.dt, region
+    def component(
+        shape: tuple, sigma: Any, epsilon: Any, region: Any
+    ) -> tuple[Any, Any]:
+        dt = config.dt
+        if region_setup:
+            pair = region_materials.electric_coefficients(shape, sigma, epsilon, dt)
+        else:
+            pair = ops.precompute_e_update_coefficients(
+                shape, sigma, epsilon, dt, region
             )
-        )
         if not compact:
             return pair
         decay, source = map(_elide_uniform_grid, pair)
-        if (
-            blocks
-            and decay.ndim == 0
-            and float(np.asarray(decay)) == 1
-            and source.ndim == 3
-        ):
+        if blocks and source.ndim == 3 and decay.ndim == 0 and float(decay) == 1:
             packed = _pack_below_byte_bound((source,))
             if packed is not None:
                 return packed[0][0], packed[1][0]
@@ -688,10 +676,10 @@ def _compile_coefficients(
     periodic_axes,
     *,
     region_setup: bool,
+    full_tensor: bool,
 ):
     """Assemble and compact each Yee coefficient before freezing the program."""
     media = request.materials
-    full_tensor = media.uses_full_permittivity
     dt = config.dt
     native = request._native_preparation
     cuda = config.backend in {"cuda_streamed", "cuda_mstep"}
@@ -712,48 +700,40 @@ def _compile_coefficients(
         else ops.precompute_h_update_coefficients
     )
 
-    data: dict[str, Any] = {}
+    # Disabled volume coefficients have rank three. The inverse operator
+    # uses rank-one sentinels. Both sets of empty arrays are immutable.
+    empty_inverse = jnp.zeros((0,), dtype=jnp.float32)
+    data: dict[str, Any] = {
+        name: empty_inverse if name.startswith("e_inverse_") else empty
+        for name in UpdateCoefficients._fields
+    }
     permeability = _magnetic_kernel_permeability(media, fields)
     for axis, mu in zip("xyz", permeability, strict=True):
         sigma = getattr(fields, "sigma_m_h" + axis)
-        decay = source = empty
         if compute_h:
             decay, source = _permeable_h_coefficients(sigma, mu, dt, precompute_h)
             if config.is_3d:
                 decay = _elide_uniform_grid(decay, compact=native)
                 source = _elide_uniform_grid(source, compact=native)
-        data["h_decay_" + axis] = decay
-        data["h_source_" + axis] = source
-        data["h_sigma_m_" + axis] = (
-            _elide_zero_conductivity_grid(sigma) if use_material_grids else empty
-        )
+            data["h_decay_" + axis] = decay
+            data["h_source_" + axis] = source
+        if use_material_grids:
+            data["h_sigma_m_" + axis] = _elide_zero_conductivity_grid(sigma)
+            data["e_permittivity_" + axis] = getattr(fields, "eps_" + axis)
+        if use_material_grids or (full_tensor and not cuda):
+            loss = getattr(fields, "sig_" + axis)
+            data["e_conductivity_" + axis] = _elide_zero_conductivity_grid(loss)
 
-    pairs = (
-        ((empty, empty),) * 3
-        if use_material_grids
-        else _electric_pairs(
+    if not use_material_grids:
+        pairs = _electric_pairs(
             fields,
             config,
             region_setup=region_setup,
-            native=native,
+            compact=config.is_3d and not native,
             full_tensor=full_tensor,
         )
-    )
-    empty_inverse = jnp.zeros((0,), dtype=jnp.float32)
-    data["e_inverse_offdiagonal"] = empty_inverse
-    keep_loss = use_material_grids or (full_tensor and not cuda)
-    for axis, (decay, source) in zip("xyz", pairs, strict=True):
-        data["e_decay_" + axis] = decay
-        data["e_source_" + axis] = source
-        data["e_conductivity_" + axis] = (
-            _elide_zero_conductivity_grid(getattr(fields, "sig_" + axis))
-            if keep_loss
-            else empty
-        )
-        data["e_permittivity_" + axis] = (
-            getattr(fields, "eps_" + axis) if use_material_grids else empty
-        )
-        data["e_inverse_diagonal_" + axis] = empty_inverse
+        for axis, pair in zip("xyz", pairs, strict=True):
+            data["e_decay_" + axis], data["e_source_" + axis] = pair
 
     electric_inverse = None
     if full_tensor:
@@ -771,20 +751,12 @@ def _compile_coefficients(
 
         # CCPR poles fold their implicit E' coupling into the kernel tensors,
         # on top of any vacuum box owned by the static tensor plan.
-        support_tensors = (
-            electric_kernel_tensors(
-                fields, dt, _seam_phases(fields, periodic_axes), base=tensors
-            )
-            or tensors
-        )
-        components = tuple(
-            "E" + axis for axis in "xyz" if "eps_" + axis in support_tensors
-        )
+        phases = _seam_phases(fields, periodic_axes)
+        support = electric_kernel_tensors(fields, dt, phases, base=tensors) or tensors
+        components = tuple("E" + a for a in "xyz" if "eps_" + a in support)
         # Conductive loss enters as the semi-implicit (eps + sigma dt / 2 eps0)^-1.
-        diagonal, cross = _tensor_inverse(
-            fields, components, dt, support_tensors, lossy=lossy
-        )
-        if support_tensors is media.yee_tensors:
+        diagonal, cross = _tensor_inverse(fields, components, dt, support, lossy=lossy)
+        if support is media.yee_tensors:
             electric_inverse = diagonal, cross
         for name, value in diagonal.items():
             data["e_inverse_diagonal_" + name[-1]] = jnp.asarray(value)
@@ -892,7 +864,13 @@ def compile_simulation(request: SimulationRequest) -> CompiledProgram:
         fields, tensors = vacuum_coefficient_grid(logical_grid, periodic)
     layout = sharding.layout
     coefficients, electric_inverse = _compile_coefficients(
-        request, fields, config, tensors, periodic, region_setup=region_setup
+        request,
+        fields,
+        config,
+        tensors,
+        periodic,
+        region_setup=region_setup,
+        full_tensor=full_tensor,
     )
     boundary = _compile_boundary(fields, config, boundary_data)
     coefficients, boundary = lower_compiled_arrays(coefficients, boundary, layout)
