@@ -8,7 +8,7 @@ Real poles therefore contribute twice, too.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import cast
+from typing import Any, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -150,6 +150,51 @@ class PoleResidue(Material):
         )
 
 
+def _optical_samples(
+    wavelengths: Any, n: Any, k: Any, *, ordered: bool
+) -> tuple[np.ndarray, np.ndarray, float, NDArray[np.complex128]]:
+    """Normalize angular frequencies and retain the complex index for diagnostics."""
+    wl, n, k = (np.asarray(v, dtype=float) for v in (wavelengths, n, k))
+    error = (
+        "Require matching finite, unique wavelengths>0, n>0, k>=0."
+        if ordered
+        else "Expected matching finite wavelength,n,k vectors with wavelength,n>0 and k>=0."
+    )
+    if wl.ndim != 1 or wl.size < 4 or not wl.shape == n.shape == k.shape:
+        raise ValueError(error)
+    if (
+        not np.isfinite([wl, n, k]).all()
+        or wl.min() <= 0
+        or n.min() <= 0
+        or k.min() < 0
+    ):
+        raise ValueError(error)
+    index = n + 1j * k
+    if ordered:
+        order = np.argsort(wl)
+        wl, index = wl[order], index[order]
+        if np.any(wl[1:] == wl[:-1]):
+            raise ValueError(error)
+    frequency = LIGHT_SPEED / wl
+    scale = 2 * np.pi * np.sqrt(frequency.min() * frequency.max())
+    return frequency, 2 * np.pi * frequency / scale, scale, index
+
+
+def _stack(values: NDArray[np.complex128], weights: Any) -> np.ndarray:
+    """Stack real and imaginary residuals in the same order as the design matrix."""
+    return np.concatenate((values.real * weights[0], values.imag * weights[1]))
+
+
+def _index_errors(
+    epsilon: NDArray[np.complex128], index: NDArray[np.complex128]
+) -> dict[str, float]:
+    delta: NDArray[np.complex128] = np.sqrt(epsilon) - index
+    return {
+        "rms_n": float(np.sqrt(np.mean(delta.real**2))),
+        "rms_k": float(np.sqrt(np.mean(delta.imag**2))),
+    }
+
+
 def fit_nk(wavelengths, n, k, *, num_poles=9, weights=(1.0, 1.0), max_nfev=300):
     """Fit passive Lorentz oscillators to tabulated n,k (wavelengths in metres).
 
@@ -157,49 +202,25 @@ def fit_nk(wavelengths, n, k, *, num_poles=9, weights=(1.0, 1.0), max_nfev=300):
     passive Lorentz terms. The weighted complex-index residual is minimized;
     an error report is returned rather than silently claiming a target tolerance.
     """
-    wl, n, k = [np.asarray(x, dtype=float) for x in (wavelengths, n, k)]
-    if (
-        wl.ndim != 1
-        or wl.shape != n.shape
-        or wl.shape != k.shape
-        or wl.size < 4
-        or not np.isfinite([wl, n, k]).all()
-        or np.any(wl <= 0)
-        or np.any(n <= 0)
-        or np.any(k < 0)
-    ):
-        raise ValueError(
-            "Expected matching finite wavelength,n,k vectors with wavelength,n>0 and k>=0."
-        )
+    f, w, scale, index = _optical_samples(wavelengths, n, k, ordered=False)
     if num_poles < 1 or len(weights) != 2 or min(weights) <= 0:
         raise ValueError("Require positive pole count and residual weights.")
-    f = LIGHT_SPEED / wl
-    scale = 2 * np.pi * np.sqrt(f.min() * f.max())
-    w = 2 * np.pi * f / scale
-    target = (n + 1j * k) ** 2
+    target = index**2
     resonances = np.linspace(w.min() * 0.8, w.max() * 1.3, num_poles)
     if num_poles == 1:
         resonances[:] = w.max() * 1.3
     dampings = np.full(num_poles, (w.max() - w.min()) / num_poles * 1.5)
 
+    omega = w[:, None]
+
     def basis(r, g):
-        return r[None, :] ** 2 / (
-            r[None, :] ** 2 - w[:, None] ** 2 - 1j * w[:, None] * g[None, :]
-        )
+        return r**2 / (r**2 - omega**2 - 1j * omega * g)
 
     b = np.c_[np.ones(w.size), basis(resonances, dampings)]
-    amplitudes = nnls(
-        np.r_[b.real * weights[0], b.imag * weights[1]],
-        np.r_[target.real * weights[0], target.imag * weights[1]],
-    )[0]
-    x0 = np.log(
-        np.r_[
-            max(amplitudes[0], 1.00001),
-            np.maximum(amplitudes[1:], 1e-5),
-            resonances,
-            dampings,
-        ]
-    )
+    amplitudes, _ = nnls(_stack(b, weights), _stack(target, weights))
+    amplitudes = np.maximum(amplitudes, 1e-5)
+    amplitudes[0] = max(amplitudes[0], 1.00001)
+    x0 = np.log(np.r_[amplitudes, resonances, dampings])
 
     def unpack(x):
         e, s, r, g = np.split(np.exp(x), [1, 1 + num_poles, 1 + 2 * num_poles])
@@ -207,8 +228,7 @@ def fit_nk(wavelengths, n, k, *, num_poles=9, weights=(1.0, 1.0), max_nfev=300):
 
     def residual(x):
         e, s, r, g = unpack(x)
-        delta = np.sqrt(e + basis(r, g) @ s) - (n + 1j * k)
-        return np.r_[delta.real * weights[0], delta.imag * weights[1]]
+        return _stack(np.sqrt(e + basis(r, g) @ s) - index, weights)
 
     result = least_squares(
         residual,
@@ -232,13 +252,10 @@ def fit_nk(wavelengths, n, k, *, num_poles=9, weights=(1.0, 1.0), max_nfev=300):
         else:
             poles.extend([(a1, c / 2), (a2, -c / 2)])
     material = PoleResidue(e, poles, frequency_range=(f.min(), f.max()))
-    fitted_nk: NDArray[np.complex128] = np.sqrt(material.eps_model(f))
+    fitted = material.eps_model(f)
     return material, {
-        "rms_epsilon": float(
-            np.sqrt(np.mean(abs(material.eps_model(f) - target) ** 2))
-        ),
-        "rms_n": float(np.sqrt(np.mean((fitted_nk.real - n) ** 2))),
-        "rms_k": float(np.sqrt(np.mean((fitted_nk.imag - k) ** 2))),
+        "rms_epsilon": float(np.sqrt(np.mean(abs(fitted - target) ** 2))),
+        **_index_errors(fitted, index),
         "optimizer_success": bool(result.success),
         "evaluations": int(result.nfev),
     }

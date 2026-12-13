@@ -14,8 +14,7 @@ import numpy as np
 from numpy.typing import NDArray
 from scipy.optimize import LinearConstraint, OptimizeResult, minimize, minimize_scalar
 
-from beamz.const import LIGHT_SPEED
-from beamz.design.dispersion import PoleResidue
+from beamz.design.dispersion import PoleResidue, _index_errors, _optical_samples, _stack
 
 
 def _basis(omega, poles) -> NDArray[np.complex128]:
@@ -34,17 +33,14 @@ def _basis(omega, poles) -> NDArray[np.complex128]:
 
 def _expand(poles, coefficients):
     expanded, residues = [], []
-    index = 0
+    values = iter(coefficients)
     for pole in poles:
-        if pole.imag == 0:
-            expanded.append(pole)
-            residues.append(complex(coefficients[index]))
-            index += 1
-        else:
-            c = complex(*coefficients[index : index + 2])
-            expanded.extend((pole, pole.conjugate()))
-            residues.extend((c, c.conjugate()))
-            index += 2
+        c = complex(next(values), next(values) if pole.imag else 0)
+        expanded.append(pole)
+        residues.append(c)
+        if pole.imag:
+            expanded.append(pole.conjugate())
+            residues.append(c.conjugate())
     return np.asarray(expanded), np.asarray(residues)
 
 
@@ -66,17 +62,12 @@ def _canonical_poles(roots):
     return np.asarray(sorted(poles, key=lambda p: (abs(p.imag), p.real)))
 
 
-def _stack(values, weights):
-    return np.concatenate((values.real * weights[0], values.imag * weights[1]))
-
-
 def _least_squares(matrix, rhs):
     norms = np.maximum(np.linalg.norm(matrix, axis=0), 1e-30)
     return np.linalg.lstsq(matrix / norms, rhs, rcond=1e-12)[0] / norms
 
 
-def _relocate(omega, target, poles, epsilon_inf, weights, relaxed):
-    basis = _basis(omega, poles)
+def _relocate(basis, target, poles, epsilon_inf, weights, relaxed):
     matrix = np.column_stack((basis, -target[:, None] * basis))
     count = basis.shape[1]
     if relaxed:
@@ -91,7 +82,7 @@ def _relocate(omega, target, poles, epsilon_inf, weights, relaxed):
         )
         constant = solution[-1]
         if abs(constant) < 1e-8:
-            return _relocate(omega, target, poles, epsilon_inf, weights, False)
+            return _relocate(basis, target, poles, epsilon_inf, weights, False)
     else:
         solution = _least_squares(
             _stack(matrix, weights), _stack(target - epsilon_inf, weights)
@@ -108,11 +99,10 @@ def _trial(omega, target, poles, epsilon_inf, weights, relaxed, num_iters):
     # give the best fit after passivity enforcement.
     candidates = []
     max_entries = len(poles)
+    rhs = _stack(target - epsilon_inf, weights)
     for iteration in range(num_iters):
         basis = _basis(omega, poles)
-        coefficients = _least_squares(
-            _stack(basis, weights), _stack(target - epsilon_inf, weights)
-        )
+        coefficients = _least_squares(_stack(basis, weights), rhs)
         error = float(
             np.mean(_stack(basis @ coefficients + epsilon_inf - target, weights) ** 2)
         )
@@ -125,7 +115,7 @@ def _trial(omega, target, poles, epsilon_inf, weights, relaxed, num_iters):
         if error < 1e-26:
             break
         try:
-            updated = _relocate(omega, target, poles, epsilon_inf, weights, relaxed)
+            updated = _relocate(basis, target, poles, epsilon_inf, weights, relaxed)
         except (ValueError, np.linalg.LinAlgError, FloatingPointError):
             break
         if not np.isfinite(updated).all():
@@ -151,49 +141,41 @@ def _audit_grid(omega, poles):
     return np.unique(grid[grid > 0])
 
 
-def _refined_minima(poles, coefficients, grid, loss):
-    """Locate between-sample loss minima in log frequency."""
-    indices = (
-        np.flatnonzero(
-            (loss[1:-1] < loss[:-2]) & (loss[1:-1] < loss[2:]) & (loss[1:-1] < 1e-7)
-        )
-        + 1
-    )
+def _audit_loss(poles, coefficients, grid, basis):
+    """Report the worst loss and the locations needed to constrain the next fit."""
+    loss = basis @ coefficients
+    mid = loss[1:-1]
+    minima = np.flatnonzero((mid < loss[:-2]) & (mid < loss[2:]) & (mid < 1e-7)) + 1
+    worst = np.argmin(loss)
+    minimum = float(loss[worst])
+
+    def objective(log_frequency: float) -> float:
+        w = np.exp(log_frequency)
+        return float((_basis([w], poles).imag @ coefficients)[0] / (w / (1 + w * w)))
+
     # Ignore roundoff-only oscillations in the asymptotic tails unless negative.
-    indices = indices[np.argsort(loss[indices])[:64]]
-    frequencies, values = [], []
-    for index in indices:
-
-        def objective(log_frequency):
-            w = np.exp(log_frequency)
-            return float(
-                (_basis([w], poles).imag @ coefficients)[0] / (w / (1 + w * w))
-            )
-
+    refined = []
+    for i in minima[np.argsort(loss[minima])[:64]]:
+        bounds = np.log(grid[i - 1 : i + 2 : 2])
         result = cast(
             OptimizeResult,
             minimize_scalar(
-                objective,
-                bounds=np.log(grid[index - 1 : index + 2 : 2]),
-                method="bounded",
-                options={"xatol": 1e-12},
+                objective, bounds=bounds, method="bounded", options={"xatol": 1e-12}
             ),
         )
-        frequencies.append(float(np.exp(result.x)))
-        values.append(float(result.fun))
-    return np.asarray(frequencies), np.asarray(values)
+        refined.append(float(np.exp(result.x)))
+        minimum = min(minimum, float(result.fun))
+    return minimum, refined, grid[np.r_[minima[loss[minima] < 0], worst]]
 
 
 def _passive_residues(omega, target, poles, coefficients, epsilon_inf, weights):
-    basis = _basis(omega, poles)
-    matrix = _stack(basis, weights)
-    rhs = _stack(target - epsilon_inf, weights)
     audit = _audit_grid(omega, poles)
     audit_basis = _basis(audit, poles).imag / (audit / (1 + audit**2))[:, None]
-    loss = audit_basis @ coefficients
-    extra, minima = _refined_minima(poles, coefficients, audit, loss)
-    if min(loss.min(), minima.min(initial=np.inf)) >= -1e-10:
-        return coefficients, float(min(loss.min(), minima.min(initial=np.inf)))
+    minimum, extra, _ = _audit_loss(poles, coefficients, audit, audit_basis)
+    if minimum >= -1e-10:
+        return coefficients, minimum
+    matrix = _stack(_basis(omega, poles), weights)
+    rhs = _stack(target - epsilon_inf, weights)
     # Whiten the quadratic objective so near-collinear real-pole bases do not
     # make SLSQP operate on a poorly conditioned Hessian.
     u, singular, vt = np.linalg.svd(matrix, full_matrices=False)
@@ -216,18 +198,11 @@ def _passive_residues(omega, target, poles, coefficients, epsilon_inf, weights):
             options={"maxiter": 1000, "ftol": 1e-12},
         )
         x = result.x
-        loss = audit_basis @ (transform @ x)
-        extra, refined = _refined_minima(poles, transform @ x, audit, loss)
-        minimum = min(loss.min(), refined.min(initial=np.inf))
+        candidate = transform @ x
+        minimum, extra, violations = _audit_loss(poles, candidate, audit, audit_basis)
         if result.success and minimum >= -1e-10:
-            return transform @ x, float(minimum)
-        minima = (
-            np.flatnonzero(
-                (loss[1:-1] < loss[:-2]) & (loss[1:-1] < loss[2:]) & (loss[1:-1] < 0)
-            )
-            + 1
-        )
-        checks = np.unique(np.r_[checks, extra, audit[minima], audit[np.argmin(loss)]])
+            return candidate, minimum
+        checks = np.unique(np.r_[checks, extra, violations])
     return None
 
 
@@ -254,19 +229,7 @@ def fit_nk_vector(
     Passivity is sampled over seven decades on either side of the fit band,
     with extra samples around resonances. No global passivity proof is claimed.
     """
-    wl, n, k = [np.asarray(v, dtype=float) for v in (wavelengths, n, k)]
-    if (
-        wl.ndim != 1
-        or wl.shape != n.shape
-        or wl.shape != k.shape
-        or wl.size < 4
-        or not np.isfinite([wl, n, k]).all()
-        or np.any(wl <= 0)
-        or np.any(n <= 0)
-        or np.any(k < 0)
-        or len(np.unique(wl)) != len(wl)
-    ):
-        raise ValueError("Require matching finite, unique wavelengths>0, n>0, k>=0.")
+    frequency, omega, scale, index = _optical_samples(wavelengths, n, k, ordered=True)
     weights = np.asarray(weights, dtype=float)
     if (
         weights.shape != (2,)
@@ -285,15 +248,12 @@ def fit_nk_vector(
             "Require positive integer orders/iterations, positive weights, epsilon_inf>=1, tolerance>=0."
         )
     weights = weights / weights.mean()
-    order = np.argsort(wl)
-    frequency = LIGHT_SPEED / wl[order]
-    scale = 2 * np.pi * np.sqrt(frequency.min() * frequency.max())
-    omega = 2 * np.pi * frequency / scale
-    target = (n[order] + 1j * k[order]) ** 2
+    target = index**2
     best = None
     trials = 0
     for count in range(1, max_poles + 1):
-        for relaxed, real, logarithmic in product((False, True), repeat=3):
+        for options in product((False, True), repeat=3):
+            relaxed, real, logarithmic = options
             spacing = np.geomspace if logarithmic else np.linspace
             initial = spacing(omega.min(), omega.max(), count)
             poles = -initial.astype(complex) if real else -initial * (0.01 + 1j)
@@ -312,36 +272,16 @@ def fit_nk_vector(
                 if passive is None:
                     continue
                 coefficients, minimum = passive
-                error = float(
-                    np.sqrt(
-                        2
-                        * np.mean(
-                            _stack(
-                                epsilon_inf
-                                + _basis(omega, poles) @ coefficients
-                                - target,
-                                weights,
-                            )
-                            ** 2
-                        )
-                    )
-                )
+                delta = epsilon_inf + _basis(omega, poles) @ coefficients - target
+                error = float(np.sqrt(2 * np.mean(_stack(delta, weights) ** 2)))
                 if best is None or error < best[0]:
-                    best = (
-                        error,
-                        poles,
-                        coefficients,
-                        minimum,
-                        iterations,
-                        relaxed,
-                        real,
-                        logarithmic,
-                    )
+                    best = (error, poles, coefficients, minimum, iterations, options)
         if best is not None and best[0] <= tolerance_rms:
             break
     if best is None:
         raise RuntimeError("No fit passed residue optimization and passivity checks.")
-    error, poles, coefficients, minimum, iterations, relaxed, real, logarithmic = best
+    error, poles, coefficients, minimum, iterations, options = best
+    relaxed, real, logarithmic = options
     full_poles, residues = _expand(poles, coefficients)
     pairs = [
         (p * scale, c * scale / (2 if p.imag == 0 else 1))
@@ -351,7 +291,6 @@ def fit_nk_vector(
     model = PoleResidue(
         epsilon_inf, pairs, frequency_range=(frequency.min(), frequency.max())
     )
-    fitted: NDArray[np.complex128] = np.sqrt(model.eps_model(frequency))
     return model, {
         "method": "Independent scalar vector fitting with constrained passive residues",
         "weighted_rms_epsilon": error,
@@ -370,6 +309,5 @@ def fit_nk_vector(
         "logspacing": logarithmic,
         "passivity_audit_min": minimum,
         "optimizer_success": True,
-        "rms_n": float(np.sqrt(np.mean((fitted.real - n[order]) ** 2))),
-        "rms_k": float(np.sqrt(np.mean((fitted.imag - k[order]) ** 2))),
+        **_index_errors(model.eps_model(frequency), index),
     }
