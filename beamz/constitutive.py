@@ -110,26 +110,27 @@ def lossy_tensor_inverse(support, shared_tensor, losses, shared):
 
 def fit_array_to_shape(arr, target_shape, *, pad_value=0.0):
     """Crop or high-pad a JAX array to one static component shape."""
-    arr = jnp.asarray(arr)
-    target_shape = tuple(int(value) for value in target_shape)
-    if arr.ndim != len(target_shape):
-        raise ValueError(
-            f"Cannot fit rank-{arr.ndim} array to rank-{len(target_shape)} shape"
-        )
-    out = arr[
-        tuple(
-            slice(0, min(int(size), target))
-            for size, target in zip(arr.shape, target_shape, strict=True)
-        )
-    ]
-    padding = tuple(
-        (0, max(0, target - int(size)))
-        for size, target in zip(out.shape, target_shape, strict=True)
+    values = jnp.asarray(arr)
+    return _fit_shape(
+        values, target_shape, jnp, jnp.asarray(pad_value, dtype=values.dtype)
     )
+
+
+def _fit_shape(values, shape: tuple, xp, fill):
+    """Apply the same high-side crop and padding to NumPy and JAX storage."""
+    shape = tuple(map(int, shape))
+    if values.ndim != len(shape):
+        raise ValueError(
+            f"Cannot fit rank-{values.ndim} array to rank-{len(shape)} shape"
+        )
+    if values.shape == shape:
+        return values
+    cropped = values[tuple(slice(0, n) for n in shape)]
+    pads = tuple((0, n - size) for size, n in zip(cropped.shape, shape, strict=True))
     return (
-        jnp.pad(out, padding, constant_values=jnp.asarray(pad_value, dtype=arr.dtype))
-        if any(high for _, high in padding)
-        else out
+        xp.pad(cropped, pads, constant_values=fill)
+        if any(high for _, high in pads)
+        else cropped
     )
 
 

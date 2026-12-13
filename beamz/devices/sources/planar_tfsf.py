@@ -13,6 +13,7 @@ import numpy as np
 from numpy.typing import DTypeLike
 
 from beamz._plane_array import physical_crop
+from beamz._region_array import active_bounds
 from beamz.design.grid import RectilinearGrid
 from beamz.devices._immutable import readonly_array
 from beamz.devices.modes.discrete import ComponentIndex
@@ -297,18 +298,9 @@ def crop_local_residual(
     mask = np.abs(values) > float(atol)
     if not np.any(mask):
         return None
-    local_crop = []
-    for axis in range(mask.ndim):
-        occupied = np.flatnonzero(
-            mask.any(axis=tuple(d for d in range(mask.ndim) if d != axis))
-        )
-        local_crop.append(slice(int(occupied[0]), int(occupied[-1]) + 1))
-    local_crop = tuple(local_crop)
+    local_crop = tuple(slice(a, b) for a, b in active_bounds(mask))
     global_crop = tuple(
-        slice(
-            int(parent.start or 0) + int(child.start or 0),
-            int(parent.start or 0) + int(child.stop or 0),
-        )
+        slice((parent.start or 0) + child.start, (parent.start or 0) + child.stop)
         for parent, child in zip(local_index, local_crop, strict=True)
     )
     return ModeSource3DResidual(

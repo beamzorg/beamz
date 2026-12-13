@@ -14,6 +14,7 @@ import numpy as np
 from jax.core import Tracer
 
 from beamz._region_array import RegionArray, place_region_array
+from beamz.constitutive import _fit_shape
 from beamz.lattice import _FIELD_COMPONENTS
 from beamz.simulation.distributed import MESH_AXIS, field_spec
 from beamz.simulation.model import (
@@ -140,32 +141,10 @@ def build_sharding_plan(
 
 def _pad_high_to_shape(arr, shape: tuple[int, ...], *, pad_value=0.0):
     # Preserve NumPy setup arrays on the host and use the same crop/pad recipe for JAX.
-    target_shape = tuple(int(v) for v in shape)
     if isinstance(arr, RegionArray):
-        return arr.padded(target_shape, pad_value)
+        return arr.padded(tuple(map(int, shape)), pad_value)
     xp = np if _is_host_array(arr) else jnp
-    arr = xp.asarray(arr)
-    if tuple(arr.shape) == target_shape:
-        return arr
-    if arr.ndim != len(target_shape):
-        raise ValueError(
-            f"Cannot fit rank-{arr.ndim} array to rank-{len(target_shape)} shape"
-        )
-    out = arr[
-        tuple(
-            slice(0, min(int(size), target))
-            for size, target in zip(arr.shape, target_shape, strict=True)
-        )
-    ]
-    padding = tuple(
-        (0, max(0, target - int(size)))
-        for size, target in zip(out.shape, target_shape, strict=True)
-    )
-    return (
-        xp.pad(out, padding, mode="constant", constant_values=pad_value)
-        if any(high for _, high in padding)
-        else out
-    )
+    return _fit_shape(xp.asarray(arr), shape, xp, pad_value)
 
 
 def _crop_high_to_shape(arr, shape: tuple[int, ...]) -> jnp.ndarray:
@@ -175,42 +154,22 @@ def _crop_high_to_shape(arr, shape: tuple[int, ...]) -> jnp.ndarray:
     return jnp.asarray(arr)[slices]
 
 
-_COEFFICIENT_COMPONENTS = {
-    **{
-        f"h_{kind}_{axis}": f"H{axis}"
-        for axis in "xyz"
-        for kind in ("decay", "source", "sigma_m")
-    },
-    **{
-        f"e_{kind}_{axis}": f"E{axis}"
-        for axis in "xyz"
-        for kind in (
-            "decay",
-            "source",
-            "conductivity",
-            "permittivity",
-            "inverse_diagonal",
-        )
-    },
-    "e_inverse_offdiagonal": "Node",
-}
-
-
 def _lower_coefficients(coefficients, layout: ShardingLayout):
     """Pad compiled material coefficients without recreating a fields object."""
     if not layout.enabled:
         return coefficients
     updates = {}
-    for name, component in _COEFFICIENT_COMPONENTS.items():
-        value = getattr(coefficients, name)
+    for name, value in coefficients._asdict().items():
         shape = np.shape(value)
         if not shape or 0 in shape:
             continue
         neutral = 1.0 if "_decay_" in name or "_permittivity_" in name else 0.0
-        if component == "Node":
+        if name == "e_inverse_offdiagonal":
             axes = zip(*layout.padded_shapes.values(), strict=True)
             target_shape = (*map(max, axes), shape[-1])
         else:
+            # Component coefficients are named <phase>_<quantity>_<axis>.
+            component = name[0].upper() + name[-1]
             target_shape = layout.padded_shapes[component]
         updates[name] = _pad_high_to_shape(value, target_shape, pad_value=neutral)
     return coefficients._replace(**updates)

@@ -16,6 +16,16 @@ from beamz._plane_array import material_planes
 TILE_BYTES = 16 * 1024 * 1024
 
 
+def active_bounds(active: np.ndarray) -> tuple[tuple[int, int], ...]:
+    """Bounding intervals for a nonempty mask, without a list of occupied voxels."""
+    bounds = []
+    for axis in range(active.ndim):
+        other = tuple(d for d in range(active.ndim) if d != axis)
+        occupied = np.flatnonzero(active.any(axis=other))
+        bounds.append((int(occupied[0]), int(occupied[-1]) + 1))
+    return tuple(bounds)
+
+
 def tiles(shape, dtype, budget=None):
     """Yield rectangular tiles, bounding all dimensions (including large planes)."""
     budget = TILE_BYTES if budget is None else budget

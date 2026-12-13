@@ -5,6 +5,8 @@ from dataclasses import dataclass
 import jax
 import numpy as np
 
+from beamz._region_array import active_bounds
+
 
 @jax.tree_util.register_pytree_node_class
 @dataclass(frozen=True)
@@ -41,12 +43,7 @@ def compact_tensor_region(values):
     active = np.any(values != 0, axis=-1)
     if not np.any(active):
         return values
-    bounds = []
-    for axis in range(active.ndim):
-        occupied = np.flatnonzero(
-            np.any(active, axis=tuple(i for i in range(active.ndim) if i != axis))
-        )
-        bounds.append((int(occupied[0]), int(occupied[-1]) + 1))
+    bounds = active_bounds(active)
     volume = np.prod(
         [
             min(count, stop + 1) - max(0, start - 1)
@@ -56,4 +53,4 @@ def compact_tensor_region(values):
     if volume > 0.5 * active.size:
         return values
     region = tuple(slice(start, stop) for start, stop in bounds)
-    return TensorRegion(values[region].copy(), tuple(bounds), active.shape)
+    return TensorRegion(values[region].copy(), bounds, active.shape)

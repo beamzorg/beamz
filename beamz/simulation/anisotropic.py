@@ -43,6 +43,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from beamz._region_array import active_bounds
 from beamz.const import EPS_0, MU_0
 from beamz.constitutive import (
     _support_offsets,
@@ -530,18 +531,6 @@ def _make_box(family: str, active: np.ndarray, grid, periodic) -> YeeBox:
     cells = tuple(slice(*b) for b in bounds)
     components = _active_components(family, grid)
 
-    def site(component: str) -> tuple:
-        offsets = _support_offsets(component)
-        return tuple(
-            slice(s.start, s.stop + (offsets[a] == 0))
-            for a, s in zip(axes, cells, strict=True)
-        )
-
-    def shape(part: tuple) -> tuple[int, ...]:
-        return tuple(s.stop - s.start for s in part)
-
-    slices = tuple(map(site, components))
-    shared = site(_SHARED[family])
     widths = None
     if grid.material_grid.metric_kind != "isotropic_uniform":
         widths = tuple(
@@ -558,6 +547,27 @@ def _make_box(family: str, active: np.ndarray, grid, periodic) -> YeeBox:
         for i, phase in sorted((periodic or {}).items())
         if bounds[i] == (0, active.shape[i])
     )
+    return _yee_box(family, components, cells, widths, seams)
+
+
+def _yee_box(
+    family: str, components: tuple, cells: tuple, widths, seams: tuple
+) -> YeeBox:
+    """Derive all field sites from whole cells, including their outer nodes."""
+    axes = "zyx"[-len(cells) :]
+
+    def site(component: str) -> tuple:
+        offsets = _support_offsets(component)
+        return tuple(
+            slice(s.start, s.stop + (offsets[a] == 0))
+            for a, s in zip(axes, cells, strict=True)
+        )
+
+    def shape(part: tuple) -> tuple[int, ...]:
+        return tuple(s.stop - s.start for s in part)
+
+    slices = tuple(map(site, components))
+    shared = site(_SHARED[family])
     return YeeBox(
         family,
         components,
@@ -579,12 +589,9 @@ def _cell_bounds(active_cells: np.ndarray, periodic):
     axis becomes a seam of the box.
     """
     bounds = []
-    for axis in range(active_cells.ndim):
-        other = tuple(i for i in range(active_cells.ndim) if i != axis)
-        occupied = np.flatnonzero(np.any(active_cells, axis=other))
+    for axis, (a, b) in enumerate(active_bounds(active_cells)):
         count = active_cells.shape[axis]
-        start = max(0, int(occupied[0]) - _HALO)
-        stop = min(count, int(occupied[-1]) + 1 + _HALO)
+        start, stop = max(0, a - _HALO), min(count, b + _HALO)
         if axis in (periodic or {}) and (start == 0 or stop == count):
             start, stop = 0, count
         bounds.append((start, stop))
