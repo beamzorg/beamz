@@ -73,24 +73,7 @@ def solve_diagonal_scipy_reference(
     material tensors.
     """
 
-    return _solve_reference(
-        eps_tensor,
-        mu_tensor,
-        dlf,
-        dlb,
-        num_modes=num_modes,
-        neff_guess=neff_guess,
-        direction=direction,
-        derivative_scale=derivative_scale,
-        omega=omega,
-        num_pml=num_pml,
-        pml_profile=pml_profile,
-        dmin_pml=dmin_pml,
-        dmin_pmc=dmin_pmc,
-        krylov_dim=krylov_dim,
-        initial_vector=initial_vector,
-        diagonal=True,
-    )
+    return _solve_reference(diagonal=True, **locals())
 
 
 def solve_tensorial_scipy_reference(
@@ -113,24 +96,7 @@ def solve_tensorial_scipy_reference(
 ) -> SparseSolveResult:
     """Solve the first-order tensorial sparse eigenproblem with SciPy/ARPACK."""
 
-    return _solve_reference(
-        eps_tensor,
-        mu_tensor,
-        dlf,
-        dlb,
-        num_modes=num_modes,
-        neff_guess=neff_guess,
-        direction=direction,
-        derivative_scale=derivative_scale,
-        omega=omega,
-        num_pml=num_pml,
-        pml_profile=pml_profile,
-        dmin_pml=dmin_pml,
-        dmin_pmc=dmin_pmc,
-        krylov_dim=krylov_dim,
-        initial_vector=initial_vector,
-        diagonal=False,
-    )
+    return _solve_reference(diagonal=False, **locals())
 
 
 def _solve_reference(

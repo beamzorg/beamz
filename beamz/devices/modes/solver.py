@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 import numpy as np
 import xarray as xr
@@ -71,52 +71,14 @@ def solve_grid(
     Returned fields carry component-specific native Yee coordinates at the
     reference cross-section.
     """
-    material_grid = Materials.from_components(
-        eps_xx=eps_xx,
-        eps_yy=eps_yy,
-        eps_zz=eps_zz,
-        eps_xy=eps_xy,
-        eps_xz=eps_xz,
-        eps_yx=eps_yx,
-        eps_yz=eps_yz,
-        eps_zx=eps_zx,
-        eps_zy=eps_zy,
-        mu_xx=mu_xx,
-        mu_yy=mu_yy,
-        mu_zz=mu_zz,
-        mu_xy=mu_xy,
-        mu_xz=mu_xz,
-        mu_yx=mu_yx,
-        mu_yz=mu_yz,
-        mu_zx=mu_zx,
-        mu_zy=mu_zy,
-        x_edges=x_edges,
-        y_edges=y_edges,
-        normal_axis=normal_axis,
-        normal_coordinate=normal_coordinate,
-    )
-
-    # Once the component arrays have been normalized into Materials, the full
-    # solve path is identical to solve_modes.
-    return _solve_materials(
-        material_grid=material_grid,
-        freqs=freqs,
-        wavelength=wavelength,
-        num_modes=num_modes,
-        target_neff=target_neff,
-        pml=pml,
-        boundary=boundary,
-        direction=direction,
-        components=components,
-        krylov_dim=krylov_dim,
-        bend_radius=bend_radius,
-        bend_axis=bend_axis,
-    )
+    # The two keyword-only contracts partition the public signature into
+    # solver options and Materials.from_components inputs.
+    return _solve_materials(**locals())
 
 
 def _solve_materials(
     *,
-    material_grid: Materials,
+    material_grid: Materials | None = None,
     freqs: Sequence[float] | None = None,
     wavelength: float | Sequence[float] | None = None,
     num_modes: int = 1,
@@ -128,22 +90,22 @@ def _solve_materials(
     krylov_dim: int | None = None,
     bend_radius: float | None = None,
     bend_axis: Literal["x", "y"] = "x",
+    **raster: Any,
 ) -> Result:
-    """Solve modes for an already-rasterized material tensor grid.
-
-    This is the preferred BeamZ integration point. BeamZ owns geometry and
-    material rasterization; this package owns the sparse SciPy mode solve and
-    field reconstruction on the supplied grid.
-    """
-    if not isinstance(material_grid, Materials):
-        raise TypeError("material_grid must be a Materials")
-
-    # Validate edge arrays against the tensor shape and resolve the frequency
-    # input before any expensive sparse work starts.
-    grid = material_grid.grid
+    if material_grid is None:
+        # Grid construction already validated the coordinates and tensor dimensions.
+        material_grid = Materials.from_components(**raster)
+        grid = material_grid.grid
+        x_edges, y_edges = np.asarray(grid.x_edges), np.asarray(grid.y_edges)
+    else:
+        if not isinstance(material_grid, Materials) or raster:
+            raise TypeError(
+                "material_grid must be a Materials supplied without component arrays"
+            )
+        grid = material_grid.grid
+        x_edges = _validate_edges("x_edges", grid.x_edges, grid.shape[0])
+        y_edges = _validate_edges("y_edges", grid.y_edges, grid.shape[1])
     shape = grid.shape
-    x_edges = _validate_edges("x_edges", grid.x_edges, shape[0])
-    y_edges = _validate_edges("y_edges", grid.y_edges, shape[1])
     solve_freqs = _resolve_freqs(freqs=freqs, wavelength=wavelength)
 
     # Normalize scalar options and compact model objects at the API boundary.
