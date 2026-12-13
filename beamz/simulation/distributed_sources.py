@@ -1,7 +1,6 @@
 """Inject each slab source only on the ranks intersecting its physical support."""
 
 from functools import partial
-from typing import cast
 
 import jax
 import jax.numpy as jnp
@@ -11,15 +10,14 @@ from beamz.simulation.distributed import MESH_AXIS, field_spec, shard_map
 
 
 def _clamped_starts(value, group):
+    # slice.indices resolves negative positions and clips each origin to the field.
+    bounds = tuple(zip(value.shape, group.max_sizes, strict=True))
     return tuple(
         tuple(
-            min(
-                max(start if start >= 0 else start + value.shape[d], 0),
-                value.shape[d] - group.max_sizes[d],
-            )
-            for d, start in enumerate(source_start)
+            min(slice(i, None).indices(n)[0], n - width)
+            for i, (n, width) in zip(row, bounds, strict=True)
         )
-        for source_start in group.starts_tuple
+        for row in group.starts_tuple
     )
 
 
@@ -75,8 +73,6 @@ def apply_batched_slabs(value, abs_step, group, plan):
         safe_step = jnp.clip(step, 0, waveforms.shape[1] - 1)
         origin = jax.lax.axis_index(MESH_AXIS) * extent
         width = min(group.max_sizes[axis], extent)
-        patch_shape = list(group.max_sizes)
-        patch_shape[axis] = width
         broadcast = [1] * local.ndim
         broadcast[axis] = width
         for source, start in enumerate(starts):
@@ -84,31 +80,30 @@ def apply_batched_slabs(value, abs_step, group, plan):
             positions = origin + local_start + jnp.arange(width) - start[axis]
             valid = (positions >= 0) & (positions < group.max_sizes[axis])
             patch = jnp.take(coefficients[source], positions, axis=axis, mode="clip")
-            addition = cast(
-                jax.Array,
+            addition = jnp.asarray(
                 jnp.where(
                     valid.reshape(broadcast), patch * waveforms[source, safe_step], 0
                 ),
+                dtype=local.dtype,
             )
-            target = list(start)
-            target[axis] = local_start
-            target = tuple(jnp.asarray(index, dtype=jnp.int32) for index in target)
+            target = tuple(
+                jnp.asarray(local_start if d == axis else i, dtype=jnp.int32)
+                for d, i in enumerate(start)
+            )
             if local.size > 2**31 - 1:
                 # Keep multidimensional indexing when a flat FP32-mode JAX
                 # index would overflow its default signed 32-bit integer.
-                previous = jax.lax.dynamic_slice(local, target, tuple(patch_shape))
-                local = jax.lax.dynamic_update_slice(
-                    local, previous + addition.astype(local.dtype), target
-                )
+                previous = jax.lax.dynamic_slice(local, target, addition.shape)
+                local = jax.lax.dynamic_update_slice(local, previous + addition, target)
                 continue
             # Flat scatter avoids XLA transposing the entire shard for thin patches.
-            offsets = jnp.indices(tuple(patch_shape), dtype=jnp.int32, sparse=True)
+            offsets = jnp.indices(addition.shape, dtype=jnp.int32, sparse=True)
             indices = tuple(t + d for t, d in zip(target, offsets, strict=True))
             flat_indices = jnp.ravel_multi_index(indices, local.shape, mode="clip")
             local = (
                 local.reshape(-1)
                 .at[flat_indices.reshape(-1)]
-                .add(addition.astype(local.dtype).reshape(-1), unique_indices=True)
+                .add(addition.reshape(-1), unique_indices=True)
                 .reshape(local.shape)
             )
         return local

@@ -5,7 +5,6 @@ from typing import cast
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 from jax.sharding import PartitionSpec as P
 
 from beamz.devices.monitors.compiler import vector_dft_only
@@ -46,7 +45,7 @@ def scan_local_dft(state, program, *, assemble=False):
 
 
 def accumulate_dft(program, mon, carry, fields, time, dt):
-    from .observe import _accumulate_dft, _sample_components
+    from .observe import _accumulate_dft
 
     axis = program.sharding.layout.axis
     spec = field_spec(axis)
@@ -59,22 +58,15 @@ def accumulate_dft(program, mon, carry, fields, time, dt):
         out_specs=(P(MESH_AXIS), P(MESH_AXIS), P()),
     )
     def local(local_fields, re, im, weight, time, dt):
-        vectors = _sample_components(
-            local_fields,
-            mon.dft_flat_idx,
-            mon.dft_weights,
-            active_mask=np.asarray(mon.dft_component_mask),
-            global_shapes=global_shapes,
-            local_axis=axis,
-            shard_index=jax.lax.axis_index(MESH_AXIS),
-        )
         re, im, weight = _accumulate_dft(
             mon,
             (re[0], im[0], weight),
-            None,
+            local_fields,
             time,
             dt,
-            sampled_vectors=vectors,
+            global_shapes=global_shapes,
+            local_axis=axis,
+            shard_index=jax.lax.axis_index(MESH_AXIS),
         )
         return re[None, :], im[None, :], weight
 

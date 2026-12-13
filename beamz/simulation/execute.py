@@ -7,7 +7,7 @@ import os
 import pathlib
 import platform
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from functools import lru_cache, partial
@@ -45,6 +45,7 @@ from beamz.simulation.model import (
 )
 from beamz.simulation.preparation_trace import trace_preparation
 
+from . import distributed_sources
 from . import kernels as update_runtime
 from . import observe as monitor_runtime
 from . import sharding as sharding_runtime
@@ -297,16 +298,13 @@ def compiled_source_batches(
 ) -> SourceBatchMap:
     # Apply sources in their scheduled leapfrog phase so amplitude normalization
     # matches field time.
+    groups = defaultdict(list)
+    for spec in source_specs:
+        groups[spec.timing, spec.component].append(spec)
     return {
-        (timing, component): batch_slab_specs(
-            tuple(
-                spec
-                for spec in source_specs
-                if spec.timing == timing and spec.component == component
-            )
-        )
-        for timing, components in SOURCE_PHASE_COMPONENTS.items()
-        for component in components
+        (phase, name): batch_slab_specs(tuple(groups[phase, name]))
+        for phase, components in SOURCE_PHASE_COMPONENTS.items()
+        for name in components
     }
 
 
@@ -316,42 +314,31 @@ def _apply_specs(
     specs: tuple[CompiledSourceSpec, ...],
 ) -> jnp.ndarray:
     # Apply irregular specs in declaration order because overlapping injections add.
-    out = arr
     for spec in specs:
-        safe_idx = jnp.clip(abs_step, 0, spec.waveform.shape[0] - 1)
-        amp = spec.waveform[safe_idx]
-        patch = (spec.coeff * amp).astype(out.dtype)
-        if (
-            spec.is_slab
-            and spec.slab_starts is not None
-            and spec.slab_sizes is not None
-        ):
-            out = _add_source_slab(out, spec.slab_starts, patch)
+        step = jnp.clip(abs_step, 0, len(spec.waveform) - 1)
+        patch = (spec.coeff * spec.waveform[step]).astype(arr.dtype)
+        starts = spec.slab_starts
+        if spec.is_slab and starts is not None and spec.slab_sizes is not None:
+            arr = _add_source_slab(arr, starts, patch)
         else:
-            out = out.at[spec.index].add(patch)
-    return out
+            arr = arr.at[spec.index].add(patch)
+    return arr
 
 
 def _add_source_slab(arr, starts, patch):
     # Scatter-add expresses the exact identity derivative with respect to the
     # incoming field. Slice/read/update has the same forward value but its VJP
     # unnecessarily slices, zeroes and rebuilds whole field grids each step.
-    ndim = arr.ndim
-    # Match dynamic_slice's negative-index normalization and origin clamping
-    # before promising an in-bounds scatter, including clipped source slabs.
-    starts = tuple(
-        jnp.clip(jnp.where(start < 0, start + size, start), 0, size - patch.shape[axis])
-        for axis, (start, size) in enumerate(zip(starts, arr.shape, strict=True))
-    )
+    axes = tuple(range(arr.ndim))
+    origin = jnp.asarray(starts)
+    shape = jnp.asarray(arr.shape)
+    origin = jnp.where(origin < 0, origin + shape, origin)
+    origin = jnp.clip(origin, 0, shape - jnp.asarray(patch.shape))
     return jax.lax.scatter_add(
         arr,
-        jnp.asarray(starts, dtype=jnp.int32),
+        origin.astype(jnp.int32),
         patch,
-        dimension_numbers=jax.lax.ScatterDimensionNumbers(
-            update_window_dims=tuple(range(ndim)),
-            inserted_window_dims=(),
-            scatter_dims_to_operand_dims=tuple(range(ndim)),
-        ),
+        jax.lax.ScatterDimensionNumbers(axes, (), axes),
         indices_are_sorted=True,
         unique_indices=True,
         mode=jax.lax.GatherScatterMode.PROMISE_IN_BOUNDS,
@@ -366,8 +353,6 @@ def _apply_batched_slabs(
     dense_single_slab: bool,
 ) -> jnp.ndarray:
     # Batch equal-shaped slabs so source count does not linearly grow generated code.
-    from beamz.simulation.distributed_sources import _clamped_starts
-
     safe_idx = jnp.clip(abs_step, 0, group.waveforms.shape[1] - 1)
 
     def patch(i: Any) -> jnp.ndarray:
@@ -381,7 +366,7 @@ def _apply_batched_slabs(
     if group.n <= 2:
         # Static scatter-add keeps a small source plane local to its field shard.
         out = arr
-        for i, starts in enumerate(_clamped_starts(arr, group)):
+        for i, starts in enumerate(distributed_sources._clamped_starts(arr, group)):
             region = tuple(
                 slice(s, s + n) for s, n in zip(starts, group.max_sizes, strict=True)
             )
@@ -404,13 +389,6 @@ def apply_source_phase(
     sharding_plan=None,
     local_single_owner: bool = False,
 ) -> SimulationState:
-    # Apply sources in their scheduled leapfrog phase so amplitude normalization
-    # matches field time.
-    from beamz.simulation.distributed_sources import (
-        apply_batched_slabs,
-        requires_local_injection,
-    )
-
     updates = {}
     sharded = sharding_plan is not None and sharding_plan.layout.enabled
     for component in SOURCE_PHASE_COMPONENTS[timing]:
@@ -423,16 +401,18 @@ def apply_source_phase(
         if batch is not None:
             if sharded and (
                 local_single_owner
-                or requires_local_injection(value, batch, sharding_plan)
+                or distributed_sources.requires_local_injection(
+                    value, batch, sharding_plan
+                )
             ):
-                value = apply_batched_slabs(value, abs_step, batch, sharding_plan)
+                value = distributed_sources.apply_batched_slabs(
+                    value, abs_step, batch, sharding_plan
+                )
             else:
                 value = _apply_batched_slabs(
                     value, abs_step, batch, dense_single_slab=dense_single_slab
                 )
-        if rest:
-            value = _apply_specs(value, abs_step, rest)
-        updates[name] = value.astype(dtype)
+        updates[name] = _apply_specs(value, abs_step, rest).astype(dtype)
     return eng._replace(**updates)
 
 
@@ -466,11 +446,11 @@ def constrain_phase(
     names = tuple(component.lower() for component in components)
     values = tuple(getattr(state, name) for name in names)
     if not kernel_owns_pec:
-        metallic = boundary.metallic
+        m = boundary.metallic
         masks = (
-            (metallic.hx_mask, metallic.hy_mask, metallic.hz_mask)
+            (m.hx_mask, m.hy_mask, m.hz_mask)
             if timing == "h"
-            else (metallic.ex_mask, metallic.ey_mask, metallic.ez_mask)
+            else (m.ex_mask, m.ey_mask, m.ez_mask)
         )
         values = update_runtime.apply_post_source_boundaries(
             values,
@@ -548,24 +528,19 @@ def forward_step(
         and ctx.boundary.cpml.enabled
         and not coeffs.e_inverse_offdiagonal.size
     ):
-        from beamz.simulation.distributed_sources import sources_are_interior
-
         # These kernels already constrain their output. Interior source patches
         # cannot undo that, so avoid six redundant full-volume mask passes.
-        kernel_owns_pec = sources_are_interior(
+        kernel_owns_pec = distributed_sources.sources_are_interior(
             state, ctx.source_batches, program.sharding
         )
 
-    def finish(state, timing):
-        return constrain_phase(
-            state,
-            ctx.boundary,
-            timing,
-            kernel_owns_pec=kernel_owns_pec,
-            known_fields=known_fields,
-        )
-
-    state = finish(state, "h")
+    finish = partial(
+        constrain_phase,
+        boundary=ctx.boundary,
+        kernel_owns_pec=kernel_owns_pec,
+        known_fields=known_fields,
+    )
+    state = finish(state, timing="h")
 
     # 3. Advance E, inject its sources, and restore its masks before observation.
     old_e_state = state
@@ -587,17 +562,18 @@ def forward_step(
         state = update_anisotropic_electric(
             old_e_boxes, state, dispersion, native_tensor
         )
-    state = finish(state, "e")
+    state = finish(state, timing="e")
 
     # 4. Observe only fully constrained end-of-step fields, then advance both clocks.
     # Derive the default from the absolute source index, retaining explicit
     # observation times for streamed schedules.
-    t_phys = (
-        jnp.asarray(cfg.t0, dtype=jnp.float32)
-        + (state.current_step + 1).astype(jnp.float32) * ctx.dt_scalar
-        if observation_time is None
-        else observation_time
-    )
+    next_step = state.current_step + jnp.array(1, dtype=jnp.int32)
+    t_phys = observation_time
+    if t_phys is None:
+        t_phys = (
+            jnp.asarray(cfg.t0, jnp.float32)
+            + next_step.astype(jnp.float32) * ctx.dt_scalar
+        )
     state = monitor_runtime.update_monitors(
         program, state, state.current_step, t_phys, ctx.dt_scalar, *state[:6]
     )
@@ -620,7 +596,7 @@ def forward_step(
             )
     return state._replace(
         t=t_phys,
-        current_step=state.current_step + jnp.array(1, dtype=jnp.int32),
+        current_step=next_step,
     )
 
 

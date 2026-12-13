@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from functools import partial
 from types import MappingProxyType
 from typing import Any, cast
 
@@ -621,68 +622,40 @@ def _dft_phase_angle(frequencies, time, dtype):
 
 
 def _accumulate_dft(
-    mon,
-    carry,
-    field_arrays,
-    t_phys,
-    dt_scalar,
-    *,
-    sampled_vectors=None,
-    local_offsets=False,
+    mon, carry, field_arrays, t_phys, dt_scalar, *, local_offsets=False, **placement
 ):
     """Gather and accumulate one monitor's compiled field-vector DFT."""
     d_re, d_im, d_w = carry
     dtype = d_re.dtype
     theta = _dft_phase_angle(mon.freq_hz, t_phys, dtype)
     phase_re, phase_im = jnp.cos(theta), jnp.sin(theta)
-    window = jnp.asarray(
+    window = jnp.float32(
         monitor_dft_window_weight(
-            t_phys,
-            mon.dft_t_start,
-            mon.dft_t_end,
-            mon.dft_window_code == 1,
-        ),
-        dtype=jnp.float32,
-    )
-    scale = jnp.asarray(
-        monitor_dft_sample_scale(
-            window,
-            normalization_code=mon.dft_normalization_code,
-            base_dt=dt_scalar,
-            record_interval=mon.dft_record_interval,
-            length_unit=mon.dft_length_unit,
-        ),
-        dtype=dtype,
-    )
-
-    # Compilation has already encoded dimensional colocation in these weighted gathers.
-    vectors = sampled_vectors
-    if vectors is None:
-        vectors = _sample_components(
-            field_arrays,
-            mon.dft_flat_idx,
-            mon.dft_weights,
-            active_mask=np.asarray(mon.dft_component_mask),
-        )
-    component_mask = mon.dft_component_mask.astype(dtype)[:, None, None]
-    vector_re = jnp.real(vectors).astype(dtype)
-    vector_im = jnp.imag(vectors).astype(dtype)
-    delta_re = (
-        scale
-        * component_mask
-        * (
-            jnp.einsum("f,cp->cfp", phase_re, vector_re)
-            - jnp.einsum("f,cp->cfp", phase_im, vector_im)
+            t_phys, mon.dft_t_start, mon.dft_t_end, mon.dft_window_code == 1
         )
     )
-    delta_im = (
-        scale
-        * component_mask
-        * (
-            jnp.einsum("f,cp->cfp", phase_im, vector_re)
-            + jnp.einsum("f,cp->cfp", phase_re, vector_im)
-        )
+    scale = monitor_dft_sample_scale(
+        window,
+        normalization_code=mon.dft_normalization_code,
+        base_dt=dt_scalar,
+        record_interval=mon.dft_record_interval,
+        length_unit=mon.dft_length_unit,
     )
+    mask = mon.dft_component_mask
+    vectors = _sample_components(
+        field_arrays,
+        mon.dft_flat_idx,
+        mon.dft_weights,
+        active_mask=np.asarray(mask),
+        **placement,
+    )
+    # Preserve the einsum transpose used by the modal adjoint. Broadcasting
+    # instead changes the reduction order of its single-precision gradients.
+    outer = partial(jnp.einsum, "f,cp->cfp")
+    re, im = jnp.real(vectors).astype(dtype), jnp.imag(vectors).astype(dtype)
+    gain = jnp.asarray(scale, dtype=dtype) * mask.astype(dtype)[:, None, None]
+    delta_re = gain * (outer(phase_re, re) - outer(phase_im, im))
+    delta_im = gain * (outer(phase_im, re) + outer(phase_re, im))
     values = slice(None) if local_offsets else mon.dft_value_slice
     weights = slice(None) if local_offsets else mon.dft_weight_slice
     return (
@@ -770,9 +743,9 @@ def update_monitors(
         return state
     fields = (ex, ey, ez, hx, hy, hz)
     carry = state.dft_vec_re, state.dft_vec_im, state.dft_weight_sum
-    segments: list[tuple[Any, ...]] | None = (
-        list(zip(*carry, strict=True)) if isinstance(carry[0], tuple) else None
-    )
+    split = isinstance(carry[0], tuple)
+    # A packed scan updates one shared arena. A split scan owns one per monitor.
+    arenas: list[tuple[Any, ...]] = list(zip(*carry, strict=True)) if split else [carry]
     for position, mon in enumerate(program.monitors):
         if mon.recorder_index >= 0:
             continue
@@ -788,7 +761,8 @@ def update_monitors(
             mon.dft_t_end,
             mon.dft_record_interval,
         )
-        current = carry if segments is None else segments[position]
+        index = position if split else 0
+        current = arenas[index]
 
         def accumulate(values, mon=mon):
             if values[0].ndim == 2:
@@ -796,12 +770,7 @@ def update_monitors(
 
                 return accumulate_dft(program, mon, values, fields, t_phys, dt_scalar)
             return _accumulate_dft(
-                mon,
-                values,
-                fields,
-                t_phys,
-                dt_scalar,
-                local_offsets=segments is not None,
+                mon, values, fields, t_phys, dt_scalar, local_offsets=split
             )
 
         if (
@@ -809,29 +778,19 @@ def update_monitors(
             and mon.dft_t_start == 0.0
             and np.isinf(mon.dft_t_end)
         ):
-            updated = tuple(
+            arenas[index] = tuple(
                 jnp.where(enabled, cast(jax.Array, new), cast(jax.Array, old))
                 for new, old in zip(accumulate(current), current, strict=True)
             )
         else:
-            updated = jax.lax.cond(enabled, accumulate, lambda values: values, current)
-        if segments is None:
-            carry = updated
-        else:
-            segments[position] = tuple(updated)
-
-    real, imag, weights = carry if segments is None else zip(*segments, strict=True)
-    recordings = (
-        _record_fields(
-            program,
-            state,
-            abs_step,
-            t_phys,
-            dict(zip(_FIELD_COMPONENTS, fields, strict=True)),
-        )
-        if state.recorded_counts
-        else {}
-    )
+            arenas[index] = jax.lax.cond(
+                enabled, accumulate, lambda values: values, current
+            )
+    real, imag, weights = zip(*arenas, strict=True) if split else arenas[0]
+    recordings = {}
+    if state.recorded_counts:
+        components = dict(zip(_FIELD_COMPONENTS, fields, strict=True))
+        recordings = _record_fields(program, state, abs_step, t_phys, components)
     return state._replace(
         dft_vec_re=real, dft_vec_im=imag, dft_weight_sum=weights, **recordings
     )
