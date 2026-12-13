@@ -29,7 +29,7 @@ from beamz.devices.sources.mode_launch import (
     _scale_profiles_for_power,
     _to_real_profile,
 )
-from beamz.devices.sources.planar_tfsf import _shift_component_indices_along_axis
+from beamz.devices.sources.planar_tfsf import _shifted_planes
 
 
 def _mode_plane_spec(**changes) -> ModePlaneSpec:
@@ -685,10 +685,13 @@ def test_source_scaling_and_index_helpers_cover_edge_paths(caplog):
     np.testing.assert_array_equal(first, 2.0)
     np.testing.assert_array_equal(second, 2.0)
 
-    assert _shift_component_indices_along_axis(None, "x", 1, (2, 2, 2)) is None
-    assert (
-        _shift_component_indices_along_axis(
-            (slice(None), slice(None), slice(None)), "x", 1, (2, 2, 2)
-        )
-        is None
-    )
+
+def test_shifted_planes_clip_to_component_extent():
+    shape = (2, 3, 4)
+    full = slice(None)
+    assert not _shifted_planes(None, "x", shape, 1)
+    assert not _shifted_planes((full, full, full), "x", shape, 1)
+    assert _shifted_planes((full, full, 0), "x", shape, 1) == range(2)
+    assert _shifted_planes((full, 2, full), "y", shape, 1) == range(1, 3)
+    assert _shifted_planes((1, full, full), "z", shape, 20) == range(2)
+    assert not _shifted_planes((full, full, 6), "x", shape, 2)

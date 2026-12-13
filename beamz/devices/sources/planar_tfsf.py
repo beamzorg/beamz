@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from functools import partial
 from types import SimpleNamespace
-from typing import cast
 
 import jax
 import jax.numpy as jnp
@@ -37,22 +36,17 @@ _H_COMPONENTS_3D = ("Hx", "Hy", "Hz")
 _AXIS_POS_3D = {"z": 0, "y": 1, "x": 2}
 
 
-def _shift_component_indices_along_axis(
-    indices: ComponentIndex | None, axis, shift, field_shape
-) -> ComponentIndex | None:
-    """Shift component support by integer cells along the propagation axis."""
-    if indices is None:
-        return None
-    axis_pos = _AXIS_POS_3D[axis]
-    out = list(indices)
-    plane_idx = out[axis_pos]
-    if isinstance(plane_idx, slice):
-        return None
-    plane_new = int(plane_idx) + int(shift)
-    if plane_new < 0 or plane_new >= int(field_shape[axis_pos]):
-        return None
-    out[axis_pos] = plane_new
-    return cast(ComponentIndex, tuple(out))
+def _shifted_planes(
+    index: ComponentIndex | None, axis: str, shape: tuple[int, ...], max_shift: int
+) -> range:
+    """The same clipped support drives both the incident field and its local crop."""
+    plane = _axis_index(index, axis)
+    if plane is None:
+        return range(0)
+    radius = max(1, int(max_shift))
+    return range(
+        max(0, plane - radius), min(shape[_AXIS_POS_3D[axis]], plane + radius + 1)
+    )
 
 
 def _shape3(shape) -> tuple[int, int, int]:
@@ -83,13 +77,6 @@ def _require_k_axis(field_profile: FieldProfile3D) -> float:
     return float(field_profile.k_axis)
 
 
-def _field_arrays_like(fields, *, dtype) -> dict[str, np.ndarray]:
-    return {
-        component: np.zeros(getattr(fields, component).shape, dtype=dtype)
-        for component in _FIELD_COMPONENTS_3D
-    }
-
-
 def _component_axis_coordinate(fields, component, axis, index, resolution) -> float:
     grid = getattr(fields, "geometry", None)
     if grid is None or grid.metric_kind == "isotropic_uniform":
@@ -115,45 +102,30 @@ def build_incident_3d_phasor_state(
     plane_coord = float(field_profile.phase_plane_coord)
     ref_coord = float(field_profile.phase_ref_coord)
     direction_sign = float(field_profile.direction_sign)
-    max_shift = int(max(1, max_shift))
-
-    field_arrays = _field_arrays_like(fields, dtype=dtype)
-    field_shapes = {name: arr.shape for name, arr in field_arrays.items()}
-
-    for comp_name, profile in field_profile.components.items():
-        idx = field_profile.indices.get(comp_name)
-        if idx is None:
+    pos = _AXIS_POS_3D[axis]
+    field_arrays = {
+        name: np.zeros(getattr(fields, name).shape, dtype=dtype)
+        for name in _FIELD_COMPONENTS_3D
+    }
+    for name, profile in field_profile.components.items():
+        index = field_profile.indices.get(name)
+        if index is None:
             continue
-
-        profile_arr = np.asarray(profile, dtype=np.complex128)
-        base_time = float(t_e if comp_name.startswith("E") else t_h)
-
-        for shift in range(-max_shift, max_shift + 1):
-            shifted_idx = _shift_component_indices_along_axis(
-                idx, axis, shift, field_shapes[comp_name]
-            )
-            if shifted_idx is None:
+        target = field_arrays[name]
+        source = np.asarray(profile, dtype=np.complex128)
+        base_time = float(t_e if name.startswith("E") else t_h)
+        mask_at = ref_coord if component_axis_offsets_3d(name)[axis] else plane_coord
+        support = list(index)
+        for i in _shifted_planes(index, axis, target.shape, max_shift):
+            coord = _component_axis_coordinate(fields, name, axis, i, resolution)
+            if masked and direction_sign * (coord - mask_at) < -1e-12:
                 continue
-
-            shifted_axis_idx = _axis_index(shifted_idx, axis)
-            coord = _component_axis_coordinate(
-                fields, comp_name, axis, shifted_axis_idx, resolution
-            )
-            if masked:
-                mask_coord = (
-                    ref_coord
-                    if component_axis_offsets_3d(comp_name)[axis]
-                    else plane_coord
-                )
-                if direction_sign * (coord - mask_coord) < -1e-12:
-                    continue
-
+            support[pos] = i
+            idx = tuple(support)
             delay = _phase_delay(omega, k_num, coord - ref_coord)
-            phase = omega * (base_time - delay)
-            field_arrays[comp_name][shifted_idx] = field_arrays[comp_name][
-                shifted_idx
-            ] + profile_arr * np.exp(1j * phase)
-
+            target[idx] = target[idx] + source * np.exp(
+                1j * (omega * (base_time - delay))
+            )
     return field_arrays
 
 
@@ -172,30 +144,27 @@ def deembed_3d_phasor_profiles(
     k_num = _require_k_axis(field_profile)
     omega = float(field_profile.omega)
     ref_coord = float(field_profile.phase_ref_coord)
+    axis_pos = _AXIS_POS_3D[axis]
     out: dict[str, np.ndarray] = {}
     for component in _FIELD_COMPONENTS_3D:
         idx = field_profile.indices.get(component)
         if idx is None or component not in state:
             continue
-        axis_pos = _AXIS_POS_3D[axis]
         axis_idx = _axis_index(idx, axis)
         if axis_idx is None:
             raise ValueError("3D source profiles require a single Yee plane")
         plane = np.take(state[component], axis_idx, axis=axis_pos).astype(
             np.complex128, copy=False
         )
-        transverse = tuple(item for i, item in enumerate(idx) if i != axis_pos)
+        transverse = idx[:axis_pos] + idx[axis_pos + 1 :]
         # Only the profiled plane enters the launch-power quadrature.
         for residual in residuals:
             if residual.component != component:
                 continue
-            start, stop, _ = residual.index[axis_pos].indices(
-                state[component].shape[axis_pos]
-            )
+            index = residual.index
+            start, stop, _ = index[axis_pos].indices(state[component].shape[axis_pos])
             if start <= axis_idx < stop:
-                region = tuple(
-                    item for i, item in enumerate(residual.index) if i != axis_pos
-                )
+                region = index[:axis_pos] + index[axis_pos + 1 :]
                 plane[region] += np.take(
                     residual.residual, axis_idx - start, axis=axis_pos
                 )
@@ -220,19 +189,17 @@ def launched_side_component_mask_3d(
     axis = field_profile.axis
     axis_pos = _AXIS_POS_3D[axis]
     staggered = component_axis_offsets_3d(component)[axis]
+    count = int(shape[axis_pos])
     grid = getattr(field_profile, "grid", None)
     if grid is None or grid.metric_kind == "isotropic_uniform":
         offset = 1.0 if staggered else 0.5
-        coord = (np.arange(int(shape[axis_pos]), dtype=np.float64) + offset) * float(
-            resolution
-        )
+        coord = (np.arange(count, dtype=float) + offset) * float(resolution)
     else:
         base = (
             np.asarray(grid.axis_edges(axis))[1:]
             if staggered
             else np.asarray(grid.centers(axis))
         )
-        count = int(shape[axis_pos])
         if base.size < count:
             widths = np.asarray(grid.cell_widths(axis))
             extra = base[-1] + widths[-1] * np.arange(1, count - base.size + 1)
@@ -408,20 +375,17 @@ def local_3d_phasor_context(
         # Component slices add the node endpoints required by each staggering.
         # The metric crop itself needs exactly one edge more than its cells.
         grid_shape = tuple(reversed(geometry.shape))
-    padding = max(1, int(max_shift))
     boxes = []
     for name, profile in field_profile.components.items():
         index = field_profile.indices.get(name)
-        if profile is None or index is None or isinstance(index[axis_pos], slice):
+        if profile is None or index is None:
             continue
-        # The union of the shifted supports is a single clipped interval.
         shape = field_shapes[name]
-        plane = int(cast(int, index[axis_pos]))
-        start, stop = max(0, plane - padding), min(shape[axis_pos], plane + padding + 1)
-        if start >= stop:
+        planes = _shifted_planes(index, axis, shape, max_shift)
+        if not planes:
             continue
         support = list(index)
-        support[axis_pos] = slice(start, stop)
+        support[axis_pos] = slice(planes.start, planes.stop)
         spans = normalize_3d_component_index(tuple(support), shape)
         boxes.append(component_slices_to_cell_bbox(name, spans))
     if not boxes:
@@ -450,8 +414,8 @@ def local_3d_phasor_context(
         if local_geometry is None:
             return None
 
-    cell_slice = tuple(slice(int(lo), int(hi)) for lo, hi in cell_bounds)
-    cell_shape = tuple(int(s.stop or 0) - int(s.start or 0) for s in cell_slice)
+    cell_slice = tuple(slice(lo, hi) for lo, hi in cell_bounds)
+    cell_shape = tuple(hi - lo for lo, hi in cell_bounds)
     local_fields = SimpleNamespace(
         boundaries=getattr(fields, "boundaries", None),
         permittivity=np.empty(cell_shape, dtype=fields.permittivity.dtype),
