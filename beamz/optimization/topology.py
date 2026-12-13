@@ -266,14 +266,15 @@ class TopologySpec:
             return self.region_mask.shape
         return (self.num_materials - 1, *self.region_mask.shape)
 
-    def _transform(self, density, beta):
+    def _transform(self, density, beta, *, options: dict | None = None):
         """Filter and project latent density into traced physical density.
 
         Every channel of a multi-material density uses the same transform.
         """
         import jax
 
-        options = self._transform_options
+        if options is None:
+            options = self._transform_options
         if self.num_materials == 2:
             return transform_density(density, beta=beta, **options)
         return jax.vmap(lambda d: transform_density(d, beta=beta, **options))(density)
@@ -309,18 +310,16 @@ class TopologySpec:
         return _readonly_array(density, float)
 
     @property
-    def _transform_options(self):
+    def _transform_options(self) -> dict[str, Any]:
         """Use identical filter/projection settings for forward maps and VJPs."""
-        import jax.numpy as jnp
-
         return dict(
-            mask=jnp.asarray(self.region_mask),
+            mask=self.region_mask,
             eta=self.projection_eta,
             radius=self.filter_radius_cells,
             filter_type=self.filter_type,
             morphology_operation=self.morphology_operation,
             morphology_tau=self.morphology_smooth_tau,
-            fixed_structure_mask=jnp.asarray(self.fixed_structure_mask),
+            fixed_structure_mask=self.fixed_structure_mask,
             projection_type=self.projection_type,
             ssp_smoothing_radius=self.ssp_smoothing_radius,
             fixed_solid=self.fixed_solid,

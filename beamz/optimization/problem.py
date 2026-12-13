@@ -36,7 +36,7 @@ from ._validation import check_density, step_count
 from .objectives import ModePower, WeightedObjective
 from .polygonize import density_to_polygons
 from .result import TopologyResult, _checkpoint_fingerprint, load_result
-from .topology import TopologySpec, TopologyState, _readonly_array, transform_density
+from .topology import TopologySpec, TopologyState, _readonly_array
 
 
 class TopologyProblem:
@@ -157,6 +157,9 @@ class TopologyProblem:
         self._validate()
         self._distributed_solver = None
         t0 = float(simulation.time[0])
+        # Place the immutable masks once. Sharded runs never stage the whole
+        # design on the default accelerator before distributing it.
+        options = self._transform_options = topology._transform_options
         if program.sharding.layout.enabled:
             from beamz.simulation.differentiation import DifferentiableSimulation
             from beamz.simulation.distributed_differentiation import place_parameter
@@ -168,21 +171,19 @@ class TopologyProblem:
             self._base_eps = place_parameter(
                 program, np.asarray(program.grid.permittivity)
             )
-            options = topology._transform_options
             for name in ("mask", "fixed_structure_mask", "fixed_solid", "fixed_void"):
                 if options[name] is not None:
-                    options[name] = place_parameter(program, np.asarray(options[name]))
-            self._mask = cast(jax.Array, options["mask"])
-            self._distributed_transform_options = options
+                    options[name] = place_parameter(program, options[name])
             self._initial = solver.initial_state
             scan = solver.run_coefficients
         else:
-            self._mask = jnp.asarray(topology.region_mask)
+            options["mask"] = jnp.asarray(options["mask"])
             self._base_eps = jnp.asarray(program.grid.material_grid.permittivity)
             self._initial = initial_program_state(program, t=t0, current_step=0)
             build = build_differentiable_scan if backend == "cuda" else build_scan
             scan = build(program, checkpoint_interval=self.checkpoint_interval)
 
+        self._mask = cast(jax.Array, options["mask"])
         empty_results = _run_results(
             simulation,
             program,
@@ -277,18 +278,7 @@ class TopologyProblem:
                 self._modal_data_bindings[names] = bind_modal_data(
                     self._binding_results, self.program, names
                 )
-        if self._distributed_solver is not None and not isinstance(density, Tracer):
-            values = self._density(density)
-        else:
-            values = jnp.asarray(density, dtype=jnp.float32)
-            if self._distributed_solver is not None:
-                from beamz.simulation.distributed_differentiation import place_parameter
-
-                values = place_parameter(self.program, values)
-            elif values.shape != self.topology.density_shape:
-                raise ValueError("Density must match the topology density shape.")
-            elif not isinstance(values, Tracer):
-                values = self._density(values)
+        values = self._density(density)
         beta = jnp.asarray(beta, dtype=jnp.float32)
         if self._spectral_adjoint is None:
             state = self._simulate(values, beta)
@@ -506,11 +496,7 @@ class TopologyProblem:
 
     def _physical_density(self, density, beta):
         selected = jnp.where(self._mask, density, 0.0)
-        if self._distributed_solver is None:
-            return self.topology._transform(selected, beta)
-        return transform_density(
-            selected, beta=beta, **self._distributed_transform_options
-        )
+        return self.topology._transform(selected, beta, options=self._transform_options)
 
     def _permittivity(self, density, beta):
         physical = self._physical_density(density, beta)
@@ -522,13 +508,22 @@ class TopologyProblem:
         )
 
     def _density(self, density):
-        density = np.asarray(density, dtype=np.float32)
         solver = self._distributed_solver
-        padded = solver is not None and density.shape == self._mask.shape
-        check_density(density, density.shape if padded else self.topology.density_shape)
+        # Preserve nested tracer inputs without copying them through host NumPy.
+        if isinstance(density, (tuple, list, Tracer)):
+            density = jnp.asarray(density, dtype=jnp.float32)
+        shape = self.topology.density_shape
+        if isinstance(density, Tracer):
+            if solver is None and density.shape != shape:
+                raise ValueError("Density must match the topology density shape.")
+        else:
+            density = np.asarray(density, dtype=np.float32)
+            if solver is not None and density.shape == self._mask.shape:
+                shape = density.shape
+            check_density(density, shape)
         if solver is None:
             return jnp.asarray(density)
-        return cast(jax.Array, solver.prepare_permittivity(density))
+        return solver.prepare_permittivity(density)
 
     def _logical(self, values) -> np.ndarray:
         """Strip the high-side padding of sharded density and gradient arrays."""
@@ -719,12 +714,13 @@ class TopologyProblem:
 
     def material_simulation(self, density, *, beta=1.0):
         """Create an ordinary simulation with the identical density material map."""
-        if self._design is not None:
-            rho = self._physical_density(self._density(density), self._beta(beta))
+        params, strength = self._density(density), self._beta(beta)
+        if self._design is None:
+            eps = self._permittivity(params, strength)
+            materials = topology_material_grid(self.program, eps, self._mask)
+        else:
+            rho = self._physical_density(params, strength)
             materials = self._design.material_grid_at(np.asarray(rho))
-            return self.simulation.updated_copy(material_grid=materials)
-        eps = self._permittivity(self._density(density), self._beta(beta))
-        materials = topology_material_grid(self.program, eps, self._mask)
         return self.simulation.updated_copy(material_grid=materials)
 
     to_simulation = material_simulation
