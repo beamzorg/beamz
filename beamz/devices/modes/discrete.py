@@ -125,27 +125,18 @@ class ModePlaneSpec:
             raise ValueError("axis must be one of 'x', 'y', or 'z'")
         object.__setattr__(self, "axis", axis)
 
-        direction = str(self.direction).lower()
-        if direction not in {"+x", "-x", "+y", "-y", "+z", "-z"}:
-            raise ValueError(
-                "direction must be one of '+x', '-x', '+y', '-y', '+z', '-z'"
-            )
-        if direction[1] != axis:
-            raise ValueError("direction axis must match axis")
-        object.__setattr__(self, "direction", direction)
-
-        solver_direction = (
-            self.direction
-            if self.solver_direction is None
-            else str(self.solver_direction).lower()
-        )
-        if solver_direction not in {"+x", "-x", "+y", "-y", "+z", "-z"}:
-            raise ValueError(
-                "solver_direction must be one of '+x', '-x', '+y', '-y', '+z', '-z'"
-            )
-        if solver_direction[1] != axis:
-            raise ValueError("solver_direction axis must match axis")
-        object.__setattr__(self, "solver_direction", solver_direction)
+        for name in ("direction", "solver_direction"):
+            raw = getattr(self, name)
+            if name == "solver_direction" and raw is None:
+                raw = self.direction
+            direction = str(raw).lower()
+            if direction not in {"+x", "-x", "+y", "-y", "+z", "-z"}:
+                raise ValueError(
+                    f"{name} must be one of '+x', '-x', '+y', '-y', '+z', '-z'"
+                )
+            if direction[1] != axis:
+                raise ValueError(f"{name} axis must match axis")
+            object.__setattr__(self, name, direction)
 
         transverse_axes = tuple(str(value).lower() for value in self.transverse_axes)
         expected_axes = tuple(value for value in _AXIS_NAMES if value != axis)
@@ -201,30 +192,26 @@ class ModePlaneSpec:
         if self.yee_tensors:
             self._validate_full_tensor_supports(axis)
 
-        if float(self.frequency) <= 0.0 or not np.isfinite(float(self.frequency)):
-            raise ValueError("frequency must be finite and positive")
-        if float(self.resolution) <= 0.0 or not np.isfinite(float(self.resolution)):
-            raise ValueError("resolution must be finite and positive")
-        if self.dt is not None and (
-            float(self.dt) <= 0.0 or not np.isfinite(float(self.dt))
+        for name in ("frequency", "resolution", "dt"):
+            if name == "dt" and self.dt is None:
+                continue
+            value = float(getattr(self, name))
+            if value <= 0.0 or not np.isfinite(value):
+                suffix = " when provided" if name == "dt" else ""
+                raise ValueError(f"{name} must be finite and positive{suffix}")
+            object.__setattr__(self, name, value)
+        object.__setattr__(self, "center", tuple(map(float, self.center)))
+        for name in ("width", "height", "aperture_window_alpha"):
+            object.__setattr__(self, name, float(getattr(self, name)))
+        for name in (
+            "plane_index",
+            "offset_index",
+            "mode_index",
+            "num_modes",
+            "aperture_pad_cells",
         ):
-            raise ValueError("dt must be finite and positive when provided")
-        object.__setattr__(self, "frequency", float(self.frequency))
-        object.__setattr__(self, "resolution", float(self.resolution))
-        object.__setattr__(self, "dt", None if self.dt is None else float(self.dt))
-        object.__setattr__(self, "center", tuple(float(v) for v in self.center))
-        object.__setattr__(self, "width", float(self.width))
-        object.__setattr__(self, "height", float(self.height))
-        object.__setattr__(self, "plane_index", int(self.plane_index))
-        object.__setattr__(self, "offset_index", int(self.offset_index))
-        object.__setattr__(self, "mode_index", int(self.mode_index))
-        object.__setattr__(
-            self, "num_modes", None if self.num_modes is None else int(self.num_modes)
-        )
-        object.__setattr__(self, "aperture_pad_cells", int(self.aperture_pad_cells))
-        object.__setattr__(
-            self, "aperture_window_alpha", float(self.aperture_window_alpha)
-        )
+            if name != "num_modes" or self.num_modes is not None:
+                object.__setattr__(self, name, int(getattr(self, name)))
         object.__setattr__(self, "yee_refinement", bool(self.yee_refinement))
 
         if self.polarization is not None:
@@ -475,22 +462,19 @@ def _resolve_mode_basis(
 ) -> _ResolvedModeBasis:
     """Resolve the shared requested family before assigning any output indices."""
     solver_axes = _solver_axes_for_axis(spec.axis)
-    eps_solver = _transpose_between_axes(
-        spec.scalar_permittivity, spec.transverse_axes, solver_axes
-    )
-    if spec.grid is None:
-        dx_um = spec.resolution / 1e-6
-        solver_edges = {
-            axis: np.arange(spec.grid_shape[{"z": 0, "y": 1, "x": 2}[axis]] + 1) * dx_um
-            for axis in spec.transverse_axes
-        }
-    else:
-        solver_edges = {
-            axis: np.asarray(spec.grid.axis_edges(axis), dtype=float) / 1e-6
-            for axis in spec.transverse_axes
-        }
-    x_edges = tuple(float(v) for v in solver_edges[solver_axes[0]])
-    y_edges = tuple(float(v) for v in solver_edges[solver_axes[1]])
+    # Preserve the uniform solver's micrometre step before multiplying by index.
+    solver_edges = [
+        tuple(
+            map(
+                float,
+                np.arange(spec.grid_shape["zyx".index(a)] + 1)
+                * (spec.resolution / 1e-6)
+                if spec.grid is None
+                else np.asarray(spec.grid.axis_edges(a), dtype=float) / 1e-6,
+            )
+        )
+        for a in solver_axes
+    ]
     requested = max(spec.num_modes or 1, spec.mode_index + 1)
     mode_count = (
         spec.num_modes if spec.num_modes is not None else 2 * (spec.mode_index + 1) + 5
@@ -503,90 +487,72 @@ def _resolve_mode_basis(
     if spec.polarization is not None:
         mode_count = max(mode_count, 2 * requested + 5)
 
-    diagonal_eps = {
-        name: _transpose_between_axes(values, spec.transverse_axes, solver_axes)
-        for name, values in spec.diagonal_permittivity.items()
-    }
-    cross_eps = {
-        name: _transpose_between_axes(values, spec.transverse_axes, solver_axes)
-        for name, values in spec.offdiagonal_permittivity.items()
-    }
-    diagonal_mu = {
-        name: _transpose_between_axes(values, spec.transverse_axes, solver_axes)
-        for name, values in spec.diagonal_permeability.items()
-    }
-    cross_mu = {
-        name: _transpose_between_axes(values, spec.transverse_axes, solver_axes)
-        for name, values in spec.offdiagonal_permeability.items()
-    }
-    # Material components, like their sample axes above, must be in the local
-    # (tangent, tangent, normal) frame expected by solve_grid.
-    u, v, n = (*solver_axes, spec.axis)
-    fallback_eps = diagonal_eps.get("xx", eps_solver)
-    candidate_kwargs = dict(
-        eps_xx=diagonal_eps.get(u * 2, fallback_eps),
-        eps_yy=diagonal_eps.get(v * 2, fallback_eps),
-        eps_zz=diagonal_eps.get(n * 2, fallback_eps),
-        eps_xy=cross_eps.get("".join(sorted(u + v))),
-        eps_yx=cross_eps.get("".join(sorted(u + v))),
-        eps_xz=cross_eps.get("".join(sorted(u + n))),
-        eps_zx=cross_eps.get("".join(sorted(u + n))),
-        eps_yz=cross_eps.get("".join(sorted(v + n))),
-        eps_zy=cross_eps.get("".join(sorted(v + n))),
-        mu_xx=diagonal_mu.get(u * 2),
-        mu_yy=diagonal_mu.get(v * 2),
-        mu_zz=diagonal_mu.get(n * 2),
-        mu_xy=cross_mu.get("".join(sorted(u + v))),
-        mu_yx=cross_mu.get("".join(sorted(u + v))),
-        mu_xz=cross_mu.get("".join(sorted(u + n))),
-        mu_zx=cross_mu.get("".join(sorted(u + n))),
-        mu_yz=cross_mu.get("".join(sorted(v + n))),
-        mu_zy=cross_mu.get("".join(sorted(v + n))),
-        x_edges=x_edges,
-        y_edges=y_edges,
-        freqs=[spec.frequency],
-        direction="+" if str(spec.solver_direction).startswith("+") else "-",
-        num_modes=mode_count,
-        target_neff=spec.target_neff,
-        normal_axis=_AXIS_INDEX[spec.axis],
-    )
+    # Rotate both tensor indices into the local (tangent, tangent, normal)
+    # frame. A diagonal medium uses native staggered material samples instead.
+    axes = dict(zip("xyz", (*solver_axes, spec.axis), strict=True))
+    coupled = bool(spec.offdiagonal_permittivity or spec.offdiagonal_permeability)
+    tensors = {}
+    for prefix, kind, diagonal, cross, components in (
+        (
+            "eps",
+            "E",
+            spec.diagonal_permittivity,
+            spec.offdiagonal_permittivity,
+            spec.component_permittivity,
+        ),
+        (
+            "mu",
+            "H",
+            spec.diagonal_permeability,
+            spec.offdiagonal_permeability,
+            spec.component_permeability,
+        ),
+    ):
+        fallback = spec.scalar_permittivity if kind == "E" else None
+        if coupled and kind == "E":
+            fallback = diagonal.get("xx", fallback)
+        if not coupled and kind == "H":
+            fallback = np.ones_like(spec.scalar_permittivity)
+        for local, axis in axes.items():
+            value = diagonal.get(axis * 2, fallback)
+            if not coupled:
+                value = plane_material_samples(spec, kind + axis, components, value)
+            tensors[prefix + "_" + local * 2] = (
+                None
+                if value is None
+                else _transpose_between_axes(value, spec.transverse_axes, solver_axes)
+            )
+        for first, second in ("xy", "xz", "yz"):
+            value = cross.get("".join(sorted(axes[first] + axes[second])))
+            plane = (
+                None
+                if value is None
+                else _transpose_between_axes(value, spec.transverse_axes, solver_axes)
+            )
+            tensors[prefix + "_" + first + second] = tensors[
+                prefix + "_" + second + first
+            ] = plane
 
-    if not (spec.offdiagonal_permittivity or spec.offdiagonal_permeability):
-        for local, axis in zip("xyz", (u, v, n), strict=True):
-            for prefix, components, diagonal, fallback in (
-                (
-                    "eps",
-                    spec.component_permittivity,
-                    spec.diagonal_permittivity,
-                    spec.scalar_permittivity,
-                ),
-                (
-                    "mu",
-                    spec.component_permeability,
-                    spec.diagonal_permeability,
-                    np.ones_like(spec.scalar_permittivity),
-                ),
-            ):
-                plane = plane_material_samples(
-                    spec,
-                    ("E" if prefix == "eps" else "H") + axis,
-                    components,
-                    diagonal.get(axis * 2, fallback),
-                )
-                candidate_kwargs[prefix + "_" + local * 2] = _transpose_between_axes(
-                    plane, spec.transverse_axes, solver_axes
-                )
-
-    def solve_candidates(count):
+    def solve_candidates(count: int) -> Result:
         return _solve_candidate_pool(
-            candidate_cache, **{**candidate_kwargs, "num_modes": count}
+            candidate_cache,
+            **tensors,
+            x_edges=solver_edges[0],
+            y_edges=solver_edges[1],
+            freqs=[spec.frequency],
+            direction="+" if str(spec.solver_direction).startswith("+") else "-",
+            num_modes=count,
+            target_neff=spec.target_neff,
+            normal_axis=_AXIS_INDEX[spec.axis],
         )
 
     result = solve_candidates(mode_count)
     candidates = _candidate_modes(result, spec)
     # A dense substrate spectrum can fill the initial search pool without any
     # mode of the requested port. Expand only for heterogeneous cross sections.
-    search_limit = min(max(64, mode_count), max(1, 2 * eps_solver.size - 3))
+    search_limit = min(
+        max(64, mode_count), max(1, 2 * spec.scalar_permittivity.size - 3)
+    )
 
     def confined_count():
         minimum = spec.min_aperture_fraction
@@ -603,7 +569,10 @@ def _resolve_mode_basis(
         )
 
     qualifying = None
-    if spec.min_aperture_fraction is not None and np.ptp(np.real(eps_solver)) > 1e-12:
+    if (
+        spec.min_aperture_fraction is not None
+        and np.ptp(np.real(spec.scalar_permittivity)) > 1e-12
+    ):
         while confined_count() < requested and mode_count < search_limit:
             mode_count = min(2 * mode_count, search_limit)
             result = solve_candidates(mode_count)
@@ -635,19 +604,16 @@ def _prepare_solver_fields(spec: ModePlaneSpec, basis: _ResolvedModeBasis):
     }
 
     symmetry_edges = tuple(_axis_edges(spec, a) for a in spec.transverse_axes)
-    symmetry_supports = {
-        name: tuple(0.5 * (edge[:-1] + edge[1:]) for edge in symmetry_edges)
-        for name in aligned
-    }
+    centers = tuple(0.5 * (edge[:-1] + edge[1:]) for edge in symmetry_edges)
+    symmetry_supports = dict.fromkeys(aligned, centers)
     rejected_axes = []
     if spec.force_symmetry:
-        for a in spec.transverse_axes:
+        for a, edges_a in zip(spec.transverse_axes, symmetry_edges, strict=True):
             midpoint = spec.center[_AXIS_INDEX[a]]
             for name, values in {
                 **spec.component_permittivity,
                 **spec.component_permeability,
             }.items():
-                edges_a = _axis_edges(spec, a)
                 coords = (
                     (edges_a[:-1] + edges_a[1:]) / 2
                     if component_axis_offsets_3d(name)[a] == 0.5
@@ -734,9 +700,7 @@ def _prepare_discrete_mode(
     yee_refinement_accepted = False
     yee_refinement_rejection_reason = ""
     yee_validation: dict[str, Any] = {}
-    yee_residual = np.nan
-    yee_frequency_ratio = np.nan
-    yee_initial_frequency_ratio = np.nan
+    yee_residual = yee_frequency_ratio = yee_initial_frequency_ratio = np.nan
     if yee_refinement_requested and not yee_refinement_eligible:
         yee_refinement_rejection_reason = (
             "mode is not eligible for x-normal guided-mode refinement"
@@ -768,16 +732,22 @@ def _prepare_discrete_mode(
         )
         yee_refinement_attempted = False
     if yee_refinement_attempted:
-        metrics = (
-            None
+        inputs: dict[str, Any] = dict(
+            component_permittivity=spec.component_permittivity,
+            component_permeability=spec.component_permeability,
+            omega=omega,
+            dt=spec.dt,
+            resolution=normal_spacing,
+            direction_sign=_direction_sign(spec.direction),
+            transverse_metrics=None
             if spec.grid is None
-            else transverse_grid_metrics(indices, spec.grid)[0]
+            else transverse_grid_metrics(indices, spec.grid)[0],
         )
-        seed_profiles = {
+        profiles = {
             name: np.asarray(value, dtype=np.complex128).copy()
             for name, value in profiles.items()
         }
-        seed_k_num = float(k_num)
+        k_num = float(k_num)
         try:
             (
                 candidate,
@@ -785,30 +755,13 @@ def _prepare_discrete_mode(
                 yee_frequency_ratio,
                 candidate_k_num,
                 yee_initial_frequency_ratio,
-            ) = refine_x_mode_at_fixed_beta(
-                seed_profiles,
-                indices,
-                component_permittivity=spec.component_permittivity,
-                component_permeability=spec.component_permeability,
-                omega=omega,
-                dt=spec.dt,
-                resolution=normal_spacing,
-                k_num=seed_k_num,
-                direction_sign=_direction_sign(spec.direction),
-                transverse_metrics=metrics,
-            )
+            ) = refine_x_mode_at_fixed_beta(profiles, indices, k_num=k_num, **inputs)
             yee_refinement_accepted, yee_validation = validate_x_mode_refinement(
-                seed_profiles,
+                profiles,
                 candidate,
                 indices,
-                component_permittivity=spec.component_permittivity,
-                component_permeability=spec.component_permeability,
-                omega=omega,
-                dt=spec.dt,
-                resolution=normal_spacing,
                 k_num=candidate_k_num,
-                direction_sign=_direction_sign(spec.direction),
-                transverse_metrics=metrics,
+                **inputs,
                 integration_weights=_profile_integration_weights(
                     spec, candidate, indices
                 ),
@@ -817,14 +770,8 @@ def _prepare_discrete_mode(
                 yee_validation.get("rejection_reason", "")
             )
             if yee_refinement_accepted:
-                profiles = candidate
-                k_num = float(candidate_k_num)
-            else:
-                profiles = seed_profiles
-                k_num = seed_k_num
+                profiles, k_num = candidate, float(candidate_k_num)
         except Exception as exc:
-            profiles = seed_profiles
-            k_num = seed_k_num
             yee_refinement_rejection_reason = f"{type(exc).__name__}: {exc}"
     integration_weights = _profile_integration_weights(spec, profiles, indices)
     profiles, power_scale, signed_power = _normalize_profiles_by_phase_referenced_flux(
@@ -949,35 +896,27 @@ def _solve_mode_in_x_frame(
             if prefix + old in materials
         }
 
-    def rotate_diagonal(materials):
-        return {
-            new * 2: materials[old * 2]
-            for new, old in old_for_new.items()
-            if old * 2 in materials
-        }
-
     tensor_components = ("xx", "yy", "zz", "xy", "xz", "yz")
     old_components = [
         "".join(sorted(old_for_new[a] for a in pair)) for pair in tensor_components
     ]
     component_order = [tensor_components.index(pair) for pair in old_components]
-    rotated_tensors = {
-        ("eps_node" if name == "eps_node" else "eps_" + inverse[name[-1]]): np.asarray(
-            values
-        )[component_order].transpose((0, *(i + 1 for i in storage_order)))
-        for name, values in spec.yee_tensors.items()
-    }
-    rotated_magnetic = {
-        ("mu_cell" if name == "mu_cell" else "mu_h" + inverse[name[-1]]): np.asarray(
-            values
-        )[component_order].transpose((0, *(i + 1 for i in storage_order)))
-        for name, values in spec.magnetic_tensors.items()
-    }
 
-    def rotate_cross(materials):
+    def rotate_tensors(materials: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
+        order = (0, *(i + 1 for i in storage_order))
+        return {
+            (
+                name
+                if name in {"eps_node", "mu_cell"}
+                else name[:-1] + inverse[name[-1]]
+            ): np.asarray(values)[component_order].transpose(order)
+            for name, values in materials.items()
+        }
+
+    def rotate_pairs(materials: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
         return {
             new: materials[old]
-            for new, old in zip(tensor_components[3:], old_components[3:], strict=True)
+            for new, old in zip(tensor_components, old_components, strict=True)
             if old in materials
         }
 
@@ -996,12 +935,12 @@ def _solve_mode_in_x_frame(
         center=tuple(spec.center[{"x": 0, "y": 1, "z": 2}[a]] for a in old_axes),
         component_permittivity=rotate_materials(spec.component_permittivity),
         component_permeability=rotate_materials(spec.component_permeability),
-        diagonal_permittivity=rotate_diagonal(spec.diagonal_permittivity),
-        diagonal_permeability=rotate_diagonal(spec.diagonal_permeability),
-        yee_tensors=rotated_tensors,
-        offdiagonal_permittivity=rotate_cross(spec.offdiagonal_permittivity),
-        magnetic_tensors=rotated_magnetic,
-        offdiagonal_permeability=rotate_cross(spec.offdiagonal_permeability),
+        diagonal_permittivity=rotate_pairs(spec.diagonal_permittivity),
+        diagonal_permeability=rotate_pairs(spec.diagonal_permeability),
+        yee_tensors=rotate_tensors(spec.yee_tensors),
+        offdiagonal_permittivity=rotate_pairs(spec.offdiagonal_permittivity),
+        magnetic_tensors=rotate_tensors(spec.magnetic_tensors),
+        offdiagonal_permeability=rotate_pairs(spec.offdiagonal_permeability),
         grid=canonical_grid,
     )
     mode = _solve_beamz_mode(

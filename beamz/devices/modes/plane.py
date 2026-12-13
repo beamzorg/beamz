@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import replace
-from typing import Literal, cast, overload
+from typing import Any, Literal, cast, overload
 
 import numpy as np
 
@@ -17,9 +17,8 @@ from beamz.devices._placement import (
     snap_rectilinear_edge_interval,
 )
 from beamz.lattice import (
-    component_shape_3d,
+    component_shapes,
     sample_voxel_grid_at_component_3d,
-    sample_voxel_grid_at_e_component_3d_centered,
 )
 
 from ._sampling import cell_material_samples, collocate_result
@@ -338,35 +337,14 @@ def _mode_order(neffs, fields, axis, polarization):
     )
 
 
-def _axis_counts_from_grid_shape(grid_shape):
-    nz, ny, nx = (int(v) for v in grid_shape)
-    return {"z": nz, "y": ny, "x": nx}
-
-
-def _center_by_axis(center, grid_shape, resolution):
-    counts = _axis_counts_from_grid_shape(grid_shape)
-    values = tuple(float(v) for v in center)
-    return {
-        "x": values[0] if len(values) > 0 else 0.5 * counts["x"] * float(resolution),
-        "y": values[1] if len(values) > 1 else 0.5 * counts["y"] * float(resolution),
-        "z": values[2] if len(values) > 2 else 0.5 * counts["z"] * float(resolution),
-    }
-
-
 def _plane_extent_by_axis(axis, width, height):
-    height = float(width if height is None else height)
-    width = float(width)
-    if axis == "x":
-        return {"y": width, "z": height}
-    if axis == "y":
-        return {"x": width, "z": height}
-    if axis == "z":
-        return {"x": width, "y": height}
-    raise ValueError(f"Unsupported mode-plane axis {axis!r}")
-
-
-def _ensure_min_interval(start, stop, limit, min_cells=2):
-    return solve_interval(start, stop, limit, min_cells=min_cells)
+    if axis not in _TRANSVERSE_AXES_3D:
+        raise ValueError(f"Unsupported mode-plane axis {axis!r}")
+    horizontal, vertical = _TRANSVERSE_AXES_3D[axis][::-1]
+    return {
+        horizontal: float(width),
+        vertical: float(width if height is None else height),
+    }
 
 
 def mode_plane_normal_bounds(plane_index, offset_index, count, halo):
@@ -395,18 +373,20 @@ def _local_mode_plane_spec(
 ):
     """Build a compact local mode plane and metadata to shift it globally."""
     axis = str(axis).lower()
-    counts = _axis_counts_from_grid_shape(grid_shape)
-    centers = _center_by_axis(center, grid_shape, resolution)
+    counts = dict(zip("zyx", map(int, grid_shape), strict=True))
+    values = tuple(map(float, center))
+    centers = {
+        a: values[i] if i < len(values) else 0.5 * counts[a] * float(resolution)
+        for i, a in enumerate("xyz")
+    }
     if snapped_region is not None:
         for name in ("x", "y", "z"):
             with suppress(Exception):
                 centers[name] = float(snapped_region.axis_coord(name))
 
-    origin = {"z": 0, "y": 0, "x": 0}
-    material_origin: dict[str, int] = dict(
-        zip(("z", "y", "x"), (int(value) for value in material_origin_zyx), strict=True)
-    )
-    local_counts = dict(counts)
+    origin = {}
+    material_origin = dict(zip("zyx", map(int, material_origin_zyx), strict=True))
+    local_counts = {}
     crop_slices = []
     padding = (
         aperture_pad_cells
@@ -442,32 +422,20 @@ def _local_mode_plane_spec(
                     min_cells=2,
                 )
         pad = max(0, int(pads[transverse_axis]))
-        start = int(interval.start) - pad
-        stop = int(interval.stop) + pad
-        start, stop = _ensure_min_interval(start, stop, counts[transverse_axis])
-        origin[transverse_axis] = int(start)
-        local_counts[transverse_axis] = int(stop) - int(start)
-        crop_slices.append(
-            slice(
-                int(start) - material_origin[transverse_axis],
-                int(stop) - material_origin[transverse_axis],
-            )
+        start, stop = solve_interval(
+            interval.start, interval.stop, counts[transverse_axis], pad
         )
+        origin[transverse_axis] = start
+        local_counts[transverse_axis] = stop - start
+        shift = material_origin[transverse_axis]
+        crop_slices.append(slice(start - shift, stop - shift))
 
     normal_origin, normal_stop = mode_plane_normal_bounds(
         plane_index, offset_index, counts[axis], normal_halo_cells
     )
-    origin[axis] = int(normal_origin)
-    local_counts[axis] = int(normal_stop) - int(normal_origin)
-    local_plane_index = int(plane_index) - int(normal_origin)
-    local_offset_index = int(offset_index) - int(normal_origin)
-
-    eps_local = physical_crop(np.asarray(eps_profile)[tuple(crop_slices)])
-    local_grid_shape = (
-        int(local_counts["z"]),
-        int(local_counts["y"]),
-        int(local_counts["x"]),
-    )
+    origin[axis] = normal_origin
+    local_counts[axis] = normal_stop - normal_origin
+    local_grid_shape = tuple(local_counts[a] for a in "zyx")
     if grid is None:
         axis_origins = {
             name: float(origin[name]) * float(resolution) for name in ("x", "y", "z")
@@ -486,28 +454,19 @@ def _local_mode_plane_spec(
                 for name in ("x", "y", "z")
             )
         )
-    local_center = tuple(
-        float(centers[name]) - axis_origins[name] for name in ("x", "y", "z")
-    )
-    component_shapes = {
-        component: component_shape_3d(component, local_grid_shape)
-        for component in ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
-    }
     return {
-        "scalar_permittivity": eps_local,
+        "scalar_permittivity": physical_crop(
+            np.asarray(eps_profile)[tuple(crop_slices)]
+        ),
         "crop_slices": tuple(crop_slices),
         "grid_shape": local_grid_shape,
-        "component_shapes": component_shapes,
-        "center": local_center,
-        "plane_index": int(local_plane_index),
-        "offset_index": int(local_offset_index),
+        "component_shapes": component_shapes(local_grid_shape),
+        "center": tuple(centers[a] - axis_origins[a] for a in "xyz"),
+        "plane_index": int(plane_index) - normal_origin,
+        "offset_index": int(offset_index) - normal_origin,
         "grid": local_grid,
         "axis_origins": axis_origins,
-        "origin_zyx": (
-            int(origin["z"]),
-            int(origin["y"]),
-            int(origin["x"]),
-        ),
+        "origin_zyx": tuple(origin[a] for a in "zyx"),
     }
 
 
@@ -738,7 +697,7 @@ def _solve_mode_plane_3d(
         )
     )
     bounds = {}
-    counts = _axis_counts_from_grid_shape(local_plane["grid_shape"])
+    counts = dict(zip("zyx", local_plane["grid_shape"], strict=True))
     for transverse_axis in _TRANSVERSE_AXES_3D[axis]:
         lower = local_plane["axis_origins"][transverse_axis]
         local_grid = local_plane["grid"]
@@ -832,79 +791,48 @@ def _local_component_materials(
     permittivity, permeability, local_plane, *, yee_materials=None
 ):
     """Sample local voxel materials on the six Yee component lattices."""
-    origin = tuple(int(value) for value in local_plane["origin_zyx"])
-    grid_shape = tuple(int(value) for value in local_plane["grid_shape"])
+    origin = local_plane["origin_zyx"]
     shapes = local_plane["component_shapes"]
+
+    def crop(values: Any, shape: tuple) -> np.ndarray:
+        selection = tuple(
+            slice(start, start + count)
+            for start, count in zip(origin, shape, strict=True)
+        )
+        return np.asarray(values)[selection]
+
     if yee_materials:
-
-        def crop(name, component):
-            values = np.asarray(yee_materials[name])
-            selection = tuple(
-                slice(start, start + count)
-                for start, count in zip(origin, shapes[component], strict=True)
-            )
-            result = values[selection]
-            if result.shape != shapes[component]:
-                raise ValueError(
-                    f"Local {name} crop has shape {result.shape}, expected "
-                    f"{shapes[component]}."
-                )
-            return result
-
-        required = {"eps_x", "eps_y", "eps_z", "mu_hx", "mu_hy", "mu_hz"}
+        required = {prefix + a for prefix in ("eps_", "mu_h") for a in "xyz"}
         missing = required - set(yee_materials)
         if missing:
             raise ValueError(
                 f"Mode plane is missing Yee materials: {', '.join(sorted(missing))}."
             )
-        return (
-            {
-                component: crop(name, component)
-                for component, name in zip(
-                    ("Ex", "Ey", "Ez"),
-                    ("eps_x", "eps_y", "eps_z"),
-                    strict=True,
-                )
-            },
-            {
-                component: crop(name, component)
-                for component, name in zip(
-                    ("Hx", "Hy", "Hz"),
-                    ("mu_hx", "mu_hy", "mu_hz"),
-                    strict=True,
-                )
-            },
-        )
-    region = tuple(
-        slice(start, start + count)
-        for start, count in zip(origin, grid_shape, strict=True)
-    )
+    else:
+        shape = np.shape(permittivity)
+        electric = crop(permittivity, local_plane["grid_shape"])
+        magnetic = crop(np.broadcast_to(permeability, shape), local_plane["grid_shape"])
 
-    eps_grid = np.asarray(permittivity)
-    mu_grid = np.broadcast_to(permeability, eps_grid.shape)
-    eps_local = eps_grid[region]
-    mu_local = mu_grid[region]
-    component_permittivity = {
-        component: np.asarray(
-            sample_voxel_grid_at_e_component_3d_centered(
-                eps_local,
-                component,
-                stored_shape=shapes[component],
-            )
-        )
-        for component in ("Ex", "Ey", "Ez")
-    }
-    component_permeability = {
-        component: np.asarray(
-            sample_voxel_grid_at_component_3d(
-                mu_local,
-                component,
-                stored_shape=shapes[component],
-            )
-        )
-        for component in ("Hx", "Hy", "Hz")
-    }
-    return component_permittivity, component_permeability
+    eps, mu = {}, {}
+    for prefix, kind, out in (("eps_", "E", eps), ("mu_h", "H", mu)):
+        for axis in "xyz":
+            component, name = kind + axis, prefix + axis
+            shape = shapes[component]
+            if yee_materials:
+                result = crop(yee_materials[name], shape)
+                if result.shape != shape:
+                    raise ValueError(
+                        f"Local {name} crop has shape {result.shape}, expected {shape}."
+                    )
+            else:
+                local = electric if kind == "E" else magnetic
+                result = np.asarray(
+                    sample_voxel_grid_at_component_3d(
+                        local, component, stored_shape=shape
+                    )
+                )
+            out[component] = result
+    return eps, mu
 
 
 def _shift_3d_index(index, origin_zyx):

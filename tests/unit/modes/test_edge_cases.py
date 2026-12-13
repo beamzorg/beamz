@@ -383,7 +383,7 @@ def test_plane_helpers_cover_axes_interval_growth_and_snapping_fallback():
     assert plane_module._plane_extent_by_axis("z", 2.0, 3.0) == {"x": 2.0, "y": 3.0}
     with pytest.raises(ValueError, match="Unsupported"):
         plane_module._plane_extent_by_axis("q", 2.0, 3.0)
-    assert plane_module._ensure_min_interval(2, 2, 5, min_cells=3) == (0, 3)
+    assert plane_module.solve_interval(2, 2, 5, min_cells=3) == (0, 3)
 
     class BrokenRegion:
         def axis_coord(self, _axis):
