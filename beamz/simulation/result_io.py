@@ -22,28 +22,9 @@ def _classes():
     from beamz.devices._placement import SnappedInterval, SnappedRegion
     from beamz.devices.modes.specs import ModeSpec
     from beamz.devices.monitors.monitors import FieldMonitor, FluxMonitor, ModeMonitor
-    from beamz.devices.sources.specs import (
-        CustomSource,
-        GaussianBeamSource,
-        GaussianSource,
-        ModeSource,
-        PlaneWaveSource,
-    )
-    from beamz.devices.sources.time import (
-        GaussianBandPulse,
-        GaussianPulse,
-        SampledSignal,
-    )
+    from beamz.devices.sources import CANONICAL_SOURCE_TYPES, time
 
-    from .results import (
-        FieldMetadata,
-        MaterialRegion,
-        MonitorResults,
-        RunTermination,
-        SimulationMetadata,
-        SimulationPerformance,
-        SimulationResults,
-    )
+    from . import results
 
     types = (
         RectilinearGrid,
@@ -53,22 +34,18 @@ def _classes():
         FieldMonitor,
         FluxMonitor,
         ModeMonitor,
-        CustomSource,
-        GaussianBeamSource,
-        GaussianSource,
-        ModeSource,
-        PlaneWaveSource,
-        GaussianBandPulse,
-        GaussianPulse,
-        SampledSignal,
-        FieldMetadata,
-        MaterialRegion,
+        *CANONICAL_SOURCE_TYPES,
+        time.GaussianBandPulse,
+        time.GaussianPulse,
+        time.SampledSignal,
+        results.FieldMetadata,
+        results.MaterialRegion,
         DispersionFolding,
-        MonitorResults,
-        RunTermination,
-        SimulationMetadata,
-        SimulationPerformance,
-        SimulationResults,
+        results.MonitorResults,
+        results.RunTermination,
+        results.SimulationMetadata,
+        results.SimulationPerformance,
+        results.SimulationResults,
     )
     return {cls.__name__: cls for cls in types}
 

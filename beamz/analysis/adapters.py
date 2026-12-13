@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 
-from beamz.analysis.data import analysis_data, analysis_inputs
+from beamz.analysis.data import AnalysisData, analysis_data, analysis_inputs
 from beamz.const import LIGHT_SPEED
 from beamz.devices._immutable import readonly_array
 from beamz.devices.monitors.monitors import ModeMonitor
@@ -17,34 +17,27 @@ def mode_data_to_dataframe(modes):
     """Return effective index, loss, and mode area as a pandas DataFrame."""
     import pandas as pd
 
-    rows = []
-    index = []
-    dx_um = float(modes.resolution) * 1e6
-    for frequency_index, frequency in enumerate(modes.frequencies):
-        wavelength_um = LIGHT_SPEED / float(frequency) * 1e6
-        wavelength_cm = LIGHT_SPEED / float(frequency) * 100.0
-        for mode_index, neff in enumerate(np.atleast_1d(modes.neffs[frequency_index])):
-            electric = np.asarray(modes.e_fields[frequency_index, mode_index])
-            intensity = np.sum(np.abs(electric) ** 2, axis=0)
-            numerator = (float(np.sum(intensity)) * dx_um**2) ** 2
-            denominator = max(float(np.sum(intensity**2)) * dx_um**2, 1e-30)
-            loss = float(max(np.imag(neff), 0.0))
-            rows.append(
-                {
-                    "wavelength": wavelength_um,
-                    "n eff": float(np.real(neff)),
-                    "k eff": loss,
-                    "loss (dB/cm)": 0.0
-                    if loss == 0.0
-                    else 4.0 * np.pi * loss / wavelength_cm * (10.0 / np.log(10.0)),
-                    "mode area": numerator / denominator,
-                }
+    rows, index = [], []
+    cell_area = (float(modes.resolution) * 1e6) ** 2
+    for i, f in enumerate(modes.frequencies):
+        wavelength = LIGHT_SPEED / float(f)
+        for j, n in enumerate(np.atleast_1d(modes.neffs[i])):
+            field = np.asarray(modes.e_fields[i, j])
+            intensity = np.sum(np.abs(field) ** 2, axis=0)
+            area = (float(intensity.sum()) * cell_area) ** 2 / max(
+                float(np.sum(intensity**2)) * cell_area, 1e-30
             )
-            index.append((float(frequency), int(mode_index)))
-    return pd.DataFrame(
-        rows,
-        index=pd.MultiIndex.from_tuples(index, names=("f", "mode_index")),
-    )
+            loss = float(max(np.imag(n), 0.0))
+            db_cm = (
+                4 * np.pi * loss / (wavelength * 100) * (10 / np.log(10.0))
+                if loss
+                else 0.0
+            )
+            index.append((float(f), j))
+            rows.append((wavelength * 1e6, float(np.real(n)), loss, db_cm, area))
+    columns = ["wavelength", "n eff", "k eff", "loss (dB/cm)", "mode area"]
+    labels = pd.MultiIndex.from_tuples(index, names=("f", "mode_index"))
+    return pd.DataFrame(rows, index=labels, columns=pd.Index(columns) if rows else None)
 
 
 _FIELD_UNITS = {
@@ -83,18 +76,6 @@ def _time_coords(length, *, times=None, steps=None):
     return dim, coords
 
 
-def _axis_coords(dims, shape, resolution=None):
-    coords = {}
-    for dim, length in zip(dims, shape, strict=True):
-        values = np.arange(int(length), dtype=float)
-        attrs = {}
-        if resolution is not None and dim in {"x", "y", "z", "s"}:
-            values *= float(resolution)
-            attrs["units"] = "m"
-        coords[dim] = (dim, values, attrs)
-    return coords
-
-
 def _yee_coords(name, dims, shape, simulation):
     if len(shape) not in {2, 3}:
         return None
@@ -109,13 +90,13 @@ def _yee_coords(name, dims, shape, simulation):
             name,
             raw_shape,
             simulation.resolution * 1e6,
-            getattr(simulation, "grid", None),
+            simulation.grid,
             plane=simulation.plane_2d if len(shape) == 2 else "",
-            polarization=getattr(simulation, "polarization_2d", "tm"),
+            polarization=simulation.polarization_2d,
         )
         coords_m = coordinates_in_public_frame(
             coords_m,
-            getattr(simulation, "coordinate_offset", (0.0, 0.0, 0.0)),
+            simulation.coordinate_offset,
         )
     except Exception:
         return None
@@ -130,97 +111,90 @@ def _yee_coords(name, dims, shape, simulation):
     }
 
 
+def _field_array(
+    data: AnalysisData, name: str, values: np.ndarray, domain: dict | None = None
+) -> Any:
+    """Time-series monitors use sample indices. Domain fields use physical Yee coordinates."""
+    attrs = {"units": _FIELD_UNITS.get(name, "")}
+    coords, leading = {}, ()
+    if domain is None or values.ndim in (3, 4):
+        steps = None if domain is None else data.fields.get("step")
+        dim, coords = _time_coords(
+            len(values), times=data.coordinates.time, steps=steps
+        )
+        leading = (dim,)
+    shape = values.shape[len(leading) :]
+    dims = _spatial_dims(len(shape), data.plane_2d if domain is not None else "xy")
+    spatial = None
+    if domain is not None:
+        attrs.update(domain, component=name)
+        spatial = _yee_coords(name, dims, shape, data.coordinates)
+    if spatial is None:
+        spatial = {}
+        for dim, n in zip(dims, shape, strict=True):
+            axis = np.arange(n, dtype=float)
+            physical = domain is not None and dim in ("x", "y", "z", "s")
+            if physical:
+                axis *= data.resolution
+            spatial[dim] = (dim, axis, {"units": "m"} if physical else {})
+    coords.update(spatial)
+    return _xarray().DataArray(
+        values, coords=coords, dims=leading + dims, name=name, attrs=attrs
+    )
+
+
 def to_xarray(results):
     """Return stored simulation fields as an xarray Dataset."""
     xr = _xarray()
     if isinstance(results, xr.Dataset):
         return results
-    inputs = analysis_inputs(results)
+    inputs = analysis_inputs(results).values()
     skip = {"power", "flux", "step"}
-    data = next(iter(inputs.values()))
-    for item in inputs.values():
-        if not item.frequencies.size and item.fields.keys() - skip:
-            data = item
-            break
-    metadata = data.coordinates
-    attrs = {
-        "coordinate_frame": "public",
-        "design_width": metadata.width,
-        "design_height": metadata.height,
-        "design_depth": metadata.depth,
-    }
+    data = next(
+        (d for d in inputs if not d.frequencies.size and d.fields.keys() - skip),
+        next(iter(inputs)),
+    )
+    meta = data.coordinates
+    attrs = dict(
+        coordinate_frame="public",
+        design_width=meta.width,
+        design_height=meta.height,
+        design_depth=meta.depth,
+    )
     variables = {}
     for key, values in data.fields.items():
         if key in skip:
             continue
-        arr, name = np.asarray(values), str(key)
+        arr = np.asarray(values)
         if arr.ndim < 2:
             raise ValueError(f"Field {key!r} must be at least 2D, got {arr.shape}.")
-        leading, coords = (), {}
-        if arr.ndim in (3, 4):
-            dim, coords = _time_coords(
-                arr.shape[0], times=metadata.time, steps=data.fields.get("step")
-            )
-            leading = (dim,)
-        shape = arr.shape[len(leading) :]
-        dims = _spatial_dims(len(shape), data.plane_2d)
-        spatial = _yee_coords(name, dims, shape, metadata)
-        coords.update(spatial or _axis_coords(dims, shape, data.resolution))
-        variables[key] = xr.DataArray(
-            arr,
-            dims=leading + dims,
-            coords=coords,
-            name=name,
-            attrs={**attrs, "component": name, "units": _FIELD_UNITS.get(name, "")},
-        )
-    return xr.Dataset(
-        variables,
-        attrs={
-            **attrs,
-            "beamz_kind": "SimulationResults",
-            "resolution": data.resolution,
-            "plane_2d": data.plane_2d,
-        },
+        variables[key] = _field_array(data, str(key), arr, attrs)
+    attrs.update(
+        beamz_kind="SimulationResults",
+        resolution=data.resolution,
+        plane_2d=data.plane_2d,
     )
+    return xr.Dataset(variables, attrs=attrs)
 
 
 def monitor_to_xarray(result):
     """Return one canonical analysis contract as an xarray Dataset."""
     xr = _xarray()
     data = analysis_data(result)
-    data_vars = {}
-    times = data.coordinates.time
+    variables = {}
+    freqs = data.frequencies
     for name, values in data.fields.items():
-        if name in {"t", "step"}:
+        if name in {"t", "step"} or not np.size(values):
             continue
         arr = np.asarray(values)
-        if arr.size == 0:
-            continue
-        if (
-            name != "power"
-            and data.frequencies.size
-            and arr.shape[0] == data.frequencies.size
-        ):
-            dims = ("f", *tuple(f"sample_{idx}" for idx in range(1, arr.ndim)))
-            coords = {"f": ("f", data.frequencies, {"units": "Hz"})}
-            data_vars[name] = xr.DataArray(arr, dims=dims, coords=coords, name=name)
-            continue
-        if arr.ndim == 1:
-            arr = arr[:, None]
-        dim, coords = _time_coords(arr.shape[0], times=times)
-        spatial = _spatial_dims(arr.ndim - 1)
-        coords.update(_axis_coords(spatial, arr.shape[1:]))
-        data_vars[name] = xr.DataArray(
-            arr,
-            dims=(dim, *spatial),
-            coords=coords,
-            name=name,
-            attrs={"units": _FIELD_UNITS.get(str(name), "")},
-        )
-    return xr.Dataset(
-        data_vars=data_vars,
-        attrs={"monitor_name": data.name},
-    )
+        if name != "power" and freqs.size and arr.shape[0] == freqs.size:
+            dims = ("f", *(f"sample_{i}" for i in range(1, arr.ndim)))
+            coords = {"f": ("f", freqs, {"units": "Hz"})}
+            variables[name] = xr.DataArray(arr, dims=dims, coords=coords, name=name)
+        else:
+            samples = arr[:, None] if arr.ndim == 1 else arr
+            variables[name] = _field_array(data, name, samples)
+    return xr.Dataset(variables, attrs={"monitor_name": data.name})
 
 
 @dataclass(frozen=True)
@@ -258,8 +232,7 @@ class ModeMonitorData:
             if name == "monitor" or value is None:
                 continue
             if type(value).__module__.startswith("xarray"):
-                value = value.copy(deep=True)
-                value.data = readonly_array(value.data)
+                value = value.copy(deep=True, data=readonly_array(value.data))
             else:
                 value = readonly_array(value)
             object.__setattr__(self, name, value)
