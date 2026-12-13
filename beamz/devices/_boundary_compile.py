@@ -32,7 +32,7 @@ from beamz.devices.boundaries import (
     normalize_boundaries,
     periodic_storage_axes,
 )
-from beamz.lattice import _FIELD_COMPONENTS, yee_curl_terms
+from beamz.lattice import _ACTIVE_2D, _FIELD_COMPONENTS, yee_curl_terms
 
 _FACE_AXES = {
     edge: (axis, side)
@@ -157,7 +157,7 @@ def compile_metallic_masks(
     active = (
         _FIELD_COMPONENTS
         if is_3d
-        else (("Ez", "Hx", "Hy") if polarization_2d == "tm" else ("Ex", "Ey", "Hz"))
+        else _ACTIVE_2D["tm" if polarization_2d == "tm" else "te"]
     )
     profiles = {
         name: [np.zeros(n, bool) for n in component_shapes[name]]

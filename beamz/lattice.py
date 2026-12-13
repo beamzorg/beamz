@@ -149,6 +149,28 @@ def coordinates_in_public_frame(
 
 
 _FIELD_COMPONENTS = ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
+_ACTIVE_2D = {"tm": ("Ez", "Hx", "Hy"), "te": ("Ex", "Ey", "Hz")}
+
+
+@dataclass(frozen=True, slots=True)
+class _MaterialSupport:
+    """One diagonal sample, from a native raster output to a solver field."""
+
+    cell: str
+    component: str
+    raster: str
+    diagonal: int
+
+
+_MATERIAL_SUPPORTS = {
+    prefix + axis: _MaterialSupport(cell, family + axis, raster + axis, i)
+    for prefix, family, cell, raster in (
+        ("eps_", "E", "permittivity", "epsilon_e"),
+        ("sig_", "E", "conductivity", "conductivity_e"),
+        ("mu_h", "H", "permeability", "mu_h"),
+    )
+    for i, axis in enumerate("xyz")
+}
 
 
 def common_grid_shape_3d(fields) -> tuple[int, int, int]:
@@ -962,7 +984,7 @@ _PLANES_2D = {
         c: c[0] + grid_axes_in_physical_frame_2d(plane)["xyz".index(c[1])]
         for c in active
     }
-    for pol, active in (("tm", ("Ez", "Hx", "Hy")), ("te", ("Ex", "Ey", "Hz")))
+    for pol, active in _ACTIVE_2D.items()
     for plane in ("xy", "yz", "xz")
 }
 

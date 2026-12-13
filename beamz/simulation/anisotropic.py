@@ -50,7 +50,7 @@ from beamz.constitutive import (
     lossy_tensor_inverse,
 )
 from beamz.design.material_views import port_cells
-from beamz.lattice import component_axis_offsets_3d
+from beamz.lattice import _ACTIVE_2D, _FIELD_COMPONENTS, component_axis_offsets_3d
 
 _HALO = 2
 _PAIR = {(0, 1): 0, (0, 2): 1, (1, 2): 2}
@@ -512,12 +512,12 @@ def initial_states(plan: AnisotropicPlan, dtype) -> tuple:
 
 
 def _active_components(family: str, grid) -> tuple[str, ...]:
-    if len(grid.material_grid.shape) == 3:
-        return tuple(family + axis for axis in "xyz")
-    polarization = grid.polarization_2d
-    if family == "E":
-        return ("Ez",) if polarization == "tm" else ("Ex", "Ey")
-    return ("Hx", "Hy") if polarization == "tm" else ("Hz",)
+    active = (
+        _FIELD_COMPONENTS
+        if len(grid.material_grid.shape) == 3
+        else _ACTIVE_2D[grid.polarization_2d]
+    )
+    return tuple(c for c in active if c[0] == family)
 
 
 def _make_box(family, components, cell_bounds, grid, periodic=None) -> YeeBox:

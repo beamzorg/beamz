@@ -13,7 +13,20 @@ from beamz._plane_array import material_planes, mean_diagonal, plane_owner
 from beamz._region_array import broadcast_base, tiles
 from beamz.design.grid import RectilinearGrid
 from beamz.devices._immutable import readonly_array
-from beamz.lattice import component_shapes, normalize_polarization_2d
+from beamz.lattice import (
+    _ACTIVE_2D,
+    _MATERIAL_SUPPORTS,
+    component_shapes,
+    normalize_polarization_2d,
+)
+
+_SUPPORTS = {
+    None: _MATERIAL_SUPPORTS,
+    **{
+        pol: {k: s for k, s in _MATERIAL_SUPPORTS.items() if s.component in active}
+        for pol, active in _ACTIVE_2D.items()
+    },
+}
 
 
 def _tensor_diagonal(values) -> np.ndarray:
@@ -237,98 +250,52 @@ class MaterialGrid:
             raise ValueError("MaterialGrid origin must contain three finite values.")
         grid = self.grid
         if grid is None:
-            xyz_shape = (
-                (shape[1], shape[0], 1)
-                if len(shape) == 2
-                else (shape[2], shape[1], shape[0])
-            )
-            grid = RectilinearGrid.from_spacing(
-                xyz_shape,
-                resolution,
-                origin=origin,
-            )
+            xyz_shape = (shape[-1], shape[-2], shape[0] if len(shape) == 3 else 1)
+            grid = RectilinearGrid.from_spacing(xyz_shape, resolution, origin=origin)
         elif not isinstance(grid, RectilinearGrid):
             raise TypeError("MaterialGrid grid must be a RectilinearGrid or None.")
-        expected_shape = (
-            (grid.shape[1], grid.shape[0]) if len(shape) == 2 else grid.shape_zyx
-        )
+        expected_shape = grid.shape_zyx[-len(shape) :]
         if shape != expected_shape or (len(shape) == 2 and grid.shape[2] != 1):
             raise ValueError(
                 f"MaterialGrid grid has storage shape {expected_shape}, expected {shape}."
             )
         object.__setattr__(self, "grid", grid)
         object.__setattr__(self, "origin", grid.origin)
-        active_spacings = (
-            grid.min_spacings if len(shape) == 3 else grid.min_spacings[:2]
-        )
-        active_axes = ("x", "y", "z") if len(shape) == 3 else ("x", "y")
-        realized_resolution = min(active_spacings)
-        if grid.metric_kind_for(active_axes) == "isotropic_uniform" and np.isclose(
-            resolution,
-            realized_resolution,
-            rtol=1e-12,
-            atol=0.0,
+        realized_resolution = min(grid.min_spacings[: len(shape)])
+        if self.metric_kind == "isotropic_uniform" and np.isclose(
+            resolution, realized_resolution, rtol=1e-12, atol=0.0
         ):
             # Preserve the caller's exact scalar on the legacy uniform path. Edge
             # differencing may differ from it by a few floating-point ulps.
             realized_resolution = resolution
         object.__setattr__(self, "resolution", realized_resolution)
-        allowed_yee = {
-            "eps_x": "Ex",
-            "eps_y": "Ey",
-            "eps_z": "Ez",
-            "sig_x": "Ex",
-            "sig_y": "Ey",
-            "sig_z": "Ez",
-            "mu_hx": "Hx",
-            "mu_hy": "Hy",
-            "mu_hz": "Hz",
-        }
-        unknown_yee = set(self.yee_materials) - set(allowed_yee)
+        unknown_yee = self.yee_materials.keys() - _MATERIAL_SUPPORTS.keys()
         if unknown_yee:
             raise ValueError(
                 f"Unknown Yee material fields: {', '.join(sorted(unknown_yee))}."
             )
-        if self.yee_materials:
-            for name, values in self.yee_materials.items():
-                if name.startswith("mu_h"):
-                    _validate_permeability(values)
-                expected = shapes[allowed_yee[name]]
-                if np.asarray(values).shape != expected:
-                    raise ValueError(
-                        f"{name} has shape {np.asarray(values).shape}, expected {expected}."
-                    )
-        if grid.metric_kind_for(active_axes) != "isotropic_uniform":
-            active_supports = (
-                {
-                    "permittivity": {"eps_x", "eps_y", "eps_z"},
-                    "conductivity": {"sig_x", "sig_y", "sig_z"},
-                    "permeability": {"mu_hx", "mu_hy", "mu_hz"},
-                }
-                if len(shape) == 3
-                else (
-                    {
-                        "permittivity": {"eps_z"},
-                        "conductivity": {"sig_z"},
-                        "permeability": {"mu_hx", "mu_hy"},
-                    }
-                    if polarization == "tm"
-                    else {
-                        "permittivity": {"eps_x", "eps_y"},
-                        "conductivity": {"sig_x", "sig_y"},
-                        "permeability": {"mu_hz"},
-                    }
-                )
-            )
+        for name, values in self.yee_materials.items():
+            support = _MATERIAL_SUPPORTS[name]
+            if support.cell == "permeability":
+                _validate_permeability(values)
+            expected = shapes[support.component]
+            actual = np.asarray(values).shape
+            if actual != expected:
+                raise ValueError(f"{name} has shape {actual}, expected {expected}.")
+        if self.metric_kind != "isotropic_uniform":
             required = set()
-            for cell_name, support_names in active_supports.items():
+            for cell_name in ("permittivity", "conductivity", "permeability"):
                 values = np.asarray(getattr(self, cell_name))
                 if (
                     values.ndim
                     and values.size > 1
                     and not _allclose_bounded(values, values.flat[0], rtol=0, atol=0)
                 ):
-                    required.update(support_names)
+                    required.update(
+                        k
+                        for k, s in _SUPPORTS[polarization].items()
+                        if s.cell == cell_name
+                    )
             missing = required - set(self.yee_materials)
             if missing:
                 raise ValueError(
@@ -343,44 +310,15 @@ class MaterialGrid:
                 f"Unknown cell tensors: {', '.join(sorted(unknown_tensors))}."
             )
         for name, values in self.tensors.items():
-            shape = np.asarray(values).shape
-            if (
-                len(shape) != len(self.shape) + 1
-                or shape[0] not in (1, 3, 6)
-                or shape[1:] != self.shape
-            ):
-                raise ValueError(f"{name} tensor has invalid compact shape {shape}.")
+            actual = np.asarray(values).shape
+            if actual[:1] not in ((1,), (3,), (6,)) or actual[1:] != shape:
+                raise ValueError(f"{name} tensor has invalid compact shape {actual}.")
             if name == "mu":
                 _validate_permeability(_tensor_diagonal(values))
-        unknown_yee_tensors = set(self.yee_tensors) - {
-            "eps_x",
-            "eps_y",
-            "eps_z",
-            "eps_node",
-        }
-        if unknown_yee_tensors:
-            raise ValueError(
-                "Unknown Yee permittivity tensors: "
-                f"{', '.join(sorted(unknown_yee_tensors))}."
-            )
-        if self.yee_tensors:
-            for name, values in self.yee_tensors.items():
-                expected = (
-                    tuple(value + 1 for value in self.shape)
-                    if name == "eps_node"
-                    else shapes[{"eps_x": "Ex", "eps_y": "Ey", "eps_z": "Ez"}[name]]
-                )
-                actual = np.asarray(values).shape
-                if actual[0:1] not in ((1,), (3,), (6,)) or actual[1:] != expected:
-                    raise ValueError(
-                        f"{name} tensor has shape {actual}, expected compact "
-                        f"(1|3|6, {', '.join(map(str, expected))})."
-                    )
-
-        self._validate_magnetic_tensors(shapes)
+        self._validate_support_tensors(shapes)
         self._validate_tensor_dispersion()
 
-    def _validate_magnetic_tensors(self, shapes):
+    def _validate_support_tensors(self, shapes: dict[str, tuple[int, ...]]) -> None:
         cell_tensor = self.tensors.get("mu")
         if (
             not self.magnetic_tensors
@@ -392,34 +330,49 @@ class MaterialGrid:
             raise ValueError(
                 "Off-diagonal magnetic coupling requires magnetic_tensors."
             )
-        expected_shapes = {
-            "mu_hx": shapes["Hx"],
-            "mu_hy": shapes["Hy"],
-            "mu_hz": shapes["Hz"],
-            "mu_cell": tuple(self.shape),
-        }
-        unknown = set(self.magnetic_tensors) - set(expected_shapes)
-        if unknown:
-            raise ValueError(f"Unknown magnetic tensors: {', '.join(sorted(unknown))}.")
-        if self.magnetic_tensors and "mu_cell" not in self.magnetic_tensors:
-            raise ValueError(
-                "Magnetic tensors require the cell-centered mu_cell tensor."
-            )
-        for name, values in self.magnetic_tensors.items():
-            actual = np.asarray(values).shape
-            expected = expected_shapes[name]
-            if actual[0:1] not in ((1,), (3,), (6,)) or actual[1:] != expected:
+        for label, tensors, cell, extra, shape in (
+            (
+                "Yee permittivity",
+                self.yee_tensors,
+                "permittivity",
+                "eps_node",
+                tuple(n + 1 for n in self.shape),
+            ),
+            ("magnetic", self.magnetic_tensors, "permeability", "mu_cell", self.shape),
+        ):
+            if not tensors:
+                continue
+            expected_shapes = {
+                k: shapes[s.component]
+                for k, s in _MATERIAL_SUPPORTS.items()
+                if s.cell == cell
+            }
+            expected_shapes[extra] = shape
+            unknown = tensors.keys() - expected_shapes.keys()
+            if unknown:
                 raise ValueError(
-                    f"{name} tensor has shape {actual}, expected compact "
-                    f"(1|3|6, {', '.join(map(str, expected))})."
+                    f"Unknown {label} tensors: {', '.join(sorted(unknown))}."
                 )
-            _validate_permeability(_tensor_diagonal(values))
-            if len(self.shape) == 2 and not _allclose_bounded(
-                _tensor_off_diagonal(values)[1:], 0, rtol=0, atol=1e-10
-            ):
+            if cell == "permeability" and "mu_cell" not in tensors:
                 raise ValueError(
-                    "A 2D simulation requires permeability without xz or yz coupling."
+                    "Magnetic tensors require the cell-centered mu_cell tensor."
                 )
+            for name, values in tensors.items():
+                actual = np.asarray(values).shape
+                expected = expected_shapes[name]
+                if actual[:1] not in ((1,), (3,), (6,)) or actual[1:] != expected:
+                    raise ValueError(
+                        f"{name} tensor has shape {actual}, expected compact "
+                        f"(1|3|6, {', '.join(map(str, expected))})."
+                    )
+                if cell == "permeability":
+                    _validate_permeability(_tensor_diagonal(values))
+                    if len(self.shape) == 2 and not _allclose_bounded(
+                        _tensor_off_diagonal(values)[1:], 0, rtol=0, atol=1e-10
+                    ):
+                        raise ValueError(
+                            "A 2D simulation requires permeability without xz or yz coupling."
+                        )
 
     def _validate_tensor_dispersion(self):
         from beamz.design.anisotropic import AnisotropicMedium
@@ -506,31 +459,11 @@ class MaterialGrid:
         if edges is None or len(edges) != 3:
             raise ValueError("RasterResult must retain x, y, and z grid edges.")
         if dimensions is None:
-            available = set(support_tensors)
-            full_output = {
-                "epsilon_ex",
-                "epsilon_ey",
-                "epsilon_ez",
-                "conductivity_ex",
-                "conductivity_ey",
-                "conductivity_ez",
-                "mu_hx",
-                "mu_hy",
-                "mu_hz",
-            }
-            tm_output = {"epsilon_ez", "conductivity_ez", "mu_hx", "mu_hy"}
-            te_output = {
-                "epsilon_ex",
-                "epsilon_ey",
-                "conductivity_ex",
-                "conductivity_ey",
-                "mu_hz",
-            }
-            if full_output <= available:
+            tm, te = ({s.raster for s in _SUPPORTS[p].values()} for p in ("tm", "te"))
+            available = set(support_tensors) & (tm | te)
+            if available == tm | te:
                 dimensions = 3
-            elif (tm_output <= available and not (te_output & available)) or (
-                te_output <= available and not (tm_output & available)
-            ):
+            elif available in (tm, te):
                 dimensions = 2
             else:
                 raise ValueError(
@@ -540,38 +473,8 @@ class MaterialGrid:
         if dimensions not in (2, 3):
             raise ValueError("dimensions must be 2 or 3.")
         polarization = normalize_polarization_2d(polarization)
-        component_specs = (
-            (
-                ("eps_x", "epsilon_ex", 0),
-                ("eps_y", "epsilon_ey", 1),
-                ("eps_z", "epsilon_ez", 2),
-                ("sig_x", "conductivity_ex", 0),
-                ("sig_y", "conductivity_ey", 1),
-                ("sig_z", "conductivity_ez", 2),
-                ("mu_hx", "mu_hx", 0),
-                ("mu_hy", "mu_hy", 1),
-                ("mu_hz", "mu_hz", 2),
-            )
-            if dimensions == 3
-            else (
-                (
-                    ("eps_z", "epsilon_ez", 2),
-                    ("sig_z", "conductivity_ez", 2),
-                    ("mu_hx", "mu_hx", 0),
-                    ("mu_hy", "mu_hy", 1),
-                )
-                if polarization == "tm"
-                else (
-                    ("eps_x", "epsilon_ex", 0),
-                    ("eps_y", "epsilon_ey", 1),
-                    ("sig_x", "conductivity_ex", 0),
-                    ("sig_y", "conductivity_ey", 1),
-                    ("mu_hz", "mu_hz", 2),
-                )
-            )
-        )
-        required = {source for _target, source, _axis in component_specs}
-        missing = required - set(support_tensors)
+        supports = _SUPPORTS[None if dimensions == 3 else polarization]
+        missing = {s.raster for s in supports.values()} - set(support_tensors)
         if missing:
             raise ValueError(
                 f"RasterResult omits solver components: {', '.join(sorted(missing))}."
@@ -582,13 +485,13 @@ class MaterialGrid:
         )
         smoothing = str(getattr(result, "smoothing", "volume"))
         materials = {
-            target: _support_diagonal(support_tensors[source], axis)
-            for target, source, axis in component_specs
+            k: _support_diagonal(support_tensors[s.raster], s.diagonal)
+            for k, s in supports.items()
         }
         yee_tensors = {
-            target: np.asarray(support_tensors[source])
-            for target, source, _axis in component_specs
-            if target.startswith("eps_")
+            k: np.asarray(support_tensors[s.raster])
+            for k, s in supports.items()
+            if s.cell == "permittivity"
         }
         tensors = dict(getattr(result, "tensors", {}))
         missing_tensors = {"epsilon", "mu", "conductivity"} - set(tensors)
@@ -628,24 +531,26 @@ class MaterialGrid:
             yee_tensors["eps_node"] = np.asarray(support_tensors["epsilon_node"])
         else:
             yee_tensors = {}
-        mu_diagonal = _tensor_diagonal(mu_tensor)
-        magnetic_tensors = {}
         mu_supports = {
-            target: np.asarray(support_tensors[source])
-            for target, source, _axis in component_specs
-            if target.startswith("mu_h")
+            k: np.asarray(support_tensors[s.raster])
+            for k, s in supports.items()
+            if s.cell == "permeability"
         }
         unit_mu = all(
             _allclose_bounded(_tensor_diagonal(values), 1.0, rtol=1e-10, atol=1e-12)
             and _allclose_bounded(_tensor_off_diagonal(values), 0.0, rtol=0, atol=1e-12)
             for values in (mu_tensor, *mu_supports.values())
         )
-        if not unit_mu:
-            magnetic_tensors = {**mu_supports, "mu_cell": mu_tensor}
-        epsilon_diagonal = _tensor_diagonal(epsilon_tensor)
-        conductivity_diagonal = _tensor_diagonal(conductivity_tensor)
+        magnetic_tensors = {} if unit_mu else {**mu_supports, "mu_cell": mu_tensor}
+        if dimensions == 2 and epsilon_tensor.shape[1] != 1:
+            raise ValueError("A 2D MaterialGrid requires exactly one z cell.")
 
-        def cell_mean(diagonal):
+        def cell_mean(tensor: np.ndarray, family: str) -> np.ndarray:
+            diagonal = _tensor_diagonal(tensor)
+            if dimensions == 2:
+                if family + "z" in _ACTIVE_2D[polarization]:
+                    return diagonal[2, 0]
+                return 0.5 * (diagonal[0, 0] + diagonal[1, 0])
             if plane_owner(diagonal) is not None:
                 shared = mean_diagonal(diagonal)
                 if shared is not None:
@@ -658,47 +563,22 @@ class MaterialGrid:
             mean = np.mean(diagonal[(slice(None), *spatial)], axis=0)
             return np.broadcast_to(mean, diagonal.shape[1:])
 
-        epsilon = cell_mean(epsilon_diagonal)
-        conductivity = cell_mean(conductivity_diagonal)
-        permeability = cell_mean(mu_diagonal)
+        epsilon = cell_mean(epsilon_tensor, "E")
         if dimensions == 2:
-            if epsilon.shape[0] != 1:
-                raise ValueError("A 2D MaterialGrid requires exactly one z cell.")
-            if polarization == "tm":
-                epsilon = epsilon_diagonal[2, 0]
-                conductivity = conductivity_diagonal[2, 0]
-                permeability = 0.5 * (mu_diagonal[0, 0] + mu_diagonal[1, 0])
-            else:
-                epsilon = 0.5 * (epsilon_diagonal[0, 0] + epsilon_diagonal[1, 0])
-                conductivity = 0.5 * (
-                    conductivity_diagonal[0, 0] + conductivity_diagonal[1, 0]
-                )
-                permeability = mu_diagonal[2, 0]
-            materials = {
-                name: np.asarray(value)[0] for name, value in materials.items()
-            }
-            tensors = {name: np.asarray(value)[:, 0] for name, value in tensors.items()}
-            yee_tensors = {
-                name: np.asarray(value)[:, 0] for name, value in yee_tensors.items()
-            }
-            magnetic_tensors = {
-                name: np.asarray(value)[:, 0]
-                for name, value in magnetic_tensors.items()
-            }
+            materials = {name: value[0] for name, value in materials.items()}
+            for fields in (tensors, yee_tensors, magnetic_tensors):
+                for name, value in fields.items():
+                    fields[name] = np.asarray(value)[:, 0]
         return cls(
             epsilon,
-            conductivity,
-            permeability,
+            cell_mean(conductivity_tensor, "E"),
+            cell_mean(mu_tensor, "H"),
             representative_resolution,
             tuple(int(value) for value in epsilon.shape),
             materials,
             tensors,
             smoothing,
-            (
-                float(np.asarray(edges[0])[0]),
-                float(np.asarray(edges[1])[0]),
-                float(np.asarray(edges[2])[0]),
-            ),
+            grid.origin,
             polarization if dimensions == 2 else None,
             yee_tensors=yee_tensors,
             grid=grid,
