@@ -8,7 +8,7 @@ use parry3d_f64::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::geometry::{InterfaceEvidence, PlanarPatch};
+use crate::geometry::{InterfaceEvidence, PlanarPatch, dot3 as dot};
 use crate::{Aabb, RasterError, Result, Vec3};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -47,23 +47,7 @@ impl PartialEq for TriangleMesh {
 
 impl TriangleMesh {
     pub fn new(vertices: Vec<Vec3>, triangles: Vec<[u32; 3]>) -> Result<Self> {
-        validate_closed_size(&vertices, &triangles)?;
-        let (report, bounds) = validate_mesh(&vertices, &triangles)?;
-        if report.boundary_edges > 0
-            || report.nonmanifold_edges > 0
-            || report.inconsistent_edges > 0
-            || report.degenerate_triangles > 0
-            || report.self_intersections > 0
-        {
-            return Err(RasterError::InvalidMesh(format!(
-                "mesh is not a consistently oriented watertight manifold: {report:?}"
-            )));
-        }
-        if !resolved_component_volumes(&vertices, &triangles, &report, bounds) {
-            return Err(RasterError::InvalidMesh(
-                "mesh has zero enclosed volume".into(),
-            ));
-        }
+        let (report, bounds) = validate_closed(&vertices, &triangles, None)?;
         let triangles = if report.signed_volume < 0.0 {
             triangles.into_iter().map(|[a, b, c]| [a, c, b]).collect()
         } else {
@@ -78,33 +62,11 @@ impl TriangleMesh {
     }
 
     pub fn inspect(vertices: &[Vec3], triangles: &[[u32; 3]]) -> Result<MeshReport> {
-        validate_mesh(vertices, triangles).map(|(report, _)| report)
+        inspect_mesh(vertices, triangles).map(|(report, ..)| report)
     }
 
     pub fn validate(&self) -> Result<()> {
-        validate_closed_size(&self.vertices, &self.triangles)?;
-        let (report, actual_bounds) = validate_mesh(&self.vertices, &self.triangles)?;
-        if actual_bounds != self.bounds {
-            return Err(RasterError::InvalidMesh(
-                "serialized mesh bounds do not match its vertices".into(),
-            ));
-        }
-        if report.boundary_edges > 0
-            || report.nonmanifold_edges > 0
-            || report.inconsistent_edges > 0
-            || report.degenerate_triangles > 0
-            || report.self_intersections > 0
-        {
-            return Err(RasterError::InvalidMesh(format!(
-                "mesh is not a consistently oriented watertight manifold: {report:?}"
-            )));
-        }
-        if !resolved_component_volumes(&self.vertices, &self.triangles, &report, actual_bounds) {
-            return Err(RasterError::InvalidMesh(
-                "mesh has zero enclosed volume".into(),
-            ));
-        }
-        Ok(())
+        validate_closed(&self.vertices, &self.triangles, Some(self.bounds)).map(drop)
     }
 
     pub fn bounds(&self) -> Aabb {
@@ -132,9 +94,7 @@ impl TriangleMesh {
         }
         acceleration.aabb_candidates(volume).any(|index| {
             let triangle = &self.triangles[index];
-            let a = self.vertices[triangle[0] as usize];
-            let b = self.vertices[triangle[1] as usize];
-            let c = self.vertices[triangle[2] as usize];
+            let [a, b, c] = triangle.map(|i| self.vertices[i as usize]);
             triangle_crosses_interior(a, b, c, volume)
         })
     }
@@ -220,9 +180,7 @@ impl TriangleMesh {
         let mut evidence = InterfaceEvidence::new(minimum_alignment);
         for index in self.acceleration().aabb_candidates(volume) {
             let triangle = self.triangles[index];
-            let a = self.vertices[triangle[0] as usize];
-            let b = self.vertices[triangle[1] as usize];
-            let c = self.vertices[triangle[2] as usize];
+            let [a, b, c] = triangle.map(|i| self.vertices[i as usize]);
             if !triangle_crosses_interior(a, b, c, volume) {
                 continue;
             }
@@ -236,8 +194,12 @@ impl TriangleMesh {
     }
 
     fn acceleration(&self) -> &MeshBvh {
-        self.acceleration
-            .get_or_init(|| MeshBvh::build(&self.vertices, &self.triangles))
+        self.acceleration.get_or_init(|| {
+            let count = triangle_components(&self.triangles).0;
+            let mut index = MeshBvh::build(&self.vertices, &self.triangles, count);
+            index.occupancy = Occupancy::build(&index, &self.vertices, &self.triangles);
+            index
+        })
     }
 }
 
@@ -261,15 +223,14 @@ enum BvhKind {
 }
 
 impl MeshBvh {
-    fn build(vertices: &[Vec3], triangles: &[[u32; 3]]) -> Self {
+    fn build(vertices: &[Vec3], triangles: &[[u32; 3]], components: usize) -> Self {
         let mut result = Self {
             nodes: Vec::new(),
-            single_component: triangle_components(triangles) == 1,
+            single_component: components == 1,
             occupancy: Occupancy::default(),
         };
         let mut indices: Vec<usize> = (0..triangles.len()).collect();
         result.build_node(vertices, triangles, &mut indices);
-        result.occupancy = Occupancy::build(&result, vertices, triangles);
         result
     }
 
@@ -297,15 +258,8 @@ impl MeshBvh {
     ) -> usize {
         let bounds = indices
             .iter()
-            .map(|index| {
-                let triangle = triangles[*index];
-                triangle_bounds(
-                    vertices[triangle[0] as usize],
-                    vertices[triangle[1] as usize],
-                    vertices[triangle[2] as usize],
-                )
-            })
-            .reduce(union_bounds)
+            .map(|index| triangle_bounds(triangles[*index].map(|i| vertices[i as usize])))
+            .reduce(Aabb::union)
             .expect("BVH nodes are never empty");
         let node_index = self.nodes.len();
         self.nodes.push(BvhNode {
@@ -316,11 +270,7 @@ impl MeshBvh {
             self.nodes[node_index].kind = BvhKind::Leaf(indices.to_vec());
             return node_index;
         }
-        let extents = [
-            bounds.max[0] - bounds.min[0],
-            bounds.max[1] - bounds.min[1],
-            bounds.max[2] - bounds.min[2],
-        ];
+        let extents = bounds.extents();
         let axis = (0..3)
             .max_by(|left, right| extents[*left].total_cmp(&extents[*right]))
             .unwrap();
@@ -380,7 +330,7 @@ impl Occupancy {
 
     fn build(bvh: &MeshBvh, vertices: &[Vec3], triangles: &[[u32; 3]]) -> Self {
         let bounds = bvh.nodes[0].bounds;
-        let extent: Vec3 = std::array::from_fn(|axis| bounds.max[axis] - bounds.min[axis]);
+        let extent = bounds.extents();
         let side = (extent.iter().product::<f64>() / Self::BINS as f64).cbrt();
         if side.is_nan() || side <= 0.0 {
             return Self::default();
@@ -496,16 +446,48 @@ impl<F: Fn(&Aabb) -> bool> Iterator for Candidates<'_, F> {
     }
 }
 
-fn validate_closed_size(vertices: &[Vec3], triangles: &[[u32; 3]]) -> Result<()> {
+fn validate_closed(
+    vertices: &[Vec3],
+    triangles: &[[u32; 3]],
+    expected: Option<Aabb>,
+) -> Result<(MeshReport, Aabb)> {
     if vertices.len() < 4 || triangles.len() < 4 {
         return Err(RasterError::InvalidMesh(
             "a closed triangle mesh requires at least four vertices and triangles".into(),
         ));
     }
-    Ok(())
+    let (report, bounds, labels) = inspect_mesh(vertices, triangles)?;
+    if expected.is_some_and(|stored| stored != bounds) {
+        return Err(RasterError::InvalidMesh(
+            "serialized mesh bounds do not match its vertices".into(),
+        ));
+    }
+    if !report.is_manifold() || report.self_intersections != 0 {
+        return Err(RasterError::InvalidMesh(format!(
+            "mesh is not a consistently oriented watertight manifold: {report:?}"
+        )));
+    }
+    if !resolved_component_volumes(vertices, triangles, &report, bounds, labels) {
+        return Err(RasterError::InvalidMesh(
+            "mesh has zero enclosed volume".into(),
+        ));
+    }
+    Ok((report, bounds))
 }
 
-fn validate_mesh(vertices: &[Vec3], triangles: &[[u32; 3]]) -> Result<(MeshReport, Aabb)> {
+impl MeshReport {
+    fn is_manifold(&self) -> bool {
+        self.boundary_edges == 0
+            && self.nonmanifold_edges == 0
+            && self.inconsistent_edges == 0
+            && self.degenerate_triangles == 0
+    }
+}
+
+fn inspect_mesh(
+    vertices: &[Vec3],
+    triangles: &[[u32; 3]],
+) -> Result<(MeshReport, Aabb, Vec<usize>)> {
     if vertices.iter().flatten().any(|value| !value.is_finite()) {
         return Err(RasterError::InvalidMesh(
             "mesh vertices must be finite".into(),
@@ -541,9 +523,7 @@ fn validate_mesh(vertices: &[Vec3], triangles: &[[u32; 3]]) -> Result<(MeshRepor
             report.degenerate_triangles += 1;
             continue;
         }
-        let a = vertices[triangle[0] as usize];
-        let b = vertices[triangle[1] as usize];
-        let c = vertices[triangle[2] as usize];
+        let [a, b, c] = triangle.map(|i| vertices[i as usize]);
         let ab = sub(b, a);
         let ac = sub(c, a);
         let bc = sub(c, b);
@@ -579,27 +559,25 @@ fn validate_mesh(vertices: &[Vec3], triangles: &[[u32; 3]]) -> Result<(MeshRepor
         }
     }
     report.signed_volume = volume6 / 6.0;
-    report.connected_components = triangle_components(triangles);
-    if report.boundary_edges == 0
-        && report.nonmanifold_edges == 0
-        && report.inconsistent_edges == 0
-        && report.degenerate_triangles == 0
-    {
-        report.self_intersections = count_self_intersections(vertices, triangles);
+    let (count, labels) = triangle_components(triangles);
+    report.connected_components = count;
+    if report.is_manifold() && !triangles.is_empty() {
+        // Intersection testing only needs the BVH, not the occupancy grid.
+        let index = MeshBvh::build(vertices, triangles, count);
+        report.self_intersections = count_self_intersections(vertices, triangles, &index);
     }
-    Ok((report, bounds))
+    Ok((report, bounds, labels))
 }
 
-fn count_self_intersections(vertices: &[Vec3], triangles: &[[u32; 3]]) -> usize {
-    let acceleration = MeshBvh::build(vertices, triangles);
+fn count_self_intersections(
+    vertices: &[Vec3],
+    triangles: &[[u32; 3]],
+    acceleration: &MeshBvh,
+) -> usize {
     let pose = Pose::IDENTITY;
     let mut intersections = 0;
     for (left_index, left) in triangles.iter().enumerate() {
-        let left_bounds = triangle_bounds(
-            vertices[left[0] as usize],
-            vertices[left[1] as usize],
-            vertices[left[2] as usize],
-        );
+        let left_bounds = triangle_bounds(left.map(|i| vertices[i as usize]));
         for right_index in acceleration.aabb_candidates(&left_bounds) {
             if right_index <= left_index {
                 continue;
@@ -638,18 +616,12 @@ fn parry_triangle(vertices: &[Vec3], triangle: [u32; 3], origin: Vec3, scale: f6
     Triangle::new(point(triangle[0]), point(triangle[1]), point(triangle[2]))
 }
 
-fn triangle_components(triangles: &[[u32; 3]]) -> usize {
-    triangle_component_ids(triangles)
-        .into_iter()
-        .max()
-        .map_or(0, |value| value + 1)
-}
-
 fn resolved_component_volumes(
     vertices: &[Vec3],
     triangles: &[[u32; 3]],
     report: &MeshReport,
     bounds: Aabb,
+    labels: Vec<usize>,
 ) -> bool {
     if report.connected_components == 1 {
         return report.signed_volume.is_finite()
@@ -657,22 +629,21 @@ fn resolved_component_volumes(
     }
     // Independent shell orientations may cancel in the global signed sum.
     // Validate each shell relative to its own origin and bounds instead.
-    let labels = triangle_component_ids(triangles);
     let count = report.connected_components;
     let mut origins = vec![None; count];
-    let mut minima = vec![[f64::INFINITY; 3]; count];
-    let mut maxima = vec![[f64::NEG_INFINITY; 3]; count];
+    let mut shells = vec![
+        Aabb {
+            min: [f64::INFINITY; 3],
+            max: [f64::NEG_INFINITY; 3]
+        };
+        count
+    ];
     let mut sums = vec![0.0; count];
     let mut corrections = vec![0.0; count];
     for (triangle, label) in triangles.iter().zip(labels) {
         let [a, b, c] = triangle.map(|i| vertices[i as usize]);
         let origin = *origins[label].get_or_insert(a);
-        for vertex in [a, b, c] {
-            for axis in 0..3 {
-                minima[label][axis] = minima[label][axis].min(vertex[axis]);
-                maxima[label][axis] = maxima[label][axis].max(vertex[axis]);
-            }
-        }
+        shells[label] = shells[label].union(triangle_bounds([a, b, c]));
         let term = dot(sub(a, origin), cross(sub(b, origin), sub(c, origin)));
         let adjusted = term - corrections[label];
         let next = sums[label] + adjusted;
@@ -680,14 +651,12 @@ fn resolved_component_volumes(
         sums[label] = next;
     }
     (0..count).all(|index| {
-        let volume = (0..3)
-            .map(|axis| maxima[index][axis] - minima[index][axis])
-            .product::<f64>();
+        let volume = shells[index].volume();
         sums[index].is_finite() && sums[index].abs() > 6.0 * 128.0 * f64::EPSILON * volume
     })
 }
 
-fn triangle_component_ids(triangles: &[[u32; 3]]) -> Vec<usize> {
+fn triangle_components(triangles: &[[u32; 3]]) -> (usize, Vec<usize>) {
     // Surface shells are connected through edges. Two solids meeting at just
     // one vertex may have independent winding and must not share a signed
     // volume integral.
@@ -718,48 +687,19 @@ fn triangle_component_ids(triangles: &[[u32; 3]]) -> Vec<usize> {
         }
         components += 1;
     }
-    seen
+    (components, seen)
 }
 
-fn triangle_bounds(a: Vec3, b: Vec3, c: Vec3) -> Aabb {
+fn triangle_bounds([a, b, c]: [Vec3; 3]) -> Aabb {
     Aabb {
-        min: [
-            a[0].min(b[0]).min(c[0]),
-            a[1].min(b[1]).min(c[1]),
-            a[2].min(b[2]).min(c[2]),
-        ],
-        max: [
-            a[0].max(b[0]).max(c[0]),
-            a[1].max(b[1]).max(c[1]),
-            a[2].max(b[2]).max(c[2]),
-        ],
+        min: std::array::from_fn(|i| a[i].min(b[i]).min(c[i])),
+        max: std::array::from_fn(|i| a[i].max(b[i]).max(c[i])),
     }
 }
 
 fn triangle_centroid(vertices: &[Vec3], triangle: [u32; 3]) -> Vec3 {
-    let a = vertices[triangle[0] as usize];
-    let b = vertices[triangle[1] as usize];
-    let c = vertices[triangle[2] as usize];
-    [
-        (a[0] + b[0] + c[0]) / 3.0,
-        (a[1] + b[1] + c[1]) / 3.0,
-        (a[2] + b[2] + c[2]) / 3.0,
-    ]
-}
-
-fn union_bounds(left: Aabb, right: Aabb) -> Aabb {
-    Aabb {
-        min: [
-            left.min[0].min(right.min[0]),
-            left.min[1].min(right.min[1]),
-            left.min[2].min(right.min[2]),
-        ],
-        max: [
-            left.max[0].max(right.max[0]),
-            left.max[1].max(right.max[1]),
-            left.max[2].max(right.max[2]),
-        ],
-    }
+    let [a, b, c] = triangle.map(|i| vertices[i as usize]);
+    std::array::from_fn(|i| (a[i] + b[i] + c[i]) / 3.0)
 }
 
 fn diagonal(bounds: &Aabb) -> f64 {
@@ -771,52 +711,37 @@ fn diagonal(bounds: &Aabb) -> f64 {
 
 fn triangle_box_intersects(a: Vec3, b: Vec3, c: Vec3, bounds: &Aabb) -> bool {
     let center = bounds.center();
-    let extent = [
-        0.5 * (bounds.max[0] - bounds.min[0]),
-        0.5 * (bounds.max[1] - bounds.min[1]),
-        0.5 * (bounds.max[2] - bounds.min[2]),
-    ];
+    let extent = bounds.extents().map(|width| 0.5 * width);
     let vertices = [sub(a, center), sub(b, center), sub(c, center)];
     let edges = [
         sub(vertices[1], vertices[0]),
         sub(vertices[2], vertices[1]),
         sub(vertices[0], vertices[2]),
     ];
-    let mut axes = Vec::with_capacity(13);
-    axes.extend([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
-    axes.push(cross(edges[0], edges[1]));
-    for edge in edges {
-        axes.push(cross(edge, [1.0, 0.0, 0.0]));
-        axes.push(cross(edge, [0.0, 1.0, 0.0]));
-        axes.push(cross(edge, [0.0, 0.0, 1.0]));
-    }
-    axes.into_iter().all(|axis| {
+    // Check face normals before computing the nine edge cross products.
+    let basis = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+    let normal = cross(edges[0], edges[1]);
+    let axes = edges
+        .into_iter()
+        .flat_map(|edge| basis.map(|axis| cross(edge, axis)));
+    basis.into_iter().chain([normal]).chain(axes).all(|axis| {
         let length = dot(axis, axis).sqrt();
         if !length.is_finite() || length == 0.0 {
             return true;
         }
         let axis = axis.map(|value| value / length);
-        let projections = [
-            dot(vertices[0], axis),
-            dot(vertices[1], axis),
-            dot(vertices[2], axis),
-        ];
+        let projections = vertices.map(|v| dot(v, axis));
         let min = projections[0].min(projections[1]).min(projections[2]);
         let max = projections[0].max(projections[1]).max(projections[2]);
-        let radius =
-            extent[0] * axis[0].abs() + extent[1] * axis[1].abs() + extent[2] * axis[2].abs();
+        let radius = dot(extent, axis.map(f64::abs));
         max >= -radius && min <= radius
     })
 }
 
 fn triangle_crosses_interior(a: Vec3, b: Vec3, c: Vec3, bounds: &Aabb) -> bool {
-    (0..3).all(|axis| {
-        a[axis].max(b[axis]).max(c[axis]) > bounds.min[axis]
-            && a[axis].min(b[axis]).min(c[axis]) < bounds.max[axis]
-    }) && triangle_box_intersects(a, b, c, bounds)
+    triangle_bounds([a, b, c]).intersects(bounds)
 }
 
-// Signed XY area times the mean (linear) flux height on each fan triangle.
 fn projected_flux(polygon: &[Vec3], constant_height: Option<f64>) -> f64 {
     if polygon.len() < 3 {
         return 0.0;
@@ -894,13 +819,9 @@ fn cross(a: Vec3, b: Vec3) -> Vec3 {
     ]
 }
 
-fn dot(a: Vec3, b: Vec3) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
 fn normalize(value: Vec3) -> Vec3 {
     let length = dot(value, value).sqrt();
-    [value[0] / length, value[1] / length, value[2] / length]
+    value.map(|v| v / length)
 }
 
 fn clipped_triangle_area(a: Vec3, b: Vec3, c: Vec3, bounds: &Aabb) -> f64 {
@@ -1189,8 +1110,10 @@ mod tests {
                         [shift, shift + 1.0, 0.0],
                     ]
                     .map(|point| point.map(|value| (value + offset) * scale));
+                    let faces = [[0, 1, 2], [3, 4, 5]];
+                    let index = MeshBvh::build(&vertices, &faces, 2);
                     assert_eq!(
-                        count_self_intersections(&vertices, &[[0, 1, 2], [3, 4, 5]]),
+                        count_self_intersections(&vertices, &faces, &index),
                         expected
                     );
                 }
