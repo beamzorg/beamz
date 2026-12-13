@@ -162,8 +162,7 @@ impl ResolvedExtrusions {
             add_extrusion_side_evidence(
                 &mut evidence,
                 &extrusion.polygon,
-                extrusion.z_min,
-                extrusion.z_max,
+                [extrusion.z_min, extrusion.z_max],
                 0.0,
                 0.0,
                 volume,
