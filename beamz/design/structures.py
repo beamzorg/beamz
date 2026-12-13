@@ -44,39 +44,6 @@ def _vertices(values, z=0.0, *, ccw=True):
     return tuple(result)
 
 
-def _rotate(path, angle, axis, center):
-    cx, cy, cz = center
-    cos_a, sin_a = np.cos(angle), np.sin(angle)
-    if axis == "z":
-        return tuple(
-            (
-                cx + (x - cx) * cos_a - (y - cy) * sin_a,
-                cy + (x - cx) * sin_a + (y - cy) * cos_a,
-                z,
-            )
-            for x, y, z in path
-        )
-    if axis == "x":
-        return tuple(
-            (
-                x,
-                cy + (y - cy) * cos_a - (z - cz) * sin_a,
-                cz + (y - cy) * sin_a + (z - cz) * cos_a,
-            )
-            for x, y, z in path
-        )
-    if axis == "y":
-        return tuple(
-            (
-                cx + (x - cx) * cos_a + (z - cz) * sin_a,
-                y,
-                cz - (x - cx) * sin_a + (z - cz) * cos_a,
-            )
-            for x, y, z in path
-        )
-    raise ValueError(f"Invalid rotation axis {axis!r}; expected 'x', 'y', or 'z'.")
-
-
 def _path_center(path):
     return tuple(sum(vertex[i] for vertex in path) / len(path) for i in range(3))
 
@@ -162,15 +129,26 @@ class PlanarStructure(Structure):
     optimize: bool
     position: tuple[float, float, float]
 
-    def _as_polygon(self, *, vertices=None, interiors=None, z=None, depth=None):
+    def _normalize_profile(self, *dimensions: str) -> None:
+        position = _position(self.position, self.z)
+        object.__setattr__(self, "position", position)
+        object.__setattr__(self, "z", position[2])
+        for name in dimensions:
+            object.__setattr__(self, name, _positive(name, getattr(self, name)))
+        object.__setattr__(
+            self, "depth", _positive("depth", self.depth, allow_zero=True)
+        )
+        _normalize_common(self)
+
+    def _transform(self, transform, *, depth: float) -> Polygon:
         return Polygon(
-            vertices=self.vertices if vertices is None else vertices,
-            interiors=self.interiors if interiors is None else interiors,
+            vertices=transform(self.vertices),
+            interiors=tuple(transform(p) if p else () for p in self.interiors),
             material=self.material,
             color=self.color,
             optimize=self.optimize,
-            depth=self.depth if depth is None else depth,
-            z=self.z if z is None else z,
+            depth=depth,
+            z=self.z,
             sidewall_angle=self.sidewall_angle,
             width_to_z=self.width_to_z,
         )
@@ -195,35 +173,37 @@ class PlanarStructure(Structure):
         s_z = (1.0 if s_y != s_x else s_x) if s_z is None else float(s_z)
         if not self.vertices:
             return self
-        center = _path_center(self.vertices)
+        center = np.asarray(_path_center(self.vertices))
+        factors = (s_x, s_y, s_z)
 
-        def scaled(path):
-            return tuple(
-                (
-                    center[0] + (x - center[0]) * s_x,
-                    center[1] + (y - center[1]) * s_y,
-                    center[2] + (z - center[2]) * s_z,
-                )
-                for x, y, z in path
-            )
+        def scaled(path: tuple) -> list:
+            return (center + (np.asarray(path) - center) * factors).tolist()
 
-        return self._as_polygon(
-            vertices=scaled(self.vertices),
-            interiors=tuple(scaled(path) for path in self.interiors),
-            depth=self.depth * s_z,
-        )
+        return self._transform(scaled, depth=self.depth * s_z)
 
     def rotate(self, angle, axis="z", point=None):
         if not self.vertices:
             return self
-        center = _path_center(self.vertices) if point is None else _position(point)
-        angle_rad = np.radians(float(angle))
-        return self._as_polygon(
-            vertices=_rotate(self.vertices, angle_rad, axis, center),
-            interiors=tuple(
-                _rotate(path, angle_rad, axis, center) for path in self.interiors
-            ),
-        )
+        cx, cy, cz = _path_center(self.vertices) if point is None else _position(point)
+        radians = np.radians(float(angle))
+        c, s = np.cos(radians), np.sin(radians)
+
+        def rotated(path: tuple) -> tuple:
+            x, y, z = np.asarray(path).T
+            dx, dy, dz = x - cx, y - cy, z - cz
+            if axis == "z":
+                x, y = cx + dx * c - dy * s, cy + dx * s + dy * c
+            elif axis == "x":
+                y, z = cy + dy * c - dz * s, cz + dy * s + dz * c
+            elif axis == "y":
+                x, z = cx + dx * c + dz * s, cz - dx * s + dz * c
+            else:
+                raise ValueError(
+                    f"Invalid rotation axis {axis!r}; expected 'x', 'y', or 'z'."
+                )
+            return tuple(zip(x, y, z, strict=True))
+
+        return self._transform(rotated, depth=self.depth)
 
 
 @dataclass(frozen=True, eq=False, slots=True)
@@ -274,28 +254,12 @@ class Rectangle(PlanarStructure):
     interiors: tuple = field(init=False, default=())
 
     def __post_init__(self):
-        position = _position(self.position, self.z)
-        width = _positive("width", self.width)
-        height = _positive("height", self.height)
-        depth = _positive("depth", self.depth, allow_zero=True)
-        x, y, z = position
-        object.__setattr__(self, "position", position)
-        object.__setattr__(self, "width", width)
-        object.__setattr__(self, "height", height)
-        object.__setattr__(self, "depth", depth)
-        object.__setattr__(self, "z", z)
+        self._normalize_profile("width", "height")
+        x, y, z = self.position
+        right, top = x + self.width, y + self.height
         object.__setattr__(self, "is_pml", bool(self.is_pml))
-        object.__setattr__(
-            self,
-            "vertices",
-            (
-                (x, y, z),
-                (x + width, y, z),
-                (x + width, y + height, z),
-                (x, y + height, z),
-            ),
-        )
-        _normalize_common(self)
+        vertices = ((x, y, z), (right, y, z), (right, top, z), (x, top, z))
+        object.__setattr__(self, "vertices", vertices)
 
     def scale(self, s_x, s_y=None, s_z=None):
         s_y = s_x if s_y is None else s_y
@@ -310,18 +274,15 @@ class Rectangle(PlanarStructure):
         return self.width, self.height, self.depth or None
 
 
-def _circle_vertices(position, radius, points):
-    if int(points) < 3:
+def _arc(position: tuple, radius: float, theta: np.ndarray) -> tuple:
+    x, y, z = position
+    return tuple((x + radius * np.cos(t), y + radius * np.sin(t), z) for t in theta)
+
+
+def _circle_angles(points: int) -> np.ndarray:
+    if points < 3:
         raise ValueError(f"points must be at least 3, got {points}")
-    theta = np.linspace(0.0, 2.0 * np.pi, int(points), endpoint=False)
-    return tuple(
-        (
-            position[0] + radius * np.cos(t),
-            position[1] + radius * np.sin(t),
-            position[2],
-        )
-        for t in theta
-    )
+    return np.linspace(0.0, 2.0 * np.pi, points, endpoint=False)
 
 
 @dataclass(frozen=True, eq=False, slots=True)
@@ -340,17 +301,10 @@ class Circle(PlanarStructure):
     interiors: tuple = field(init=False, default=())
 
     def __post_init__(self):
-        position = _position(self.position, self.z)
-        radius = _positive("radius", self.radius)
-        depth = _positive("depth", self.depth, allow_zero=True)
-        points = int(self.points)
-        object.__setattr__(self, "position", position)
-        object.__setattr__(self, "radius", radius)
-        object.__setattr__(self, "points", points)
-        object.__setattr__(self, "depth", depth)
-        object.__setattr__(self, "z", position[2])
-        object.__setattr__(self, "vertices", _circle_vertices(position, radius, points))
-        _normalize_common(self)
+        self._normalize_profile("radius")
+        object.__setattr__(self, "points", int(self.points))
+        vertices = _arc(self.position, self.radius, _circle_angles(self.points))
+        object.__setattr__(self, "vertices", vertices)
 
     def scale(self, s_x, s_y=None, s_z=None):
         if s_y is not None and not np.isclose(float(s_x), float(s_y)):
@@ -368,6 +322,15 @@ class _AnnularStructure(PlanarStructure):
     __slots__ = ()
     inner_radius: float
     outer_radius: float
+    points: int
+
+    def _normalize_annulus(self) -> None:
+        self._normalize_profile("inner_radius", "outer_radius")
+        if self.outer_radius <= self.inner_radius:
+            raise ValueError(
+                f"outer_radius ({self.outer_radius}) must be greater than inner_radius ({self.inner_radius})"
+            )
+        object.__setattr__(self, "points", int(self.points))
 
     def scale(self, s_x, s_y=None, s_z=None):
         if s_y is not None and not np.isclose(float(s_x), float(s_y)):
@@ -399,29 +362,13 @@ class Ring(_AnnularStructure):
     interiors: tuple = field(init=False)
 
     def __post_init__(self):
-        position = _position(self.position, self.z)
-        inner = _positive("inner_radius", self.inner_radius)
-        outer = _positive("outer_radius", self.outer_radius)
-        if outer <= inner:
-            raise ValueError(
-                f"outer_radius ({outer}) must be greater than inner_radius ({inner})"
-            )
-        depth = _positive("depth", self.depth, allow_zero=True)
-        points = int(self.points)
-        outer_vertices = _circle_vertices(position, outer, points)
-        inner_vertices = tuple(reversed(_circle_vertices(position, inner, points)))
-        for name, value in (
-            ("position", position),
-            ("inner_radius", inner),
-            ("outer_radius", outer),
-            ("points", points),
-            ("depth", depth),
-            ("z", position[2]),
-            ("vertices", outer_vertices),
-            ("interiors", (inner_vertices,)),
-        ):
-            object.__setattr__(self, name, value)
-        _normalize_common(self)
+        self._normalize_annulus()
+        theta = _circle_angles(self.points)
+        object.__setattr__(
+            self, "vertices", _arc(self.position, self.outer_radius, theta)
+        )
+        hole = _arc(self.position, self.inner_radius, theta[::-1])
+        object.__setattr__(self, "interiors", (hole,))
 
 
 @dataclass(frozen=True, eq=False, slots=True)
@@ -443,47 +390,15 @@ class CircularBend(_AnnularStructure):
     interiors: tuple = field(init=False, default=())
 
     def __post_init__(self):
-        position = _position(self.position, self.z)
-        inner = _positive("inner_radius", self.inner_radius)
-        outer = _positive("outer_radius", self.outer_radius)
-        if outer <= inner:
-            raise ValueError(
-                f"outer_radius ({outer}) must be greater than inner_radius ({inner})"
-            )
-        depth = _positive("depth", self.depth, allow_zero=True)
-        points = int(self.points)
-        if points < 2:
-            raise ValueError(f"points must be at least 2, got {points}")
-        theta = np.linspace(0.0, np.radians(float(self.angle)), points) + np.radians(
-            float(self.rotation)
-        )
-        outer_vertices = tuple(
-            (
-                position[0] + outer * np.cos(t),
-                position[1] + outer * np.sin(t),
-                position[2],
-            )
-            for t in theta
-        )
-        inner_vertices = tuple(
-            (
-                position[0] + inner * np.cos(t),
-                position[1] + inner * np.sin(t),
-                position[2],
-            )
-            for t in reversed(theta)
-        )
-        for name, value in (
-            ("position", position),
-            ("inner_radius", inner),
-            ("outer_radius", outer),
-            ("points", points),
-            ("depth", depth),
-            ("z", position[2]),
-            ("vertices", outer_vertices + inner_vertices),
-        ):
-            object.__setattr__(self, name, value)
-        _normalize_common(self)
+        self._normalize_annulus()
+        if self.points < 2:
+            raise ValueError(f"points must be at least 2, got {self.points}")
+        theta = np.linspace(
+            0.0, np.radians(float(self.angle)), self.points
+        ) + np.radians(float(self.rotation))
+        outer = _arc(self.position, self.outer_radius, theta)
+        inner = _arc(self.position, self.inner_radius, theta[::-1])
+        object.__setattr__(self, "vertices", outer + inner)
 
     @property
     def color(self):
@@ -519,29 +434,12 @@ class Taper(PlanarStructure):
     interiors: tuple = field(init=False, default=())
 
     def __post_init__(self):
-        position = _position(self.position, self.z)
-        input_width = _positive("input_width", self.input_width)
-        output_width = _positive("output_width", self.output_width)
-        length = _positive("length", self.length)
-        depth = _positive("depth", self.depth, allow_zero=True)
-        x, y, z = position
-        vertices = (
-            (x, y - input_width / 2, z),
-            (x + length, y - output_width / 2, z),
-            (x + length, y + output_width / 2, z),
-            (x, y + input_width / 2, z),
-        )
-        for name, value in (
-            ("position", position),
-            ("input_width", input_width),
-            ("output_width", output_width),
-            ("length", length),
-            ("depth", depth),
-            ("z", z),
-            ("vertices", vertices),
-        ):
-            object.__setattr__(self, name, value)
-        _normalize_common(self)
+        self._normalize_profile("input_width", "output_width", "length")
+        x, y, z = self.position
+        end = x + self.length
+        a, b = self.input_width / 2, self.output_width / 2
+        vertices = ((x, y - a, z), (end, y - b, z), (end, y + b, z), (x, y + a, z))
+        object.__setattr__(self, "vertices", vertices)
 
     def _mesh_feature_sizes(self):
         return (

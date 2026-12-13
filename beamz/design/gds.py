@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Literal, Mapping
+from typing import Any, Callable, Mapping
 
 import numpy as np
 
@@ -69,19 +69,6 @@ class ImportedComponent:
         raise KeyError(f"Unknown port {name!r}; available ports: {available}.")
 
 
-@dataclass(frozen=True, slots=True)
-class _VerticalProfile:
-    depth: float
-    core_zmin: float
-    core_zmax: float
-    active_zmin: float
-    active_zmax: float
-    world_z_origin: float
-    background: Material
-    sidewall_angle: float = 0.0
-    width_to_z: float = 0.0
-
-
 def _gdsfactory(*, activate_pdk=True):
     try:
         import gdsfactory as gf  # pyright: ignore[reportMissingImports]
@@ -125,28 +112,7 @@ def _polygons_on_layer(component: Any, layer: Layer) -> tuple[np.ndarray, ...]:
     return polygons
 
 
-def _vertical_profile(*, core_thickness, clad_below, clad_above, z_padding, n_clad):
-    core_zmin = float(z_padding) + float(clad_below)
-    core_zmax = core_zmin + float(core_thickness)
-    depth = core_zmax + float(clad_above) + float(z_padding)
-    return _VerticalProfile(
-        depth=depth,
-        core_zmin=core_zmin,
-        core_zmax=core_zmax,
-        active_zmin=float(z_padding),
-        active_zmax=depth - float(z_padding),
-        world_z_origin=-core_zmin,
-        background=Material(float(n_clad) ** 2),
-    )
-
-
-def _component_ports(
-    component: Any,
-    *,
-    xmin_um: float,
-    ymin_um: float,
-    xy_padding: float,
-) -> tuple[dict[str, Any], ...]:
+def _component_ports(component: Any) -> tuple[dict[str, Any], ...]:
     ports = []
     for port in component.ports:
         if getattr(port, "port_type", "optical") != "optical":
@@ -170,10 +136,7 @@ def _component_ports(
             {
                 "name": str(port.name),
                 "layer": (info.layer, info.datatype),
-                "center": (
-                    (float(center_um[0]) - xmin_um) * µm + float(xy_padding),
-                    (float(center_um[1]) - ymin_um) * µm + float(xy_padding),
-                ),
+                "center": (float(center_um[0]) * µm, float(center_um[1]) * µm),
                 "width": float(width_um) * µm,
                 "direction": direction,
             }
@@ -181,74 +144,21 @@ def _component_ports(
     return tuple(ports)
 
 
-def _extend_ports(
-    design: Design,
-    ports: tuple[dict[str, Any], ...],
-    *,
-    profile: _VerticalProfile,
-    material: Material,
-    enabled: bool,
-    overlap: float,
-) -> Design:
-    if not enabled:
-        return design
-    edges = {"+x": design.width, "-x": 0.0, "+y": design.height, "-y": 0.0}
-    for port in ports:
-        direction = str(port["direction"])
-        outward = ("-" if direction.startswith("+") else "+") + direction[1]
-        cx, cy = port["center"]
-        shift = -float(overlap)
-        sx = cx + shift * ({"+x": 1, "-x": -1}.get(outward, 0))
-        sy = cy + shift * ({"+y": 1, "-y": -1}.get(outward, 0))
-        width = float(port["width"])
-        if outward.endswith("x"):
-            edge = edges[outward]
-            position = (min(sx, edge), cy - 0.5 * width, profile.core_zmin)
-            size = (abs(edge - sx), width)
-        else:
-            edge = edges[outward]
-            position = (cx - 0.5 * width, min(sy, edge), profile.core_zmin)
-            size = (width, abs(edge - sy))
-        design += Rectangle(
-            position=position,
-            width=size[0],
-            height=size[1],
-            depth=profile.core_zmax - profile.core_zmin,
-            material=material,
-            sidewall_angle=profile.sidewall_angle,
-            width_to_z=profile.width_to_z,
-        )
-    return design
-
-
-def _beamz_ports(
-    ports: tuple[dict[str, Any], ...], profile: _VerticalProfile
-) -> tuple[Port, ...]:
-    core_center = 0.5 * (profile.core_zmin + profile.core_zmax)
-    z_span = 2.0 * max(
-        core_center - profile.active_zmin,
-        profile.active_zmax - core_center,
+def _optical_port(item: dict, z: float, low: float, high: float) -> Port:
+    """Span the active stack symmetrically around the optical core."""
+    width = float(item["width"])
+    span = 2.0 * max(z - low, high - z)
+    orientation = item["direction"]
+    size = (0.0, width, span) if orientation[1] == "x" else (width, 0.0, span)
+    return Port(
+        center=(*item["center"], z),
+        size=size,
+        name=str(item["name"]),
+        direction="+" if orientation[0] == "+" else "-",
     )
-    result = []
-    for item in ports:
-        axis = str(item["direction"])[1]
-        direction: Literal["+", "-"] = (
-            "+" if str(item["direction"]).startswith("+") else "-"
-        )
-        width = float(item["width"])
-        size = (0.0, width, z_span) if axis == "x" else (width, 0.0, z_span)
-        result.append(
-            Port(
-                center=(*item["center"], core_center),
-                size=size,
-                name=str(item["name"]),
-                direction=direction,
-            )
-        )
-    return tuple(result)
 
 
-def _local_ports(ports, origin):
+def _local_ports(ports, origin) -> tuple[dict[str, Any], ...]:
     return tuple(
         dict(port, center=tuple(np.subtract(port["center"], origin))) for port in ports
     )
@@ -330,19 +240,14 @@ def _import_stack(
         raise ValueError("port_levels contains unknown optical port names.")
     ports, selected = [], []
     associations = {}
+    included = [r for r in report if r["status"] == "included"]
     for port in raw_ports:
-        candidates = [
-            entry
-            for entry in report
-            if entry["status"] == "included"
-            and (port["layer"] in levels[entry["name"]].port_layers)
-        ]
         if port["name"] in port_levels:
+            level = port_levels[port["name"]]
+            candidates = [e for e in included if e["name"] == level]
+        else:
             candidates = [
-                entry
-                for entry in report
-                if entry["status"] == "included"
-                and entry["name"] == port_levels[port["name"]]
+                e for e in included if port["layer"] in levels[e["name"]].port_layers
             ]
         if not candidates:
             raise ValueError(
@@ -362,16 +267,9 @@ def _import_stack(
         x, y = port["center"]
         if not (0 <= x <= extent[0] and 0 <= y <= extent[1] and 0 <= z <= extent[2]):
             raise ValueError(f"Port {port['name']!r} lies outside bounds.")
-        profile = _VerticalProfile(
-            depth=extent[2],
-            core_zmin=entry["z_bounds"][0] - origin[2],
-            core_zmax=entry["z_bounds"][1] - origin[2],
-            active_zmin=0,
-            active_zmax=extent[2],
-            world_z_origin=origin[2],
-            background=scene.materials[scene.background_material],
-        )
-        ports.extend(_beamz_ports((port,), profile))
+        low, high = entry["z_bounds"]
+        center = 0.5 * ((low - origin[2]) + (high - origin[2]))
+        ports.append(_optical_port(port, center, 0, extent[2]))
         selected.append({**port, "source_center": (x + origin[0], y + origin[1])})
     frame = Design(
         width=extent[0],
@@ -382,7 +280,7 @@ def _import_stack(
     structures = []
     objects_by_id = {obj.id: obj for obj in scene.objects}
     for entry in sorted(
-        (r for r in report if r["status"] == "included"),
+        included,
         key=lambda r: objects_by_id[r["object_ids"][0]].priority,
     ):
         group = []
@@ -413,8 +311,9 @@ def _import_stack(
                     )
                 )
         # Unify only within a process level: merging across priorities changes ownership.
-        design = frame.updated_copy(structures=group)
-        structures.extend(design.unified_polygons().structures if unify else group)
+        if unify:
+            group = frame.updated_copy(structures=group).unified_polygons().structures
+        structures.extend(group)
     design = frame.updated_copy(structures=structures)
     from types import MappingProxyType
 
@@ -529,7 +428,7 @@ def import_component(
             _import_stack,
             str(component.name),
             _read_stack(component, layer_stack, fill_levels=fill_levels),
-            _component_ports(component, xmin_um=0, ymin_um=0, xy_padding=0),
+            _component_ports(component),
             material_map=dict(material_map),
             port_levels=dict(port_levels or {}),
             unify=unify,
@@ -545,7 +444,7 @@ def import_component(
             _import_simple,
             str(component.name),
             _polygons_on_layer(component, layer),
-            _component_ports(component, xmin_um=0, ymin_um=0, xy_padding=0),
+            _component_ports(component),
             n_core=n_core,
             n_clad=n_clad,
             core_thickness=core_thickness,
@@ -605,67 +504,63 @@ def _import_simple(
         raise ValueError("bounds requires layer_stack.")
 
     points = np.vstack(polygons)
-    xmin_um, ymin_um = np.min(points, axis=0)
-    xmax_um, ymax_um = np.max(points, axis=0)
-    profile = _vertical_profile(
-        n_clad=n_clad,
-        core_thickness=core_thickness,
-        clad_below=clad_below,
-        clad_above=clad_above,
-        z_padding=z_padding,
-    )
-    design = Design(
-        width=float(xmax_um - xmin_um) * µm + 2.0 * float(xy_padding),
-        height=float(ymax_um - ymin_um) * µm + 2.0 * float(xy_padding),
-        depth=profile.depth,
-        background=profile.background,
-    )
-    core_material = Material(float(n_core) ** 2)
-    for points_um in polygons:
-        vertices = tuple(
-            (
-                (float(x) - xmin_um) * µm + float(xy_padding),
-                (float(y) - ymin_um) * µm + float(xy_padding),
-                profile.core_zmin,
-            )
-            for x, y in points_um
-        )
-        design += Polygon(
-            vertices=vertices,
-            z=profile.core_zmin,
-            depth=profile.core_zmax - profile.core_zmin,
-            material=core_material,
-            sidewall_angle=profile.sidewall_angle,
-            width_to_z=profile.width_to_z,
-        )
+    lower = points.min(axis=0)
+    extent = (points.max(axis=0) - lower) * µm + 2.0 * float(xy_padding)
+    origin = lower * µm - xy_padding
+    ports = _local_ports(ports, origin)
+    z = float(z_padding) + float(clad_below)
+    top = z + float(core_thickness)
+    depth = top + float(clad_above) + float(z_padding)
+    core = Material(float(n_core) ** 2)
 
-    raw_ports = _local_ports(
-        ports, (float(xmin_um) * µm - xy_padding, float(ymin_um) * µm - xy_padding)
+    # Collect the simple extrusion and any extensions before freezing a Design.
+    structures: list[Polygon | Rectangle] = [
+        Polygon(
+            vertices=tuple(map(tuple, (path - lower) * µm + float(xy_padding))),
+            z=z,
+            depth=top - z,
+            material=core,
+        )
+        for path in polygons
+    ]
+    if extend_ports:
+        for port in ports:
+            sign, axis = port["direction"]
+            i = "xy".index(axis)
+            position = list(port["center"])
+            size = [float(port["width"])] * 2
+            edge = 0.0 if sign == "+" else extent[i]
+            start = position[i] + (
+                float(port_overlap) if sign == "+" else -float(port_overlap)
+            )
+            position[i] = min(start, edge)
+            position[1 - i] -= 0.5 * size[1 - i]
+            size[i] = abs(edge - start)
+            structures.append(
+                Rectangle(
+                    position=(*position, z),
+                    width=size[0],
+                    height=size[1],
+                    depth=top - z,
+                    material=core,
+                )
+            )
+    design = Design(
+        width=extent[0],
+        height=extent[1],
+        depth=depth,
+        background=Material(float(n_clad) ** 2),
+        structures=structures,
     )
-    design = _extend_ports(
-        design,
-        raw_ports,
-        profile=profile,
-        material=core_material,
-        enabled=bool(extend_ports),
-        overlap=float(port_overlap),
-    )
-    if unify:
-        design = design.unified_polygons()
+    center = 0.5 * (z + top)
     return ImportedComponent(
-        design=design,
-        ports=_beamz_ports(raw_ports, profile),
+        design=design.unified_polygons() if unify else design,
+        ports=tuple(
+            _optical_port(p, center, z_padding, depth - z_padding) for p in ports
+        ),
         component_name=name,
-        world_origin=(
-            -0.5 * design.width,
-            -0.5 * design.height,
-            profile.world_z_origin,
-        ),
-        source_origin=(
-            float(xmin_um) * µm - xy_padding,
-            float(ymin_um) * µm - xy_padding,
-            profile.world_z_origin,
-        ),
+        world_origin=(-0.5 * design.width, -0.5 * design.height, -z),
+        source_origin=(origin[0], origin[1], -z),
     )
 
 
