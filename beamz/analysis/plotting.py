@@ -301,13 +301,12 @@ def _field_view(values, *, val="real", vector=False) -> FieldView:
     key = str(val or "real").lower().replace(" ", "")
     power = key in {"abs^2", "abs2", "abs_sq", "abssq", "power", "intensity"}
     magnitude = key in {"abs", "magnitude"} or power
-    arrays = [np.asarray(value) for value in values] if vector else [np.asarray(values)]
     if vector:
         if not magnitude:
             raise ValueError("Derived vector fields support val='abs' or val='abs^2'.")
-        reduced = np.sum([np.abs(array) ** 2 for array in arrays], axis=0)
+        reduced = np.sum([np.abs(np.asarray(array)) ** 2 for array in values], axis=0)
         return FieldView(reduced if power else np.sqrt(reduced), key, True, power)
-    array = arrays[0]
+    array = np.asarray(values)
     transforms = {
         "real": np.real,
         "re": np.real,
@@ -491,26 +490,14 @@ def _layout_color(material, colors) -> str:
     return colors.get(_material_display_key(material), _LAYOUT_MATERIAL_COLORS[0])
 
 
-def _field_permittivity(sim):
-    if isinstance(sim, AnalysisData):
-        return (
-            np.asarray(())
-            if sim.materials is None
-            else np.asarray(sim.materials.permittivity)
-        )
-    fields = getattr(sim, "fields", None)
-    materials = getattr(fields, "materials", None)
-    value = (
-        getattr(materials, "permittivity", None)
-        if materials is not None
-        else getattr(fields, "permittivity", None)
-    )
-    return np.asarray(()) if value is None else np.asarray(value)
-
-
 def _material_levels(sim):
-    eps = _field_permittivity(sim)
-    finite = np.real(eps[np.isfinite(eps)]) if eps.size else np.asarray(())
+    fields = sim if isinstance(sim, AnalysisData) else getattr(sim, "fields", None)
+    materials = getattr(fields, "materials", None)
+    value = getattr(fields if materials is None else materials, "permittivity", None)
+    if value is None:
+        return None, None
+    eps = np.asarray(value)
+    finite = np.real(eps[np.isfinite(eps)])
     if finite.size == 0:
         return None, None
     unique = np.unique(np.round(finite, decimals=8))
@@ -572,78 +559,6 @@ def _pml_section_layers(sim, normal):
                 visible[section_edge] = max(visible.get(section_edge, 0.0), value / _UM)
     if visible:
         yield visible
-
-
-def _field_eps_slice(simulation, *, plane="z", index=None, plane_position=None):
-    eps = _field_permittivity(simulation)
-    if eps.size == 0:
-        return None
-    try:
-        normal = {"xy": "z", "xz": "y", "yz": "x"}.get(
-            str(plane).lower(), str(plane).lower()
-        )
-        return extract_axis_aligned_slice(
-            eps,
-            axis=normal,
-            step=float(simulation.resolution),
-            position=plane_position,
-            index=index,
-        ).values
-    except Exception:
-        return None
-
-
-def _draw_field_eps_overlay(
-    ax,
-    eps_slice,
-    *,
-    extent,
-    reverse=False,
-    alpha=0.2,
-    core_permittivity=None,
-    x_edges=None,
-    y_edges=None,
-):
-    if eps_slice is None:
-        return None
-    eps_real = np.real(np.asarray(eps_slice))
-    finite = eps_real[np.isfinite(eps_real)]
-    if finite.size == 0:
-        return None
-    eps_min = float(np.nanmin(finite))
-    eps_max = (
-        float(core_permittivity)
-        if core_permittivity is not None
-        else float(np.nanmax(finite))
-    )
-    eps_span = max(eps_max - eps_min, 1e-5)
-    eps_fraction = np.clip((eps_real - eps_min) / eps_span, 0.0, 1.0)
-    eps_color = eps_fraction if reverse else 1.0 - eps_fraction
-    core = eps_real >= 0.5 * eps_max
-    if not np.any(core):
-        return None
-    rgba = np.zeros((*core.shape, 4), dtype=float)
-    rgba[core, :3] = eps_color[core, None]
-    rgba[core, 3] = np.clip(float(alpha), 0.0, 1.0)
-    overlay, _ = plot_field_view(
-        ax,
-        rgba,
-        cmap=None,
-        extent=extent,
-        aspect="equal",
-        x_edges=x_edges,
-        y_edges=y_edges,
-    )
-    return overlay
-
-
-def _field_display_scale_and_units(field):
-    family = str(field)[:1].upper()
-    if family == "E":
-        return _UM, "V/um"
-    if family == "H":
-        return _UM, "A/um"
-    return 1.0, ""
 
 
 def _draw_device_slice_overlay(
@@ -1298,8 +1213,7 @@ def _plot_image(
         vmax=vmax,
         interpolation=interpolation,
     )
-    ax.set_xlabel(xlabel)
-    ax.set_ylabel(ylabel)
+    ax.set(xlabel=xlabel, ylabel=ylabel)
     if title:
         ax.set_title(title)
     if xlim is not None:
@@ -1413,9 +1327,7 @@ def _coordinate_extent(coords0, coords1, *, origin0, origin1, fallback_step):
             (float(coords[-1]) + 0.5 * step - float(origin)) / _UM,
         )
 
-    x0, x1 = bounds(coords1, origin1)
-    y0, y1 = bounds(coords0, origin0)
-    return x0, x1, y0, y1
+    return (*bounds(coords1, origin1), *bounds(coords0, origin0))
 
 
 def _edges_are_uniform(edges) -> bool:
@@ -1424,14 +1336,8 @@ def _edges_are_uniform(edges) -> bool:
     if widths.size < 2:
         return True
     scale = max(1.0, float(np.max(np.abs(edges), initial=0.0)))
-    return bool(
-        np.allclose(
-            widths,
-            widths[0],
-            rtol=1e-12,
-            atol=8.0 * np.finfo(float).eps * scale,
-        )
-    )
+    tolerance = 8.0 * np.finfo(float).eps * scale
+    return bool(np.allclose(widths, widths[0], rtol=1e-12, atol=tolerance))
 
 
 def _field_colorbar_label(
@@ -1457,26 +1363,15 @@ def _add_field_colorbar(fig, ax, image, **kwargs):
     """Add a compact colorbar whose orientation follows the visible field extent."""
     x0, x1 = ax.get_xlim()
     y0, y1 = ax.get_ylim()
-    x_span = abs(x1 - x0)
-    y_span = abs(y1 - y0)
-    if y_span >= x_span:
-        return fig.colorbar(
-            image,
-            ax=ax,
-            location="right",
-            fraction=0.05,
-            pad=0.04,
-            aspect=30,
-            **kwargs,
-        )
+    # A horizontal bar needs extra padding below the x-axis label.
+    vertical = abs(y1 - y0) >= abs(x1 - x0)
     return fig.colorbar(
         image,
         ax=ax,
-        location="bottom",
-        fraction=0.075,
-        # Keep the colorbar clear of the x-axis label after tight_layout().
-        pad=0.2,
-        aspect=35,
+        location="right" if vertical else "bottom",
+        fraction=0.05 if vertical else 0.075,
+        pad=0.04 if vertical else 0.2,
+        aspect=30 if vertical else 35,
         **kwargs,
     )
 
@@ -1492,17 +1387,16 @@ def _overlay_material_slice(
     alpha: float,
     core_permittivity: float | None,
     region: Any,
-    extent: tuple,
-    x_edges: Any,
-    y_edges: Any,
+    coordinates: dict,
 ) -> None:
-    if x_edges is not None:
-        # The monitor already supplied the exact tangential edges. Only the
-        # selectors need translating from the full grid to the stored crop.
-        materials = simulation.materials
-        if materials is None or np.ndim(materials.permittivity) != 3:
-            return
-        eps = np.asarray(materials.permittivity)
+    materials = simulation.materials
+    if materials is None:
+        return
+    eps = np.asarray(materials.permittivity)
+    if eps.ndim != 3 or not eps.size:
+        return
+    if coordinates["x_edges"] is not None:
+        # Translate the monitor's exact grid intervals into its material crop.
         selectors = []
         for axis, offset, count in zip("zyx", materials.origin, eps.shape, strict=True):
             if axis == normal:
@@ -1520,33 +1414,43 @@ def _overlay_material_slice(
                 selectors.append(slice(start, stop))
         values = eps[tuple(selectors)]
     else:
-        values = _field_eps_slice(simulation, plane=normal, plane_position=position)
-        if values is None:
+        # Uniform snapshots can extend beyond the monitor. Resolve both the
+        # plane and its public extent with the same slicer used for geometry.
+        step = simulation.resolution
+        lengths = {
+            axis: getattr(simulation.coordinates, attr, None)
+            or eps.shape[_AXIS_INDEX[axis]] * step
+            for axis, attr in _DESIGN_EXTENT.items()
+        }
+        try:
+            section = extract_axis_aligned_slice(
+                eps,
+                axis=normal,
+                step=step,
+                position=position,
+                origin=tuple(offsets[a] for a in "xyz"),
+                lengths=lengths,
+                unit=_UM,
+            )
+        except (ValueError, TypeError, IndexError, OverflowError):
             return
-        # Uniform snapshots may cover a larger plane than the monitor.
-        extent = tuple(
-            (end - offsets[axis]) / _UM
-            for axis, count in zip(
-                reversed(_PLANE_AXES[normal]), values.shape[::-1], strict=True
-            )
-            for end in (
-                0.0,
-                float(
-                    getattr(simulation.coordinates, _DESIGN_EXTENT[axis])
-                    or count * simulation.resolution
-                ),
-            )
-        )
-    _draw_field_eps_overlay(
-        ax,
-        values,
-        extent=extent,
-        reverse=reverse,
-        alpha=alpha,
-        core_permittivity=core_permittivity,
-        x_edges=x_edges,
-        y_edges=y_edges,
-    )
+        values = section.values
+        coordinates = {"extent": section.extent}
+
+    values = np.real(values)
+    finite = values[np.isfinite(values)]
+    if not finite.size:
+        return
+    low = float(finite.min())
+    high = float(finite.max() if core_permittivity is None else core_permittivity)
+    core = values >= 0.5 * high
+    if not np.any(core):
+        return
+    shade = np.clip((values[core] - low) / max(high - low, 1e-5), 0.0, 1.0)
+    rgba = np.zeros((*values.shape, 4))
+    rgba[core, :3] = (shade if reverse else 1.0 - shade)[:, None]
+    rgba[core, 3] = np.clip(float(alpha), 0.0, 1.0)
+    plot_field_view(ax, rgba, cmap=None, aspect="equal", **coordinates)
 
 
 def plot_dft_field(
@@ -1619,7 +1523,9 @@ def plot_dft_field(
             components, source_normalization, f_idx, freqs.size
         )
 
-    field_scale, field_units = _field_display_scale_and_units(field_key)
+    family = field_key[:1].upper()
+    field_units = {"E": "V/um", "H": "A/um"}.get(family, "")
+    field_scale = _UM if field_units else 1.0
     components = [component * field_scale for component in components]
     view = _field_view(components if vector else components[0], val=val, vector=vector)
 
@@ -1677,7 +1583,7 @@ def plot_dft_field(
             alpha=eps_alpha,
             core_permittivity=core_permittivity,
             region=sample_region,
-            **coordinates,
+            coordinates=coordinates,
         )
 
     if show_grid and grid is not None:
@@ -1763,14 +1669,14 @@ def plot_result_field(
     **_kwargs,
 ):
     """Plot saved simulation fields or a monitor DFT field."""
-    if args:
-        first_arg = str(args[0])
-        if first_arg in results.monitors or len(args) > 1:
-            monitor_name = first_arg
-        else:
-            field_name = first_arg
     if len(args) > 1:
-        field_name = args[1]
+        monitor_name, field_name = str(args[0]), args[1]
+    elif args:
+        first = str(args[0])
+        if first in results.monitors:
+            monitor_name = first
+        else:
+            field_name = first
     monitor_name = field_monitor_name or monitor_name
     field_name = field_name or field
     frequency = f if frequency is None else frequency
