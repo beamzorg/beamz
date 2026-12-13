@@ -6,7 +6,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from beamz.lattice import canonical_component_2d, component_axis_offsets_3d
+from beamz.constitutive import collocate_yee_component
+from beamz.lattice import component_shapes
 from beamz.simulation.kernels import precompute_e_update_coefficients
 
 # Histories created before the material/source/projection and observation-clock
@@ -18,22 +19,10 @@ TOPOLOGY_NUMERICS_VERSION = 6
 def _cell_centers_to_yee(values, component, polarization):
     """Interpolate cell centers onto Yee supports without a preferred side."""
     values = jnp.asarray(values)
-    if values.ndim == 3:
-        offsets = component_axis_offsets_3d(component)
-        node_axes = tuple(i for i, axis in enumerate("zyx") if offsets[axis] == 0)
-    else:
-        canonical = canonical_component_2d(component, "xy", polarization)
-        if canonical is None:
-            return values[:1, :1]
-        node_axes = {"Ex": (0,), "Ey": (1,), "Ez": (0, 1)}[canonical]
-    for axis in node_axes:
-        padding = [(0, 0)] * values.ndim
-        padding[axis] = (1, 1)
-        padded = jnp.pad(values, padding, mode="edge")
-        lower, upper = [slice(None)] * values.ndim, [slice(None)] * values.ndim
-        lower[axis], upper[axis] = slice(None, -1), slice(1, None)
-        values = 0.5 * (padded[tuple(lower)] + padded[tuple(upper)])
-    return values
+    shape = component_shapes(values.shape, polarization)[component]
+    if values.ndim == 2 and shape == (1, 1):
+        return values[:1, :1]
+    return collocate_yee_component(values, "Cell", component, shape)
 
 
 def topology_yee_permittivity(program, permittivity, mask):
@@ -65,19 +54,12 @@ def topology_yee_permittivity(program, permittivity, mask):
                         pad_value=1,
                     ),
                 )
-            values.append(sampled + (1.0 - fraction) * fixed)
-            continue
-        fraction = _cell_centers_to_yee(
-            selected,
-            component,
-            program.config.polarization_2d,
-        )
-        sampled = _cell_centers_to_yee(
-            selected * permittivity,
-            component,
-            program.config.polarization_2d,
-        )
-        values.append(sampled + (1.0 - fraction) * getattr(program.grid, f"eps_{axis}"))
+        else:
+            pol = program.config.polarization_2d
+            fraction = _cell_centers_to_yee(selected, component, pol)
+            sampled = _cell_centers_to_yee(selected * permittivity, component, pol)
+            fixed = getattr(program.grid, f"eps_{axis}")
+        values.append(sampled + (1.0 - fraction) * fixed)
     return tuple(values)
 
 
@@ -114,21 +96,11 @@ def topology_material_grid(program, permittivity, mask):
 
     original = program.grid.material_grid
     yee = dict(original.yee_materials)
-    yee.update(
-        {
-            f"eps_{axis}": np.asarray(value)[
-                tuple(
-                    slice(0, n)
-                    for n in program.sharding.layout.logical_shapes[f"E{axis}"]
-                )
-            ]
-            for axis, value in zip(
-                "xyz",
-                topology_yee_permittivity(program, permittivity, mask),
-                strict=True,
-            )
-        }
-    )
+    shapes = program.sharding.layout.logical_shapes
+    values = topology_yee_permittivity(program, permittivity, mask)
+    for axis, value in zip("xyz", values, strict=True):
+        crop = tuple(slice(0, n) for n in shapes["E" + axis])
+        yee["eps_" + axis] = np.asarray(value)[crop]
     # Cell tensors are metadata for the old geometry. This route is scalar only;
     # keep all electric metadata consistent with the new design cells.
     return replace(

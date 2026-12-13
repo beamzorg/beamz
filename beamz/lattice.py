@@ -174,6 +174,18 @@ _MATERIAL_SUPPORTS = {
 }
 
 
+_TENSOR = {
+    s.component: name
+    for name, s in _MATERIAL_SUPPORTS.items()
+    if s.cell != "conductivity"
+}
+_TENSOR.update(Node="eps_node", Cell="mu_cell")
+
+
+def _axis_index(component: str) -> int:
+    return "xyz".index(component[-1].lower())
+
+
 def common_grid_shape_3d(fields) -> tuple[int, int, int]:
     """Return the largest logical Yee component support for a field container."""
     shapes = getattr(fields, "_logical_component_shapes", None)

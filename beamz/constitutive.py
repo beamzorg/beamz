@@ -179,44 +179,38 @@ def collocate_yee_component(
         target_offset = target_offsets[axis]
         if source_offset == target_offset:
             continue
-        if source_offset == 0.0 and target_offset == 0.5:
-            low = [slice(None)] * out.ndim
-            high = [slice(None)] * out.ndim
-            low[axis_index] = slice(0, -1)
-            high[axis_index] = slice(1, None)
-            out = 0.5 * (out[tuple(low)] + out[tuple(high)])
-        elif source_offset == 0.5 and target_offset == 0.0:
-            first = jnp.take(out, jnp.asarray([0]), axis=axis_index)
-            last = jnp.take(out, jnp.asarray([-1]), axis=axis_index)
-            low = [slice(None)] * out.ndim
-            high = [slice(None)] * out.ndim
-            low[axis_index] = slice(0, -1)
-            high[axis_index] = slice(1, None)
-            widths = None if cell_widths is None else cell_widths["xyz".index(axis)]
-            if widths is None or jnp.ndim(widths) == 0 or jnp.size(widths) == 0:
-                middle = 0.5 * (out[tuple(low)] + out[tuple(high)])
+        # Work along the leading axis so widths and boundaries share one stencil.
+        samples = jnp.moveaxis(out, axis_index, 0)
+        low, high = samples[:-1], samples[1:]
+        if source_offset == 0.0:
+            out = jnp.moveaxis(0.5 * (low + high), 0, axis_index)
+            continue
+
+        first, last = samples[:1], samples[-1:]
+        widths = None if cell_widths is None else cell_widths["xyz".index(axis)]
+        if widths is not None and (jnp.ndim(widths) == 0 or jnp.size(widths) == 0):
+            widths = None
+        if widths is None:
+            middle = 0.5 * (low + high)
+        else:
+            widths = jnp.asarray(widths, dtype=out.real.dtype)
+            if widths.shape != (samples.shape[0],):
+                raise ValueError(
+                    "Constitutive cell widths must match the electric support"
+                )
+            weight = widths[:-1] / (widths[:-1] + widths[1:])
+            weight = weight.reshape((weight.size,) + (1,) * (out.ndim - 1))
+            middle = weight * low + (1.0 - weight) * high
+        if axis in seam_phase:
+            phase = seam_phase[axis]
+            if widths is None:
+                edge = 0.5 * (last / phase + first)
             else:
-                widths = jnp.asarray(widths, dtype=out.real.dtype)
-                if widths.shape != (out.shape[axis_index],):
-                    raise ValueError(
-                        "Constitutive cell widths must match the electric support"
-                    )
-                shape = [1] * out.ndim
-                shape[axis_index] = widths.size - 1
-                weight = (widths[:-1] / (widths[:-1] + widths[1:])).reshape(shape)
-                middle = weight * out[tuple(low)] + (1.0 - weight) * out[tuple(high)]
-            if axis in seam_phase:
-                phase = seam_phase[axis]
-                if widths is None or jnp.ndim(widths) == 0 or jnp.size(widths) == 0:
-                    edge = 0.5 * (last / phase + first)
-                else:
-                    edge = (widths[-1] * last / phase + widths[0] * first) / (
-                        widths[-1] + widths[0]
-                    )
-                first, last = edge, phase * edge
-            out = jnp.concatenate((first, middle, last), axis=axis_index)
-        else:  # pragma: no cover - canonical Yee offsets are binary
-            raise ValueError("Unsupported Yee colocation offset.")
+                edge = (widths[-1] * last / phase + widths[0] * first) / (
+                    widths[-1] + widths[0]
+                )
+            first, last = edge, phase * edge
+        out = jnp.moveaxis(jnp.concatenate((first, middle, last)), 0, axis_index)
     return fit_array_to_shape(out, target_shape)
 
 

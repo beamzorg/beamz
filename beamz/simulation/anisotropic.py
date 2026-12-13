@@ -52,23 +52,13 @@ from beamz.constitutive import (
     lossy_tensor_inverse,
 )
 from beamz.design.material_views import port_cells
-from beamz.lattice import _ACTIVE_2D, _FIELD_COMPONENTS, _MATERIAL_SUPPORTS
+from beamz.lattice import _ACTIVE_2D, _FIELD_COMPONENTS, _TENSOR, _axis_index
 
 _HALO = 2
 _PAIR = {(0, 1): 0, (0, 2): 1, (1, 2): 2}
 _SHARED = {"E": "Node", "H": "Cell"}
-_TENSOR = {
-    s.component: name
-    for name, s in _MATERIAL_SUPPORTS.items()
-    if s.cell != "conductivity"
-}
-_TENSOR.update(Node="eps_node", Cell="mu_cell")
 _LOSS = {"E": ("sig_", EPS_0), "H": ("sigma_m_h", MU_0)}
 _PACKED_IDENTITY = np.array([1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
-
-
-def _axis_index(component: str) -> int:
-    return "xyz".index(component[-1].lower())
 
 
 @dataclass(frozen=True)

@@ -18,11 +18,7 @@ import numpy as np
 
 from beamz.constitutive import collocate_yee_component, expand_packed
 from beamz.design.discretization import _SUPPORTS
-from beamz.lattice import component_shapes
-
-
-def _axis_index(component: str) -> int:
-    return "xyz".index(component[-1].lower())
+from beamz.lattice import _axis_index, component_shapes
 
 
 def foldable(medium) -> bool:

@@ -59,11 +59,10 @@ from beamz.constitutive import (
     expand_packed,
     inverse_permittivity_components,
 )
+from beamz.lattice import _TENSOR, _axis_index
 from beamz.simulation.anisotropic import (
-    _TENSOR,
     InverseOperator,
     TensorPolarizationRegion,
-    _axis_index,
     _crop,
     _crop_inverse,
     _crop_or_fill,
