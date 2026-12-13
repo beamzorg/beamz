@@ -178,7 +178,7 @@ CONFIGURATION_CASES = (
     PublicConfigCase(
         "Simulation",
         lambda: bz.Simulation(
-            design=bz.Design(width=2.0, height=2.0),
+            design=bz.Design(width=2 * bz.um, height=2 * bz.um),
             time=np.array([0.0, 1e-15]),
         ),
     ),
