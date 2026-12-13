@@ -43,11 +43,8 @@ def _monitor_profile_slice(sim, monitor, axis, mode_spec=None):
             "Detached modal analysis requires a monitor material region or "
             "store_full_materials=True."
         )
-    perm, origin, full_shape = (
-        materials.permittivity,
-        materials.origin,
-        materials.full_shape,
-    )
+    perm = materials.permittivity
+    origin, full_shape = materials.origin, materials.full_shape
     if perm.ndim == 3:
         indices = monitor.get_grid_slice_3d(*([sim.resolution] * 3), full_shape)
         local = []
@@ -261,27 +258,16 @@ def _build_discrete_port_projection_3d(
         "d_area": float(d_area),
         "integration_weights": integration_weights,
         "discrete_contract": DISCRETE_MODE_CONTRACT,
+        "modal_plane_delay_s": _modal_projection_plane_delay_s(
+            sim, spec, frequency, mode_neff
+        ),
         "analysis_coords0": np.asarray(analysis_coords0, dtype=np.float64),
         "analysis_coords1": np.asarray(analysis_coords1, dtype=np.float64),
     }
-    projection["modal_plane_delay_s"] = _modal_projection_plane_delay_s(
-        sim,
-        spec,
-        frequency,
-        projection["mode_neff"],
-    )
     return projection
 
 
-def _build_port_projection_2d(
-    sim,
-    *,
-    spec,
-    monitor,
-    frequency,
-    parts,
-    mode_pad_cells,
-):
+def _build_port_projection_2d(sim, *, spec, monitor, frequency, parts, mode_pad_cells):
     from beamz.devices.modes.constitutive import require_diagonal_support
 
     if getattr(sim, "materials", None) is not None:
@@ -404,14 +390,7 @@ def _build_port_projection_2d(
     return projection
 
 
-def _build_port_projection(
-    sim,
-    spec,
-    monitor,
-    frequency,
-    cache,
-    mode_pad_cells=None,
-):
+def _build_port_projection(sim, spec, monitor, frequency, cache, mode_pad_cells=None):
     key = (
         spec.name,
         monitor.name,
@@ -427,28 +406,19 @@ def _build_port_projection(
         # Tensor-pole media: the mode at this frequency sees eps_inf + Re chi(f).
         sim = replace(sim, materials=materials.at_frequency(frequency))
     parts = _mode_components_for_port(spec)
+    inputs = dict(spec=spec, monitor=monitor, frequency=frequency, parts=parts)
     if sim.is_3d:
-        analysis_coords0, analysis_coords1 = _monitor_analysis_plane_3d(
-            sim, monitor, parts["axis"]
-        )
+        coords = _monitor_analysis_plane_3d(sim, monitor, parts["axis"])
         projection = _build_discrete_port_projection_3d(
             sim,
-            spec=spec,
-            monitor=monitor,
-            frequency=frequency,
-            parts=parts,
+            **inputs,
             direction_sign=1.0,
-            analysis_coords0=analysis_coords0,
-            analysis_coords1=analysis_coords1,
+            analysis_coords0=coords[0],
+            analysis_coords1=coords[1],
         )
     else:
         projection = _build_port_projection_2d(
-            sim,
-            spec=spec,
-            monitor=monitor,
-            frequency=frequency,
-            parts=parts,
-            mode_pad_cells=mode_pad_cells,
+            sim, **inputs, mode_pad_cells=mode_pad_cells
         )
 
     cache[key] = projection

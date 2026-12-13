@@ -14,13 +14,11 @@ import numpy as np
 
 from beamz.const import EPS_0, MU_0, µm
 
+# Electric samples are centered along their axis, magnetic samples across it.
 _COMPONENT_AXIS_OFFSETS_3D = {
-    "Ex": {"z": 0.0, "y": 0.0, "x": 0.5},
-    "Ey": {"z": 0.0, "y": 0.5, "x": 0.0},
-    "Ez": {"z": 0.5, "y": 0.0, "x": 0.0},
-    "Hx": {"z": 0.5, "y": 0.5, "x": 0.0},
-    "Hy": {"z": 0.5, "y": 0.0, "x": 0.5},
-    "Hz": {"z": 0.0, "y": 0.5, "x": 0.5},
+    family + a: {b: 0.5 if (a == b) == (family == "E") else 0.0 for b in "zyx"}
+    for family in "EH"
+    for a in "xyz"
 }
 
 
@@ -49,15 +47,13 @@ def component_shape_3d(
 
 
 def component_coordinates_3d_um(
-    component: str,
-    grid_shape: tuple[int, ...],
-    dx_um: float,
+    component: str, grid_shape: tuple[int, ...], dx_um: float
 ) -> dict[str, np.ndarray]:
     """Return Beamz raw Yee sample coordinates for a stored 3D component."""
 
     # Derive coordinates from the same shape/offset contract used by storage allocation.
     shape = component_shape_3d(component, grid_shape)
-    offsets = component_axis_offsets_3d(component)
+    offsets = _COMPONENT_AXIS_OFFSETS_3D[component]
     return {
         a: (np.arange(n, dtype=np.float64) + offsets[a]) * dx_um
         for a, n in zip("zyx", shape, strict=True)
@@ -65,11 +61,7 @@ def component_coordinates_3d_um(
 
 
 def component_coordinates_rectilinear(
-    component: str,
-    grid,
-    *,
-    plane: str | None = None,
-    polarization: str = "tm",
+    component: str, grid, *, plane: str | None = None, polarization: str = "tm"
 ) -> dict[str, np.ndarray]:
     """Return exact physical Yee coordinates from rectilinear grid edges."""
 
@@ -79,7 +71,7 @@ def component_coordinates_rectilinear(
 
     if plane is None:
         offsets = component_axis_offsets_3d(component)
-        return {axis: samples(axis, offsets[axis]) for axis in ("z", "y", "x")}
+        return {a: samples(a, offset) for a, offset in offsets.items()}
 
     normalized_plane = str(plane).lower()
     canonical = canonical_component_2d(component, normalized_plane, polarization)
@@ -92,14 +84,11 @@ def component_coordinates_rectilinear(
 
 def grid_axes_in_physical_frame_2d(plane: str) -> tuple[str, str, str]:
     """Map stored rectilinear ``(x, y, z)`` axes to physical axes for a 2D plane."""
-    try:
-        return {
-            "xy": ("x", "y", "z"),
-            "xz": ("x", "z", "y"),
-            "yz": ("y", "z", "x"),
-        }[str(plane).lower()]
-    except KeyError as exc:
-        raise ValueError(f"Unsupported 2D plane {plane!r}.") from exc
+    axes = str(plane).lower()
+    if axes not in ("xy", "xz", "yz"):
+        raise ValueError(f"Unsupported 2D plane {plane!r}.")
+    x, y = axes
+    return x, y, "xyz".replace(x, "").replace(y, "")
 
 
 def grid_vector_to_physical_2d(
@@ -109,9 +98,8 @@ def grid_vector_to_physical_2d(
     stored = tuple(map(float, values))
     if len(stored) != 3:
         raise ValueError("A stored-grid vector must contain three values.")
-    physical = dict.fromkeys("xyz", 0.0)
-    for axis, value in zip(grid_axes_in_physical_frame_2d(plane), stored, strict=True):
-        physical[axis] = value
+    axes = grid_axes_in_physical_frame_2d(plane)
+    physical = dict(zip(axes, stored, strict=True))
     return physical["x"], physical["y"], physical["z"]
 
 
@@ -128,14 +116,11 @@ def in_plane_vector_2d(
     values: tuple[float, float, float], plane: str
 ) -> tuple[float, float]:
     """Select the public offsets corresponding to stored grid ``(x, y)`` order."""
-    physical = dict(zip("xyz", map(float, values), strict=True))
-    grid_x, grid_y, _ = grid_axes_in_physical_frame_2d(plane)
-    return physical[grid_x], physical[grid_y]
+    return physical_vector_to_grid_2d(values, plane)[:2]
 
 
 def coordinates_in_public_frame(
-    coordinates: Mapping[str, Any],
-    coordinate_offset: tuple[float, float, float],
+    coordinates: Mapping[str, Any], coordinate_offset: tuple[float, float, float]
 ) -> dict[str, np.ndarray]:
     """Translate solver-local axis coordinates into the public coordinate frame.
 
@@ -150,7 +135,7 @@ def coordinates_in_public_frame(
     }
 
 
-_FIELD_COMPONENTS = ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
+_FIELD_COMPONENTS = tuple(_COMPONENT_AXIS_OFFSETS_3D)
 _ACTIVE_2D = {"tm": ("Ez", "Hx", "Hy"), "te": ("Ex", "Ey", "Hz")}
 
 
@@ -210,14 +195,11 @@ def common_grid_shape_3d(fields) -> tuple[int, int, int]:
 
 def plane_axes_3d(normal_axis: str) -> tuple[str, str]:
     """Return tangential axes in stored plane-array order."""
-    try:
-        return {
-            "x": ("z", "y"),
-            "y": ("z", "x"),
-            "z": ("y", "x"),
-        }[str(normal_axis).lower()]
-    except KeyError as exc:
-        raise ValueError(f"Unsupported plane normal {normal_axis!r}.") from exc
+    axis = str(normal_axis).lower()
+    if axis not in ("x", "y", "z"):
+        raise ValueError(f"Unsupported plane normal {normal_axis!r}.")
+    first, second = "zyx".replace(axis, "")
+    return first, second
 
 
 def _uniform_axis_centers(lower: float, upper: float, count: int) -> np.ndarray:
@@ -235,11 +217,9 @@ def yee_plane_coordinates_3d(center, size, normal_axis: str, region, grid=None):
     """Return tangential cell-center coordinates for a snapped physical plane."""
     center = tuple(map(float, center))
     size = tuple(map(float, size))
-    axis0, axis1 = plane_axes_3d(normal_axis)
-    axis_position = {"x": 0, "y": 1, "z": 2}
     coordinates = []
-    for axis in (axis0, axis1):
-        index = axis_position[axis]
+    for axis in plane_axes_3d(normal_axis):
+        index = "xyz".index(axis)
         interval = region.axis_interval(axis)
         if interval is None:
             raise ValueError(f"Plane is missing its {axis!r} tangential interval.")
@@ -295,14 +275,7 @@ def _component_coordinates_m(
 
 
 def normal_plane_wave_transfer(
-    component,
-    *,
-    axis,
-    plane_position,
-    wave_number,
-    grid_shape,
-    resolution,
-    grid=None,
+    component, *, axis, plane_position, wave_number, grid_shape, resolution, grid=None
 ):
     """Normal gather response to exp(+i k (x - plane)) on a Yee component.
 
@@ -310,9 +283,8 @@ def normal_plane_wave_transfer(
     before normalizing the measured basis to unit discrete Poynting flux.
     Transverse quadrature and temporal leapfrog phases are separate operations.
     """
-    coordinates = _component_coordinates_m(component, grid_shape, resolution, grid)[
-        axis
-    ]
+    samples = _component_coordinates_m(component, grid_shape, resolution, grid)
+    coordinates = samples[axis]
     low, high, wlow, whigh = linear_interpolation_plan(coordinates, [plane_position])
     phase = np.exp(1j * wave_number * (coordinates - plane_position))
     return complex((wlow * phase[low] + whigh * phase[high])[0])
@@ -752,36 +724,22 @@ def curl_h_to_e_3d(
     boundary_views,
 ):
     """Differentiate H onto E sites using explicit boundary ghost views."""
+    shapes = ex_shape, ey_shape, ez_shape
     return _curl_h(
-        (hx, hy, hz),
-        (ex_shape, ey_shape, ez_shape),
-        boundary_views,
-        adjacent_difference,
-        (resolution,) * 3,
+        (hx, hy, hz), shapes, boundary_views, adjacent_difference, (resolution,) * 3
     )
 
 
 def curl_h_to_e_3d_metric(
-    hx,
-    hy,
-    hz,
-    grid,
-    ex_shape=None,
-    ey_shape=None,
-    ez_shape=None,
-    *,
-    boundary_views,
+    hx, hy, hz, grid, ex_shape=None, ey_shape=None, ez_shape=None, *, boundary_views
 ):
     """Differentiate magnetic fields using exact dual-grid distances."""
     distances = tuple(
         _inverse_distances(grid.cell_widths(axis), backward=True) for axis in "zyx"
     )
+    shapes = ex_shape, ey_shape, ez_shape
     return _curl_h(
-        (hx, hy, hz),
-        (ex_shape, ey_shape, ez_shape),
-        boundary_views,
-        metric_adjacent_difference,
-        distances,
+        (hx, hy, hz), shapes, boundary_views, metric_adjacent_difference, distances
     )
 
 

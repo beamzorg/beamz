@@ -37,7 +37,7 @@ def _valid_fraction(
 ) -> bool:
     return (
         values.shape == shape
-        and np.isfinite(values).all()
+        and bool(np.isfinite(values).all())
         and not np.any((values < 0) | (values > limit))
     )
 

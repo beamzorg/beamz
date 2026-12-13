@@ -170,10 +170,7 @@ class SourceLoweringContext:
 
 
 @singledispatch
-def lower_source(
-    source: object,
-    ctx: SourceLoweringContext,
-) -> CompiledInjectionPlan:
+def lower_source(source: object, ctx: SourceLoweringContext) -> CompiledInjectionPlan:
     del ctx
     raise TypeError(
         f"Unsupported source object {type(source).__name__!s}. "
@@ -183,8 +180,7 @@ def lower_source(
 
 @lower_source.register
 def _lower_custom_source(
-    source: CustomSource,
-    ctx: SourceLoweringContext,
+    source: CustomSource, ctx: SourceLoweringContext
 ) -> CompiledInjectionPlan:
     component = source.component
     coeff = source.coeff
@@ -395,9 +391,8 @@ def _lower_plane_wave_source(source: PlaneWaveSource, ctx: SourceLoweringContext
     incident E and H waveforms are evaluated at their own Yee positions and
     times; no single-frequency phase approximation is used.
     """
-    if not any(
-        source.transverse_wavevector
-    ) and not _source_requires_rectilinear_operator(ctx):
+    oblique = any(source.transverse_wavevector)
+    if not oblique and not _source_requires_rectilinear_operator(ctx):
         plan = _lower_gaussian_beam_source(source, ctx)
         for entry in plan.entries:
             _validate_plane_wave_background(
@@ -415,15 +410,15 @@ def _lower_plane_wave_source(source: PlaneWaveSource, ctx: SourceLoweringContext
 
 @lower_source.register
 def _lower_gaussian_beam_source(
-    source: GaussianBeamSource,
-    ctx: SourceLoweringContext,
+    source: GaussianBeamSource, ctx: SourceLoweringContext
 ) -> CompiledInjectionPlan:
     grid = ctx.grid if _source_requires_rectilinear_operator(ctx) else None
     waveform = _sample_temporal_waveform(source.source_time, ctx)
+    profile = gaussian_beam_field_profile(
+        source, ctx.fields, resolution=ctx.resolution, grid=grid
+    )
     return _field_profile_injection_plan(
-        gaussian_beam_field_profile(
-            source, ctx.fields, resolution=ctx.resolution, grid=grid
-        ),
+        profile,
         waveform,
         ctx,
         max_shift=source.max_shift,
@@ -433,8 +428,7 @@ def _lower_gaussian_beam_source(
 
 @lower_source.register
 def _lower_gaussian_source(
-    source: GaussianSource,
-    ctx: SourceLoweringContext,
+    source: GaussianSource, ctx: SourceLoweringContext
 ) -> CompiledInjectionPlan:
     is_3d = ctx.fields.permittivity.ndim == 3
     is_te = not is_3d and ctx.domain is not None and ctx.domain.polarization_2d == "te"
@@ -465,32 +459,63 @@ def _lower_gaussian_source(
 
 @lower_source.register
 def _lower_mode_source(
-    source: ModeSource,
-    ctx: SourceLoweringContext,
+    source: ModeSource, ctx: SourceLoweringContext
 ) -> CompiledInjectionPlan:
-    if ctx.fields.permittivity.ndim == 3 and source.profile_frequencies().size > 1:
-        return _lower_broadband_mode_source(source, ctx)
-
     from beamz.design.material_views import fields_at_frequency
 
-    launch_plan = plan_mode_source_launch(
-        source,
-        fields_at_frequency(ctx.fields, source.frequency, source),
-        resolution=ctx.resolution,
+    options = {"grid": ctx.grid} if ctx.grid is not None else {}
+
+    def launch(profile: ModeSource, frequency: float) -> ModeLaunchPlan:
+        fields = fields_at_frequency(ctx.fields, frequency, source)
+        return plan_mode_source_launch(
+            profile, fields, resolution=ctx.resolution, dt=ctx.dt, **options
+        )
+
+    if ctx.fields.permittivity.ndim != 3 or source.profile_frequencies().size <= 1:
+        plan = launch(source, source.frequency)
+        waveform = _sample_temporal_waveform(
+            source.source_time,
+            ctx,
+            offset_half_step=not hasattr(plan, "residuals"),
+            taper=source.band_taper,
+        )
+        return _mode_launch_injection_plan(plan, waveform, ctx)
+
+    # Partition the analytic signal across independently solved profile frequencies.
+    sampled = _sample_temporal_waveform(source.source_time, ctx)
+    analytic = np.asarray(sampled.values, float) + 1j * np.asarray(
+        sampled.quadrature, float
+    )
+    taper = None
+    if source.band_taper is not None:
+        times = ctx.t0 + np.arange(analytic.size, dtype=np.float64) * ctx.dt
+        taper = band_taper_weights(times, source.band_taper)
+    nodes, subbands = analytic_subband_waveforms(
+        analytic,
         dt=ctx.dt,
-        **({"grid": ctx.grid} if ctx.grid is not None else {}),
+        profile_frequencies=source.profile_frequencies(),
+        taper=taper,
     )
-    is_3d = isinstance(launch_plan, Mode3DLaunchPlan) or hasattr(
-        launch_plan, "residuals"
-    )
-    waveform = _sample_temporal_waveform(
-        source.source_time,
-        ctx,
-        offset_half_step=not is_3d,
-        include_quadrature=True,
-        taper=source.band_taper,
-    )
-    return _mode_launch_injection_plan(launch_plan, waveform, ctx)
+    plans = []
+    for freq in nodes:
+        profile = source.updated_copy(
+            source_time=replace(source.source_time, freq0=float(freq)),
+            mode_spec=replace(source.mode_spec, num_freqs=1),
+            band_taper=None,
+        )
+        plans.append(launch(profile, float(freq)))
+
+    scales = _broadband_launch_amplitude_scales(nodes, plans)
+    entries = []
+    for plan, signal, scale in zip(plans, subbands, scales, strict=True):
+        if isinstance(plan, Mode3DLaunchPlan):
+            plan = replace(plan, launch_amplitude_scale=float(scale))
+        temporal = TemporalWaveform(
+            jnp.asarray(np.real(signal), jnp.float32),
+            jnp.asarray(np.imag(signal), jnp.float32),
+        )
+        entries.extend(_mode_launch_injection_plan(plan, temporal, ctx).entries)
+    return CompiledInjectionPlan(tuple(entries))
 
 
 def _sample_temporal_waveform(
@@ -498,7 +523,6 @@ def _sample_temporal_waveform(
     ctx: SourceLoweringContext,
     *,
     offset_half_step: bool = False,
-    include_quadrature: bool = True,
     taper=None,
 ) -> TemporalWaveform:
     if taper is None:
@@ -520,85 +544,23 @@ def _sample_temporal_waveform(
             half_step=offset_half_step,
         )
     return TemporalWaveform(
-        values=jnp.asarray(values, dtype=jnp.float32),
-        quadrature=(
-            jnp.asarray(quadrature, dtype=jnp.float32) if include_quadrature else None
-        ),
+        jnp.asarray(values, jnp.float32), jnp.asarray(quadrature, jnp.float32)
     )
-
-
-def _lower_broadband_mode_source(
-    src: ModeSource,
-    ctx: SourceLoweringContext,
-) -> CompiledInjectionPlan:
-    """Lower a broadband mode into frequency-partitioned injection entries."""
-    from beamz.design.material_views import fields_at_frequency
-
-    sampled = _sample_temporal_waveform(src.source_time, ctx)
-    analytic = np.asarray(sampled.values, dtype=np.float64) + 1j * np.asarray(
-        sampled.quadrature, dtype=np.float64
-    )
-    taper = None
-    if src.band_taper is not None:
-        times = ctx.t0 + np.arange(analytic.size, dtype=np.float64) * ctx.dt
-        taper = band_taper_weights(times, src.band_taper)
-    nodes, subbands = analytic_subband_waveforms(
-        analytic,
-        dt=ctx.dt,
-        profile_frequencies=src.profile_frequencies(),
-        taper=taper,
-    )
-    plans = []
-    for freq in nodes:
-        profile_source_time = replace(src.source_time, freq0=float(freq))
-        profile_src = src.updated_copy(
-            source_time=profile_source_time,
-            mode_spec=replace(src.mode_spec, num_freqs=1),
-            band_taper=None,
-        )
-        plan = plan_mode_source_launch(
-            profile_src,
-            fields_at_frequency(ctx.fields, float(freq), src),
-            resolution=ctx.resolution,
-            dt=ctx.dt,
-            **({"grid": ctx.grid} if ctx.grid is not None else {}),
-        )
-        plans.append(plan)
-
-    scales = _broadband_launch_amplitude_scales(nodes, plans)
-    plans = [
-        replace(plan, launch_amplitude_scale=float(scale))
-        if isinstance(plan, Mode3DLaunchPlan)
-        else plan
-        for plan, scale in zip(plans, scales, strict=True)
-    ]
-
-    entries: list[InjectionPlanEntry] = []
-    for plan, waveform in zip(plans, subbands, strict=True):
-        temporal = TemporalWaveform(
-            values=jnp.asarray(np.real(waveform), dtype=jnp.float32),
-            quadrature=jnp.asarray(np.imag(waveform), dtype=jnp.float32),
-        )
-        entries.extend(_mode_launch_injection_plan(plan, temporal, ctx).entries)
-    return CompiledInjectionPlan(tuple(entries))
 
 
 def _broadband_launch_amplitude_scales(nodes, plans) -> np.ndarray:
     """Return the monitor-power correction for every profile-frequency node."""
-    node_arr = np.asarray(nodes, dtype=float).reshape(-1)
-    fallback = np.asarray(
+    scales = np.asarray(
         [float(getattr(plan, "launch_amplitude_scale", 1.0) or 1.0) for plan in plans],
         dtype=float,
     )
-    if node_arr.size == 0 or fallback.size != node_arr.size:
-        return fallback
+    if not scales.size or scales.size != np.asarray(nodes, float).size:
+        return scales
 
     ratios = np.asarray(
-        [getattr(plan, "launch_power_ratio", np.nan) for plan in plans],
-        dtype=float,
+        [getattr(p, "launch_power_ratio", np.nan) for p in plans], float
     )
     valid = np.isfinite(ratios) & (ratios > 1e-24)
-    scales = fallback.copy()
     scales[valid] = 1.0 / np.sqrt(ratios[valid])
     return scales
 
@@ -639,7 +601,7 @@ def _mode_launch_injection_plan(
             )
         return CompiledInjectionPlan(tuple(entries))
 
-    if not (isinstance(plan, Mode3DLaunchPlan) or hasattr(plan, "residuals")):
+    if not hasattr(plan, "residuals"):
         raise TypeError(f"Unsupported mode launch plan {type(plan).__name__}.")
     launch_scale = float(getattr(plan, "launch_amplitude_scale", 1.0) or 1.0)
     launched_power = getattr(plan, "launched_power", None)
@@ -717,8 +679,7 @@ def gaussian_spatial_profile(
 def _source_requires_rectilinear_operator(ctx: SourceLoweringContext) -> bool:
     if ctx.grid is None:
         return False
-    is_3d = ctx.fields.permittivity.ndim == 3
-    axes = ("x", "y", "z") if is_3d else ("x", "y")
+    axes = _AXES if ctx.fields.permittivity.ndim == 3 else _AXES[:2]
     return ctx.grid.metric_kind_for(axes) != "isotropic_uniform"
 
 
