@@ -12,7 +12,7 @@ from beamz.devices.modes.line import (
     prepare_mode_line,
     solve_mode_line,
 )
-from beamz.devices.modes.plane import SignedAxis, solve_modes
+from beamz.devices.modes.plane import SignedAxis, _local_diagonal_materials, solve_modes
 from beamz.devices.modes.specs import ModeData, ModeSpec
 
 from .specs import plane_axis_and_spans
@@ -47,67 +47,18 @@ def _require_cell_mode_materials(material_grid, *, operation: str, port=None) ->
     )
 
 
-def _profile_crop_slices(eps_profile, *, profile_axes, center, size, resolution):
-    grid_axis_to_coord_index = {0: 2, 1: 1, 2: 0}
-    slices = []
-    for dim, grid_axis in enumerate(profile_axes):
-        coord_index = grid_axis_to_coord_index[int(grid_axis)]
-        span = float(size[coord_index])
-        if span <= 0.0 or not np.isfinite(span):
-            slices.append(slice(None))
-            continue
-        midpoint = float(center[coord_index])
-        start = int(np.floor((midpoint - 0.5 * span) / resolution))
-        stop = int(np.ceil((midpoint + 0.5 * span) / resolution))
-        start = int(np.clip(start, 0, eps_profile.shape[dim] - 1))
-        stop = int(np.clip(stop, start + 1, eps_profile.shape[dim]))
-        slices.append(slice(start, stop))
-    return tuple(slices)
-
-
-def _profile_crop_slices_grid(eps_profile, *, profile_axes, center, size, grid):
-    storage_axis = {0: "z", 1: "y", 2: "x"}
-    public_coord = {"x": 0, "y": 1, "z": 2}
-    slices = []
-    for dim, grid_axis in enumerate(profile_axes):
-        axis = storage_axis[int(grid_axis)]
-        span = float(size[public_coord[axis]])
-        if span <= 0.0 or not np.isfinite(span):
-            slices.append(slice(None))
-            continue
-        midpoint = float(center[public_coord[axis]])
-        edges = np.asarray(grid.axis_edges(axis), dtype=float)
-        start = int(np.searchsorted(edges, midpoint - 0.5 * span, side="right") - 1)
-        stop = int(np.searchsorted(edges, midpoint + 0.5 * span, side="left"))
-        start = int(np.clip(start, 0, eps_profile.shape[dim] - 1))
-        stop = int(np.clip(stop, start + 1, eps_profile.shape[dim]))
-        slices.append(slice(start, stop))
-    return tuple(slices)
-
-
 def _simulation_grid_view(simulation):
     fields = getattr(simulation, "fields", None)
     if fields is None or not hasattr(fields, "permittivity"):
-        material_grid = simulation._material_grid()
-        grid = material_grid
-        _require_cell_mode_materials(grid, operation="ModeSource.solve_modes()")
-        return grid
-    material_grid = getattr(fields, "material_grid", None)
-    _require_cell_mode_materials(
-        material_grid,
-        operation="ModeSource.solve_modes()",
-    )
+        materials = simulation._material_grid()
+        _require_cell_mode_materials(materials, operation="ModeSource.solve_modes()")
+        return materials
+    materials = getattr(fields, "material_grid", None)
+    _require_cell_mode_materials(materials, operation="ModeSource.solve_modes()")
     return SimpleNamespace(
         permittivity=fields.permittivity,
         conductivity=getattr(fields, "conductivity", None),
-        permeability=getattr(fields, "permeability", None),
-        resolution=float(simulation.resolution),
-        design=simulation.design,
-        shape=tuple(int(v) for v in fields.permittivity.shape),
-        width=float(getattr(simulation.design, "width", 0.0) or 0.0),
-        height=float(getattr(simulation.design, "height", 0.0) or 0.0),
-        depth=float(getattr(simulation.design, "depth", 0.0) or 0.0),
-        tensors=getattr(material_grid, "tensors", {}),
+        tensors=getattr(materials, "tensors", {}),
         grid=getattr(fields, "geometry", getattr(simulation, "grid", None)),
     )
 
@@ -158,73 +109,47 @@ def mode_plane_context(*, simulation, plane) -> ModePlaneContext:
     axis, center, _spans = plane_axis_and_spans(plane)
     offset = getattr(simulation, "coordinate_offset", (0.0, 0.0, 0.0))
     center = tuple(c + o for c, o in zip(center, offset, strict=True))
-    axis_index = {"z": 0, "y": 1, "x": 2}[axis]
-    geometry = getattr(grid, "grid", None)
-    if geometry is None:
-        grid_index = int(
-            np.clip(
-                round(center[{"z": 2, "y": 1, "x": 0}[axis]] / simulation.resolution),
-                0,
-                eps.shape[axis_index] - 1,
-            )
-        )
-    else:
-        grid_index = int(
-            np.argmin(
-                np.abs(
-                    np.asarray(geometry.centers(axis))
-                    - center[{"z": 2, "y": 1, "x": 0}[axis]]
-                )
-            )
-        )
-    eps_profile_full = np.moveaxis(eps, axis_index, 0)[grid_index]
-    profile_axes = tuple(index for index in range(eps.ndim) if index != axis_index)
-    storage_axis = {0: "z", 1: "y", 2: "x"}
-    transverse_axes = tuple(storage_axis[int(index)] for index in profile_axes)
-    crop_kwargs = dict(
-        eps_profile=eps_profile_full,
-        profile_axes=profile_axes,
-        center=center,
-        size=tuple(float(value) for value in plane.size),
-    )
-    crop_slices = (
-        _profile_crop_slices_grid(**crop_kwargs, grid=geometry)
-        if geometry is not None
-        else _profile_crop_slices(
-            **crop_kwargs, resolution=float(simulation.resolution)
-        )
-    )
-    if geometry is None:
-        profile_edges = None
-    else:
-        profile_edges = []
-        for profile_axis, selector in zip(profile_axes, crop_slices, strict=True):
-            edges = np.asarray(geometry.axis_edges(storage_axis[int(profile_axis)]))
-            start = 0 if selector.start is None else int(selector.start)
-            stop = edges.size - 1 if selector.stop is None else int(selector.stop)
-            profile_edges.append(edges[start : stop + 1])
-        profile_edges = tuple(profile_edges)
     if len(center) != 3:
         raise ValueError(f"Mode-plane centers require three coordinates: {center!r}")
-    tensors = dict(getattr(grid, "tensors", {}))
+    axis_index = "zyx".index(axis)
+    normal = center["xyz".index(axis)]
+    geometry = getattr(grid, "grid", None)
+    if geometry is None:
+        nearest = round(normal / simulation.resolution)
+        grid_index = int(np.clip(nearest, 0, eps.shape[axis_index] - 1))
+    else:
+        grid_index = int(np.argmin(np.abs(np.asarray(geometry.centers(axis)) - normal)))
+    eps_profile_full = np.moveaxis(eps, axis_index, 0)[grid_index]
+    transverse = tuple(a for a in "zyx"[: eps.ndim] if a != axis)
 
-    def diagonal_profiles(name):
-        if name not in tensors:
-            return {}
-        tensor = np.asarray(tensors[name])
-        if (
-            tensor.ndim != eps.ndim + 1
-            or tensor.shape[0] not in (1, 3, 6)
-            or tensor.shape[1:] != eps.shape
-        ):
-            raise ValueError(f"{name} tensor has invalid compact shape {tensor.shape}")
-        return {
-            component: np.moveaxis(
-                tensor[0 if tensor.shape[0] == 1 else index], axis_index, 0
-            )[grid_index]
-            for index, component in enumerate(("xx", "yy", "zz"))
-        }
+    # Clip each aperture once, preserving the original edge array for a full span.
+    crops = []
+    edges = []
+    for name, count in zip(transverse, eps_profile_full.shape, strict=True):
+        i = "xyz".index(name)
+        span = float(plane.size[i])
+        values = None if geometry is None else np.asarray(geometry.axis_edges(name))
+        if span <= 0 or not np.isfinite(span):
+            crops.append(slice(None))
+            if values is not None:
+                edges.append(values)
+            continue
+        lo, hi = center[i] - span * 0.5, center[i] + span * 0.5
+        if values is None:
+            start = int(np.floor(lo / float(simulation.resolution)))
+            stop = int(np.ceil(hi / float(simulation.resolution)))
+        else:
+            start = int(np.searchsorted(values, lo, side="right")) - 1
+            stop = int(np.searchsorted(values, hi))
+        start = int(np.clip(start, 0, count - 1))
+        stop = int(np.clip(stop, start + 1, count))
+        crops.append(slice(start, stop))
+        if values is not None:
+            edges.append(values[start : stop + 1])
 
+    epsilon, mu = _local_diagonal_materials(
+        getattr(grid, "tensors", {}), axis_index, grid_index, (), shape=eps.shape
+    )
     return ModePlaneContext(
         eps=eps,
         axis=axis,
@@ -232,11 +157,11 @@ def mode_plane_context(*, simulation, plane) -> ModePlaneContext:
         axis_index=axis_index,
         grid_index=grid_index,
         eps_profile_full=eps_profile_full,
-        crop_slices=crop_slices,
-        diagonal_permittivity=diagonal_profiles("epsilon"),
-        diagonal_permeability=diagonal_profiles("mu"),
-        profile_edges=profile_edges,
-        transverse_axes=transverse_axes,
+        crop_slices=tuple(crops),
+        diagonal_permittivity=epsilon,
+        diagonal_permeability=mu,
+        profile_edges=tuple(edges) if geometry is not None else None,
+        transverse_axes=transverse,
     )
 
 
@@ -283,12 +208,14 @@ def solve_mode_plane(
         )
     if field_representation == "launch":
         raise ValueError("Prepared launch previews require a 3D simulation")
+    offset = getattr(simulation, "coordinate_offset", (0.0, 0.0, 0.0))
+    resolution = float(simulation.resolution)
+    diagnostics = tuple({} for _ in frequencies)
     if (materials is not None and len(materials.shape) == 2) or (
         fields is not None and np.ndim(fields.permittivity) == 2
     ):
         grid_view = _simulation_grid_view(simulation)
         axis, center, _ = plane_axis_and_spans(plane)
-        offset = getattr(simulation, "coordinate_offset", (0.0, 0.0, 0.0))
         center = tuple(c + o for c, o in zip(center, offset, strict=True))
         geometry = getattr(grid_view, "grid", None)
         if geometry is not None:
@@ -311,7 +238,6 @@ def solve_mode_plane(
             ),
         )
         signed = _resolve_solver_direction(axis, direction)
-        diagnostics = [{} for _ in frequencies]
         solved = [
             solve_mode_line(
                 context,
@@ -327,91 +253,73 @@ def solve_mode_plane(
             )
             for i, f in enumerate(frequencies)
         ]
-        return ModeData(
-            frequencies=frequencies,
-            neffs=np.asarray([v[0] for v in solved]),
-            e_fields=np.asarray([v[1] for v in solved]),
-            h_fields=np.asarray([v[2] for v in solved]),
-            eps_profiles=np.repeat(context.eps[None], len(frequencies), axis=0),
-            resolution=float(simulation.resolution),
-            solver_direction=signed,
-            axis=axis,
-            center=tuple(plane.center),
-            plane=plane,
-            crop_slices=(context.crop,),
-            grid_edges=(context.edges - offset[1 if axis == "x" else 0],),
-            transverse_axes=(context.transverse_axis,),
-            diagnostics=tuple(diagnostics),
-        )
-    context = mode_plane_context(simulation=simulation, plane=plane)
-    coordinate_offset = tuple(
-        float(value)
-        for value in getattr(simulation, "coordinate_offset", (0.0, 0.0, 0.0))
-    )
-    eps_profile_full = context.diagonal_permittivity.get("xx", context.eps_profile_full)
-    eps_profile = eps_profile_full[context.crop_slices]
-    solver_direction = _resolve_solver_direction(context.axis, direction)
-
-    def cropped(mapping, component):
-        values = mapping.get(component)
-        return None if values is None else values[context.crop_slices]
-
-    solve_diagnostics = [{"field_representation": "solver"} for _ in frequencies]
-    solved = [
-        solve_modes(
-            eps=eps_profile,
-            omega=2.0 * np.pi * float(frequency),
-            dL=simulation.resolution,
-            m=int(spec.num_modes),
-            direction=cast(SignedAxis, solver_direction),
-            filter_pol=cast(Literal["te", "tm"] | None, spec.polarization),
-            target_neff=spec.target_neff,
-            return_fields=True,
-            eps_yy=cropped(context.diagonal_permittivity, "yy"),
-            eps_zz=cropped(context.diagonal_permittivity, "zz"),
-            mu_xx=cropped(context.diagonal_permeability, "xx"),
-            mu_yy=cropped(context.diagonal_permeability, "yy"),
-            mu_zz=cropped(context.diagonal_permeability, "zz"),
-            grid_edges=context.profile_edges,
-            force_symmetry=spec.force_symmetry,
-            mirror_center=tuple(
-                context.center[{"x": 0, "y": 1, "z": 2}[a]]
-                for a in context.transverse_axes
-            ),
-            diagnostics=solve_diagnostics[index],
-        )
-        for index, frequency in enumerate(frequencies)
-    ]
-    return ModeData(
-        diagnostics=tuple(solve_diagnostics),
-        frequencies=frequencies,
-        neffs=np.asarray([item[0] for item in solved]),
-        e_fields=np.asarray([item[1] for item in solved]),
-        h_fields=np.asarray([item[2] for item in solved]),
-        eps_profiles=np.repeat(eps_profile[None, ...], len(frequencies), axis=0),
-        eps_profile_fulls=np.repeat(
-            eps_profile_full[None, ...], len(frequencies), axis=0
-        ),
-        resolution=float(simulation.resolution),
-        solver_direction=solver_direction,
-        axis=context.axis,
-        center=(
-            context.center[0] - coordinate_offset[0],
-            context.center[1] - coordinate_offset[1],
-            context.center[2] - coordinate_offset[2],
-        ),
-        plane=plane,
-        crop_slices=context.crop_slices,
-        grid_edges=(
+        profile, full = context.eps, None
+        axes, crop = (context.transverse_axis,), (context.crop,)
+        edges = (context.edges - offset[1 if axis == "x" else 0],)
+        public_center = tuple(plane.center)
+    else:
+        region = mode_plane_context(simulation=simulation, plane=plane)
+        axis, axes, crop = region.axis, region.transverse_axes, region.crop_slices
+        signed = _resolve_solver_direction(axis, direction)
+        full = region.diagonal_permittivity.get("xx", region.eps_profile_full)
+        profile = full[crop]
+        x, y, z = (c - float(v) for c, v in zip(region.center, offset, strict=True))
+        public_center = (x, y, z)
+        edges = (
             None
-            if context.profile_edges is None
+            if region.profile_edges is None
             else tuple(
-                np.asarray(edges, dtype=float)
-                - coordinate_offset[{"x": 0, "y": 1, "z": 2}[axis]]
-                for axis, edges in zip(
-                    context.transverse_axes, context.profile_edges, strict=True
-                )
+                np.asarray(edge, dtype=float) - float(offset["xyz".index(a)])
+                for a, edge in zip(axes, region.profile_edges, strict=True)
             )
-        ),
-        transverse_axes=context.transverse_axes,
+        )
+        mirror = tuple(region.center["xyz".index(a)] for a in axes)
+        # Diagonal component profiles are frequency independent.
+        eps = {k: v[crop] for k, v in region.diagonal_permittivity.items()}
+        mu = {k: v[crop] for k, v in region.diagonal_permeability.items()}
+        solved = []
+        for frequency, info in zip(frequencies, diagnostics, strict=True):
+            info["field_representation"] = "solver"
+            fields_at_frequency = solve_modes(
+                eps=profile,
+                omega=2.0 * np.pi * float(frequency),
+                dL=simulation.resolution,
+                m=int(spec.num_modes),
+                direction=cast(SignedAxis, signed),
+                filter_pol=cast(Literal["te", "tm"] | None, spec.polarization),
+                target_neff=spec.target_neff,
+                return_fields=True,
+                grid_edges=region.profile_edges,
+                force_symmetry=spec.force_symmetry,
+                mirror_center=mirror,
+                diagnostics=info,
+                eps_yy=eps.get("yy"),
+                eps_zz=eps.get("zz"),
+                mu_xx=mu.get("xx"),
+                mu_yy=mu.get("yy"),
+                mu_zz=mu.get("zz"),
+            )
+            solved.append(fields_at_frequency[:3])
+
+    def profiles(values: np.ndarray) -> np.ndarray:
+        # ModeData snapshots each array once, including broadcast profiles.
+        return np.broadcast_to(values, (len(frequencies), *values.shape))
+
+    neffs, electric, magnetic = zip(*solved, strict=True)
+    return ModeData(
+        diagnostics=diagnostics,
+        frequencies=frequencies,
+        neffs=np.asarray(neffs),
+        e_fields=np.asarray(electric),
+        h_fields=np.asarray(magnetic),
+        eps_profiles=profiles(profile),
+        eps_profile_fulls=None if full is None else profiles(full),
+        resolution=resolution,
+        solver_direction=signed,
+        axis=axis,
+        center=public_center,
+        plane=plane,
+        crop_slices=crop,
+        grid_edges=edges,
+        transverse_axes=axes,
     )

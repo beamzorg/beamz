@@ -717,12 +717,17 @@ def _diagonal_electric_support(component_permittivity, grid_shape):
     return supports
 
 
-def _local_diagonal_materials(tensors, normal_axis, profile_index, crop):
+def _local_diagonal_materials(tensors, normal_axis, profile_index, crop, *, shape=None):
     def profiles(property_name):
         if not tensors or property_name not in tensors:
             return {}
         tensor = np.asarray(tensors[property_name])
-        if tensor.ndim != 4 or tensor.shape[0] not in (1, 3, 6):
+        if shape is not None:
+            if tensor.shape[1:] != shape or tensor.shape[0] not in (1, 3, 6):
+                raise ValueError(
+                    f"{property_name} tensor has invalid compact shape {tensor.shape}"
+                )
+        elif tensor.ndim != 4 or tensor.shape[0] not in (1, 3, 6):
             raise ValueError(
                 f"{property_name} tensor must have compact shape (1|3|6, z, y, x)"
             )
