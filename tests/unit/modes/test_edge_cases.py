@@ -550,17 +550,10 @@ def test_yee_helpers_reject_degenerate_candidates_and_materials():
     assert not accepted
     assert "magnetic overlap" in diagnostics["rejection_reason"]
     assert "non-forward signed power" in diagnostics["rejection_reason"]
-    assert _yee._normalized_component_overlap(zero, zero, ("Ex",)) == 0.0
-    assert np.isinf(_yee._rms_impedance(zero))
-    electric_size = sum(zero[name].size for name in ("Ex", "Ey", "Ez"))
-    magnetic_size = sum(zero[name].size for name in ("Hx", "Hy", "Hz"))
-    assert np.isinf(
-        _yee._energy_ratio(
-            zero,
-            np.ones(electric_size),
-            np.ones(magnetic_size),
-        )
-    )
+    assert diagnostics["electric_overlap"] == diagnostics["magnetic_overlap"] == 0.0
+    for field in ("seed", "candidate"):
+        assert np.isinf(diagnostics[field + "_rms_impedance"])
+        assert np.isinf(diagnostics[field + "_energy_ratio"])
     assert np.isinf(_yee._ratio_change(np.inf, 1.0))
     with pytest.raises(ValueError, match="does not match"):
         _yee._material(np.ones((2, 2)), (slice(None),), (3,))

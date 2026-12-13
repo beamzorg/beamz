@@ -2,9 +2,7 @@ import numpy as np
 import pytest
 
 from beamz.devices.modes._yee import (
-    _center_to_edge_difference,
-    _edge_to_center_difference,
-    _forward_difference,
+    _transverse_differences,
     refine_x_mode_at_fixed_beta,
     validate_x_mode_refinement,
 )
@@ -53,32 +51,28 @@ def test_rectilinear_difference_operators_preserve_uniform_limit():
 
     spacing = 0.3
     widths = np.full(5, spacing)
-    forward = _forward_difference(sparse, widths.size, spacing)
-
-    np.testing.assert_allclose(
-        _center_to_edge_difference(sparse, widths).toarray(),
-        forward.toarray(),
-    )
-    np.testing.assert_allclose(
-        _edge_to_center_difference(sparse, widths).toarray(),
-        (-forward.T).toarray(),
-    )
+    forward, backward = _transverse_differences(sparse, widths.size, spacing)
+    primal, dual = _transverse_differences(sparse, widths.size, spacing, widths)
+    np.testing.assert_allclose(primal.toarray(), forward.toarray())
+    np.testing.assert_allclose(dual.toarray(), (-forward.T).toarray())
+    np.testing.assert_allclose(dual.toarray(), backward.toarray())
 
 
 def test_rectilinear_difference_operators_use_primal_and_dual_spacings():
     from scipy import sparse
 
     widths = np.asarray([0.2, 0.3, 0.5])
+    primal, dual = _transverse_differences(sparse, widths.size, 1.0, widths)
 
     np.testing.assert_allclose(
-        _center_to_edge_difference(sparse, widths).toarray(),
+        primal.toarray(),
         [
             [-1.0 / 0.25, 1.0 / 0.25, 0.0],
             [0.0, -1.0 / 0.4, 1.0 / 0.4],
         ],
     )
     np.testing.assert_allclose(
-        _edge_to_center_difference(sparse, widths).toarray(),
+        dual.toarray(),
         [
             [1.0 / 0.2, 0.0],
             [-1.0 / 0.3, 1.0 / 0.3],

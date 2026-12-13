@@ -59,9 +59,7 @@ def refine_x_mode_at_fixed_beta(
     from scipy import sparse
     from scipy.sparse import linalg as spla
 
-    out = {
-        name: np.asarray(value, dtype=np.complex128) for name, value in profiles.items()
-    }
+    out = _complex_profiles(profiles)
     nz, ny = out["Ex"].shape
     d = float(resolution)
     sign = 1.0 if float(direction_sign) >= 0.0 else -1.0
@@ -436,87 +434,67 @@ def validate_x_mode_refinement(
     """
     from scipy import sparse
 
-    seed = {
-        name: np.asarray(value, dtype=np.complex128)
-        for name, value in seed_profiles.items()
-    }
-    candidate = {
-        name: np.asarray(value, dtype=np.complex128)
-        for name, value in candidate_profiles.items()
-    }
-    diagnostics: dict[str, Any] = {
-        "electric_overlap": _normalized_component_overlap(
-            seed, candidate, _E_COMPONENTS
-        ),
-        "magnetic_overlap": _normalized_component_overlap(
-            seed, candidate, _H_COMPONENTS
-        ),
-    }
-    seed_impedance = _rms_impedance(seed)
-    candidate_impedance = _rms_impedance(candidate)
-    diagnostics["seed_rms_impedance"] = seed_impedance
-    diagnostics["candidate_rms_impedance"] = candidate_impedance
-    diagnostics["impedance_change"] = _ratio_change(candidate_impedance, seed_impedance)
-
+    candidate_profiles = _complex_profiles(candidate_profiles)
     eps, mu = _component_material_vectors(
-        candidate,
+        candidate_profiles,
         indices,
         component_permittivity=component_permittivity,
         component_permeability=component_permeability,
     )
-    seed_energy_ratio = _energy_ratio(
-        seed, eps, mu, integration_weights=integration_weights
-    )
-    candidate_energy_ratio = _energy_ratio(
-        candidate, eps, mu, integration_weights=integration_weights
-    )
-    diagnostics["seed_energy_ratio"] = seed_energy_ratio
-    diagnostics["candidate_energy_ratio"] = candidate_energy_ratio
-    diagnostics["energy_ratio_change"] = _ratio_change(
-        candidate_energy_ratio, seed_energy_ratio
-    )
-    diagnostics["candidate_energy_imbalance"] = _ratio_change(
-        candidate_energy_ratio, 1.0
-    )
+    eps_weight, mu_weight = eps, mu
+    if integration_weights is not None:
+        eps_weight = _component_vector(integration_weights, _E_COMPONENTS, float) * eps
+        mu_weight = _component_vector(integration_weights, _H_COMPONENTS, float) * mu
+    diagnostics: dict[str, Any] = {}
 
-    seed_power = _signed_x_power(
-        seed,
-        resolution=resolution,
-        direction_sign=direction_sign,
-        integration_weights=integration_weights,
+    def measure(label: str, profiles: dict) -> tuple[np.ndarray, np.ndarray]:
+        electric = _component_vector(profiles, _E_COMPONENTS)
+        magnetic = _component_vector(profiles, _H_COMPONENTS)
+        diagnostics[label + "_rms_impedance"] = _ratio(
+            np.linalg.norm(electric), np.linalg.norm(magnetic)
+        )
+        diagnostics[label + "_energy_ratio"] = _ratio(
+            _EPS0 * float(np.vdot(electric, eps_weight * electric).real),
+            _MU0 * float(np.vdot(magnetic, mu_weight * magnetic).real),
+        )
+        diagnostics[label + "_signed_power"] = _signed_x_power(
+            profiles, resolution, direction_sign, integration_weights
+        )
+        return electric, magnetic
+
+    seed_e, seed_h = measure("seed", _complex_profiles(seed_profiles))
+    electric, magnetic = measure("candidate", candidate_profiles)
+    diagnostics["electric_overlap"] = _overlap(seed_e, electric)
+    diagnostics["magnetic_overlap"] = _overlap(seed_h, magnetic)
+    diagnostics["impedance_change"] = _ratio_change(
+        diagnostics["candidate_rms_impedance"], diagnostics["seed_rms_impedance"]
     )
-    candidate_power = _signed_x_power(
-        candidate,
-        resolution=resolution,
-        direction_sign=direction_sign,
-        integration_weights=integration_weights,
+    ratio = diagnostics["candidate_energy_ratio"]
+    diagnostics["energy_ratio_change"] = _ratio_change(
+        ratio, diagnostics["seed_energy_ratio"]
     )
-    diagnostics["seed_signed_power"] = seed_power
-    diagnostics["candidate_signed_power"] = candidate_power
+    diagnostics["candidate_energy_imbalance"] = _ratio_change(ratio, 1.0)
+    candidate_power = diagnostics["candidate_signed_power"]
 
     sign = 1.0 if float(direction_sign) >= 0.0 else -1.0
     delta = (
         -2j * sign * np.sin(0.5 * float(k_num) * float(resolution)) / float(resolution)
     )
-    curl_e, curl_h, _curl_e_beta, _curl_h_beta = _yee_curl_operators(
+    curl_e, curl_h, *_ = _yee_curl_operators(
         sparse,
-        candidate,
+        candidate_profiles,
         resolution=float(resolution),
         delta=delta,
         transverse_cell_widths=transverse_cell_widths,
         transverse_metrics=transverse_metrics,
     )
     omega_d = _discrete_frequency(omega, dt)
-    electric = _component_vector(candidate, _E_COMPONENTS)
-    magnetic = _component_vector(candidate, _H_COMPONENTS)
-    faraday_left = curl_e @ electric
-    faraday_right = -1j * _MU0 * omega_d * mu * magnetic
-    ampere_left = curl_h @ magnetic
-    ampere_right = 1j * _EPS0 * omega_d * eps * electric
     diagnostics["faraday_residual"] = _relative_pair_residual(
-        faraday_left, faraday_right
+        curl_e @ electric, -1j * _MU0 * omega_d * mu * magnetic
     )
-    diagnostics["ampere_residual"] = _relative_pair_residual(ampere_left, ampere_right)
+    diagnostics["ampere_residual"] = _relative_pair_residual(
+        curl_h @ magnetic, 1j * _EPS0 * omega_d * eps * electric
+    )
 
     rejection_reasons = []
     if minimum_electric_overlap is not None and diagnostics["electric_overlap"] < float(
@@ -552,39 +530,15 @@ def _yee_curl_operators(
     transverse_metrics=None,
 ):
     nz, ny = profiles["Ex"].shape
-    if transverse_metrics is not None:
-        operators = []
-        for count, (primal, dual) in zip((nz, ny), transverse_metrics, strict=True):
-            primal, dual = np.asarray(primal), np.asarray(dual)
-            if primal.shape != (count - 1,) or dual.shape != (count,):
-                raise ValueError(
-                    "Tensor curl metrics must match the native Yee supports"
-                )
-            incidence = _forward_difference(sparse, count, 1.0)
-            operators.append(
-                (
-                    sparse.diags(1.0 / primal) @ incidence,
-                    -sparse.diags(1.0 / dual) @ incidence.T,
-                )
-            )
-        (dz, bz), (dy, by) = operators
-    elif transverse_cell_widths is None:
-        dz = _forward_difference(sparse, nz, resolution)
-        dy = _forward_difference(sparse, ny, resolution)
-        bz, by = -dz.T, -dy.T
-    else:
-        widths_z, widths_y = (
-            np.asarray(values, dtype=float).reshape(-1)
-            for values in transverse_cell_widths
-        )
-        if widths_z.size != nz or widths_y.size != ny:
-            raise ValueError(
-                "Rectilinear transverse widths must match the x-normal mode plane"
-            )
-        dz = _center_to_edge_difference(sparse, widths_z)
-        dy = _center_to_edge_difference(sparse, widths_y)
-        bz = _edge_to_center_difference(sparse, widths_z)
-        by = _edge_to_center_difference(sparse, widths_y)
+    # Each forward/backward pair shares the same signed incidence matrix.
+    metrics = transverse_metrics if transverse_metrics is not None else (None, None)
+    widths = transverse_cell_widths if transverse_metrics is None else None
+    if widths is None:
+        widths = (None, None)
+    (dz, bz), (dy, by) = (
+        _transverse_differences(sparse, count, resolution, cells, distances)
+        for count, cells, distances in zip((nz, ny), widths, metrics, strict=True)
+    )
 
     def family(names, targets, z, y):
         # The x component supplies both tangential sizes. The other family
@@ -638,55 +592,29 @@ def _component_material_vectors(
     )
 
 
-def _component_vector(profiles, names):
+def _complex_profiles(profiles: dict) -> dict[str, np.ndarray]:
+    return {name: np.asarray(value, complex) for name, value in profiles.items()}
+
+
+def _component_vector(
+    profiles: dict, names: tuple, dtype: type = np.complex128
+) -> np.ndarray:
     return np.concatenate(
-        [np.asarray(profiles[name], dtype=np.complex128).reshape(-1) for name in names]
+        [np.asarray(profiles[name], dtype=dtype).ravel() for name in names]
     )
 
 
-def _normalized_component_overlap(seed, candidate, names):
-    left = _component_vector(seed, names)
-    right = _component_vector(candidate, names)
+def _overlap(left: np.ndarray, right: np.ndarray) -> float:
     denominator = np.linalg.norm(left) * np.linalg.norm(right)
     if not np.isfinite(denominator) or denominator <= np.finfo(float).tiny:
         return 0.0
     return float(abs(np.vdot(left, right)) / denominator)
 
 
-def _rms_impedance(profiles):
-    electric_norm = np.linalg.norm(_component_vector(profiles, _E_COMPONENTS))
-    magnetic_norm = np.linalg.norm(_component_vector(profiles, _H_COMPONENTS))
-    if (
-        not np.isfinite(electric_norm)
-        or not np.isfinite(magnetic_norm)
-        or magnetic_norm <= np.finfo(float).tiny
-    ):
-        return np.inf
-    return float(electric_norm / magnetic_norm)
-
-
-def _energy_ratio(profiles, eps, mu, *, integration_weights=None):
-    electric = _component_vector(profiles, _E_COMPONENTS)
-    magnetic = _component_vector(profiles, _H_COMPONENTS)
-    electric_weights = _component_weight_vector(
-        profiles, _E_COMPONENTS, integration_weights
-    )
-    magnetic_weights = _component_weight_vector(
-        profiles, _H_COMPONENTS, integration_weights
-    )
-    electric_energy = _EPS0 * float(
-        np.real(np.vdot(electric, electric_weights * eps * electric))
-    )
-    magnetic_energy = _MU0 * float(
-        np.real(np.vdot(magnetic, magnetic_weights * mu * magnetic))
-    )
-    if (
-        not np.isfinite(electric_energy)
-        or not np.isfinite(magnetic_energy)
-        or magnetic_energy <= np.finfo(float).tiny
-    ):
-        return np.inf
-    return float(electric_energy / magnetic_energy)
+def _ratio(electric: float | np.floating, magnetic: float | np.floating) -> float:
+    if np.isfinite(electric) and np.finfo(float).tiny < magnetic < np.inf:
+        return float(electric / magnetic)
+    return np.inf
 
 
 def _ratio_change(candidate, seed):
@@ -699,31 +627,19 @@ def _ratio_change(candidate, seed):
     return float(max(candidate / seed, seed / candidate))
 
 
-def _signed_x_power(profiles, *, resolution, direction_sign, integration_weights=None):
-    if integration_weights is None:
-        ey_weights = ez_weights = float(resolution) ** 2
-    else:
-        ey_weights = np.asarray(integration_weights["Ey"], dtype=float).reshape(-1)
-        ez_weights = np.asarray(integration_weights["Ez"], dtype=float).reshape(-1)
-    flux = np.vdot(
-        profiles["Hz"].reshape(-1),
-        ey_weights * profiles["Ey"].reshape(-1),
-    )
-    flux -= np.vdot(
-        profiles["Hy"].reshape(-1),
-        ez_weights * profiles["Ez"].reshape(-1),
-    )
-    return float(0.5 * float(direction_sign) * np.real(flux))
+def _signed_x_power(
+    profiles: dict, resolution: float, direction_sign: float, weights: dict | None
+) -> float:
+    def flux(e: str, h: str) -> complex:
+        area = (
+            float(resolution) ** 2
+            if weights is None
+            else np.asarray(weights[e], dtype=float).ravel()
+        )
+        return cast(complex, np.vdot(profiles[h].ravel(), area * profiles[e].ravel()))
 
-
-def _component_weight_vector(profiles, names, integration_weights):
-    if integration_weights is None:
-        return np.ones(sum(np.asarray(profiles[name]).size for name in names))
-    return np.concatenate(
-        [
-            np.asarray(integration_weights[name], dtype=float).reshape(-1)
-            for name in names
-        ]
+    return float(
+        0.5 * float(direction_sign) * (flux("Ey", "Hz") - flux("Ez", "Hy")).real
     )
 
 
@@ -741,52 +657,31 @@ def _material(values, index, shape):
     return profile.reshape(-1)
 
 
-def _forward_difference(sparse, count, spacing):
-    rows = np.repeat(np.arange(count - 1), 2)
-    cols = np.column_stack((np.arange(count - 1), np.arange(1, count))).reshape(-1)
-    data = np.tile(np.asarray([-1.0, 1.0]) / spacing, count - 1)
-    return sparse.csc_matrix((data, (rows, cols)), shape=(count - 1, count))
-
-
-def _center_to_edge_difference(sparse, cell_widths):
-    widths = np.asarray(cell_widths, dtype=float).reshape(-1)
-    spacing = 0.5 * (widths[:-1] + widths[1:])
-    rows = np.repeat(np.arange(widths.size - 1), 2)
-    cols = np.column_stack(
-        (np.arange(widths.size - 1), np.arange(1, widths.size))
-    ).reshape(-1)
-    data = np.column_stack((-1.0 / spacing, 1.0 / spacing)).reshape(-1)
-    return sparse.csc_matrix((data, (rows, cols)), shape=(widths.size - 1, widths.size))
-
-
-def _edge_to_center_difference(sparse, cell_widths):
-    widths = np.asarray(cell_widths, dtype=float).reshape(-1)
-    rows = np.concatenate(
-        (
-            np.asarray([0]),
-            np.repeat(np.arange(1, widths.size - 1), 2),
-            np.asarray([widths.size - 1]),
-        )
+def _transverse_differences(
+    sparse: Any,
+    count: int,
+    spacing: float,
+    widths: np.ndarray | None = None,
+    metrics: tuple | None = None,
+) -> tuple[Any, Any]:
+    """Scale one incidence matrix by the distances on each staggered grid."""
+    incidence = sparse.diags(
+        (-1.0, 1.0), (0, 1), shape=(count - 1, count), format="csc"
     )
-    cols = np.concatenate(
-        (
-            np.asarray([0]),
-            np.column_stack(
-                (np.arange(widths.size - 2), np.arange(1, widths.size - 1))
-            ).reshape(-1),
-            np.asarray([widths.size - 2]),
-        )
-    )
-    data = np.concatenate(
-        (
-            np.asarray([1.0 / widths[0]]),
-            np.column_stack(
-                (
-                    -1.0 / widths[1:-1],
-                    1.0 / widths[1:-1],
-                )
-            ).reshape(-1),
-            np.asarray([-1.0 / widths[-1]]),
-        )
-    )
-    return sparse.csc_matrix((data, (rows, cols)), shape=(widths.size, widths.size - 1))
+    if metrics is not None:
+        primal, dual = map(np.asarray, metrics)
+        if primal.shape != (count - 1,) or dual.shape != (count,):
+            raise ValueError("Tensor curl metrics must match the native Yee supports")
+    elif widths is not None:
+        dual = np.asarray(widths, dtype=float).ravel()
+        if dual.size != count:
+            raise ValueError(
+                "Rectilinear transverse widths must match the x-normal mode plane"
+            )
+        primal = 0.5 * (dual[:-1] + dual[1:])
+    else:
+        forward = incidence / spacing
+        return forward, -forward.T
+    return sparse.diags(1.0 / primal) @ incidence, -sparse.diags(
+        1.0 / dual
+    ) @ incidence.T
