@@ -261,9 +261,13 @@ def _derivative(term, field, resolution, metrics, permeable):
     magnetic = term.target[0] == "H"
     if metrics is not None:
         prefix = "e_to_h_" if magnetic else "h_to_e_"
-        return metric_adjacent_difference(
-            field, axis, getattr(metrics, prefix + term.direction)
-        )
+        inverse = getattr(metrics, prefix + term.direction)
+        if magnetic and field.ndim == 3:
+            scale = jnp.asarray(inverse, dtype=field.dtype)
+            if scale.ndim == 1:
+                scale = scale.reshape((-1,) + (1,) * (field.ndim - axis - 1))
+            return _raw_difference(field, axis) * scale
+        return metric_adjacent_difference(field, axis, inverse)
     if field.ndim == 3 and resolution is not None:
         if not magnetic:
             return _adjacent_difference(field, axis, resolution)

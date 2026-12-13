@@ -16,6 +16,7 @@ from ._capabilities import _packet_restriction, _Unsupported
 from ._contracts import _CPML, _FIELDS, _YEE, _Buffer, _Layout, _ResourcePlanner
 
 _RESERVE_BYTES = 512 << 20
+_SLAB_MACROS = 16
 
 
 @dataclass(frozen=True, slots=True)
@@ -199,7 +200,7 @@ def _choose(inputs: tuple[_Buffer, ...] = (), module: _ResourcePlanner | str = "
 
 def _fit_overlap(base, inputs, module, depth, slots, effects, *, steps, measured, cells, boundary, limit):
     if getattr(module, "compiled_rolling_tiles", False):
-        effects["macro_slab_count"] = max(2, min(16, (steps // depth) // 2 * 2))
+        effects["macro_slab_count"] = max(2, min(_SLAB_MACROS, (steps // depth) // 2 * 2))
     while slots >= 2:
         resource = module.moving_resource_plan(inputs, depth=depth, raw_slots=slots, **effects)
         slots = int(resource.get("raw_slots", slots))
@@ -242,6 +243,28 @@ def _wavefront_seconds(resource, depth, steps, cells, sms, hardware, startup):
     if hardware == ("RTX 5090", (12, 0)) and depth == 32:
         tile_step *= 0.7
     return cold + tile_step * (steps // depth * depth) * utilization * waves + cells * (steps % depth) / 6e9
+
+
+def _short_slab(fit_depth, fit, steps, cells, effects, compiled):
+    """Pair isolated wavefronts at depth 8; keep more reuse on already paired small grids."""
+    _, plan = fit
+    macros, tail = divmod(steps, plan.depth)
+    half = plan.depth // 2
+    if macros <= plan.raw_slots or steps > half * _SLAB_MACROS or tail >= half:
+        return fit
+    depth, max_cells = (half, 256**3) if macros % 2 else (12, 3 * 1024**2)
+    if depth not in compiled or cells > max_cells:
+        return fit
+    try:
+        alternative = fit_depth(depth, plan.raw_slots, effects.copy())
+    except (MemoryError, OverflowError):
+        return fit
+    if alternative is not None:
+        _, shorter = alternative
+        if (shorter.raw_slots == plan.raw_slots and shorter.payload_bytes < plan.payload_bytes
+                and shorter.reserve_bytes <= plan.reserve_bytes):
+            return alternative
+    return fit
 
 
 def _schedule(
@@ -327,16 +350,21 @@ def _schedule(
     # block can keep the field updates tiled inside the same device budget.
     compiled = getattr(module, "compiled_depths", (16,))
     depths = (4,) if tensor else (depth for depth in (32, 16, 12, 8, 4) if depth <= preferred_depth and depth in compiled)
+    fit_depth = partial(_fit_overlap, base, inputs, module, steps=steps, measured=profile is not None,
+                        cells=cells, boundary=boundary_gather_bytes, limit=rolling_payload_limit)
     for depth in depths:
         if band and depth % 8 == 0:
             effects.update(rolling_band=band, boundary_code=attributes["boundary_code"])
         else:
             effects.pop("rolling_band", None)
-        fit = _fit_overlap(base, inputs, module, depth, speed_slots if speed else slots, effects,
-                           steps=steps, measured=profile is not None, cells=cells, boundary=boundary_gather_bytes, limit=rolling_payload_limit)
+        fit = fit_depth(depth, speed_slots if speed else slots, effects)
         if fit is None:
             continue
+        if (explicit and hardware == ("RTX 3090", (8, 6)) and depth == 16
+                and not (band or recorders or scatters) and "macro_slab_count" in effects):
+            fit = _short_slab(fit_depth, fit, steps, cells, effects, compiled)
         resource, plan = fit
+        depth = plan.depth
         temporal = _wavefront_seconds(resource, depth, steps, cells, sms, hardware, startup)
         prefer_ordinary = not explicit and temporal >= ordinary * (1.0 if speed else .9)
         if plan.rolling_band and not (scatters and prefer_ordinary):
@@ -354,7 +382,7 @@ def _schedule(
         if prefer_ordinary:
             return replace(base, reason="modeled temporal startup, tiles and tails exceed ordinary cost" if speed else "modeled temporal first-solve improvement is below the 10% automatic benefit threshold")
         return replace(plan, observation_slots=int(resource.get("observation_slots", plan.raw_slots)),
-            macro_slab_count=int(resource.get("macro_slab_count", 16)), macro_level_stride=int(resource.get("macro_level_stride", 0)),
+            macro_slab_count=int(resource.get("macro_slab_count", _SLAB_MACROS)), macro_level_stride=int(resource.get("macro_level_stride", 0)),
             scheduling_sms=effects.get("scheduling_sms", 0), estimated_first_solve_s=temporal,
             reason="explicit temporal request" if explicit else "modeled temporal startup, tiles and tails improve first-solve cost within budget")
     if explicit:

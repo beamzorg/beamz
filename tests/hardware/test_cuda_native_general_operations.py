@@ -189,6 +189,67 @@ def test_public_ordinary_sources_and_boundaries_match_complete_program(pec):
         simulation.clear_compiled_cache()
 
 
+@pytest.mark.parametrize(
+    ("thickness", "cells"),
+    [(0, (47, 49, 51)), (4, (47, 49, 51)), (11, (47, 49, 51)), (2, (6, 131072, 6))],
+)
+def test_uniform_ordinary_updates_match_general_material_layout(thickness, cells):
+    module = _load_extension()
+    resolution = 20e-9
+    boundary = (
+        bz.PML(formulation="cpml", thickness=thickness * resolution)
+        if thickness
+        else bz.PEC(edges="all")
+    )
+    simulation = bz.Simulation(
+        domain=tuple(size * resolution for size in cells),
+        resolution=resolution,
+        time=np.arange(4) * 1e-17,
+        boundaries=[boundary],
+    )
+    prepared = _Session(simulation, module, requested="ordinary")
+    packet = prepared.packet
+    values = list(packet.arguments)
+    layout = packet._layout
+
+    def run():
+        owner = module.NativeSession(
+            tuple(values),
+            dict(packet.attributes),
+            preserve_inputs=False,
+            kind="program",
+            initialize_scratch=False,
+        )
+        try:
+            owner.run_schedule([3])
+            return owner.download()[: 18 if thickness else 6]
+        finally:
+            owner.close()
+
+    try:
+        generator = np.random.default_rng(42)
+        for index in range(6):
+            values[index] = generator.standard_normal(values[index].shape, np.float32)
+        fast = run()
+        assert all(np.any(field) for field in fast)
+        for component, axis in enumerate("xyz"):
+            assert packet._buffer(f"e_decay_{axis}").shape == (1,)
+            codes = layout.inputs[f"e_source_{axis}"]
+            assert len(values[codes].shape) == 2
+            values[codes] = np.zeros((values[3 + component].size + 3) // 4, np.int32)
+            if thickness:
+                magnetic = 6 + component
+                values[magnetic] = np.asarray(values[magnetic]).reshape(1, 1, 1)
+        general = run()
+        for actual, expected in zip(fast, general, strict=True):
+            np.testing.assert_array_equal(
+                np.asarray(actual).view(np.uint32), np.asarray(expected).view(np.uint32)
+            )
+    finally:
+        prepared._close()
+        simulation.clear_compiled_cache()
+
+
 def test_ordinary_dense_h_coefficients_use_physical_coordinates():
     module = _load_extension()
     simulation = bz.Simulation(
