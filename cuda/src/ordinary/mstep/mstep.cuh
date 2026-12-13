@@ -539,17 +539,6 @@ __global__ __launch_bounds__(MstepTile<X,Y>::threads, 1) void MstepPackedColumnC
 #include "mstep_register.cuh"
 #endif
 
-template <int Phase, bool Packed, bool HasMetallicEdges, int ActiveAxes>
-__device__ __forceinline__ void MstepUniformEdgeComponents(
-    const BeamzLaunch &launch, int z, int y, int x) {
-  UpdateComponent<Phase, 0, true, 0, HasMetallicEdges, true,
-                  Packed, true, false, ActiveAxes>(launch, z, y, x);
-  UpdateComponent<Phase, 1, true, 0, HasMetallicEdges, true,
-                  Packed, true, false, ActiveAxes>(launch, z, y, x);
-  UpdateComponent<Phase, 2, true, 0, HasMetallicEdges, true,
-                  Packed, true, false, ActiveAxes>(launch, z, y, x);
-}
-
 template <int Phase, bool Cpml, bool Packed, bool UniformCpml = false,
           bool HasMetallicEdges = true>
 __global__ void MstepEdgePhase(const __grid_constant__ BeamzLaunch launch,
@@ -582,7 +571,10 @@ __global__ void MstepEdgePhase(const __grid_constant__ BeamzLaunch launch,
     // Only proven-inactive axes bypass the recurrence. Included axes retain
     // CorrectCpml's own staggered-extent, precision and packed-index checks.
 #define BEAMZ_MSTEP_AXIS_CASE(mask) \
-    case mask: MstepUniformEdgeComponents<Phase, Packed, HasMetallicEdges, mask>(launch, z, y, x); break
+    case mask: \
+      YeeUpdate<Phase, true, 0, Packed, HasMetallicEdges, true, true, mask>::Apply( \
+          launch, z, y, x); \
+      break
     switch (axes) {
       BEAMZ_MSTEP_AXIS_CASE(0);
       BEAMZ_MSTEP_AXIS_CASE(1);
@@ -612,19 +604,13 @@ __global__ void MstepEdgePhase(const __grid_constant__ BeamzLaunch launch,
                            launch.outputs[2].dims[2]) - low;
     if (z >= low && y >= low && x >= low &&
         z < high_z && y < high_y && x < high_x) {
-      UpdateComponent<Phase, 0, false, 0, false, false, Packed, true>(launch, z, y, x);
-      UpdateComponent<Phase, 1, false, 0, false, false, Packed, true>(launch, z, y, x);
-      UpdateComponent<Phase, 2, false, 0, false, false, Packed, true>(launch, z, y, x);
+      YeeUpdate<Phase, false, 0, Packed, false, false, true>::Apply(launch, z, y, x);
       return;
     }
   }
 #endif
-  UpdateComponent<Phase, 0, Cpml, 0, HasMetallicEdges, UniformCpml, Packed, true>(launch, z,
-                                                                    y, x);
-  UpdateComponent<Phase, 1, Cpml, 0, HasMetallicEdges, UniformCpml, Packed, true>(launch, z,
-                                                                    y, x);
-  UpdateComponent<Phase, 2, Cpml, 0, HasMetallicEdges, UniformCpml, Packed, true>(launch, z,
-                                                                    y, x);
+  YeeUpdate<Phase, Cpml, 0, Packed, HasMetallicEdges, UniformCpml, true>::Apply(
+      launch, z, y, x);
 }
 
 template <int Phase, bool Cpml, bool Packed, bool UniformCpml, bool CopyCore, bool HasMetallicEdges = true, int CoefficientLayout = 0>
@@ -660,9 +646,8 @@ __global__ void MstepFullEdgePhase(
   // The core kernel has already finished all reads of the frozen input bank.
   // During each edge phase only this family is written; every neighbour read
   // is from the opposite family and therefore cannot race another row here.
-  UpdateComponent<Phase, 0, Cpml, 0, HasMetallicEdges, UniformCpml, Packed, false, false, -1, CoefficientLayout>(launch, z, y, x);
-  UpdateComponent<Phase, 1, Cpml, 0, HasMetallicEdges, UniformCpml, Packed, false, false, -1, CoefficientLayout>(launch, z, y, x);
-  UpdateComponent<Phase, 2, Cpml, 0, HasMetallicEdges, UniformCpml, Packed, false, false, -1, CoefficientLayout>(launch, z, y, x);
+  YeeUpdate<Phase, Cpml, 0, Packed, HasMetallicEdges, UniformCpml, false, -1,
+            CoefficientLayout>::Apply(launch, z, y, x);
 }
 
 // All queues select exactly one phase, material representation and CPML

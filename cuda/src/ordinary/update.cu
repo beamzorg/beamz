@@ -438,113 +438,136 @@ __device__ __forceinline__ float CorrectCpml(float derivative, int z, int y,
       next_psi);
 }
 
-// Only mstep edge kernels opt into compact field addressing.
-template <int Phase, int Component, bool Cpml, int MetricKind,
-          bool HasMetallicEdges = true, bool UniformCpml = false,
-          bool PackedLosslessMaterial = false, bool Compact = false,
-          bool Tensor = false, int ActiveAxes = -1, int CoefficientLayout = 0,
-          bool RecordCurl = false>
-__device__ __forceinline__ void
-UpdateComponent(const BeamzLaunch &launch, int z, int y, int x,
-                const BeamzTensorLaunch *tensor = nullptr,
-                float *curl_tape = nullptr, float *old_e_tape = nullptr,
-                bool last_step = false) {
-  const BeamzBuffer& input = launch.inputs[Component];
-  const BeamzBuffer& output = launch.outputs[Component];
-  if (z >= output.dims[0] || y >= output.dims[1] || x >= output.dims[2]) return;
-  const int linear = (z * static_cast<int>(output.dims[1]) + y) *
-                         static_cast<int>(output.dims[2]) +
-                     x;
-  bool zero_on_wall = false;
-  if constexpr (HasMetallicEdges) {
-    zero_on_wall = beamz::cuda::yee::PecConstrained(
-        output, Phase, Component, launch.metallic_edges, z, y, x);
+struct CurlTape {
+  float* curl[3];
+  float* old_e[3];
+  bool last_step;
+};
+
+// One policy applies to all three components. The destination itself selects
+// tensor scratch or the adjoint tape, so a flag cannot silently drop a write.
+template <int Phase, bool Cpml, int MetricKind, bool PackedLosslessMaterial,
+          bool HasMetallicEdges = true, bool UniformCpml = false, bool Compact = false,
+          int ActiveAxes = -1, int CoefficientLayout = 0>
+struct YeeUpdate {
+  template <typename Capture = std::nullptr_t>
+  static __device__ __forceinline__ void Apply(
+      const BeamzLaunch& launch, int z, int y, int x,
+      const Capture& capture = nullptr) {
+    Write<0>(launch, z, y, x, capture);
+    Write<1>(launch, z, y, x, capture);
+    Write<2>(launch, z, y, x, capture);
   }
-  if constexpr (!Cpml && !Tensor && !RecordCurl) {
+
+ private:
+  template <int Component, typename Capture>
+  static __device__ __forceinline__ void Write(
+      const BeamzLaunch& launch, int z, int y, int x, const Capture& capture) {
+    constexpr bool Tensor = std::is_same_v<Capture, BeamzTensorLaunch>;
+    constexpr bool RecordCurl = std::is_same_v<Capture, CurlTape>;
+    static_assert(std::is_same_v<Capture, std::nullptr_t> ||
+                  (Phase == 1 && (Tensor || RecordCurl)));
+    const BeamzBuffer& input = launch.inputs[Component];
+    const BeamzBuffer& output = launch.outputs[Component];
+    if (z >= output.dims[0] || y >= output.dims[1] || x >= output.dims[2]) return;
+    const int linear =
+        (z * static_cast<int>(output.dims[1]) + y) * static_cast<int>(output.dims[2]) +
+        x;
+    bool zero_on_wall = false;
+    if constexpr (HasMetallicEdges) {
+      zero_on_wall = beamz::cuda::yee::PecConstrained(output, Phase, Component,
+                                                      launch.metallic_edges, z, y, x);
+    }
+    if constexpr (!Cpml && !Tensor && !RecordCurl) {
+      if (zero_on_wall) {
+        static_cast<float*>(output.data)[BeamzOffset3D<Compact>(output, z, y, x)] =
+            0.0f;
+        return;
+      }
+    }
+    constexpr auto first_term = beamz::cuda::yee::FirstCurlTerm(Component);
+    constexpr auto second_term = beamz::cuda::yee::SecondCurlTerm(Component);
+    const BeamzBuffer& first = launch.inputs[3 + first_term.source_component];
+    const BeamzBuffer& second = launch.inputs[3 + second_term.source_component];
+    float derivative0;
+    float derivative1;
+    if constexpr (Phase == 0) {
+      derivative0 = ForwardDifference<MetricKind, Compact>(
+          first, first_term.derivative_axis, z, y, x, launch);
+      derivative1 = ForwardDifference<MetricKind, Compact>(
+          second, second_term.derivative_axis, z, y, x, launch);
+    } else {
+      derivative0 = BoundaryDifference<MetricKind, HasMetallicEdges, Compact>(
+          first, first_term.derivative_axis, z, y, x, launch.metallic_edges, launch);
+      derivative1 = BoundaryDifference<MetricKind, HasMetallicEdges, Compact>(
+          second, second_term.derivative_axis, z, y, x, launch.metallic_edges, launch);
+    }
+    float curl;
+    if constexpr (Cpml) {
+      curl = CorrectCpml<2 * Component, UniformCpml, ActiveAxes>(derivative0, z, y, x,
+                                                                 launch) +
+             CorrectCpml<2 * Component + 1, UniformCpml, ActiveAxes>(derivative1, z, y,
+                                                                     x, launch);
+    } else {
+      curl = derivative0 - derivative1;
+    }
+    if constexpr (RecordCurl) {
+      capture.curl[Component][linear] = curl;
+      if (capture.old_e[Component])
+        capture.old_e[Component][linear] =
+            static_cast<const float*>(input.data)[linear];
+      if (capture.last_step) return;
+    }
+    if constexpr (Tensor) {
+      const auto* origin = static_cast<const int32_t*>(capture.origin.data);
+      const int tz = z - origin[0], ty = y - origin[1], tx = x - origin[2];
+      const auto& scratch = capture.curls[Component];
+      if (tz >= 0 && ty >= 0 && tx >= 0 && tz < scratch.dims[0] &&
+          ty < scratch.dims[1] && tx < scratch.dims[2])
+        static_cast<float*>(scratch.data)[BeamzOffset3D(scratch, tz, ty, tx)] = curl;
+    }
     if (zero_on_wall) {
+      // CPML memory still evolves where an absorbing face intersects a PEC face;
+      // only the constrained field value is masked after the recurrence update.
       static_cast<float*>(output.data)[BeamzOffset3D<Compact>(output, z, y, x)] = 0.0f;
       return;
     }
-  }
-  constexpr auto first_term = beamz::cuda::yee::FirstCurlTerm(Component);
-  constexpr auto second_term = beamz::cuda::yee::SecondCurlTerm(Component);
-  const BeamzBuffer& first = launch.inputs[3 + first_term.source_component];
-  const BeamzBuffer& second = launch.inputs[3 + second_term.source_component];
-  float derivative0;
-  float derivative1;
-  if constexpr (Phase == 0) {
-    derivative0 =
-        ForwardDifference<MetricKind, Compact>(first, first_term.derivative_axis, z, y, x,
-                                      launch);
-    derivative1 =
-        ForwardDifference<MetricKind, Compact>(second, second_term.derivative_axis, z, y, x,
-                                      launch);
-  } else {
-    derivative0 = BoundaryDifference<MetricKind, HasMetallicEdges, Compact>(
-        first, first_term.derivative_axis, z, y, x, launch.metallic_edges, launch);
-    derivative1 = BoundaryDifference<MetricKind, HasMetallicEdges, Compact>(
-        second, second_term.derivative_axis, z, y, x, launch.metallic_edges, launch);
-  }
-  float curl;
-  if constexpr (Cpml) {
-    curl = CorrectCpml<2 * Component, UniformCpml, ActiveAxes>(derivative0, z, y, x, launch) +
-           CorrectCpml<2 * Component + 1, UniformCpml, ActiveAxes>(derivative1, z, y, x, launch);
-  } else {
-    curl = derivative0 - derivative1;
-  }
-  if constexpr (RecordCurl) {
-    curl_tape[linear] = curl;
-    if (old_e_tape)
-      old_e_tape[linear] = static_cast<const float *>(input.data)[linear];
-    if (last_step)
-      return;
-  }
-  if constexpr (Tensor) {
-    const auto* origin = static_cast<const int32_t*>(tensor->origin.data);
-    const int tz = z - origin[0], ty = y - origin[1], tx = x - origin[2];
-    const auto& scratch = tensor->curls[Component];
-    if (tz >= 0 && ty >= 0 && tx >= 0 && tz < scratch.dims[0] &&
-        ty < scratch.dims[1] && tx < scratch.dims[2])
-      static_cast<float*>(scratch.data)[BeamzOffset3D(scratch, tz, ty, tx)] = curl;
-  }
-  if (zero_on_wall) {
-    // CPML memory still evolves where an absorbing face intersects a PEC face;
-    // only the constrained field value is masked after the recurrence update.
-    static_cast<float*>(output.data)[BeamzOffset3D<Compact>(output, z, y, x)] = 0.0f;
-    return;
-  }
 
-  const float old_field =
-      static_cast<const float*>(input.data)[BeamzOffset3D<Compact>(input, z, y, x)];
-  float decay;
-  float source;
-  if constexpr (PackedLosslessMaterial) {
-    decay = 1.0f;
-    if constexpr (CoefficientLayout == 1) {
-      const auto& table = launch.inputs[6 + Component];
-      const auto* words = static_cast<const uint32_t*>(launch.inputs[9 + Component].data);
-      const uint32_t code = (words[linear >> 2] >> (8 * (linear & 3))) & 255u;
-      source = code < static_cast<uint32_t>(table.dims[0])
-                   ? static_cast<const float*>(table.data)[code] : 0.0f;
-    } else if constexpr (CoefficientLayout == 2) {
-      const auto* headers = static_cast<const int32_t*>(launch.inputs[9 + Component].data);
-      const int header = headers[linear >> 5];
-      const int index = header < 0 ? ~header : header + (linear & 31);
-      source = static_cast<const float*>(launch.inputs[6 + Component].data)[index];
+    const float old_field =
+        static_cast<const float*>(input.data)[BeamzOffset3D<Compact>(input, z, y, x)];
+    float decay;
+    float source;
+    if constexpr (PackedLosslessMaterial) {
+      decay = 1.0f;
+      if constexpr (CoefficientLayout == 1) {
+        const auto& table = launch.inputs[6 + Component];
+        const auto* words =
+            static_cast<const uint32_t*>(launch.inputs[9 + Component].data);
+        const uint32_t code = (words[linear >> 2] >> (8 * (linear & 3))) & 255u;
+        source = code < static_cast<uint32_t>(table.dims[0])
+                     ? static_cast<const float*>(table.data)[code]
+                     : 0.0f;
+      } else if constexpr (CoefficientLayout == 2) {
+        const auto* headers =
+            static_cast<const int32_t*>(launch.inputs[9 + Component].data);
+        const int header = headers[linear >> 5];
+        const int index = header < 0 ? ~header : header + (linear & 31);
+        source = static_cast<const float*>(launch.inputs[6 + Component].data)[index];
+      } else {
+        source = beamz::cuda::yee::PackedMaterialSource(
+            launch.inputs[6 + Component], launch.inputs[9 + Component], linear);
+      }
+    } else if constexpr (CoefficientLayout == -1) {
+      decay = *static_cast<const float*>(launch.inputs[6 + Component].data);
+      source = *static_cast<const float*>(launch.inputs[9 + Component].data);
     } else {
-      source = beamz::cuda::yee::PackedMaterialSource(
-          launch.inputs[6 + Component], launch.inputs[9 + Component], linear);
+      decay = Read<Compact>(launch.inputs[6 + Component], z, y, x);
+      source = Read<Compact>(launch.inputs[9 + Component], z, y, x);
     }
-  } else if constexpr (CoefficientLayout == -1) {
-    decay = *static_cast<const float*>(launch.inputs[6 + Component].data);
-    source = *static_cast<const float*>(launch.inputs[9 + Component].data);
-  } else {
-    decay = Read<Compact>(launch.inputs[6 + Component], z, y, x);
-    source = Read<Compact>(launch.inputs[9 + Component], z, y, x);
+    static_cast<float*>(output.data)[BeamzOffset3D<Compact>(output, z, y, x)] =
+        beamz::cuda::yee::AdvanceYeeField(Phase, old_field, decay, source, curl);
   }
-  static_cast<float*>(output.data)[BeamzOffset3D<Compact>(output, z, y, x)] =
-      beamz::cuda::yee::AdvanceYeeField(Phase, old_field, decay, source, curl);
-}
+};
 
 #include "tensor/tensor.cuh"
 
@@ -555,9 +578,8 @@ __global__ void UpdateFusedComponents(BeamzLaunch launch) {
   const int x = blockIdx.x * blockDim.x + threadIdx.x;
   const int y = blockIdx.y * blockDim.y + threadIdx.y;
   const int z = blockIdx.z * blockDim.z + threadIdx.z;
-  UpdateComponent<Phase, 0, Cpml, MetricKind, HasMetallicEdges, UniformCpml, PackedLosslessMaterial>(launch, z, y, x);
-  UpdateComponent<Phase, 1, Cpml, MetricKind, HasMetallicEdges, UniformCpml, PackedLosslessMaterial>(launch, z, y, x);
-  UpdateComponent<Phase, 2, Cpml, MetricKind, HasMetallicEdges, UniformCpml, PackedLosslessMaterial>(launch, z, y, x);
+  YeeUpdate<Phase, Cpml, MetricKind, PackedLosslessMaterial, HasMetallicEdges,
+            UniformCpml>::Apply(launch, z, y, x);
 }
 
 template <bool Cpml, int MetricKind, bool HasMetallicEdges, bool UniformCpml>
@@ -568,15 +590,9 @@ __global__ void RecordElectricCurl(const __grid_constant__ BeamzLaunch launch,
   const int x = blockIdx.x * blockDim.x + threadIdx.x;
   const int y = blockIdx.y * blockDim.y + threadIdx.y;
   const int z = blockIdx.z * blockDim.z + threadIdx.z;
-  UpdateComponent<1, 0, Cpml, MetricKind, HasMetallicEdges, UniformCpml, false,
-                  false, false, -1, 0, true>(launch, z, y, x, nullptr, curl_x,
-                                             old_x, last_step);
-  UpdateComponent<1, 1, Cpml, MetricKind, HasMetallicEdges, UniformCpml, false,
-                  false, false, -1, 0, true>(launch, z, y, x, nullptr, curl_y,
-                                             old_y, last_step);
-  UpdateComponent<1, 2, Cpml, MetricKind, HasMetallicEdges, UniformCpml, false,
-                  false, false, -1, 0, true>(launch, z, y, x, nullptr, curl_z,
-                                             old_z, last_step);
+  const CurlTape tape{{curl_x, curl_y, curl_z}, {old_x, old_y, old_z}, last_step};
+  YeeUpdate<1, Cpml, MetricKind, false, HasMetallicEdges, UniformCpml>::Apply(
+      launch, z, y, x, tape);
 }
 
 template <int MetricKind, bool HasMetallicEdges>
@@ -861,12 +877,8 @@ __device__ __forceinline__ void UpdateCombinedCpmlQueueBlock(
       x = local_x < low ? local_x : high_x + local_x - low;
       if (y >= high_y || local_x >= outer_x) return;
     }
-    UpdateComponent<Phase, 0, true, 0, HasMetallicEdges, true,
-                    PackedLosslessMaterial>(launch, z, y, x);
-    UpdateComponent<Phase, 1, true, 0, HasMetallicEdges, true,
-                    PackedLosslessMaterial>(launch, z, y, x);
-    UpdateComponent<Phase, 2, true, 0, HasMetallicEdges, true,
-                    PackedLosslessMaterial>(launch, z, y, x);
+    YeeUpdate<Phase, true, 0, PackedLosslessMaterial, HasMetallicEdges, true>::Apply(
+        launch, z, y, x);
     return;
   }
 
@@ -884,12 +896,8 @@ __device__ __forceinline__ void UpdateCombinedCpmlQueueBlock(
   y = low + block_y * core_tile_y + core_y_thread;
   x = low + block_x * core_tile_x + core_x_thread;
   if (z >= high_z || y >= high_y || x >= high_x) return;
-  UpdateComponent<Phase, 0, false, 0, HasMetallicEdges, false,
-                  PackedLosslessMaterial>(launch, z, y, x);
-  UpdateComponent<Phase, 1, false, 0, HasMetallicEdges, false,
-                  PackedLosslessMaterial>(launch, z, y, x);
-  UpdateComponent<Phase, 2, false, 0, HasMetallicEdges, false,
-                  PackedLosslessMaterial>(launch, z, y, x);
+  YeeUpdate<Phase, false, 0, PackedLosslessMaterial, HasMetallicEdges>::Apply(
+      launch, z, y, x);
 }
 
 template <int Phase, bool PackedLosslessMaterial,
