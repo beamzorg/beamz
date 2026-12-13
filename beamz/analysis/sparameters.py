@@ -132,31 +132,28 @@ def _resample_complex_matrix(freq_src, values_src, freq_dst):
     to reason about monitor geometry rank.
     """
     freq_src = np.atleast_1d(np.asarray(freq_src, dtype=float))
-    src = np.asarray(values_src, dtype=np.complex128)
-    if src.ndim == 0:
-        src = src.reshape(1, 1)
+    src = np.asarray(values_src)
+    if src.ndim == 0 or (src.ndim == 1 and freq_src.size == 1):
+        src = src.reshape(1, -1)
     elif src.ndim == 1:
-        if src.shape[0] == freq_src.size:
-            src = src[:, None]
-        elif freq_src.size == 1:
-            src = src.reshape(1, -1)
-        else:
+        if src.size != freq_src.size:
             raise ValueError(
                 "Cannot infer DFT frequency axis for 1D component array: "
-                f"len(values)={src.shape[0]}, nfreq={freq_src.size}"
+                f"len(values)={src.size}, nfreq={freq_src.size}"
             )
+        src = src[:, None]
     else:
-        if src.shape[0] != freq_src.size:
+        if len(src) != freq_src.size:
             raise ValueError(
                 "DFT component matrix must use frequency on axis 0: "
                 f"got shape={src.shape}, nfreq={freq_src.size}"
             )
-        src = src.reshape(src.shape[0], -1)
+        src = src.reshape(len(src), -1)
 
     if src.shape[0] == len(freq_dst) and np.allclose(
         freq_src, freq_dst, rtol=1e-9, atol=0.0
     ):
-        return src
+        return np.asarray(src, dtype=np.complex128)
 
     # Wavelength sweeps commonly record bins in descending frequency order.
     # Gather exact subsets without interpolating or copying the entire field.
@@ -169,8 +166,8 @@ def _resample_complex_matrix(freq_src, values_src, freq_dst):
             ordered_freqs.size - 1,
         )
         if np.array_equal(ordered_freqs[exact], freq_dst):
-            return src[order[exact]]
-    ordered_values = src[order]
+            return np.asarray(src[order[exact]], dtype=np.complex128)
+    ordered_values = np.asarray(src[order], dtype=np.complex128)
     out = np.empty((len(freq_dst), src.shape[1]), dtype=np.complex128)
     for col in range(src.shape[1]):
         out[:, col] = np.interp(
@@ -181,15 +178,12 @@ def _resample_complex_matrix(freq_src, values_src, freq_dst):
 
 def _sample_monitor_component_dft(data, monitor, component, frequencies):
     freq_src = np.asarray(data.frequencies, dtype=float)
-    values_src = np.asarray(data.field(component), dtype=np.complex128)
-    if freq_src.size == 0:
+    if not freq_src.size:
         raise ValueError(f"Monitor '{monitor.name}' has no configured DFT frequencies.")
-    values_src = _resample_complex_matrix(freq_src, values_src, freq_src)
     freq_dst = np.atleast_1d(np.asarray(frequencies, dtype=float))
-    sampled = _resample_complex_matrix(freq_src, values_src, freq_dst)
+    sampled = _resample_complex_matrix(freq_src, data.field(component), freq_dst)
     phase = geometry._monitor_projection_phase(component, freq_dst, data.dt)
-    sampled = sampled * phase[:, None]
-    return freq_dst, sampled
+    return freq_dst, sampled * phase[:, None]
 
 
 def _extract_port_waves_dft(
@@ -265,18 +259,7 @@ def _extract_port_waves_dft(
         data = inputs[group[0].monitor_name]
         monitor = data.monitor_geometry
         assert monitor is not None
-        parts = _mp._mode_components_for_port(group[0])
-        pair = parts["e_component"], parts["h_component"]
-        components = (
-            parts.get("projection_components_3d", pair) if context.is_3d else pair
-        )
-        for c in components:
-            key = monitor.name, c
-            if key not in dft_cache:
-                _, dft_cache[key] = _sample_monitor_component_dft(
-                    data, monitor, c, frequencies=freqs
-                )
-
+        sampled = dft_cache.setdefault(group[0].monitor_name, {})
         for idx, frequency in enumerate(freqs):
             per_frequency = strategy == "per_frequency"
             f_mode = float(frequency) if per_frequency else single_freq
@@ -289,12 +272,15 @@ def _extract_port_waves_dft(
             names = first.get(
                 "components", (first["e_component"], first["h_component"])
             )
-            raw = {
-                c: geometry._apply_modal_projection_spatial_phase(
-                    c, dft_cache[monitor.name, c][idx], frequency, first
+            raw = {}
+            for c in names:
+                if c not in sampled:
+                    _, sampled[c] = _sample_monitor_component_dft(
+                        data, monitor, c, freqs
+                    )
+                raw[c] = geometry._apply_modal_projection_spatial_phase(
+                    c, sampled[c][idx], frequency, first
                 )
-                for c in names
-            }
             if context.is_3d:
                 fields = colocation._colocate_field_components_to_projection_3d(
                     data, monitor, raw, first
@@ -311,9 +297,7 @@ def _extract_port_waves_dft(
                 )
             else:
                 vector = np.concatenate([raw[c] for c in names])
-                weights = np.asarray(
-                    first.get("projection_weights", np.ones(vector.size)), dtype=float
-                )
+                weights = np.asarray(first.get("projection_weights", 1.0), dtype=float)
                 coeff = first["pinv"] @ (weights * vector)
                 residual = _modal_projection_reconstruction_residual(
                     vector, first, coeff
@@ -410,14 +394,13 @@ def s_parameters(
 
     waves = _extract_port_waves_dft(
         inputs,
-        ports=port_map.values(),
-        frequencies=frequencies,
+        port_map.values(),
+        frequencies,
         min_incident_db=min_incident_db,
-        return_power=True,
         mode_strategy=mode_strategy,
     )
-
     output_ports = _normalize_output_port_names(output_ports, port_map)
+    flux_checks = _modal_dft_flux_diagnostics(inputs, port_map, waves, frequencies)
 
     incident, _ = _wave_selectors(port_map[source_port], is_3d=context.is_3d)
     a_in = np.asarray(waves[source_port]["a_" + incident], dtype=np.complex128)
@@ -434,7 +417,7 @@ def s_parameters(
         _, side = _wave_selectors(port_map[name], is_3d=context.is_3d)
         wave = np.asarray(waves[name]["a_" + side], dtype=np.complex128)
         scattered_waves[name] = wave
-        p_guided_out += np.abs(wave) ** 2
+        p_guided_out += flux_checks[name]["P_" + side]
         s_matrix[name, source_port] = np.divide(
             wave, a_in, out=np.zeros_like(wave), where=divide
         )
@@ -456,16 +439,10 @@ def s_parameters(
             }
             for name, data in waves.items()
         },
-        "monitor_flux_checks": _modal_dft_flux_diagnostics(
-            inputs, port_map, waves, frequencies
-        ),
+        "monitor_flux_checks": flux_checks,
         "scattered_waves": scattered_waves,
     }
-    return SParameterResult(
-        s_matrix=s_matrix,
-        frequencies=frequencies,
-        diagnostics=diagnostics,
-    )
+    return SParameterResult(s_matrix, frequencies, diagnostics)
 
 
 def _resample_real_vector(freq_src, values_src, freq_dst):
@@ -492,26 +469,17 @@ def _modal_dft_flux_diagnostics(inputs, port_map, waves, frequencies):
 
         powers = {}
         for side in ("plus", "minus"):
-            key = "P_" + side
-            if key in wave:
-                power = np.asarray(wave[key], dtype=float)
-            else:
-                amplitude = np.asarray(wave.get("a_" + side, ()), dtype=np.complex128)
-                power = np.abs(amplitude) ** 2
-            powers[side] = (
-                power if power.size == freqs.size else np.full(freqs.shape, np.nan)
-            )
+            power = wave.get("P_" + side)
+            if power is None:
+                power = (
+                    np.abs(np.asarray(wave.get("a_" + side, ()), dtype=complex)) ** 2
+                )
+            powers[side] = np.asarray(power, dtype=float)
         p_plus, p_minus = powers["plus"], powers["minus"]
         modal_sum, modal_net = p_plus + p_minus, p_plus - p_minus
         data = inputs.get(spec.monitor_name)
-        incident_selector, scattered_selector = _wave_selectors(
-            spec, is_3d=bool(data and data.is_3d)
-        )
-        selected_power, rejected_power = (
-            powers[scattered_selector],
-            powers[incident_selector],
-        )
-        selected_modal_net = selected_power - rejected_power
+        incident, scattered = _wave_selectors(spec, is_3d=bool(data and data.is_3d))
+        selected_modal_net = powers[scattered] - powers[incident]
         monitor_flux = (
             _resample_real_vector(data.frequencies, data.fields["flux"], freqs)
             if data is not None and "flux" in data.fields
@@ -520,14 +488,14 @@ def _modal_dft_flux_diagnostics(inputs, port_map, waves, frequencies):
         diagnostics[name] = {
             "monitor": spec.monitor_name,
             "monitor_flux": monitor_flux,
-            "incident_wave": incident_selector,
-            "scattered_wave": scattered_selector,
+            "incident_wave": incident,
+            "scattered_wave": scattered,
             "P_plus": p_plus,
             "P_minus": p_minus,
             "P_modal_sum": modal_sum,
             "P_modal_net": modal_net,
-            "P_selected": selected_power,
-            "P_rejected": rejected_power,
+            "P_selected": powers[scattered],
+            "P_rejected": powers[incident],
             "P_selected_modal_net": selected_modal_net,
             "flux_minus_modal_net": monitor_flux - modal_net,
             "flux_minus_selected_modal_net": monitor_flux - selected_modal_net,

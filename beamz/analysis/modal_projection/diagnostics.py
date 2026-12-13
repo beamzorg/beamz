@@ -13,23 +13,14 @@ def _relative_residual(target, reconstruction):
 
 
 def _modal_projection_reconstruction_residual(field_vec, projection, coeff):
-    mode_matrix = np.asarray(
-        projection.get("mode_matrix", np.zeros((0, 0), dtype=np.complex128)),
-        dtype=np.complex128,
-    )
-    if mode_matrix.ndim != 2 or mode_matrix.shape[0] <= 0 or mode_matrix.shape[1] < 2:
+    matrix = np.asarray(projection.get("mode_matrix", ()), dtype=np.complex128)
+    if matrix.ndim != 2 or not matrix.size or matrix.shape[1] < 2:
         return np.nan
-    field = np.asarray(field_vec, dtype=np.complex128).reshape(-1)
-    if field.size <= 0:
+    field = np.asarray(field_vec, dtype=np.complex128).ravel()[: len(matrix)]
+    pair = np.asarray(coeff, dtype=np.complex128).ravel()[:2]
+    if not field.size or pair.size < 2:
         return np.nan
-    n = int(min(field.size, mode_matrix.shape[0]))
-    if n <= 0:
-        return np.nan
-    coeff_arr = np.asarray(coeff, dtype=np.complex128).reshape(-1)
-    if coeff_arr.size < 2:
-        return np.nan
-    recon = mode_matrix[:n, :2] @ coeff_arr[:2]
-    return _relative_residual(field[:n], recon)
+    return _relative_residual(field, matrix[: field.size, :2] @ pair)
 
 
 def _modal_projection_reconstruction_diagnostics_from_matrix(
@@ -39,69 +30,47 @@ def _modal_projection_reconstruction_diagnostics_from_matrix(
     component_slices=(),
 ):
     matrix = np.asarray(mode_matrix, dtype=np.complex128)
-    empty = {
+    result = {
         "residual": np.nan,
         "residual_e": np.nan,
         "residual_h": np.nan,
         "residual_balanced": np.nan,
-        "e_scale": np.nan + 0.0j,
-        "h_scale": np.nan + 0.0j,
+        "e_scale": np.nan + 0j,
+        "h_scale": np.nan + 0j,
     }
-    if matrix.ndim != 2 or matrix.shape[0] <= 0 or matrix.shape[1] <= 0:
-        return empty
-    field = np.asarray(field_vec, dtype=np.complex128).reshape(-1)
-    coeff_arr = np.asarray(coeff, dtype=np.complex128).reshape(-1)
-    n = int(min(field.size, matrix.shape[0]))
-    m = int(min(coeff_arr.size, matrix.shape[1]))
-    if n <= 0 or m <= 0:
-        return empty
-    target = field[:n]
-    recon = matrix[:n, :m] @ coeff_arr[:m]
-
-    def _residual(mask):
-        return _relative_residual(target[mask], recon[mask])
-
-    def _scale_and_residual(mask):
-        if mask.size <= 0:
-            return np.nan + 0.0j, np.nan
-        target_part = target[mask]
-        recon_part = recon[mask]
-        denom = np.vdot(recon_part, recon_part)
-        if abs(denom) <= 1e-30 or not np.isfinite(abs(denom)):
-            return np.nan + 0.0j, np.nan
-        scale = np.vdot(recon_part, target_part) / denom
-        return np.complex128(scale), _relative_residual(target_part, scale * recon_part)
-
-    all_mask = np.arange(n, dtype=int)
-    e_parts = []
-    h_parts = []
+    if matrix.ndim != 2 or not matrix.size:
+        return result
+    target = np.asarray(field_vec, dtype=np.complex128).ravel()[: len(matrix)]
+    amplitudes = np.asarray(coeff, dtype=np.complex128).ravel()[: matrix.shape[1]]
+    if not target.size or not amplitudes.size:
+        return result
+    recon = matrix[: target.size, : amplitudes.size] @ amplitudes
+    result["residual"] = _relative_residual(target, recon)
+    balanced = recon.copy()
+    parts: dict[str, list[np.ndarray]] = {"E": [], "H": []}
     for name, start, stop in component_slices:
-        lo = max(0, min(int(start), n))
-        hi = max(lo, min(int(stop), n))
-        if hi <= lo:
-            continue
-        part = np.arange(lo, hi, dtype=int)
-        if str(name).startswith("E"):
-            e_parts.append(part)
-        elif str(name).startswith("H"):
-            h_parts.append(part)
-    e_mask = np.concatenate(e_parts) if e_parts else np.asarray([], dtype=int)
-    h_mask = np.concatenate(h_parts) if h_parts else np.asarray([], dtype=int)
+        family = str(name)[:1]
+        lo, hi = max(0, int(start)), min(int(stop), target.size)
+        if family in parts and lo < hi:
+            parts[family].append(np.arange(lo, hi))
 
-    e_scale, e_resid_scaled = _scale_and_residual(e_mask)
-    h_scale, h_resid_scaled = _scale_and_residual(h_mask)
-    balanced_recon = recon.copy()
-    if e_mask.size and np.isfinite(abs(e_scale)):
-        balanced_recon[e_mask] *= e_scale
-    if h_mask.size and np.isfinite(abs(h_scale)):
-        balanced_recon[h_mask] *= h_scale
-    return {
-        "residual": _residual(all_mask),
-        "residual_e": _residual(e_mask),
-        "residual_h": _residual(h_mask),
-        "residual_balanced": _relative_residual(target, balanced_recon),
-        "residual_e_scaled": e_resid_scaled,
-        "residual_h_scaled": h_resid_scaled,
-        "e_scale": e_scale,
-        "h_scale": h_scale,
-    }
+    # Fit electric and magnetic gains separately. Keep the unscaled samples
+    # in the balanced reconstruction when the fitted gain is undefined.
+    for family, indices in parts.items():
+        label = family.lower()
+        result[f"residual_{label}_scaled"] = np.nan
+        if not indices:
+            continue
+        mask = np.concatenate(indices)
+        measured, predicted = target[mask], recon[mask]
+        result[f"residual_{label}"] = _relative_residual(measured, predicted)
+        power = np.vdot(predicted, predicted)
+        if 1e-30 < abs(power) < np.inf:
+            scale = np.vdot(predicted, measured) / power
+            result[f"{label}_scale"] = scale
+            fit = scale * predicted
+            result[f"residual_{label}_scaled"] = _relative_residual(measured, fit)
+            if np.isfinite(abs(scale)):
+                balanced[mask] *= scale
+    result["residual_balanced"] = _relative_residual(target, balanced)
+    return result
