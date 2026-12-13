@@ -122,22 +122,12 @@ def _normalize_output_port_names(output_ports, port_map):
     return names
 
 
-def _safe_ratio(num, den, eps=1e-18):
-    out = np.zeros_like(num, dtype=np.complex128)
-    valid = np.abs(den) > eps
-    out[valid] = num[valid] / den[valid]
-    return out
-
-
 def _wave_selectors(port: Port, *, is_3d: bool) -> tuple[str, str]:
     """Return incident and scattered modal branches for one canonical port."""
-    positive_axis_wave = "minus" if is_3d and port.axis in {"x", "y"} else "plus"
-    incident = (
-        positive_axis_wave
-        if port.direction == "+"
-        else ("minus" if positive_axis_wave == "plus" else "plus")
+    reverse = is_3d and port.axis in {"x", "y"}
+    return (
+        ("plus", "minus") if (port.direction == "+") != reverse else ("minus", "plus")
     )
-    return incident, "minus" if incident == "plus" else "plus"
 
 
 def _resample_complex_matrix(freq_src, values_src, freq_dst):
@@ -425,7 +415,7 @@ def s_parameters(
     frequencies = np.atleast_1d(np.asarray(frequencies, dtype=float))
 
     waves = _extract_port_waves_dft(
-        results_or_sim,
+        inputs,
         ports=port_map.values(),
         frequencies=frequencies,
         min_incident_db=min_incident_db,
@@ -435,42 +425,28 @@ def s_parameters(
 
     output_ports = _normalize_output_port_names(output_ports, port_map)
 
-    source_spec = port_map[source_port]
-    source_incident, _ = _wave_selectors(source_spec, is_3d=context.is_3d)
-    a_incident = np.asarray(
-        waves[source_port][f"a_{source_incident}"],
-        dtype=np.complex128,
-    )
-    max_incident = float(np.max(np.abs(a_incident))) if a_incident.size else 0.0
-    rel_floor = max_incident * (10.0 ** (float(min_incident_db) / 20.0))
-    abs_floor = max(1e-18, rel_floor)
-    valid_mask = np.abs(a_incident) >= abs_floor
+    incident, _ = _wave_selectors(port_map[source_port], is_3d=context.is_3d)
+    a_in = np.asarray(waves[source_port]["a_" + incident], dtype=np.complex128)
+    magnitude = np.abs(a_in)
+    peak = float(magnitude.max(initial=0.0))
+    floor = max(1e-18, peak * 10.0 ** (float(min_incident_db) / 20.0))
+    valid_mask = magnitude >= floor
+    divide = valid_mask & (magnitude > 1e-18)
 
-    scattered_waves = {}
-    s_matrix = {}
-    for out_port in output_ports:
-        out_spec = port_map[out_port]
-        _, scattered = _wave_selectors(out_spec, is_3d=context.is_3d)
-        b_out = np.asarray(
-            waves[out_port][f"a_{scattered}"],
-            dtype=np.complex128,
-        )
-        scattered_waves[out_port] = b_out
-        ratio = _safe_ratio(b_out, a_incident)
-        ratio = np.where(valid_mask, ratio, 0.0 + 0.0j)
-        s_matrix[(out_port, source_port)] = ratio
-
-    p_in = np.abs(a_incident) ** 2
+    p_in = magnitude**2
     p_guided_out = np.zeros_like(p_in, dtype=float)
-    for out_port in output_ports:
-        p_guided_out += np.abs(scattered_waves[out_port]) ** 2
-    power_sum = p_guided_out / np.maximum(p_in, 1e-18)
-    loss_est = 1.0 - power_sum
-    power_sum = np.where(valid_mask, power_sum, np.nan)
-    loss_est = np.where(valid_mask, loss_est, np.nan)
-
+    scattered_waves, s_matrix = {}, {}
+    for name in output_ports:
+        _, side = _wave_selectors(port_map[name], is_3d=context.is_3d)
+        wave = np.asarray(waves[name]["a_" + side], dtype=np.complex128)
+        scattered_waves[name] = wave
+        p_guided_out += np.abs(wave) ** 2
+        s_matrix[name, source_port] = np.divide(
+            wave, a_in, out=np.zeros_like(wave), where=divide
+        )
+    power_sum = np.where(valid_mask, p_guided_out / np.maximum(p_in, 1e-18), np.nan)
     diagnostics = {
-        "frequencies": np.asarray(frequencies, dtype=float),
+        "frequencies": frequencies,
         "source_port": source_port,
         "output_ports": output_ports,
         "mode_strategy": str(mode_strategy).lower(),
@@ -478,7 +454,7 @@ def s_parameters(
         "P_in": p_in,
         "P_guided_out": p_guided_out,
         "power_sum": power_sum,
-        "loss_est": loss_est,
+        "loss_est": 1.0 - power_sum,
         "valid_mask": valid_mask,
         "condition_numbers": {
             name: {
@@ -493,7 +469,7 @@ def s_parameters(
     }
     return SParameterResult(
         s_matrix=s_matrix,
-        frequencies=np.asarray(frequencies, dtype=float),
+        frequencies=frequencies,
         diagnostics=diagnostics,
     )
 
@@ -520,45 +496,34 @@ def _modal_dft_flux_diagnostics(inputs, port_map, waves, frequencies):
     for name, spec in port_map.items():
         wave = waves.get(name, {})
 
-        def _wave_power(power_key, amplitude_key, wave=wave):
-            if power_key in wave:
-                power = np.asarray(wave[power_key], dtype=float)
-            elif amplitude_key in wave:
-                amplitude = np.asarray(wave[amplitude_key], dtype=np.complex128)
-                power = np.abs(amplitude) ** 2
+        powers = {}
+        for side in ("plus", "minus"):
+            key = "P_" + side
+            if key in wave:
+                power = np.asarray(wave[key], dtype=float)
             else:
-                power = np.asarray([], dtype=float)
-            if power.size != freqs.size:
-                return np.full(freqs.shape, np.nan, dtype=float)
-            return power
-
-        p_plus = _wave_power("P_plus", "a_plus")
-        p_minus = _wave_power("P_minus", "a_minus")
-        modal_sum = p_plus + p_minus
-        modal_net = p_plus - p_minus
-
+                amplitude = np.asarray(wave.get("a_" + side, ()), dtype=np.complex128)
+                power = np.abs(amplitude) ** 2
+            powers[side] = (
+                power if power.size == freqs.size else np.full(freqs.shape, np.nan)
+            )
+        p_plus, p_minus = powers["plus"], powers["minus"]
+        modal_sum, modal_net = p_plus + p_minus, p_plus - p_minus
         data = inputs.get(spec.monitor_name)
         incident_selector, scattered_selector = _wave_selectors(
             spec, is_3d=bool(data and data.is_3d)
         )
-        if scattered_selector == "plus":
-            selected_power = p_plus
-            rejected_power = p_minus
-        else:
-            selected_power = p_minus
-            rejected_power = p_plus
+        selected_power, rejected_power = (
+            powers[scattered_selector],
+            powers[incident_selector],
+        )
         selected_modal_net = selected_power - rejected_power
-
-        def _flux_for_monitor(monitor_name):
-            monitor_data = inputs.get(monitor_name)
-            if monitor_data is None or "flux" not in monitor_data.fields:
-                return np.full(freqs.shape, np.nan, dtype=float)
-            return _resample_real_vector(
-                monitor_data.frequencies, monitor_data.fields["flux"], freqs
-            )
-
-        monitor_flux = _flux_for_monitor(spec.monitor_name)
-        entry = {
+        monitor_flux = (
+            _resample_real_vector(data.frequencies, data.fields["flux"], freqs)
+            if data is not None and "flux" in data.fields
+            else np.full(freqs.shape, np.nan)
+        )
+        diagnostics[name] = {
             "monitor": spec.monitor_name,
             "monitor_flux": monitor_flux,
             "incident_wave": incident_selector,
@@ -574,5 +539,4 @@ def _modal_dft_flux_diagnostics(inputs, port_map, waves, frequencies):
             "flux_minus_selected_modal_net": monitor_flux - selected_modal_net,
             "abs_flux_minus_modal_sum": np.abs(monitor_flux) - modal_sum,
         }
-        diagnostics[name] = entry
     return diagnostics

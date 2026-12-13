@@ -48,12 +48,8 @@ def mode_data_to_dataframe(modes):
 
 
 _FIELD_UNITS = {
-    "Ex": "V/m",
-    "Ey": "V/m",
-    "Ez": "V/m",
-    "Hx": "A/m",
-    "Hy": "A/m",
-    "Hz": "A/m",
+    **{f"E{a}": "V/m" for a in "xyz"},
+    **{f"H{a}": "A/m" for a in "xyz"},
     "permittivity": "relative",
 }
 
@@ -78,14 +74,13 @@ def _spatial_dims(ndim, plane_2d="xy"):
 
 def _time_coords(length, *, times=None, steps=None):
     if times is not None and len(times) == length:
-        coords = {"t": ("t", np.asarray(times, dtype=float), {"units": "s"})}
-        if steps is not None and len(steps) == length:
-            coords["step"] = ("t", np.asarray(steps, dtype=int), {})
-        return "t", coords
-    coords = {"frame": ("frame", np.arange(length, dtype=int), {})}
+        dim, values, units = "t", np.asarray(times, dtype=float), {"units": "s"}
+    else:
+        dim, values, units = "frame", np.arange(length, dtype=int), {}
+    coords = {dim: (dim, values, units)}
     if steps is not None and len(steps) == length:
-        coords["step"] = ("frame", np.asarray(steps, dtype=int), {})
-    return "frame", coords
+        coords["step"] = (dim, np.asarray(steps, dtype=int), {})
+    return dim, coords
 
 
 def _axis_coords(dims, shape, resolution=None):
@@ -135,81 +130,56 @@ def _yee_coords(name, dims, shape, simulation):
     }
 
 
-def _field_data_array(values, *, name, simulation, times=None, steps=None):
-    arr = np.asarray(values)
-    if arr.ndim < 2:
-        raise ValueError(f"Field {name!r} must be at least 2D, got {arr.shape}.")
-    plane = simulation.plane_2d
-    resolution = simulation.resolution
-    if arr.ndim in {3, 4}:
-        time_dim, coords = _time_coords(arr.shape[0], times=times, steps=steps)
-        spatial_dims = _spatial_dims(arr.ndim - 1, plane)
-        dims = (time_dim, *spatial_dims)
-        shape = arr.shape[1:]
-    else:
-        coords = {}
-        spatial_dims = _spatial_dims(arr.ndim, plane)
-        dims, shape = spatial_dims, arr.shape
-    spatial_coords = _yee_coords(str(name), spatial_dims, shape, simulation)
-    coords.update(spatial_coords or _axis_coords(spatial_dims, shape, resolution))
-    attrs: dict[str, object] = {
-        "component": str(name),
-        "coordinate_frame": "public",
-        "units": _FIELD_UNITS.get(str(name), ""),
-        "design_width": simulation.width,
-        "design_height": simulation.height,
-        "design_depth": simulation.depth,
-    }
-    return _xarray().DataArray(
-        arr, dims=dims, coords=coords, name=str(name), attrs=attrs
-    )
-
-
 def to_xarray(results):
     """Return stored simulation fields as an xarray Dataset."""
     xr = _xarray()
     if isinstance(results, xr.Dataset):
         return results
     inputs = analysis_inputs(results)
-    data = next(
-        (
-            item
-            for item in inputs.values()
-            if not item.frequencies.size
-            and any(name not in {"power", "flux", "step"} for name in item.fields)
-        ),
-        next(iter(inputs.values())),
-    )
-    fields = {
-        name: values
-        for name, values in data.fields.items()
-        if name not in {"power", "flux", "step"}
+    skip = {"power", "flux", "step"}
+    data = next(iter(inputs.values()))
+    for item in inputs.values():
+        if not item.frequencies.size and item.fields.keys() - skip:
+            data = item
+            break
+    metadata = data.coordinates
+    attrs = {
+        "coordinate_frame": "public",
+        "design_width": metadata.width,
+        "design_height": metadata.height,
+        "design_depth": metadata.depth,
     }
-    data_vars = {
-        name: _field_data_array(
-            values,
+    variables = {}
+    for key, values in data.fields.items():
+        if key in skip:
+            continue
+        arr, name = np.asarray(values), str(key)
+        if arr.ndim < 2:
+            raise ValueError(f"Field {key!r} must be at least 2D, got {arr.shape}.")
+        leading, coords = (), {}
+        if arr.ndim in (3, 4):
+            dim, coords = _time_coords(
+                arr.shape[0], times=metadata.time, steps=data.fields.get("step")
+            )
+            leading = (dim,)
+        shape = arr.shape[len(leading) :]
+        dims = _spatial_dims(len(shape), data.plane_2d)
+        spatial = _yee_coords(name, dims, shape, metadata)
+        coords.update(spatial or _axis_coords(dims, shape, data.resolution))
+        variables[key] = xr.DataArray(
+            arr,
+            dims=leading + dims,
+            coords=coords,
             name=name,
-            simulation=data.coordinates,
-            times=data.coordinates.time,
-            steps=data.fields.get("step"),
+            attrs={**attrs, "component": name, "units": _FIELD_UNITS.get(name, "")},
         )
-        for name, values in fields.items()
-    }
-    width, height, depth = (
-        data.coordinates.width,
-        data.coordinates.height,
-        data.coordinates.depth,
-    )
     return xr.Dataset(
-        data_vars=data_vars,
+        variables,
         attrs={
+            **attrs,
             "beamz_kind": "SimulationResults",
-            "coordinate_frame": "public",
             "resolution": data.resolution,
             "plane_2d": data.plane_2d,
-            "design_width": width,
-            "design_height": height,
-            "design_depth": depth,
         },
     )
 
@@ -284,21 +254,15 @@ class ModeMonitorData:
     condition_number: Any = None
 
     def __post_init__(self):
-        for name in (
-            "amps",
-            "flux",
-            "modal_flux",
-            "projection_residual",
-            "condition_number",
-        ):
-            value = getattr(self, name)
-            if value is not None:
-                if type(value).__module__.startswith("xarray"):
-                    value = value.copy(deep=True)
-                    value.data = readonly_array(value.data)
-                else:
-                    value = readonly_array(value)
-                object.__setattr__(self, name, value)
+        for name, value in vars(self).items():
+            if name == "monitor" or value is None:
+                continue
+            if type(value).__module__.startswith("xarray"):
+                value = value.copy(deep=True)
+                value.data = readonly_array(value.data)
+            else:
+                value = readonly_array(value)
+            object.__setattr__(self, name, value)
 
     def to_xarray(self):
         """Return amplitudes and diagnostics as an xarray Dataset."""
@@ -370,15 +334,6 @@ class ModeMonitorData:
         )
 
 
-def _data_array_1d(values, *, name, freqs):
-    return _xarray().DataArray(
-        np.asarray(values),
-        dims=("f",),
-        coords={"f": ("f", np.asarray(freqs, dtype=float), {"units": "Hz"})},
-        name=name,
-    )
-
-
 def mode_data(results, name):
     """Project one raw mode-monitor result into labeled modal data.
 
@@ -408,7 +363,10 @@ def mode_data(results, name):
     if not isinstance(monitor, ModeMonitor):
         raise TypeError(f"Monitor {name!r} is not a mode monitor.")
     freqs = data.frequencies
-    num_modes = int(monitor.mode_spec.num_modes or 1)
+    spec = monitor.mode_spec
+    if not data.is_3d and not spec.polarization:
+        spec = replace(spec, polarization=data.coordinates.polarization_2d)
+    num_modes = int(spec.num_modes or 1)
     monitor_name = str(monitor.name or name)
     ports = [
         Port(
@@ -417,63 +375,43 @@ def mode_data(results, name):
             name=f"{monitor_name}_m{idx}",
             monitor_name=monitor_name,
             direction="+",
-            mode_spec=replace(
-                monitor.mode_spec,
-                mode_index=idx,
-                polarization=(
-                    monitor.mode_spec.polarization
-                    if data.is_3d
-                    else monitor.mode_spec.polarization
-                    or data.coordinates.polarization_2d
-                ),
-            ),
+            mode_spec=replace(spec, mode_index=idx),
         )
         for idx in range(num_modes)
     ]
     waves = _sp._extract_port_waves_dft(
         {monitor_name: data}, ports=ports, frequencies=freqs
     )
-    amps = np.zeros((freqs.size, 2, num_modes), dtype=np.complex128)
+    amps = np.empty((freqs.size, 2, num_modes), dtype=np.complex128)
     for idx, port in enumerate(ports):
-        wave = waves[port.name]
-        positive_selector, negative_selector = _sp._wave_selectors(
-            port, is_3d=data.is_3d
-        )
-        amps[:, 0, idx] = wave[f"a_{positive_selector}"]
-        amps[:, 1, idx] = wave[f"a_{negative_selector}"]
-    diagnostics = waves[ports[0].name]
-    default = np.full(freqs.size, np.nan)
-    modal_flux = np.asarray(
-        diagnostics.get("projected_signed_power", default), dtype=float
-    )
+        for lane, side in enumerate(_sp._wave_selectors(port, is_3d=data.is_3d)):
+            amps[:, lane, idx] = waves[port.name]["a_" + side]
+
     xr = _xarray()
+    frequency = {"f": ("f", freqs, {"units": "Hz"})}
     amp_data = xr.DataArray(
         amps,
         dims=("f", "direction", "mode_index"),
         coords={
-            "f": ("f", freqs, {"units": "Hz"}),
-            "direction": ("direction", np.asarray(["+", "-"], dtype=object)),
-            "mode_index": ("mode_index", np.arange(num_modes)),
+            **frequency,
+            "direction": np.asarray(["+", "-"], dtype=object),
+            "mode_index": np.arange(num_modes),
         },
         name="amps",
         attrs={"monitor_name": monitor_name},
     )
-    flux = np.asarray(data.fields.get("flux", np.full(freqs.size, np.nan)))
-    return ModeMonitorData(
-        monitor=monitor,
-        amps=amp_data,
-        flux=flux
-        if hasattr(flux, "dims")
-        else _data_array_1d(flux, name="flux", freqs=freqs),
-        modal_flux=_data_array_1d(modal_flux, name="modal_flux", freqs=freqs),
-        projection_residual=_data_array_1d(
-            diagnostics.get("projection_residual", default),
-            name="projection_residual",
-            freqs=freqs,
+    diagnostics = waves[ports[0].name]
+    default = np.full(freqs.size, np.nan)
+    series = {
+        "flux": data.fields.get("flux", default),
+        "modal_flux": np.asarray(
+            diagnostics.get("projected_signed_power", default), dtype=float
         ),
-        condition_number=_data_array_1d(
-            diagnostics.get("condition_number", default),
-            name="condition_number",
-            freqs=freqs,
-        ),
-    )
+        "projection_residual": diagnostics.get("projection_residual", default),
+        "condition_number": diagnostics.get("condition_number", default),
+    }
+    labeled = {
+        k: xr.DataArray(np.asarray(v), dims=("f",), coords=frequency, name=k)
+        for k, v in series.items()
+    }
+    return ModeMonitorData(monitor=monitor, amps=amp_data, **labeled)
