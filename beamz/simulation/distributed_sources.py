@@ -101,27 +101,10 @@ def apply_batched_slabs(value, abs_step, group, plan):
                     local, previous + addition.astype(local.dtype), target
                 )
                 continue
-            # A multidimensional read/modify/write slice can make XLA transpose
-            # entire field shards to favor a thin source plane. Native stepping
-            # then needs the original layout too. Linear indices keep the patch
-            # update in the field's existing row-major storage without those
-            # full-volume layout buffers.
-            flat_indices = jnp.asarray(0, dtype=jnp.int32)
-            stride = 1
-            for dim in reversed(range(local.ndim)):
-                index_shape = [1] * local.ndim
-                index_shape[dim] = patch_shape[dim]
-                flat_indices = (
-                    flat_indices
-                    + (
-                        target[dim]
-                        + jnp.arange(patch_shape[dim], dtype=jnp.int32).reshape(
-                            index_shape
-                        )
-                    )
-                    * stride
-                )
-                stride *= local.shape[dim]
+            # Flat scatter avoids XLA transposing the entire shard for thin patches.
+            offsets = jnp.indices(tuple(patch_shape), dtype=jnp.int32, sparse=True)
+            indices = tuple(t + d for t, d in zip(target, offsets, strict=True))
+            flat_indices = jnp.ravel_multi_index(indices, local.shape, mode="clip")
             local = (
                 local.reshape(-1)
                 .at[flat_indices.reshape(-1)]

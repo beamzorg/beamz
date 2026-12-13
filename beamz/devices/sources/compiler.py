@@ -70,48 +70,32 @@ def batch_slab_specs(
     specs: tuple[CompiledSourceSpec, ...],
 ) -> tuple[BatchedSlabGroup | None, tuple[CompiledSourceSpec, ...]]:
     """Batch one exact slab shape and leave incompatible specs on the general path."""
-    slabs_by_size: dict[
-        tuple[int, ...],
-        list[tuple[int, CompiledSourceSpec, tuple[int, ...], tuple[int, ...]]],
-    ] = {}
-    for index, spec in enumerate(specs):
+    # Padded batch shapes would change JAX's clamped origin at domain edges.
+    # Keep the largest group of one exact shape, breaking ties in source order.
+    groups: dict[tuple[int, ...], list[CompiledSourceSpec]] = {}
+    for spec in specs:
         if (
             spec.is_slab
             and spec.slab_starts is not None
             and spec.slab_sizes is not None
         ):
-            slabs_by_size.setdefault(spec.slab_sizes, []).append(
-                (index, spec, spec.slab_starts, spec.slab_sizes)
-            )
-    if not slabs_by_size:
+            groups.setdefault(spec.slab_sizes, []).append(spec)
+    if not groups:
         return None, specs
-
-    # A single dynamic-slice size is shared by a batch. Mixing smaller slabs into a
-    # larger padded shape changes their effective origin when JAX clamps a slice near
-    # a high domain edge. Select the largest exact-shape group (stable on ties) and
-    # preserve every incompatible source for the shape-aware general path.
-    slab = max(slabs_by_size.values(), key=len)
-    selected = {index for index, _spec, _starts, _sizes in slab}
-    rest = tuple(spec for index, spec in enumerate(specs) if index not in selected)
-    max_sizes = slab[0][3]
-    return (
-        BatchedSlabGroup(
-            waveforms=jnp.stack(
-                [spec.waveform for _index, spec, _starts, _sizes in slab]
-            ),
-            coeffs=jnp.stack([spec.coeff for _index, spec, _starts, _sizes in slab]),
-            starts=jnp.array(
-                [list(starts) for _index, _spec, starts, _sizes in slab],
-                dtype=jnp.int32,
-            ),
-            starts_tuple=tuple(
-                tuple(int(v) for v in starts) for _index, _spec, starts, _sizes in slab
-            ),
-            max_sizes=max_sizes,
-            n=len(slab),
-        ),
-        rest,
+    sizes, batch = max(groups.items(), key=lambda entry: len(entry[1]))
+    selected = set(map(id, batch))
+    starts = tuple(
+        tuple(map(int, s.slab_starts)) for s in batch if s.slab_starts is not None
     )
+    group = BatchedSlabGroup(
+        waveforms=jnp.stack([s.waveform for s in batch]),
+        coeffs=jnp.stack([s.coeff for s in batch]),
+        starts=jnp.asarray(starts, dtype=jnp.int32),
+        starts_tuple=starts,
+        max_sizes=sizes,
+        n=len(batch),
+    )
+    return group, tuple(s for s in specs if id(s) not in selected)
 
 
 @dataclass(frozen=True)

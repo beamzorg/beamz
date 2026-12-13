@@ -366,50 +366,30 @@ def _apply_batched_slabs(
     dense_single_slab: bool,
 ) -> jnp.ndarray:
     # Batch equal-shaped slabs so source count does not linearly grow generated code.
-    safe_idx = jnp.clip(abs_step, 0, group.waveforms.shape[1] - 1)
-    ndim = len(group.max_sizes)
+    from beamz.simulation.distributed_sources import _clamped_starts
 
-    if group.n == 1:
-        amp = group.waveforms[0, safe_idx]
-        starts_0 = group.starts_tuple[0]
-        if dense_single_slab:
-            pad_width = tuple(
-                (
-                    starts_0[d],
-                    int(arr.shape[d]) - starts_0[d] - group.max_sizes[d],
-                )
-                for d in range(ndim)
-            )
-            dense_coeff = jnp.pad(group.coeffs[0], pad_width)
-            return arr + (dense_coeff * amp).astype(arr.dtype)
+    safe_idx = jnp.clip(abs_step, 0, group.waveforms.shape[1] - 1)
+
+    def patch(i: Any) -> jnp.ndarray:
+        return (group.coeffs[i] * group.waveforms[i, safe_idx]).astype(arr.dtype)
+
+    if group.n == 1 and dense_single_slab:
+        extents = zip(group.starts_tuple[0], arr.shape, group.max_sizes, strict=True)
+        pads = tuple((start, n - start - size) for start, n, size in extents)
+        coeff = jnp.pad(group.coeffs[0], pads)
+        return arr + (coeff * group.waveforms[0, safe_idx]).astype(arr.dtype)
     if group.n <= 2:
         # Static scatter-add keeps a small source plane local to its field shard.
-        # A dynamic read/modify/write can gather the entire distributed field.
         out = arr
-        for index, starts in enumerate(group.starts_tuple):
-            clamped_starts = tuple(
-                min(
-                    max(start if start >= 0 else start + int(arr.shape[axis]), 0),
-                    int(arr.shape[axis]) - group.max_sizes[axis],
-                )
-                for axis, start in enumerate(starts)
-            )
+        for i, starts in enumerate(_clamped_starts(arr, group)):
             region = tuple(
-                slice(start, start + size)
-                for start, size in zip(clamped_starts, group.max_sizes, strict=True)
+                slice(s, s + n) for s, n in zip(starts, group.max_sizes, strict=True)
             )
-            patch = (group.coeffs[index] * group.waveforms[index, safe_idx]).astype(
-                out.dtype
-            )
-            out = out.at[region].add(patch)
+            out = out.at[region].add(patch(i))
         return out
 
-    def body(i, out):
-        # Carry prior additions so overlapping slabs accumulate rather than overwrite.
-        amp = group.waveforms[i, safe_idx]
-        patch = (group.coeffs[i] * amp).astype(out.dtype)
-        starts_i = [group.starts[i, d] for d in range(ndim)]
-        return _add_source_slab(out, starts_i, patch)
+    def body(i: Any, out: jnp.ndarray) -> jnp.ndarray:
+        return _add_source_slab(out, group.starts[i], patch(i))
 
     return jax.lax.fori_loop(0, group.n, body, arr)
 
@@ -426,34 +406,33 @@ def apply_source_phase(
 ) -> SimulationState:
     # Apply sources in their scheduled leapfrog phase so amplitude normalization
     # matches field time.
-    updates = {}
-    for component in SOURCE_PHASE_COMPONENTS[timing]:
-        field_name = component.lower()
-        value = getattr(eng, field_name)
-        batch, rest = batches[(timing, component)]
-        if batch is not None:
-            use_local = sharding_plan is not None and sharding_plan.layout.enabled
-            if use_local:
-                from beamz.simulation.distributed_sources import (
-                    apply_batched_slabs,
-                    requires_local_injection,
-                )
+    from beamz.simulation.distributed_sources import (
+        apply_batched_slabs,
+        requires_local_injection,
+    )
 
-                use_local = local_single_owner or requires_local_injection(
-                    value, batch, sharding_plan
-                )
-            if use_local:
+    updates = {}
+    sharded = sharding_plan is not None and sharding_plan.layout.enabled
+    for component in SOURCE_PHASE_COMPONENTS[timing]:
+        batch, rest = batches[timing, component]
+        if batch is None and not rest:
+            continue
+        name = component.lower()
+        value = getattr(eng, name)
+        dtype = value.dtype
+        if batch is not None:
+            if sharded and (
+                local_single_owner
+                or requires_local_injection(value, batch, sharding_plan)
+            ):
                 value = apply_batched_slabs(value, abs_step, batch, sharding_plan)
             else:
                 value = _apply_batched_slabs(
-                    value,
-                    abs_step,
-                    batch,
-                    dense_single_slab=dense_single_slab,
+                    value, abs_step, batch, dense_single_slab=dense_single_slab
                 )
         if rest:
             value = _apply_specs(value, abs_step, rest)
-        updates[field_name] = value.astype(getattr(eng, field_name).dtype)
+        updates[name] = value.astype(dtype)
     return eng._replace(**updates)
 
 
