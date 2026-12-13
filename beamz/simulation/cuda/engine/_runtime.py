@@ -19,17 +19,14 @@ from beamz.simulation import backend as backends
 
 from ._capabilities import _Unsupported
 from ._contracts import (
-    _CPML,
     _DFT,
     _FIELDS,
-    _YEE,
     _fields,
     _graph_leaves,
-    _Packet,
     _StateContract,
 )
 from ._plan import _choose, _Plan
-from ._prepare import _capture, _compile, _diagnostic_inputs, _host_buffers
+from ._prepare import _capture, _compile, _diagnostic_inputs, _initial_state, _spectral
 
 if TYPE_CHECKING:
     from beamz.simulation.cuda.runtime.native_sharding import _ShardStepper
@@ -132,7 +129,6 @@ class _Session:
         import jax
 
         from beamz.simulation import execute
-        from beamz.simulation.model import SimulationState
 
         cuda = cuda or backends._CudaOptions.from_env()
         self.lock = threading.RLock()
@@ -156,32 +152,21 @@ class _Session:
             if cuda.budget and not getattr(module,"compiled_coefficient_staging_bytes",0):
                 raise _Unsupported("Installed component lacks bounded native coefficient preparation")
             self.program = _compile(simulation, module, steps=prepared_steps, memory_budget=effective_budget, cuda=cuda)
-            psi_zero = np.zeros((), dtype=np.float32)
             if compact_monitors and getattr(module, "compiled_compact_dft_components", False):
                 self.program = self._pack_monitor_components(self.program)
                 self._compact_monitors = any(m.dft_packed_components is not None for m in self.program.monitors)
-            fields = {name: np.asarray(getattr(self.program.grid, name.capitalize())) for name in _FIELDS}
-            self.initial = SimulationState(**fields,
-                cpml_psi_h_terms=tuple(np.broadcast_to(psi_zero, t.slab.shape) for t in self.program.boundary.cpml.h_terms),
-                cpml_psi_e_terms=tuple(np.broadcast_to(psi_zero, t.slab.shape) for t in self.program.boundary.cpml.e_terms),
-                polarization=(), **execute.monitor_runtime.empty_monitor_values(self.program, num_steps=simulation.num_steps, host_recorders=True, virtual_dft=True),
-                t=np.asarray(simulation.time[0], np.float32), current_step=np.asarray(0, np.int32))
+            self.initial = _initial_state(simulation, self.program)
             temporal_recorders = getattr(module, "compiled_temporal_recorders", False)
             temporal_tensors = getattr(module, "compiled_temporal_tensor", False)
             depth = 4 if temporal_tensors and self.program.coefficients.e_inverse_offdiagonal.size else 16
-            packet = _capture(self.program, self.initial, prepared_steps,
-                native_effects=hasattr(module.NativeSession, "configure_effects"),
-                clamp_source_tails=getattr(module, "compiled_clamped_source_tails", False),
-                ragged_gather=getattr(module, "compiled_ragged_dft_gather", False),
-                minimum_recorder_chunk=depth if requested=="temporal" and temporal_recorders else 1)
-            tensor, scatters, recorders = packet["effects"]
-            effects_bytes = packet["effects_bytes"]
-            self._chunk_steps = packet["chunk_steps"]
+            self.packet, (tensor, scatters, recorders), effects_bytes, self._chunk_steps = _capture(
+                module, self.program, self.initial, prepared_steps,
+                minimum_recorder_chunk=depth if requested == "temporal" and temporal_recorders else 1,
+            )
             self._recorder_specs = tuple(m for m in self.program.monitors if m.recorder_index >= 0)
             self._recording_prefix = ()
             self._shared_recordings = False
-            layout = _CPML if len(packet["arguments"]) == _CPML.input_count else _YEE
-            self.packet = _Packet(*_host_buffers(module, packet["arguments"], packet["attributes"], layout.zeroable))
+            layout = self.packet._layout
             device = module.device_info()
             temporal_reason = ""
             if not getattr(module, "compiled_temporal_boundary_widths", False):
@@ -223,7 +208,6 @@ class _Session:
             if self.plan.payload_bytes + self.plan.reserve_bytes > int(device["free_memory_bytes"]):
                 raise MemoryError("The frozen CUDA plan does not fit currently free GPU memory")
             self.initial = self.initial._replace(**self.packet._state_inputs())
-            del packet, fields
             gc.collect()
             native_attributes = dict(self.packet.attributes)
             if self.plan.schedule == "temporal" and getattr(module, "compiled_rolling_tiles", False):
@@ -251,10 +235,9 @@ class _Session:
 
     @staticmethod
     def _pack_monitor_components(program):
-        spectral = tuple(m for m in program.monitors if m.dft_enabled and m.freq_count and m.dft_point_count)
         components = {
             m.monitor_index: tuple(int(c) for c in np.flatnonzero(np.asarray(m.dft_component_mask) > 0))
-            for m in spectral
+            for m in _spectral(program)
         }
         if not all(components.values()) or all(len(c) == 6 for c in components.values()):
             return program
@@ -564,23 +547,30 @@ def _device_ownership(uuids):
         yield stack
 
 
-def _reserve(stack, simulation, session):
-    """Pin the owner before releasing the registry, unlocking before failure cleanup."""
+def _reserve(stack, simulation, uuids, reuse, prepare):
+    """Pin a compatible owner under the registry lock; unlock before failure cleanup."""
     def discard_failed(exc_type, _error, _traceback):
         if exc_type is not None:
             with _LOCK:
                 if _SESSIONS.get(simulation) is session:
                     _clear(simulation)
 
-    stack.push(discard_failed)
-    stack.enter_context(session.lock)
-
-
-def _retire_overlapping(simulation, uuids):
-    """Retire other resident owners before admitting work on their devices."""
-    for owner, session in tuple(_SESSIONS.items()):
-        if owner is not simulation and not uuids.isdisjoint(session.device_uuids):
-            _clear(owner)
+    with _LOCK:
+        session = _SESSIONS.get(simulation)
+        if session is not None and reuse(session):
+            reused = True
+        else:
+            reused = False
+            if session is not None:
+                _clear(simulation)
+            for owner, resident in tuple(_SESSIONS.items()):
+                if not uuids.isdisjoint(resident.device_uuids):
+                    _clear(owner)
+            session = prepare(session)
+            _SESSIONS[simulation] = session
+        stack.push(discard_failed)
+        stack.enter_context(session.lock)
+        return session, reused
 
 
 def _clear(simulation: Any = "") -> None:
@@ -650,31 +640,33 @@ def _dispatch(simulation: Any = "", *, backend="auto", schedule="auto", sharding
     except RuntimeError as error:
         if backend == "auto": return None, _Plan(binding="jax", reason="native CUDA device unavailable")
         raise backends.CudaBackendUnavailable(str(error)) from error
+    short = requested == "auto" and segment is not None and segment.steps < 16
+    diagnostics = termination is not None
+
+    def schedule_for(owner):
+        if short and (owner is None or owner.key != (requested, cuda, uuid) or owner._compact_monitors):
+            return "ordinary"
+        return requested
+
+    def reuse(owner):
+        return (
+            owner.key == (schedule_for(owner), cuda, uuid)
+            and (not diagnostics or owner.has_diagnostics)
+            and (segment is None or not owner._compact_monitors)
+        )
+
+    def prepare(previous):
+        return _Session(simulation, module, requested=schedule_for(previous),
+                        cuda=cuda, diagnostics=diagnostics, compact_monitors=segment is None)
+
     with _device_ownership((uuid,)) as ownership:
-        with _LOCK:
-            session = cast("_Session | None", _SESSIONS.get(simulation))
-            if requested == "auto" and segment is not None and segment.steps < 16 and (
-                session is None or session.key != (requested, cuda, uuid) or session._compact_monitors
-            ):
-                requested = "ordinary"
-            if session is not None and (
-                session.key != (requested, cuda, uuid)
-                or (termination is not None and not session.has_diagnostics)
-                or (segment is not None and session._compact_monitors)
-            ):
-                _clear(simulation)
-                session = None
-            if session is None:
-                _retire_overlapping(simulation, {uuid})
-                try:
-                    session = _Session(simulation, module, requested=requested, cuda=cuda,
-                        diagnostics=termination is not None, compact_monitors=segment is None)
-                except _Unsupported as error:
-                    if requested == "temporal" and segment is None:
-                        raise backends.CudaBackendUnavailable(str(error)) from error
-                    return None, _Plan(binding="ffi", reason=str(error))
-                _SESSIONS[simulation] = session
-            _reserve(ownership, simulation, session)
+        try:
+            owner, _ = _reserve(ownership, simulation, {uuid}, reuse, prepare)
+            session = cast(_Session, owner)
+        except _Unsupported as error:
+            if requested == "temporal" and segment is None:
+                raise backends.CudaBackendUnavailable(str(error)) from error
+            return None, _Plan(binding="ffi", reason=str(error))
         try:
             return session._run(simulation, segment=segment, state=state, state_only=state_only,
                                 termination=termination, **options), session.plan

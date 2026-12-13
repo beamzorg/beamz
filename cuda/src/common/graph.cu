@@ -6,9 +6,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <limits>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 
 namespace {
 
@@ -21,11 +22,53 @@ struct GraphCacheEntry {
   cudaEvent_t completion = nullptr;
   uint64_t last_used = 0;
   bool completion_recorded = false;
+
+  GraphCacheEntry() = default;
+  GraphCacheEntry(const GraphCacheEntry&) = delete;
+  GraphCacheEntry& operator=(const GraphCacheEntry&) = delete;
+  ~GraphCacheEntry() {
+    if (completion) cudaEventDestroy(completion);
+    if (executable) cudaGraphExecDestroy(executable);
+  }
 };
 
 struct DeviceGraphCache {
-  std::unordered_map<std::string, GraphCacheEntry> entries;
+  using Entry = std::unique_ptr<GraphCacheEntry>;
+  std::unordered_map<std::string, Entry> entries;
   uint64_t use_clock = 0;
+
+  cudaError_t Replay(decltype(entries)::iterator position, cudaStream_t stream,
+                     Entry* rollback = nullptr) {
+    auto& entry = *position->second;
+    const auto error = cudaGraphLaunch(entry.executable, stream);
+    if (error != cudaSuccess) {
+      if (rollback) {
+        *rollback = std::move(position->second);
+        entries.erase(position);
+      }
+      return error;
+    }
+    entry.last_used = ++use_clock;
+    const auto recorded = cudaEventRecord(entry.completion, stream);
+    // Do not use an older event to free a newer in-flight launch. A context error
+    // is returned to the caller and the process-lifetime cache remains safe.
+    entry.completion_recorded = recorded == cudaSuccess;
+    return recorded;
+  }
+
+  void Prune(size_t capacity) {
+    while (entries.size() > capacity) {
+      auto victim = entries.end();
+      for (auto current = entries.begin(); current != entries.end(); ++current) {
+        const auto& entry = *current->second;
+        if (entry.completion_recorded && cudaEventQuery(entry.completion) == cudaSuccess &&
+            (victim == entries.end() || entry.last_used < victim->second->last_used))
+          victim = current;
+      }
+      if (victim == entries.end()) return;
+      entries.erase(victim);
+    }
+  }
 };
 
 struct GraphCache {
@@ -76,85 +119,27 @@ void ReportGraphCacheStatsLocked(const GraphCache& cache) {
                average_ms);
 }
 
-void DestroyGraphEntry(GraphCacheEntry entry) {
-  if (entry.completion != nullptr) cudaEventDestroy(entry.completion);
-  if (entry.executable != nullptr) cudaGraphExecDestroy(entry.executable);
-}
-
-// Evict one completed least-recently-used entry at a time. An oversubscribed
-// cache is intentional when every executable is in flight: retaining a small
-// temporary overflow is both safer and faster than synchronizing the stream or
-// destroying an executable that another caller's work still references.
-void PruneCompletedEntriesLocked(DeviceGraphCache* cache, size_t capacity) {
-  while (cache->entries.size() > capacity) {
-    auto victim = cache->entries.end();
-    uint64_t victim_use = std::numeric_limits<uint64_t>::max();
-    for (auto it = cache->entries.begin(); it != cache->entries.end(); ++it) {
-      GraphCacheEntry& entry = it->second;
-      if (!entry.completion_recorded ||
-          cudaEventQuery(entry.completion) != cudaSuccess) {
-        continue;
-      }
-      if (entry.last_used < victim_use) {
-        victim = it;
-        victim_use = entry.last_used;
-      }
-    }
-    if (victim == cache->entries.end()) return;
-    GraphCacheEntry entry = victim->second;
-    cache->entries.erase(victim);
-    // cudaEventQuery above established that this executable is no longer
-    // referenced by its stream, so releasing it cannot race another caller.
-    DestroyGraphEntry(entry);
-  }
-}
-
-cudaError_t LaunchCachedEntryLocked(DeviceGraphCache* cache,
-                                    GraphCacheEntry* entry,
-                                    cudaStream_t stream, bool* launched) {
-  *launched = false;
-  const cudaError_t launch_error = cudaGraphLaunch(entry->executable, stream);
-  if (launch_error != cudaSuccess) return launch_error;
-  *launched = true;
-
-  entry->last_used = ++cache->use_clock;
-  const cudaError_t event_error = cudaEventRecord(entry->completion, stream);
-  // Do not use an older event to free a newer in-flight launch. A context error
-  // is returned to the caller and the process-lifetime cache remains safe.
-  entry->completion_recorded = event_error == cudaSuccess;
-  return event_error;
-}
-
-template <typename T>
-void Append(std::string* key, const T& value) {
-  key->append(reinterpret_cast<const char*>(&value), sizeof(value));
+template <typename... Values>
+void Append(std::string* key, const Values&... values) {
+  char bytes[(sizeof(Values) + ...)];
+  char* next = bytes;
+  const auto encode = [&](const auto& value) {
+    std::memcpy(next, &value, sizeof(value));
+    next += sizeof(value);
+  };
+  (encode(values), ...);
+  key->append(bytes, sizeof(bytes));
 }
 
 void AppendBuffer(std::string* key, const BeamzBuffer& value) {
-  Append(key, value.data);
-  Append(key, value.rank);
-  Append(key, value.element_type);
-  Append(key, value.row_stride);
-  Append(key, value.plane_stride);
-  Append(key, value.compact_slots);
-  Append(key, value.compact_ny);
-  Append(key, value.compact_nx);
-  for (int axis = 0; axis < 4; ++axis) Append(key, value.dims[axis]);
+  Append(key, value.data, value.rank, value.element_type, value.row_stride, value.plane_stride,
+         value.compact_slots, value.compact_ny, value.compact_nx, value.dims);
 }
 
 void AppendLaunch(std::string* key, const BeamzLaunch& value) {
-  Append(key, value.abi_version);
-  Append(key, value.cuda_flags);
-  Append(key, value.phase);
-  Append(key, value.nterms);
-  Append(key, value.metric_kind);
-  Append(key, value.dt);
-  Append(key, value.resolution);
-  Append(key, value.inv_resolution);
-  Append(key, value.dt_over_eps);
-  Append(key, value.dt_over_mu);
-  Append(key, value.metallic_edges);
-  Append(key, value.uniform_cpml_thickness);
+  Append(key, value.abi_version, value.cuda_flags, value.phase, value.nterms, value.metric_kind,
+         value.dt, value.resolution, value.inv_resolution, value.dt_over_eps, value.dt_over_mu,
+         value.metallic_edges, value.uniform_cpml_thickness);
   for (const BeamzBuffer& buffer : value.inputs) AppendBuffer(key, buffer);
   for (const BeamzBuffer& buffer : value.metrics) AppendBuffer(key, buffer);
   for (const BeamzBuffer& buffer : value.outputs) AppendBuffer(key, buffer);
@@ -173,30 +158,16 @@ void AppendSourceGroup(std::string* key,
   AppendBuffer(key, value.waveforms);
   AppendBuffer(key, value.starts);
   AppendBuffer(key, value.current_step);
-  Append(key, value.component);
-  Append(key, value.timing);
-  Append(key, value.coincident);
-  Append(key, value.disjoint);
+  Append(key, value.component, value.timing, value.coincident, value.disjoint);
 }
 
 void AppendMonitors(std::string* key, const BeamzDftGroupLaunch& value) {
-  AppendBuffer(key, value.indices);
-  AppendBuffer(key, value.weights);
-  AppendBuffer(key, value.frequencies);
-  AppendBuffer(key, value.component_masks);
-  AppendBuffer(key, value.counts);
-  AppendBuffer(key, value.codes);
-  AppendBuffer(key, value.windows);
-  AppendBuffer(key, value.dft_re);
-  AppendBuffer(key, value.dft_im);
-  AppendBuffer(key, value.dft_weight);
-  AppendBuffer(key, value.phase_sin);
-  AppendBuffer(key, value.phase_cos);
-  AppendBuffer(key, value.phase_window);
-  AppendBuffer(key, value.pair_samples);
-  AppendBuffer(key, value.time);
-  AppendBuffer(key, value.current_step);
-  AppendBuffer(key, value.elapsed_steps);
+  for (const auto* buffer : {&value.indices, &value.weights, &value.frequencies,
+                             &value.component_masks, &value.counts, &value.codes, &value.windows,
+                             &value.dft_re, &value.dft_im, &value.dft_weight, &value.phase_sin,
+                             &value.phase_cos, &value.phase_window, &value.pair_samples,
+                             &value.time, &value.current_step, &value.elapsed_steps})
+    AppendBuffer(key, *buffer);
   Append(key, value.monitor_count);
 }
 
@@ -209,12 +180,8 @@ void BeamzReleaseStreamGraphs(int device, cudaStream_t stream) {
   if (found == cache.devices.end()) return;
   auto& entries = found->second.entries;
   for (auto it = entries.begin(); it != entries.end();) {
-    if (it->second.stream == stream) {
-      DestroyGraphEntry(it->second);
-      it = entries.erase(it);
-    } else {
-      ++it;
-    }
+    if (it->second->stream == stream) it = entries.erase(it);
+    else ++it;
   }
 }
 
@@ -226,10 +193,7 @@ std::string BeamzGraphKey(const char* schedule, void* stream,
                           const BeamzProgramLaunch& program) {
   std::string key(schedule);
   key.push_back('\0');
-  Append(&key, stream);
-  Append(&key, program.field_bank_count);
-  Append(&key, program.nsteps);
-  Append(&key, program.schedule_flags);
+  Append(&key, stream, program.field_bank_count, program.nsteps, program.schedule_flags);
   AppendLaunch(&key, program.h_ab);
   AppendLaunch(&key, program.e_ab);
   if (program.field_bank_count >= 2) {
@@ -264,13 +228,10 @@ cudaError_t BeamzLaunchGraph(cudaStream_t stream, const std::string& key,
   if (cache_enabled) {
     std::lock_guard<std::mutex> lock(cache.mutex);
     DeviceGraphCache& device_cache = cache.devices[device];
-    PruneCompletedEntriesLocked(&device_cache, capacity);
+    device_cache.Prune(capacity);
     const auto cached = device_cache.entries.find(key);
     if (cached != device_cache.entries.end()) {
-      bool launched = false;
-      const cudaError_t error =
-          LaunchCachedEntryLocked(&device_cache, &cached->second, stream,
-                                  &launched);
+      const auto error = device_cache.Replay(cached, stream);
       if (GraphCacheStatsEnabled()) {
         ++cache.hits;
         ReportGraphCacheStatsLocked(cache);
@@ -280,8 +241,9 @@ cudaError_t BeamzLaunchGraph(cudaStream_t stream, const std::string& key,
     if (GraphCacheStatsEnabled()) ++cache.misses;
   }
 
+  auto candidate = std::make_unique<GraphCacheEntry>();
+  candidate->stream = stream;
   cudaGraph_t graph = nullptr;
-  cudaGraphExec_t executable = nullptr;
   cudaError_t error =
       cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
   if (error != cudaSuccess) {
@@ -291,73 +253,29 @@ cudaError_t BeamzLaunchGraph(cudaStream_t stream, const std::string& key,
   error = enqueue();
   const cudaError_t end_error = cudaStreamEndCapture(stream, &graph);
   if (error == cudaSuccess) error = end_error;
+  const bool measure = cache_enabled && GraphCacheStatsEnabled();
+  using Clock = std::chrono::steady_clock;
   if (error == cudaSuccess) {
-    if (cache_enabled && GraphCacheStatsEnabled()) {
-      const auto instantiate_start = std::chrono::steady_clock::now();
-      error = cudaGraphInstantiate(&executable, graph, 0);
-      const auto instantiate_end = std::chrono::steady_clock::now();
-      const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
-          instantiate_end - instantiate_start);
+    const auto start = measure ? Clock::now() : Clock::time_point{};
+    error = cudaGraphInstantiate(&candidate->executable, graph, 0);
+    if (measure) {
+      const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start);
       std::lock_guard<std::mutex> lock(cache.mutex);
       ++cache.instantiations;
-      cache.instantiation_nanoseconds +=
-          static_cast<uint64_t>(elapsed.count());
+      cache.instantiation_nanoseconds += static_cast<uint64_t>(elapsed.count());
       ReportGraphCacheStatsLocked(cache);
-    } else {
-      error = cudaGraphInstantiate(&executable, graph, 0);
     }
   }
-  if (error == cudaSuccess && cache_enabled) {
-    GraphCacheEntry new_entry{};
-    new_entry.executable = executable;
-    new_entry.stream = stream;
-    error =
-        cudaEventCreateWithFlags(&new_entry.completion, cudaEventDisableTiming);
-    if (error != cudaSuccess) {
-      // An event-allocation failure only disables the optional cache. The
-      // already-instantiated graph remains a valid one-shot launch.
-      cache_enabled = false;
-      error = cudaGraphLaunch(executable, stream);
-    } else {
-      GraphCacheEntry duplicate{};
-      bool destroy_duplicate = false;
-      GraphCacheEntry failed_entry{};
-      bool destroy_failed_entry = false;
-      {
-        std::lock_guard<std::mutex> lock(cache.mutex);
-        DeviceGraphCache& device_cache = cache.devices[device];
-        PruneCompletedEntriesLocked(&device_cache, capacity);
-        const auto [entry, inserted] =
-            device_cache.entries.emplace(key, new_entry);
-        if (!inserted) {
-          // Captures can race between host threads. Reuse the first complete
-          // executable and dispose of the unlaunched duplicate after unlocking.
-          duplicate = new_entry;
-          destroy_duplicate = true;
-          executable = nullptr;
-        } else {
-          executable = nullptr;  // Cache now owns the executable and its event.
-        }
-        bool launched = false;
-        error = LaunchCachedEntryLocked(&device_cache, &entry->second, stream,
-                                        &launched);
-        if (inserted && !launched) {
-          // A failed launch never reached the stream, so its event and
-          // executable can be removed immediately.
-          failed_entry = entry->second;
-          device_cache.entries.erase(entry);
-          destroy_failed_entry = true;
-        }
-      }
-      if (destroy_duplicate) DestroyGraphEntry(duplicate);
-      if (destroy_failed_entry) DestroyGraphEntry(failed_entry);
-    }
-  } else if (error == cudaSuccess) {
-    error = cudaGraphLaunch(executable, stream);
-  }
-  if (!cache_enabled && executable != nullptr) {
-    cudaGraphExecDestroy(executable);
-  }
-  if (graph != nullptr) cudaGraphDestroy(graph);
-  return error;
+  if (graph) cudaGraphDestroy(graph);
+  if (error != cudaSuccess) return error;
+  if (!cache_enabled || cudaEventCreateWithFlags(&candidate->completion, cudaEventDisableTiming) != cudaSuccess)
+    return cudaGraphLaunch(candidate->executable, stream);
+
+  // Captures can race between host threads. Reuse the first complete
+  // executable and dispose of the unlaunched duplicate after unlocking.
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  auto& device_cache = cache.devices[device];
+  device_cache.Prune(capacity);
+  const auto [position, inserted] = device_cache.entries.try_emplace(key, std::move(candidate));
+  return device_cache.Replay(position, stream, inserted ? &candidate : nullptr);
 }

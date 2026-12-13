@@ -44,6 +44,7 @@ def register_host_sharded_ffi():
                 f"-I{jax.ffi.include_dir()}",
                 *CUDA_INCLUDE_FLAGS,
                 str(root / "cuda/src/bindings/ffi_handler.cc"),
+                str(root / "cuda/src/bindings/native_launch.cc"),
                 str(root / "tests/unit/cuda_sharded_host.cc"),
                 "-o",
                 str(library),

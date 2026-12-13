@@ -97,6 +97,16 @@ struct BeamzLaunch {
   const BeamzTensorLaunch* tensor = nullptr;
 };
 
+inline void BeamzBindFields(BeamzLaunch& magnetic, BeamzLaunch& electric,
+                            const BeamzBuffer* current, const BeamzBuffer* next) {
+  for (int component = 0; component < 3; ++component) {
+    magnetic.inputs[component] = current[component];
+    magnetic.inputs[component + 3] = electric.inputs[component] = current[component + 3];
+    magnetic.outputs[component] = electric.inputs[component + 3] = next[component];
+    electric.outputs[component] = next[component + 3];
+  }
+}
+
 // The phase outputs hold incoming cotangents. Metadata is nondifferentiable;
 // all other inputs have independently owned, float32 gradient buffers.
 struct BeamzAdjointLaunch {

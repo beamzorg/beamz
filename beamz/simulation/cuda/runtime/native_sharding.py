@@ -427,7 +427,7 @@ def _local_packet(
 ):
     from beamz.simulation import execute
     from beamz.simulation.cuda import runtime as rt
-    from beamz.simulation.cuda.engine._prepare import _host_buffers, _host_program
+    from beamz.simulation.cuda.engine._prepare import _host_program, _spectral
 
     cpml = program.boundary.cpml
     # Each halo uses the staggered supports of a standalone Yee grid.
@@ -455,11 +455,7 @@ def _local_packet(
         transparent=(lo > 0, hi < minimum) if transparent else (),
     )
     specs, scatter = _local_monitors(
-        (
-            spec
-            for spec in program.monitors
-            if spec.dft_enabled and spec.freq_count and spec.dft_point_count
-        ),
+        _spectral(program),
         logical,
         owned,
         axis,
@@ -489,37 +485,9 @@ def _local_packet(
     )
     graph = rt._graph_io(state, graph_context, coefficients)
     sources = _local_sources(groups, axis, lo, stops, rt)
-    packed = (
-        rt.pack_dft_monitors(
-            specs,
-            host=True,
-            ragged=getattr(module, "compiled_ragged_dft_gather", False),
-        )
-        if specs
-        else None
-    )
-    args, _, _, attributes = _host_program(
-        state,
-        context,
-        coefficients,
-        graph,
-        sources,
-        packed,
-        program.config.num_steps,
-        ownership=bool(ownership),
-    )
-    layout = _CPML if cpml.enabled else _YEE
-    zeroable = layout.zeroable - layout.deferred
-    if ownership:
-        workspace = layout.inputs["workspace_hx"]
-        zeroable = zeroable.union(range(workspace, workspace + abi.FIELD_COUNT))
-    else:
-        zeroable = {
-            index if index < layout.monitor else index - 2 * abi.FIELD_COUNT
-            for index in zeroable
-        }
-    buffers, attributes = _host_buffers(
-        module, args, attributes, zeroable, known_zero=True
+    buffers, attributes = _host_program(
+        module, state, context, coefficients, graph, sources, specs, program.config.num_steps,
+        ownership=bool(ownership), known_zero=True,
     )
     if compact:
         # Local metadata is authoritative. Internal Yee faces are transparent.
@@ -531,7 +499,7 @@ def _local_packet(
         attributes["boundary_code"] = boundary_code
     packet = buffers, attributes, geometry, specs, scatter
     if ownership:
-        payload = _resident_packet_bytes(buffers, module, layout)
+        payload = _resident_packet_bytes(buffers, module, _CPML if cpml.enabled else _YEE)
         if not (tensor_payload or scatter_sources or initial.recorded_fields):
             return packet, ((), (), (), ()), payload
         tensor = (
@@ -895,6 +863,7 @@ def _prepare_shards(
         _coefficient_table,
         _host_sources,
         _host_tensor,
+        _initial_state,
     )
 
     program = compile_program(
@@ -949,22 +918,7 @@ def _prepare_shards(
             raise _Unsupported("Temporal shards require sufficient halo depth")
     spans = []
     edges = [rank * length // len(devices) for rank in range(len(devices) + 1)]
-    initial = SimulationState(
-        **{
-            name: np.broadcast_to(np.float32(0), shape)
-            for name, shape in logical.items()
-        },
-        cpml_psi_h_terms=(),
-        cpml_psi_e_terms=(),
-        **execute.monitor_runtime.empty_monitor_values(
-            program,
-            num_steps=simulation.num_steps,
-            host_recorders=True,
-            virtual_dft=True,
-        ),
-        t=np.asarray(simulation.time[0], np.float32),
-        current_step=np.asarray(0, np.int32),
-    )
+    initial = _initial_state(simulation, program, logical=logical)
     shards, payloads = [], []
     domain_measure = 0.0
     reserve = 512 << 20
@@ -1221,12 +1175,8 @@ def _run_shards(
     import jax
 
     from beamz.simulation.cuda.engine._runtime import (
-        _LOCK,
-        _SESSIONS,
-        _clear,
         _device_ownership,
         _reserve,
-        _retire_overlapping,
         _run_native,
     )
 
@@ -1272,16 +1222,9 @@ def _run_shards(
                     release=weakref.finalize(simulation, resources.pop_all().close),
                 )
 
-        with _LOCK:
-            _retire_overlapping(simulation, set(uuids))
-            stepper = cast("_ShardStepper | None", _SESSIONS.get(simulation))
-            if stepper is not None and stepper.key != key:
-                _clear(simulation)
-                stepper = None
-            reused = stepper is not None
+        def create(_previous):
             if (
-                not reused
-                and not checkpoint
+                not checkpoint
                 and temporal
                 and temporal[0] > 16
                 and axis == 0
@@ -1291,14 +1234,15 @@ def _run_shards(
                 owned = (shape[0] // len(devices), *shape[1:])
                 if _rolling_band(owned, infos[devices[0]], simulation.num_steps):
                     with suppress(_RollingUnavailable):
-                        stepper = prepare((16, 8, 6), temporal)
-            if stepper is None:
-                if minimum_band:
-                    raise _Unsupported("The admitted rolling band underfills this GPU")
-                stepper = prepare(temporal)
-            if not reused:
-                _SESSIONS[simulation] = stepper
-            _reserve(stack, simulation, stepper)
+                        return prepare((16, 8, 6), temporal)
+            if minimum_band:
+                raise _Unsupported("The admitted rolling band underfills this GPU")
+            return prepare(temporal)
+
+        owner, reused = _reserve(
+            stack, simulation, set(uuids), lambda owner: owner.key == key, create
+        )
+        stepper = cast(_ShardStepper, owner)
         if reused:
             stepper.reset()
         if checkpoint and state is not None:

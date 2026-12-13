@@ -71,10 +71,12 @@ __device__ __forceinline__ bool SourceCellConstrained(
   return false;
 }
 
-template <bool Atomic>
+enum class SourceWrite { Direct, Atomic, Coincident };
+
+template <SourceWrite Write, int Timing = -1>
 __device__ __forceinline__ void ApplySourceGroupCell(
-    BeamzBuffer target, BeamzSourceGroupLaunch group, int source_index,
-    int step_offset, int metallic_edges, int z, int y, int x) {
+    const BeamzBuffer& target, const BeamzSourceGroupLaunch& group,
+    int source_index, int step_offset, int metallic_edges, int z, int y, int x) {
   if (z >= group.coefficients.dims[1] ||
       y >= group.coefficients.dims[2] ||
       x >= group.coefficients.dims[3]) {
@@ -94,122 +96,13 @@ __device__ __forceinline__ void ApplySourceGroupCell(
   // Sources injected after a field update are followed by PEC restoration in the
   // canonical step. Skipping those constrained additions is equivalent because
   // the native field update has already written zero to every constrained cell.
-  if (group.timing != 0 &&
-      SourceCellConstrained(target, group.component,
-                            group.timing == 1 ? 0 : 1, metallic_edges,
-                            static_cast<int>(target_z),
-                            static_cast<int>(target_y),
-                            static_cast<int>(target_x))) {
+  const int timing = Timing < 0 ? group.timing : Timing;
+  if (timing != 0 && SourceCellConstrained(target, group.component,
+      timing == 1 ? 0 : 1, metallic_edges, target_z, target_y, target_x)) {
     return;
   }
-  int waveform_index =
-      static_cast<const int32_t*>(group.current_step.data)[0] + step_offset;
-  waveform_index = waveform_index < 0 ? 0 : waveform_index;
-  waveform_index =
-      waveform_index >= group.waveforms.dims[1]
-          ? static_cast<int>(group.waveforms.dims[1]) - 1
-          : waveform_index;
-  const int waveform_offset =
-      source_index * static_cast<int>(group.waveforms.dims[1]) +
-      waveform_index;
-  const int coefficient_offset =
-      ((source_index * static_cast<int>(group.coefficients.dims[1]) + z) *
-           static_cast<int>(group.coefficients.dims[2]) +
-       y) *
-          static_cast<int>(group.coefficients.dims[3]) +
-      x;
   const int target_offset = BeamzOffset3D<true, true>(target, target_z, target_y, target_x);
-  const float contribution =
-      static_cast<const float*>(group.coefficients.data)[coefficient_offset] *
-      static_cast<const float*>(group.waveforms.data)[waveform_offset];
-  if constexpr (Atomic) {
-    atomicAdd(static_cast<float*>(target.data) + target_offset, contribution);
-  } else {
-    static_cast<float*>(target.data)[target_offset] += contribution;
-  }
-}
-
-template <int Timing>
-__global__ void ApplySingleSourceGroup(BeamzBuffer target,
-                                       BeamzSourceGroupLaunch group,
-                                       int step_offset,
-                                       int metallic_edges) {
-  const int x = blockIdx.x * blockDim.x + threadIdx.x;
-  const int y = blockIdx.y * blockDim.y + threadIdx.y;
-  const int z = blockIdx.z * blockDim.z + threadIdx.z;
-  if (z >= group.coefficients.dims[1] ||
-      y >= group.coefficients.dims[2] ||
-      x >= group.coefficients.dims[3]) {
-    return;
-  }
-  const auto* starts = static_cast<const int32_t*>(group.starts.data);
-  const int64_t target_z = static_cast<int64_t>(starts[0]) + z;
-  const int64_t target_y = static_cast<int64_t>(starts[1]) + y;
-  const int64_t target_x = static_cast<int64_t>(starts[2]) + x;
-  if (target_z < 0 || target_z >= target.dims[0] || target_y < 0 ||
-      target_y >= target.dims[1] || target_x < 0 ||
-      target_x >= target.dims[2]) {
-    return;
-  }
-  if constexpr (Timing != 0) {
-    if (SourceCellConstrained(target, group.component, Timing == 1 ? 0 : 1,
-                              metallic_edges, static_cast<int>(target_z),
-                              static_cast<int>(target_y),
-                              static_cast<int>(target_x))) {
-      return;
-    }
-  }
-  int waveform_index =
-      static_cast<const int32_t*>(group.current_step.data)[0] + step_offset;
-  waveform_index = waveform_index < 0 ? 0 : waveform_index;
-  waveform_index =
-      waveform_index >= group.waveforms.dims[1]
-          ? static_cast<int>(group.waveforms.dims[1]) - 1
-          : waveform_index;
-  const int coefficient_offset =
-      (z * static_cast<int>(group.coefficients.dims[2]) + y) *
-          static_cast<int>(group.coefficients.dims[3]) +
-      x;
-  const int target_offset = BeamzOffset3D<true, true>(target, target_z, target_y, target_x);
-  static_cast<float*>(target.data)[target_offset] +=
-      static_cast<const float*>(group.coefficients.data)[coefficient_offset] *
-      static_cast<const float*>(group.waveforms.data)[waveform_index];
-}
-
-__device__ __forceinline__ void ApplyCoincidentSourceGroupCell(
-    BeamzBuffer target, BeamzSourceGroupLaunch group, int step_offset,
-    int metallic_edges, int z, int y, int x) {
-  if (z >= group.coefficients.dims[1] ||
-      y >= group.coefficients.dims[2] ||
-      x >= group.coefficients.dims[3]) {
-    return;
-  }
-  const auto* starts = static_cast<const int32_t*>(group.starts.data);
-  const int64_t target_z = static_cast<int64_t>(starts[0]) + z;
-  const int64_t target_y = static_cast<int64_t>(starts[1]) + y;
-  const int64_t target_x = static_cast<int64_t>(starts[2]) + x;
-  if (target_z < 0 || target_z >= target.dims[0] || target_y < 0 ||
-      target_y >= target.dims[1] || target_x < 0 ||
-      target_x >= target.dims[2]) {
-    return;
-  }
-  if (group.timing != 0 &&
-      SourceCellConstrained(target, group.component,
-                            group.timing == 1 ? 0 : 1, metallic_edges,
-                            static_cast<int>(target_z),
-                            static_cast<int>(target_y),
-                            static_cast<int>(target_x))) {
-    return;
-  }
-  int waveform_index =
-      static_cast<const int32_t*>(group.current_step.data)[0] + step_offset;
-  waveform_index = waveform_index < 0 ? 0 : waveform_index;
-  waveform_index =
-      waveform_index >= group.waveforms.dims[1]
-          ? static_cast<int>(group.waveforms.dims[1]) - 1
-          : waveform_index;
-  const int target_offset = BeamzOffset3D<true, true>(target, target_z, target_y, target_x);
-  float value = static_cast<float*>(target.data)[target_offset];
+  auto* output = static_cast<float*>(target.data) + target_offset;
   const int coefficient_stride =
       static_cast<int>(group.coefficients.dims[1] *
                        group.coefficients.dims[2] *
@@ -222,40 +115,39 @@ __device__ __forceinline__ void ApplyCoincidentSourceGroupCell(
       static_cast<const float*>(group.coefficients.data);
   const auto* waveforms = static_cast<const float*>(group.waveforms.data);
   const int waveform_stride = static_cast<int>(group.waveforms.dims[1]);
-  for (int source = 0; source < group.coefficients.dims[0]; ++source) {
-    // Source products are formed before the scatter-add in the JAX reference.
-    value = __fadd_rn(
-        value, coefficients[source * coefficient_stride + coefficient_cell] *
-                   waveforms[source * waveform_stride + waveform_index]);
+  const int step = static_cast<const int32_t*>(group.current_step.data)[0] + step_offset;
+  const int waveform_index = min(max(step, 0), waveform_stride - 1);
+  if constexpr (Write == SourceWrite::Coincident) {
+    float value = *output;
+    for (int source = 0; source < group.coefficients.dims[0]; ++source) {
+      // Source products are formed before the scatter-add in the JAX reference.
+      value = __fadd_rn(
+          value, coefficients[source * coefficient_stride + coefficient_cell] *
+                     waveforms[source * waveform_stride + waveform_index]);
+    }
+    *output = value;
+  } else {
+    const float contribution =
+        coefficients[source_index * coefficient_stride + coefficient_cell] *
+        waveforms[source_index * waveform_stride + waveform_index];
+    if constexpr (Write == SourceWrite::Atomic) {
+      atomicAdd(output, contribution);
+    } else {
+      *output += contribution;
+    }
   }
-  static_cast<float*>(target.data)[target_offset] = value;
 }
 
-template <bool Atomic>
-__global__ void ApplySourceGroupBatched(BeamzBuffer target,
-                                        BeamzSourceGroupLaunch group,
-                                        int z_blocks, int step_offset,
-                                        int metallic_edges) {
-  const int source_index = blockIdx.z / z_blocks;
-  const int source_block_z = blockIdx.z - source_index * z_blocks;
-  const int x = blockIdx.x * blockDim.x + threadIdx.x;
-  const int y = blockIdx.y * blockDim.y + threadIdx.y;
-  const int z = source_block_z * blockDim.z + threadIdx.z;
-  // The compiler marks only statically disjoint slabs as non-atomic. The
-  // conservative default preserves additive semantics for every other group.
-  ApplySourceGroupCell<Atomic>(target, group, source_index, step_offset,
-                               metallic_edges, z, y, x);
-}
-
-__global__ void ApplyCoincidentSourceGroup(BeamzBuffer target,
-                                            BeamzSourceGroupLaunch group,
-                                            int step_offset,
-                                            int metallic_edges) {
-  const int x = blockIdx.x * blockDim.x + threadIdx.x;
-  const int y = blockIdx.y * blockDim.y + threadIdx.y;
-  const int z = blockIdx.z * blockDim.z + threadIdx.z;
-  ApplyCoincidentSourceGroupCell(target, group, step_offset, metallic_edges, z,
-                                 y, x);
+template <SourceWrite Write, int Timing = -1>
+__global__ void ApplySourceGroup(BeamzBuffer target, BeamzSourceGroupLaunch group,
+                                 int step, int metallic_edges, int z_blocks = 0) {
+  int source = 0;
+  if constexpr (Timing < 0 && Write != SourceWrite::Coincident) {
+    source = blockIdx.z / z_blocks;
+  }
+  const int z = (blockIdx.z - source * z_blocks) * blockDim.z + threadIdx.z;
+  ApplySourceGroupCell<Write, Timing>(target, group, source, step, metallic_edges,
+      z, blockIdx.y * blockDim.y + threadIdx.y, blockIdx.x * blockDim.x + threadIdx.x);
 }
 
 struct SourcePhasePlan {
@@ -293,14 +185,14 @@ __global__ void ApplySourcePhase(SourcePhasePlan plan, int step,
       return;
   }
   if (group.coincident && group.coefficients.dims[0] > 1) {
-    ApplyCoincidentSourceGroupCell(plan.targets[index], group, step,
-                                   metallic_edges, z, y, x);
+    ApplySourceGroupCell<SourceWrite::Coincident>(
+        plan.targets[index], group, 0, step, metallic_edges, z, y, x);
   } else if (group.disjoint || group.coefficients.dims[0] == 1) {
-    ApplySourceGroupCell<false>(plan.targets[index], group, source, step,
-                                metallic_edges, z, y, x);
+    ApplySourceGroupCell<SourceWrite::Direct>(
+        plan.targets[index], group, source, step, metallic_edges, z, y, x);
   } else {
-    ApplySourceGroupCell<true>(plan.targets[index], group, source, step,
-                               metallic_edges, z, y, x);
+    ApplySourceGroupCell<SourceWrite::Atomic>(
+        plan.targets[index], group, source, step, metallic_edges, z, y, x);
   }
 }
 
@@ -319,95 +211,147 @@ cudaError_t LaunchSourceGroup(cudaStream_t stream, const BeamzLaunch& launch,
       (group.coefficients.dims[3] + threads.x - 1) / threads.x,
       (group.coefficients.dims[2] + threads.y - 1) / threads.y,
       launch_z_blocks);
-  if (single) {
-    if (group.timing == 0) {
-      ApplySingleSourceGroup<0><<<blocks, threads, 0, stream>>>(
-          target, group, step, launch.metallic_edges);
-    } else if (group.timing == 1) {
-      ApplySingleSourceGroup<1><<<blocks, threads, 0, stream>>>(
-          target, group, step, launch.metallic_edges);
-    } else {
-      ApplySingleSourceGroup<2><<<blocks, threads, 0, stream>>>(
-          target, group, step, launch.metallic_edges);
-    }
-    return cudaPeekAtLastError();
-  }
-  if (coincident) {
-    ApplyCoincidentSourceGroup<<<blocks, threads, 0, stream>>>(
+  if (single && group.timing == 0) {
+    ApplySourceGroup<SourceWrite::Direct, 0><<<blocks, threads, 0, stream>>>(
         target, group, step, launch.metallic_edges);
-    return cudaPeekAtLastError();
-  }
-  if (group.disjoint != 0) {
-    ApplySourceGroupBatched<false><<<blocks, threads, 0, stream>>>(
-        target, group, z_blocks, step, launch.metallic_edges);
+  } else if (single && group.timing == 1) {
+    ApplySourceGroup<SourceWrite::Direct, 1><<<blocks, threads, 0, stream>>>(
+        target, group, step, launch.metallic_edges);
+  } else if (single) {
+    ApplySourceGroup<SourceWrite::Direct, 2><<<blocks, threads, 0, stream>>>(
+        target, group, step, launch.metallic_edges);
+  } else if (coincident) {
+    ApplySourceGroup<SourceWrite::Coincident><<<blocks, threads, 0, stream>>>(
+        target, group, step, launch.metallic_edges);
+  } else if (group.disjoint) {
+    ApplySourceGroup<SourceWrite::Direct><<<blocks, threads, 0, stream>>>(
+        target, group, step, launch.metallic_edges, z_blocks);
   } else {
-    ApplySourceGroupBatched<true><<<blocks, threads, 0, stream>>>(
-        target, group, z_blocks, step, launch.metallic_edges);
+    ApplySourceGroup<SourceWrite::Atomic><<<blocks, threads, 0, stream>>>(
+        target, group, step, launch.metallic_edges, z_blocks);
   }
   return cudaPeekAtLastError();
 }
 
+struct DftPhase {
+  float window, sine, cosine;
+};
+
 // Match the JAX invocation clock without rounding a new origin at each graph
 // boundary. Source indices still use current_step; only DFT time uses this offset.
 __device__ __forceinline__ float ObservationTime(
-    const DftFields& fields, const BeamzDftGroupLaunch& monitors, int step_offset) {
+    float dt, const BeamzDftGroupLaunch& monitors, int step_offset) {
   const int64_t step = static_cast<const int32_t*>(monitors.elapsed_steps.data)[0]
                       + static_cast<int64_t>(step_offset) + 1;
-  return __fmaf_rn(static_cast<float>(step), fields.dt,
+  return __fmaf_rn(static_cast<float>(step), dt,
                   static_cast<const float*>(monitors.time.data)[0]);
 }
 
-__global__ void PrepareDftPhases(DftFields fields, BeamzDftGroupLaunch monitors,
+__device__ __forceinline__ bool ValidDftCodes(
+    const BeamzDftGroupLaunch& monitors, int monitor) {
+  const auto* codes = static_cast<const int32_t*>(monitors.codes.data) + 2 * monitor;
+  return (codes[0] == 0 || codes[0] == 1) && (codes[1] == 0 || codes[1] == 1);
+}
+
+__device__ __forceinline__ DftPhase PhaseAt(
+    const BeamzDftGroupLaunch& monitors, float dt, int step_offset,
+    int monitor, int frequency_offset) {
+  DftPhase phase{};
+  const auto* codes = static_cast<const int32_t*>(monitors.codes.data);
+  const auto* counts = static_cast<const int32_t*>(monitors.counts.data);
+  const int interval = max(1, counts[5 * monitor + 2]);
+  const int64_t absolute_step =
+      static_cast<int64_t>(
+          static_cast<const int32_t *>(monitors.current_step.data)[0]) +
+      step_offset;
+  const float time = ObservationTime(dt, monitors, step_offset);
+  const auto *windows = static_cast<const float *>(monitors.windows.data);
+  const float start = windows[3 * monitor];
+  const float end = windows[3 * monitor + 1];
+  if (absolute_step % interval == 0 && time >= start && time <= end) {
+    phase.window = 1.0f;
+    if (codes[2 * monitor] == 1 && isfinite(end) && end > start) {
+      const float tau =
+          fminf(fmaxf((time - start) / (end - start), 0.0f), 1.0f);
+      phase.window = 0.5f * (1.0f - cosf(6.2831853071795864769f * tau));
+    }
+    const float frequency_hz = static_cast<const float *>(
+        monitors.frequencies.data)[frequency_offset];
+    sincosf(6.2831853071795864769f * frequency_hz * time, &phase.sine, &phase.cosine);
+  }
+  return phase;
+}
+
+__global__ void PrepareDftPhases(float dt, BeamzDftGroupLaunch monitors,
                                  int step_offset) {
   const int frequency = blockIdx.x * blockDim.x + threadIdx.x;
   const int monitor = blockIdx.y;
-  const int max_frequency_count =
-      static_cast<int>(monitors.frequencies.dims[1]);
-  if (monitor >= monitors.monitor_count || frequency >= max_frequency_count) {
-    return;
+  const int capacity = monitors.frequencies.dims[1];
+  if (monitor >= monitors.monitor_count || frequency >= capacity) return;
+  const int index = monitor * capacity + frequency;
+  const int offset = index + blockIdx.z * monitors.monitor_count * capacity;
+  const int count = static_cast<const int32_t*>(monitors.counts.data)[5 * monitor];
+  DftPhase phase{};
+  if (frequency < count && count <= capacity && ValidDftCodes(monitors, monitor)) {
+    phase = PhaseAt(monitors, dt, step_offset + blockIdx.z, monitor, index);
   }
-  const int frequency_offset = monitor * max_frequency_count + frequency;
-  const int phase_offset = frequency_offset + blockIdx.z *
-                                                  monitors.monitor_count *
-                                                  max_frequency_count;
-  step_offset += blockIdx.z;
-  float window = 0.0f;
-  float phase_sin = 0.0f;
-  float phase_cos = 0.0f;
-  const auto *counts = static_cast<const int32_t *>(monitors.counts.data);
-  const int frequency_count = counts[5 * monitor];
-  const int interval =
-      counts[5 * monitor + 2] > 0 ? counts[5 * monitor + 2] : 1;
-  const auto *codes = static_cast<const int32_t *>(monitors.codes.data);
-  if (frequency < frequency_count && frequency_count > 0 &&
-      frequency_count <= max_frequency_count &&
-      (codes[2 * monitor] == 0 || codes[2 * monitor] == 1) &&
-      (codes[2 * monitor + 1] == 0 || codes[2 * monitor + 1] == 1)) {
-    const int64_t absolute_step =
-        static_cast<int64_t>(
-            static_cast<const int32_t *>(monitors.current_step.data)[0]) +
-        step_offset;
-    const float time = ObservationTime(fields, monitors, step_offset);
-    const auto *windows = static_cast<const float *>(monitors.windows.data);
-    const float start = windows[3 * monitor];
-    const float end = windows[3 * monitor + 1];
-    if (absolute_step % interval == 0 && time >= start && time <= end) {
-      window = 1.0f;
-      if (codes[2 * monitor] == 1 && isfinite(end) && end > start) {
-        const float tau =
-            fminf(fmaxf((time - start) / (end - start), 0.0f), 1.0f);
-        window = 0.5f * (1.0f - cosf(6.2831853071795864769f * tau));
-      }
-      const float frequency_hz = static_cast<const float *>(
-          monitors.frequencies.data)[frequency_offset];
-      sincosf(6.2831853071795864769f * frequency_hz * time, &phase_sin,
-              &phase_cos);
+  static_cast<float*>(monitors.phase_window.data)[offset] = phase.window;
+  static_cast<float*>(monitors.phase_sin.data)[offset] = phase.sine;
+  static_cast<float*>(monitors.phase_cos.data)[offset] = phase.cosine;
+}
+
+__device__ __forceinline__ bool ScaleDft(
+    const BeamzDftGroupLaunch& monitors, int monitor, float dt, float& scale) {
+  if (static_cast<const int32_t*>(monitors.codes.data)[2 * monitor + 1] == 1) {
+    const float length = static_cast<const float*>(monitors.windows.data)[3 * monitor + 2];
+    if (!isfinite(length) || length <= 0.f) return false;
+    const auto* counts = static_cast<const int32_t*>(monitors.counts.data);
+    const int interval = max(1, counts[5 * monitor + 2]);
+    scale *= dt * static_cast<float>(interval) * 299792458.0f /
+             length / sqrtf(6.2831853071795864769f);
+  }
+  return true;
+}
+
+__device__ __forceinline__ float GatherDftSample(
+    const DftFields& fields, const BeamzDftGroupLaunch& monitors,
+    int monitor, int component, int point) {
+  const auto& field = fields.values[component];
+  const int neighbors = BeamzDftNeighbors(monitors.indices);
+  const int base = BeamzDftGatherBase(monitors.indices, monitor, component, point);
+  float sample = 0.f;
+  for (int neighbor = 0; neighbor < neighbors; ++neighbor) {
+    const int index = static_cast<const int32_t*>(monitors.indices.data)[base + neighbor];
+    if (index >= 0 && index < ElementCount(field)) {
+      sample += static_cast<const float*>(field.data)[BeamzPhysicalIndex(field, index)] *
+                static_cast<const float*>(monitors.weights.data)[base + neighbor];
     }
   }
-  static_cast<float *>(monitors.phase_window.data)[phase_offset] = window;
-  static_cast<float *>(monitors.phase_sin.data)[phase_offset] = phase_sin;
-  static_cast<float *>(monitors.phase_cos.data)[phase_offset] = phase_cos;
+  return sample;
 }
+
+struct DftRow {
+  int frequencies, points, weight, stride;
+  BeamzDftStorage storage;
+
+  __device__ DftRow() = default;
+  __device__ __forceinline__ DftRow(const BeamzDftGroupLaunch& monitors, int monitor) {
+    const auto* counts = static_cast<const int32_t*>(monitors.counts.data) + 5 * monitor;
+    frequencies = counts[0];
+    points = counts[1];
+    weight = counts[4];
+    stride = monitors.frequencies.dims[1];
+    storage = BeamzDftStorageFor(monitors, monitor, frequencies, points);
+  }
+
+  __device__ __forceinline__ bool Valid(const BeamzDftGroupLaunch& monitors) const {
+    const int64_t end = storage.offset + storage.count;
+    return frequencies > 0 && frequencies <= stride && points > 0 &&
+           points <= BeamzDftPointCapacity(monitors.indices) && storage.offset >= 0 &&
+           end <= monitors.dft_re.dims[0] && end <= monitors.dft_im.dims[0] &&
+           weight >= 0 && int64_t(weight) + frequencies <= monitors.dft_weight.dims[0];
+  }
+};
 
 __global__ void
 ScatterDftTranspose(const __grid_constant__ DftFields fields,
@@ -416,7 +360,7 @@ ScatterDftTranspose(const __grid_constant__ DftFields fields,
   const int point = blockIdx.x * blockDim.x + threadIdx.x;
   const int monitor = blockIdx.y / 6, component = blockIdx.y % 6;
   const auto* counts = static_cast<const int32_t*>(monitors.counts.data) + 5 * monitor;
-  const int nf = counts[0], np = counts[1], interval = max(1, counts[2]);
+  const int nf = counts[0], np = counts[1];
   const auto storage = BeamzDftStorageFor(monitors, monitor, nf, np);
   const int max_nf = monitors.frequencies.dims[1];
   const int max_points = BeamzDftPointCapacity(monitors.indices);
@@ -428,14 +372,7 @@ ScatterDftTranspose(const __grid_constant__ DftFields fields,
   const int phase_offset = (step * monitors.monitor_count + monitor) * max_nf;
   float scale = static_cast<const float*>(monitors.phase_window.data)[phase_offset];
   if (scale == 0.f) return;
-  const auto* codes = static_cast<const int32_t*>(monitors.codes.data);
-  if (codes[2 * monitor + 1] == 1) {
-    const float length = static_cast<const float*>(
-        monitors.windows.data)[3 * monitor + 2];
-    if (!isfinite(length) || length <= 0.f) return;
-    scale *= fields.dt * static_cast<float>(interval) * 299792458.0f /
-             length / sqrtf(6.2831853071795864769f);
-  }
+  if (!ScaleDft(monitors, monitor, fields.dt, scale)) return;
   const auto* re = static_cast<const float*>(monitors.dft_re.data) +
                    storage.offset + slot * nf * np + point;
   const auto* im = static_cast<const float*>(monitors.dft_im.data) +
@@ -461,124 +398,57 @@ ScatterDftTranspose(const __grid_constant__ DftFields fields,
   }
 }
 
+template <bool CachedPhase, int Batch = 1>
+__device__ __forceinline__ void AccumulateDftSample(
+    const DftFields& fields, const BeamzDftGroupLaunch& monitors, const DftRow& row,
+    int monitor, int component, int point, int first, bool owns_weight, int step = 0,
+    int packed_offset = -1) {
+  const int base = monitor * row.stride;
+  DftPhase phase{};
+  if constexpr (CachedPhase) {
+    phase.window = static_cast<const float*>(monitors.phase_window.data)[base + (Batch == 1 ? first : 0)];
+  } else {
+    if (threadIdx.x == 0) phase = PhaseAt(monitors, fields.dt, step, monitor, base + first);
+    phase.window = __shfl_sync(0xffffffff, phase.window, 0);
+    phase.sine = __shfl_sync(0xffffffff, phase.sine, 0);
+    phase.cosine = __shfl_sync(0xffffffff, phase.cosine, 0);
+  }
+  if (phase.window == 0.f || point >= row.points) return;
+  const int stop = Batch == 1 ? first + 1 : min(row.frequencies, first + Batch);
+  if (owns_weight && point == 0) {
+    for (int frequency = first; frequency < stop; ++frequency)
+      static_cast<float*>(monitors.dft_weight.data)[row.weight + frequency] += phase.window;
+  }
+  if (component < 0) return;
+  const int slot = BeamzDftSlot(monitors, monitor, component, row.storage.compact);
+  if (slot < 0) return;
+  const float sample = GatherDftSample(fields, monitors, monitor, component, point);
+  float scale = phase.window;
+  if (!ScaleDft(monitors, monitor, fields.dt, scale)) return;
+  for (int frequency = first; frequency < stop; ++frequency) {
+    if constexpr (CachedPhase) {
+      phase.cosine = static_cast<const float*>(monitors.phase_cos.data)[base + frequency];
+      phase.sine = static_cast<const float*>(monitors.phase_sin.data)[base + frequency];
+    }
+    const int output = packed_offset >= 0 ? packed_offset :
+        row.storage.offset + (slot * row.frequencies + frequency) * row.points + point;
+    static_cast<float*>(monitors.dft_re.data)[output] += scale * sample * phase.cosine;
+    static_cast<float*>(monitors.dft_im.data)[output] += scale * sample * phase.sine;
+  }
+}
+
 template <bool SingleMonitor, bool CachedPhase>
-__global__ void AccumulateDftGroups(DftFields fields,
-                                    BeamzDftGroupLaunch monitors,
-                                    int step_offset) {
+__global__ void AccumulateDftGroups(DftFields fields, BeamzDftGroupLaunch monitors, int step) {
   const int point = blockIdx.x * blockDim.x + threadIdx.x;
   const int frequency = blockIdx.y * blockDim.y + threadIdx.y;
   const int lane = blockIdx.z * blockDim.z + threadIdx.z;
   const int monitor = SingleMonitor ? 0 : lane / 6;
   const int component = SingleMonitor ? lane : lane % 6;
-  if constexpr (!SingleMonitor) {
-    if (monitor >= monitors.monitor_count) return;
-  }
-
-  const auto* counts = static_cast<const int32_t*>(monitors.counts.data);
-  const int frequency_count = counts[5 * monitor];
-  const int point_count = counts[5 * monitor + 1];
-  const int interval = counts[5 * monitor + 2] > 0
-                           ? counts[5 * monitor + 2]
-                           : 1;
-  const auto storage = BeamzDftStorageFor(monitors, monitor, frequency_count, point_count);
-  const int value_offset = storage.offset;
-  const int weight_offset = counts[5 * monitor + 4];
-  const int max_frequency_count = static_cast<int>(monitors.frequencies.dims[1]);
-  const int max_points = BeamzDftPointCapacity(monitors.indices);
-  if (frequency_count < 1 || frequency_count > max_frequency_count ||
-      point_count < 1 || point_count > max_points || value_offset < 0 ||
-      weight_offset < 0 || frequency >= frequency_count) {
-    return;
-  }
-  const int64_t value_count = storage.count;
-  if (static_cast<int64_t>(value_offset) + value_count >
-          monitors.dft_re.dims[0] ||
-      static_cast<int64_t>(value_offset) + value_count >
-          monitors.dft_im.dims[0] ||
-      static_cast<int64_t>(weight_offset) + frequency_count >
-          monitors.dft_weight.dims[0]) {
-    return;
-  }
-
-  const auto* codes = static_cast<const int32_t*>(monitors.codes.data);
-  if ((codes[2 * monitor] != 0 && codes[2 * monitor] != 1) ||
-      (codes[2 * monitor + 1] != 0 && codes[2 * monitor + 1] != 1)) {
-    return;
-  }
-  const auto* windows = static_cast<const float*>(monitors.windows.data);
-  float window = 0.0f;
-  float phase_sin = 0.0f;
-  float phase_cos = 0.0f;
-  if constexpr (CachedPhase) {
-    const int phase_offset = monitor * max_frequency_count + frequency;
-    window = static_cast<const float*>(monitors.phase_window.data)[phase_offset];
-    phase_sin = static_cast<const float*>(monitors.phase_sin.data)[phase_offset];
-    phase_cos = static_cast<const float*>(monitors.phase_cos.data)[phase_offset];
-    if (window == 0.0f) return;
-  } else if (threadIdx.x == 0) {
-    const int64_t absolute_step =
-        static_cast<int64_t>(
-            static_cast<const int32_t*>(monitors.current_step.data)[0]) +
-        step_offset;
-    const float time = ObservationTime(fields, monitors, step_offset);
-    const float start = windows[3 * monitor];
-    const float end = windows[3 * monitor + 1];
-    if (absolute_step % interval == 0 && time >= start && time <= end) {
-      window = 1.0f;
-      if (codes[2 * monitor] == 1 && isfinite(end) && end > start) {
-        const float tau =
-            fminf(fmaxf((time - start) / (end - start), 0.0f), 1.0f);
-        window = 0.5f * (1.0f - cosf(6.2831853071795864769f * tau));
-      }
-      const float frequency_hz =
-          static_cast<const float*>(monitors.frequencies.data)
-              [monitor * max_frequency_count + frequency];
-      sincosf(6.2831853071795864769f * frequency_hz * time, &phase_sin,
-              &phase_cos);
-    }
-  }
-  window = __shfl_sync(0xffffffff, window, 0);
-  phase_sin = __shfl_sync(0xffffffff, phase_sin, 0);
-  phase_cos = __shfl_sync(0xffffffff, phase_cos, 0);
-  if (window == 0.0f) return;
-  if (point >= point_count) return;
-  if (component == 0 && point == 0) {
-    static_cast<float*>(monitors.dft_weight.data)
-        [weight_offset + frequency] += window;
-  }
-  const int slot = BeamzDftSlot(monitors, monitor, component, storage.compact);
-  if (slot < 0) return;
-
-  const int neighbors = BeamzDftNeighbors(monitors.indices);
-  const int plan_base = BeamzDftGatherBase(monitors.indices, monitor, component, point);
-  const BeamzBuffer& field = fields.values[component];
-  float sample = 0.0f;
-  for (int neighbor = 0; neighbor < neighbors; ++neighbor) {
-    const int gather_offset = plan_base + neighbor;
-    const int field_offset =
-        static_cast<const int32_t*>(monitors.indices.data)[gather_offset];
-    if (field_offset >= 0 && field_offset < ElementCount(field)) {
-      sample += static_cast<const float*>(
-                    field.data)[BeamzPhysicalIndex(field, field_offset)] *
-                static_cast<const float*>(monitors.weights.data)[gather_offset];
-    }
-  }
-
-  float scale = window;
-  if (codes[2 * monitor + 1] == 1) {
-    const float length_unit = windows[3 * monitor + 2];
-    if (!isfinite(length_unit) || length_unit <= 0.0f) return;
-    scale *= fields.dt * static_cast<float>(interval) * 299792458.0f /
-             length_unit / sqrtf(6.2831853071795864769f);
-  }
-  const int accumulator_offset =
-      value_offset +
-      (slot * frequency_count + frequency) * point_count +
-      point;
-  static_cast<float*>(monitors.dft_re.data)[accumulator_offset] +=
-      scale * sample * phase_cos;
-  static_cast<float*>(monitors.dft_im.data)[accumulator_offset] +=
-      scale * sample * phase_sin;
+  if (!SingleMonitor && monitor >= monitors.monitor_count) return;
+  const DftRow row(monitors, monitor);
+  if (!row.Valid(monitors) || frequency >= row.frequencies || !ValidDftCodes(monitors, monitor)) return;
+  AccumulateDftSample<CachedPhase>(fields, monitors, row, monitor, component, point, frequency,
+                                    component == 0, step);
 }
 
 // Interpolation geometry is shared by both times and every frequency. Gather
@@ -642,21 +512,10 @@ AccumulateDftPair(const __grid_constant__ DftFields first,
   const int monitor = lane / 6, component = lane % 6;
   if (monitor >= monitors.monitor_count)
     return;
-  const auto *counts = static_cast<const int *>(monitors.counts.data);
-  const int nf = counts[5 * monitor], np = counts[5 * monitor + 1];
-  const int interval = max(1, counts[5 * monitor + 2]);
-  const auto storage = BeamzDftStorageFor(monitors, monitor, nf, np);
-  const int vo = storage.offset, wo = counts[5 * monitor + 4];
-  const int max_nf = monitors.frequencies.dims[1];
-  const int max_np = BeamzDftPointCapacity(monitors.indices);
-  if (nf < 1 || nf > max_nf || np < 1 || np > max_np || vo < 0 || wo < 0 ||
-      frequency >= nf || point >= np ||
-      vo + storage.count > monitors.dft_re.dims[0] ||
-      vo + storage.count > monitors.dft_im.dims[0] ||
-      static_cast<int64_t>(wo) + nf > monitors.dft_weight.dims[0])
-    return;
-  const int slot = BeamzDftSlot(monitors, monitor, component, storage.compact);
-  const int offset = vo + (max(0, slot) * nf + frequency) * np + point;
+  const DftRow row(monitors, monitor);
+  if (!row.Valid(monitors) || frequency >= row.frequencies || point >= row.points) return;
+  const int slot = BeamzDftSlot(monitors, monitor, component, row.storage.compact);
+  const int offset = row.storage.offset + (max(0, slot) * row.frequencies + frequency) * row.points + point;
   float re = 0.f, im = 0.f;
   if (slot >= 0) {
     re = static_cast<const float *>(monitors.dft_re.data)[offset];
@@ -665,11 +524,11 @@ AccumulateDftPair(const __grid_constant__ DftFields first,
   float weight = 0.f;
   if (component == 0 && point == 0)
     weight =
-        static_cast<const float *>(monitors.dft_weight.data)[wo + frequency];
+        static_cast<const float *>(monitors.dft_weight.data)[row.weight + frequency];
 #pragma unroll
   for (int sub = 0; sub < 2; ++sub) {
     const int po =
-        (sub * monitors.monitor_count + monitor) * max_nf + frequency;
+        (sub * monitors.monitor_count + monitor) * row.stride + frequency;
     const float window =
         static_cast<const float *>(monitors.phase_window.data)[po];
     if (window == 0.f)
@@ -680,25 +539,18 @@ AccumulateDftPair(const __grid_constant__ DftFields first,
       continue;
     const auto &fields = sub == 0 ? first : second;
     const int sample_offset =
-        ((monitor * 6 + component) * max_np + point) * 2 + sub;
+        ((monitor * 6 + component) * BeamzDftPointCapacity(monitors.indices) + point) * 2 + sub;
     const float sample =
         static_cast<const float *>(monitors.pair_samples.data)[sample_offset];
     float scale = window;
-    if (static_cast<const int *>(monitors.codes.data)[2 * monitor + 1] == 1) {
-      const float length =
-          static_cast<const float *>(monitors.windows.data)[3 * monitor + 2];
-      if (!isfinite(length) || length <= 0.f)
-        continue;
-      scale *= fields.dt * static_cast<float>(interval) * 299792458.0f /
-               length / sqrtf(6.2831853071795864769f);
-    }
+    if (!ScaleDft(monitors, monitor, fields.dt, scale)) continue;
     re += scale * sample *
           static_cast<const float *>(monitors.phase_cos.data)[po];
     im += scale * sample *
           static_cast<const float *>(monitors.phase_sin.data)[po];
   }
   if (component == 0 && point == 0)
-    static_cast<float *>(monitors.dft_weight.data)[wo + frequency] = weight;
+    static_cast<float *>(monitors.dft_weight.data)[row.weight + frequency] = weight;
   if (slot >= 0) {
     static_cast<float *>(monitors.dft_re.data)[offset] = re;
     static_cast<float *>(monitors.dft_im.data)[offset] = im;
@@ -715,59 +567,10 @@ __global__ void AccumulateDftReusedSamples(
   const int point = blockIdx.x * blockDim.x + threadIdx.x;
   const int monitor = blockIdx.y / 6, component = blockIdx.y % 6;
   const int first_frequency = blockIdx.z * kDftFrequencyBatch;
-  const int frequency_stop = first_frequency + kDftFrequencyBatch;
-  const auto* counts = static_cast<const int32_t*>(monitors.counts.data);
-  const int nf = counts[5 * monitor], np = counts[5 * monitor + 1];
-  const int interval = max(1, counts[5 * monitor + 2]);
-  const auto storage = BeamzDftStorageFor(monitors, monitor, nf, np);
-  const int vo = storage.offset, wo = counts[5 * monitor + 4];
-  const int max_nf = monitors.frequencies.dims[1];
-  const int max_np = BeamzDftPointCapacity(monitors.indices);
-  if (nf < 1 || nf > max_nf || np < 1 || np > max_np || point >= np ||
-      first_frequency >= nf || vo < 0 || wo < 0 ||
-      vo + storage.count > monitors.dft_re.dims[0] ||
-      vo + storage.count > monitors.dft_im.dims[0] ||
-      static_cast<int64_t>(wo) + nf > monitors.dft_weight.dims[0])
-    return;
-  const float window = static_cast<const float*>(monitors.phase_window.data)
-      [monitor * max_nf];
-  if (window == 0.f) return;
-  if (component == 0 && point == 0) {
-    for (int frequency = first_frequency; frequency < min(nf, frequency_stop);
-         ++frequency)
-      static_cast<float*>(monitors.dft_weight.data)[wo + frequency] += window;
-  }
-  const int slot = BeamzDftSlot(monitors, monitor, component, storage.compact);
-  if (slot < 0) return;
-  const auto& field = fields.values[component];
-  const int neighbors = BeamzDftNeighbors(monitors.indices);
-  const int base = BeamzDftGatherBase(monitors.indices, monitor, component, point);
-  float sample = 0.f;
-  for (int neighbor = 0; neighbor < neighbors; ++neighbor) {
-    const int index =
-        static_cast<const int32_t*>(monitors.indices.data)[base + neighbor];
-    if (index >= 0 && index < ElementCount(field))
-      sample += static_cast<const float*>(field.data)
-                    [BeamzPhysicalIndex(field, index)] *
-                static_cast<const float*>(monitors.weights.data)[base + neighbor];
-  }
-  float scale = window;
-  if (static_cast<const int32_t*>(monitors.codes.data)[2 * monitor + 1] == 1) {
-    const float length =
-        static_cast<const float*>(monitors.windows.data)[3 * monitor + 2];
-    if (!isfinite(length) || length <= 0.f) return;
-    scale *= fields.dt * static_cast<float>(interval) * 299792458.0f /
-             length / sqrtf(6.2831853071795864769f);
-  }
-  for (int frequency = first_frequency; frequency < min(nf, frequency_stop);
-         ++frequency) {
-    const int po = monitor * max_nf + frequency;
-    const int offset = vo + (slot * nf + frequency) * np + point;
-    static_cast<float*>(monitors.dft_re.data)[offset] +=
-        scale * sample * static_cast<const float*>(monitors.phase_cos.data)[po];
-    static_cast<float*>(monitors.dft_im.data)[offset] +=
-        scale * sample * static_cast<const float*>(monitors.phase_sin.data)[po];
-  }
+  const DftRow row(monitors, monitor);
+  if (!row.Valid(monitors) || first_frequency >= row.frequencies) return;
+  AccumulateDftSample<true, kDftFrequencyBatch>(fields, monitors, row, monitor, component,
+                                                 point, first_frequency, component == 0);
 }
 
 // Severe aperture/frequency mismatch makes a rectangular launch mostly empty.
@@ -778,63 +581,19 @@ __global__ void AccumulateDftPacked(
     const __grid_constant__ BeamzDftGroupLaunch monitors) {
   const int offset = blockIdx.x * blockDim.x + threadIdx.x;
   if (offset >= monitors.dft_re.dims[0]) return;
-  const auto* counts = static_cast<const int32_t*>(monitors.counts.data);
-  int monitor = 0, nf = 0, np = 0;
-  BeamzDftStorage storage{};
+  DftRow row;
+  int monitor = 0;
   for (; monitor < monitors.monitor_count; ++monitor) {
-    nf = counts[5 * monitor];
-    np = counts[5 * monitor + 1];
-    storage = BeamzDftStorageFor(monitors, monitor, nf, np);
-    if (nf > 0 && np > 0 && offset >= storage.offset &&
-        offset < storage.offset + storage.count) break;
+    row = DftRow(monitors, monitor);
+    if (row.frequencies > 0 && row.points > 0 && offset >= row.storage.offset &&
+        offset < row.storage.offset + row.storage.count) break;
   }
-  if (monitor == monitors.monitor_count) return;
-  const int vo = storage.offset;
-  const int max_nf = monitors.frequencies.dims[1];
-  const int max_np = BeamzDftPointCapacity(monitors.indices);
-  const int interval = max(1, counts[5 * monitor + 2]);
-  const int wo = counts[5 * monitor + 4];
-  if (nf > max_nf || np > max_np || vo < 0 || wo < 0 ||
-      vo + storage.count > monitors.dft_re.dims[0] ||
-      vo + storage.count > monitors.dft_im.dims[0] ||
-      static_cast<int64_t>(wo) + nf > monitors.dft_weight.dims[0] ||
-      offset >= monitors.dft_im.dims[0]) return;
-  const int slot = (offset - vo) / (nf * np);
-  const int component = BeamzDftComponent(monitors, monitor, slot, storage.compact);
-  const int frequency = ((offset - vo) / np) % nf;
-  const int point = (offset - vo) % np;
-  const float window = static_cast<const float*>(monitors.phase_window.data)
-      [monitor * max_nf + frequency];
-  if (window == 0.f) return;
-  if (slot == 0 && point == 0)
-    static_cast<float*>(monitors.dft_weight.data)[wo + frequency] += window;
-  if (component < 0 || BeamzDftSlot(monitors, monitor, component, storage.compact) < 0)
-    return;
-  const auto& field = fields.values[component];
-  const int neighbors = BeamzDftNeighbors(monitors.indices);
-  const int base = BeamzDftGatherBase(monitors.indices, monitor, component, point);
-  float sample = 0.f;
-  for (int neighbor = 0; neighbor < neighbors; ++neighbor) {
-    const int index =
-        static_cast<const int32_t*>(monitors.indices.data)[base + neighbor];
-    if (index >= 0 && index < ElementCount(field))
-      sample += static_cast<const float*>(field.data)
-                    [BeamzPhysicalIndex(field, index)] *
-                static_cast<const float*>(monitors.weights.data)[base + neighbor];
-  }
-  float scale = window;
-  if (static_cast<const int32_t*>(monitors.codes.data)[2 * monitor + 1] == 1) {
-    const float length =
-        static_cast<const float*>(monitors.windows.data)[3 * monitor + 2];
-    if (!isfinite(length) || length <= 0.f) return;
-    scale *= fields.dt * static_cast<float>(interval) * 299792458.0f /
-             length / sqrtf(6.2831853071795864769f);
-  }
-  const int po = monitor * max_nf + frequency;
-  static_cast<float*>(monitors.dft_re.data)[offset] +=
-      scale * sample * static_cast<const float*>(monitors.phase_cos.data)[po];
-  static_cast<float*>(monitors.dft_im.data)[offset] +=
-      scale * sample * static_cast<const float*>(monitors.phase_sin.data)[po];
+  if (monitor == monitors.monitor_count || !row.Valid(monitors)) return;
+  const int local = offset - row.storage.offset;
+  const int slot = local / (row.frequencies * row.points);
+  const int component = BeamzDftComponent(monitors, monitor, slot, row.storage.compact);
+  AccumulateDftSample<true>(fields, monitors, row, monitor, component, local % row.points,
+                            (local / row.points) % row.frequencies, slot == 0, 0, offset);
 }
 
 cudaError_t LaunchDftGroups(cudaStream_t stream, const BeamzLaunch &h_launch,
@@ -862,15 +621,8 @@ cudaError_t LaunchDftGroups(cudaStream_t stream, const BeamzLaunch &h_launch,
          {&monitors.phase_sin, &monitors.phase_cos, &monitors.phase_window})
       phase->data = static_cast<float *>(phase->data) + offset;
   } else if (cache_phase) {
-    const dim3 phase_threads(kTileX);
-    const dim3 phase_blocks(
-        (monitors.frequencies.dims[1] + phase_threads.x - 1) / phase_threads.x,
-        monitors.monitor_count);
-    PrepareDftPhases<<<phase_blocks, phase_threads, 0, stream>>>(
-        fields, monitors, step);
-    if (cudaError_t error = cudaPeekAtLastError(); error != cudaSuccess) {
-      return error;
-    }
+    const auto error = BeamzEnqueueDftPhases(stream, fields.dt, monitors, step, 1);
+    if (error != cudaSuccess) return error;
   }
   const int64_t rectangular_values = monitors.monitor_count * 6LL *
       BeamzDftPointCapacity(monitors.indices) * monitors.frequencies.dims[1];
@@ -978,14 +730,11 @@ cudaError_t BeamzEnqueueBatchedDftGroups(cudaStream_t stream,
 cudaError_t BeamzEnqueueDftPhases(cudaStream_t stream, float dt,
                                   const BeamzDftGroupLaunch &monitors,
                                   int32_t first_step, int32_t steps) {
-  DftFields fields{};
-  fields.dt = dt;
   const int frequencies = monitors.frequencies.dims[1];
   constexpr int phase_threads = 32;
   const dim3 phase_blocks((frequencies + phase_threads - 1) / phase_threads,
                           monitors.monitor_count, steps);
-  PrepareDftPhases<<<phase_blocks, phase_threads, 0, stream>>>(fields, monitors,
-                                                               first_step);
+  PrepareDftPhases<<<phase_blocks, phase_threads, 0, stream>>>(dt, monitors, first_step);
   return cudaGetLastError();
 }
 
@@ -1079,11 +828,8 @@ cudaError_t BeamzEnqueueDftPair(cudaStream_t stream, const BeamzLaunch &h1,
       samples.dims[3] != 2)
     return cudaErrorInvalidValue;
   const auto first = MakeDftFields(h1, e1), second = MakeDftFields(h2, e2);
-  const dim3 phase_blocks((monitors.frequencies.dims[1] + 31) / 32,
-                          monitors.monitor_count, 2);
-  PrepareDftPhases<<<phase_blocks, 32, 0, stream>>>(first, monitors, step);
-  if (auto error = cudaPeekAtLastError(); error != cudaSuccess)
-    return error;
+  const auto status = BeamzEnqueueDftPhases(stream, first.dt, monitors, step, 2);
+  if (status != cudaSuccess) return status;
   GatherDftPair<<<dim3((BeamzDftPointCapacity(monitors.indices) + 127) / 128,
                        monitors.monitor_count * 6),
                   128, 0, stream>>>(first, second, monitors);
