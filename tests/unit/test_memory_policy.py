@@ -213,3 +213,44 @@ def test_forced_mstep_reports_memory_limits(monkeypatch, policy, available):
     monkeypatch.setattr(memory, "cuda_available_bytes", lambda p: available)
     with pytest.raises(CudaBackendUnavailable, match="schedule='mstep'"):
         memory.check_mstep_workspace(program, plan, donate_state=False)
+
+
+def test_monitor_memory_report_uses_shapes_without_allocating_history():
+    import jax
+    import numpy as np
+
+    import beamz as bz
+    from beamz.simulation.observe import (
+        MONITOR_FIELDS,
+        _monitor_layout,
+        empty_monitor_values,
+    )
+
+    sim = bz.Simulation(
+        size=(0.8e-6, 0.6e-6, 0.4e-6),
+        resolution=0.1e-6,
+        time=np.arange(8) * 1e-17,
+        monitors=[
+            bz.FieldRecorder(("Ez", "Hx"), interval=3, name="frames"),
+            bz.FieldMonitor(
+                center=(0, 0, 0),
+                size=(0, 0.2e-6, 0.2e-6),
+                freqs=(2e14,),
+                fields=("Ez",),
+                name="dft",
+            ),
+        ],
+    )
+    program = sim.compile(backend="jax")
+    layout = _monitor_layout(program)
+    arrays = empty_monitor_values(program)
+    assert set(layout) == set(arrays) == set(MONITOR_FIELDS)
+    assert jax.tree_util.tree_structure(layout) == jax.tree_util.tree_structure(arrays)
+    for spec, value in zip(
+        jax.tree_util.tree_leaves(layout),
+        jax.tree_util.tree_leaves(arrays),
+        strict=True,
+    ):
+        assert isinstance(spec, jax.ShapeDtypeStruct)
+        assert spec.shape == value.shape
+        assert spec.dtype == value.dtype

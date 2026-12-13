@@ -41,6 +41,9 @@ mu_hx
 mu_hy
 mu_hz
 # CompiledGrid and UpdateCoefficients are populated and read by axis.
+CompiledGrid.Hx
+CompiledGrid.Hy
+CompiledGrid.Hz
 sigma_m_hx
 sigma_m_hy
 sigma_m_hz

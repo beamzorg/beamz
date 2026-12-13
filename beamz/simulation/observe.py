@@ -482,22 +482,14 @@ def monitor_dft_accumulator_dtype():
     return jnp.float64 if bool(jax.config.read("jax_enable_x64")) else jnp.float32
 
 
-MONITOR_FIELDS = (
-    "powers",
-    "timestamps",
-    "counts",
-    "freq_flux_re",
-    "freq_flux_im",
-    "freq_phase_re",
-    "freq_phase_im",
-    "dft_vec_re",
-    "dft_vec_im",
-    "dft_weight_sum",
-    "recorded_fields",
-    "recorded_steps",
-    "recorded_times",
-    "recorded_counts",
-)
+# Monitor state is a contiguous group in the public continuation tuple.
+_state_fields = SimulationState._fields
+MONITOR_FIELDS = _state_fields[_state_fields.index("powers") : _state_fields.index("t")]
+
+
+def _monitor_layout(program) -> dict[str, Any]:
+    """Get allocation shapes and dtypes without allocating any recording history."""
+    return jax.eval_shape(lambda: empty_monitor_values(program))
 
 
 def empty_monitor_values(
@@ -507,58 +499,56 @@ def empty_monitor_values(
     host_recorders: bool = False,
     virtual_dft: bool = False,
 ) -> dict[str, Any]:
-    specs = program.monitors
+    # The public SimulationState.initial() has no compiled monitor plan. Its
+    # placeholder arrays are JAX float32 even when global x64 mode is enabled.
+    specs = () if program is None else program.monitors
     value_count, weight_count = dft_sizes(specs)
-    dft_dtype = monitor_dft_accumulator_dtype()
-    xp = np if virtual_dft or not specs else jnp
+    dft_dtype = jnp.float32 if program is None else monitor_dft_accumulator_dtype()
+    xp = np if virtual_dft or (program is not None and not specs) else jnp
     zeros = np.zeros if host_recorders else jnp.zeros
-    steps = (
-        max(1, int(program.config.num_steps if num_steps is None else num_steps))
-        if specs
-        else 1
-    )
-    frames = [
-        (spec, (steps + spec.record_interval - 1) // spec.record_interval)
-        for spec in specs
-        if spec.recorder_index >= 0
+    steps = 1
+    if program is not None and specs:
+        steps = max(
+            1, int(program.config.num_steps if num_steps is None else num_steps)
+        )
+    capacities = [
+        (m, (steps + m.record_interval - 1) // m.record_interval)
+        for m in specs
+        if m.recorder_index >= 0 or m.accumulate_power
     ]
+    frames = [(m, n) for m, n in capacities if m.recorder_index >= 0]
+    field_dtype = program.grid.Ex.dtype if frames and program is not None else None
     records = max(
-        (
-            (steps + spec.record_interval - 1) // spec.record_interval
-            for spec in specs
-            if spec.accumulate_power
-        ),
-        default=int(bool(specs)),
+        (n for m, n in capacities if m.accumulate_power), default=int(bool(specs))
     )
     history = (len(specs), records)
-    spectral = (len(specs), max((spec.freq_count for spec in specs), default=0))
+    spectral = (len(specs), max((m.freq_count for m in specs), default=0))
 
-    def arena(count):
+    def arena(count: int):
         if virtual_dft:
             return np.broadcast_to(np.asarray(0, dtype=dft_dtype), (count,))
         return xp.zeros((count,), dtype=dft_dtype)
 
-    values = (
-        xp.zeros(history, np.float32),
-        xp.zeros(history, np.float32),
-        xp.zeros(len(specs), np.int32),
-        xp.zeros(spectral, np.float32),
-        xp.zeros(spectral, np.float32),
-        xp.ones(spectral, np.float32),
-        xp.zeros(spectral, np.float32),
-        arena(value_count),
-        arena(value_count),
-        arena(weight_count),
-        tuple(
-            zeros((capacity, *shape), dtype=program.grid.Ex.dtype)
-            for spec, capacity in frames
-            for shape in spec.field_shapes
+    return dict(
+        powers=xp.zeros(history, np.float32),
+        timestamps=xp.zeros(history, np.float32),
+        counts=xp.zeros(len(specs), np.int32),
+        freq_flux_re=xp.zeros(spectral, np.float32),
+        freq_flux_im=xp.zeros(spectral, np.float32),
+        freq_phase_re=xp.ones(spectral, np.float32),
+        freq_phase_im=xp.zeros(spectral, np.float32),
+        dft_vec_re=arena(value_count),
+        dft_vec_im=arena(value_count),
+        dft_weight_sum=arena(weight_count),
+        recorded_fields=tuple(
+            zeros((n, *shape), dtype=field_dtype)
+            for m, n in frames
+            for shape in m.field_shapes
         ),
-        tuple(zeros((capacity,), dtype=jnp.int32) for _, capacity in frames),
-        tuple(zeros((capacity,), dtype=jnp.float32) for _, capacity in frames),
-        tuple(zeros((), dtype=jnp.int32) for _ in frames),
+        recorded_steps=tuple(zeros((n,), dtype=jnp.int32) for _, n in frames),
+        recorded_times=tuple(zeros((n,), dtype=jnp.float32) for _, n in frames),
+        recorded_counts=tuple(zeros((), dtype=jnp.int32) for _ in frames),
     )
-    return dict(zip(MONITOR_FIELDS, values, strict=True))
 
 
 def _update_scalar(state, mon, fields, step, time, dt):

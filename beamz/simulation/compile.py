@@ -61,7 +61,7 @@ from beamz.simulation.region_materials import (
 )
 
 from .backend import _FIELD_PADDING, _CudaOptions, _resolve_run
-from .observe import MONITOR_FIELDS, empty_monitor_values
+from .observe import MONITOR_FIELDS, _monitor_layout
 from .sharding import (
     build_sharding_plan,
     lower_compiled_arrays,
@@ -1317,7 +1317,7 @@ def _compiled_memory_entries(program):
 
 def _compiled_memory_report(program):
     owned, referenced = _compiled_memory_entries(program)
-    runtime = empty_monitor_values(program)
+    runtime = _monitor_layout(program)
     for name in MONITOR_FIELDS:
         _add_memory_arrays(
             owned, f"monitor_state.{name}", runtime[name], "monitor_state", "runtime"
