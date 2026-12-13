@@ -112,14 +112,24 @@ def _structure_to_domain(structure, offset, domain_size):
     return structure.shift(*offset)
 
 
-def _shift_device_to_domain(device, offset, *, plane_2d):
-    # Simulation domains always use public xyz offsets. A 2D Gaussian source
-    # intentionally stores only its in-plane position, so lower the offset at
-    # this domain-normalization boundary rather than widening its standalone API.
-    position = getattr(device, "position", None)
-    if position is not None and len(position) == 2 and len(offset) == 3:
-        offset = in_plane_vector_2d(offset, plane_2d)
-    return device.shifted(offset)
+def _shift_devices(
+    devices: Sequence[Any] | None = (),
+    offset: tuple[float, ...] = (0.0, 0.0, 0.0),
+    plane: str = "xy",
+) -> tuple[Any, ...]:
+    # Only planar Gaussian positions use in-plane coordinates.
+    shifted = []
+    for device in devices or ():
+        position = getattr(device, "position", None)
+        planar = position is not None and len(position) == 2
+        shifted.append(
+            device.shifted(
+                in_plane_vector_2d(offset, plane)
+                if planar and len(offset) == 3
+                else offset
+            )
+        )
+    return tuple(shifted)
 
 
 def _normalize_plane_2d(plane) -> str:
@@ -133,25 +143,18 @@ def _normalize_plane_2d(plane) -> str:
 
 def _shift_grid_spec_to_domain(grid_spec, offset):
     """Translate public mesh constraints with their geometry and devices."""
+
+    def translate(point: tuple = ()) -> tuple:
+        return tuple(
+            None if v is None else v + d for v, d in zip(point, offset, strict=True)
+        )
+
     return replace(
         grid_spec,
         overrides=tuple(
-            replace(
-                item,
-                center=tuple(
-                    value + delta
-                    for value, delta in zip(item.center, offset, strict=True)
-                ),
-            )
-            for item in grid_spec.overrides
+            replace(x, center=translate(x.center)) for x in grid_spec.overrides
         ),
-        snapping_points=tuple(
-            tuple(
-                None if value is None else value + delta
-                for value, delta in zip(point, offset, strict=True)
-            )
-            for point in grid_spec.snapping_points
-        ),
+        snapping_points=tuple(map(translate, grid_spec.snapping_points)),
     )
 
 
@@ -552,16 +555,9 @@ class Simulation:
             time = np.arange(0.0, float(run_time) + 0.5 * dt, dt)
         if not is_3d:
             offset = grid_vector_to_physical_2d(offset, plane_2d)
-        if offset != (0.0, 0.0, 0.0):
-            sources = tuple(
-                _shift_device_to_domain(s, offset, plane_2d=plane_2d)
-                for s in (sources or ())
-            )
-            monitors = tuple(
-                _shift_device_to_domain(m, offset, plane_2d=plane_2d)
-                for m in (monitors or ())
-            )
-
+        if any(offset):
+            sources = _shift_devices(sources, offset, plane_2d)
+            monitors = _shift_devices(monitors, offset, plane_2d)
         if is_3d and polarization != "tm":
             raise ValueError("polarization applies only to 2D simulations.")
         if (
@@ -751,73 +747,46 @@ class Simulation:
             raise TypeError(
                 f"Unknown Simulation field(s): {', '.join(sorted(unknown))}."
             )
-        # Preserve the existing coordinate translation unless the design itself changes; replacement devices must be shifted into that normalized domain.
-        material_source_changed = "design" in changes or "material_grid" in changes
-        offset = (0.0, 0.0, 0.0) if material_source_changed else self.coordinate_offset
-        if offset != (0.0, 0.0, 0.0):
-            for name in ("sources", "monitors"):
-                if name in changes:
-                    changes[name] = tuple(
-                        _shift_device_to_domain(value, offset, plane_2d=self.plane_2d)
-                        for value in changes[name] or ()
-                    )
-        values.update(changes)
-        if "design" in changes and "material_grid" not in changes:
-            values["material_grid"] = None
-        if "material_grid" in changes and "design" not in changes:
-            values["design"] = None
-            if changes["material_grid"] is not None and "raster_options" not in changes:
-                values["raster_options"] = None
-        if self.material_grid is not None:
-            inverse_offset = tuple(-value for value in self.coordinate_offset)
-            for name in ("sources", "monitors"):
-                if material_source_changed and name in changes:
-                    continue
-                values[name] = tuple(
-                    _shift_device_to_domain(
-                        value, inverse_offset, plane_2d=self.plane_2d
-                    )
-                    for value in values[name] or ()
+        # Devices of retained designs use domain coordinates. Imported grids
+        # expect public coordinates and translate them in the constructor.
+        replacing = changes.keys() & {"design", "material_grid"}
+        offset = self.coordinate_offset
+        for key in ("sources", "monitors"):
+            if key in changes and not replacing and any(offset):
+                changes[key] = _shift_devices(changes[key], offset, self.plane_2d)
+            if self.material_grid is not None and not (replacing and key in changes):
+                inverse = tuple(-x for x in offset)
+                changes[key] = _shift_devices(
+                    changes.get(key, values[key]), inverse, self.plane_2d
                 )
-        # 4. Keep the two mutually exclusive time specifications mutually
-        # exclusive during reconstruction. A simulation originally created from
-        # run_time must regenerate its time grid when other fields change (for
-        # example, resolution can change dt). An explicit replacement time grid
-        # takes precedence over the stored run_time convenience specification.
+        values.update(changes)
+        if replacing == {"design"}:
+            values["material_grid"] = None
+        elif replacing == {"material_grid"}:
+            values["design"] = None
+            if changes["material_grid"] is not None:
+                values["raster_options"] = changes.get("raster_options")
+        # A run_time clock must be regenerated if mesh spacing changes.
         if "time" in changes and "run_time" not in changes:
             values["run_time"] = None
         elif "time" not in changes and (
             "run_time" in changes or self.run_time is not None
         ):
             values["time"] = None
-        public_grid_spec = values["grid_spec"]
-        if (
-            self.material_grid is None
-            and not material_source_changed
-            and public_grid_spec is not None
-            and offset != (0.0, 0.0, 0.0)
-        ):
-            # The retained design is already in domain coordinates, while mesh
-            # requests remain in public coordinates, just like replacement devices.
-            grid_offset = (
-                offset
-                if self.is_3d
-                else physical_vector_to_grid_2d(offset, self.plane_2d)
-            )
-            values["grid_spec"] = _shift_grid_spec_to_domain(
-                public_grid_spec, grid_offset
-            )
+        if replacing or self.material_grid is not None:
+            return type(self)(**values)
+        spec = values["grid_spec"]
+        local = (
+            offset if self.is_3d else physical_vector_to_grid_2d(offset, self.plane_2d)
+        )
+        if spec is not None and any(offset):
+            values["grid_spec"] = _shift_grid_spec_to_domain(spec, local)
         result = type(self)(**values)
-        # Keep constraints public so subsequent copies translate them exactly once.
-        object.__setattr__(result, "grid_spec", public_grid_spec)
-        if self.material_grid is None and not material_source_changed:
-            preserved_offset = offset
-            target_plane = str(values["plane_2d"])
-            if not self.is_3d and target_plane != self.plane_2d:
-                preserved_offset = grid_vector_to_physical_2d(
-                    physical_vector_to_grid_2d(offset, self.plane_2d), target_plane
-                )
-            object.__setattr__(result, "coordinate_offset", preserved_offset)
+        # Keep mesh constraints public so later copies translate exactly once.
+        object.__setattr__(result, "grid_spec", spec)
+        if not self.is_3d and str(values["plane_2d"]) != self.plane_2d:
+            offset = grid_vector_to_physical_2d(local, str(values["plane_2d"]))
+        object.__setattr__(result, "coordinate_offset", offset)
         return result
 
     @trace_preparation("material_grid")

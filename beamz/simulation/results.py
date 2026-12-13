@@ -16,7 +16,12 @@ from beamz.devices._immutable import immutable_snapshot, readonly_array
 from beamz.devices._placement import SnappedRegion
 from beamz.devices.monitors.compiler import CompiledMonitorSpec
 from beamz.devices.monitors.monitors import _Monitor
-from beamz.lattice import _FIELD_COMPONENTS, canonical_component_2d, public_component_2d
+from beamz.lattice import (
+    _ACTIVE_2D,
+    _CANONICAL_2D,
+    _FIELD_COMPONENTS,
+    public_component_2d,
+)
 
 from .model import CompiledGrid, SimulationState
 from .observe import (
@@ -293,10 +298,8 @@ def _snapshot_material_region(runtime_fields, crop, origin):
         return {
             k: np.asarray(
                 v[
-                    (
-                        slice(None),
-                        *(crop if k in ("epsilon", "mu", "mu_cell") else supports),
-                    )
+                    (slice(None),)
+                    + (crop if k in ("epsilon", "mu", "mu_cell") else supports)
                 ]
             )
             for k, v in values.items()
@@ -341,7 +344,7 @@ def material_region_for_monitor(
         return None
     axis = monitor.plane_normal
     permittivity = runtime_fields.permittivity
-    full_shape = tuple(int(value) for value in permittivity.shape)
+    full_shape = permittivity.shape
 
     grid = runtime_fields.geometry
     if permittivity.ndim == 3:
@@ -356,41 +359,40 @@ def material_region_for_monitor(
         from beamz.devices._placement import snap_axis_aligned_line_region_grid
 
         start, end = monitor.start, monitor.end
-        snapped_region = snap_axis_aligned_line_region_grid(start, end, grid)
-        if snapped_region is None:
+        snapped = snap_axis_aligned_line_region_grid(start, end, grid)
+        if snapped is None:
             return None
-        tangent = next(iter(snapped_region.intervals.values()))
+        tangent = next(iter(snapped.intervals.values()))
         if tangent.stop <= tangent.start:
             return None
         if axis not in {"x", "y"}:
             axis = "x" if abs(end[0] - start[0]) <= abs(end[1] - start[1]) else "y"
         dim = 1 if axis == "x" else 0
         plane = (
-            snapped_region.plane_index
-            if axis == snapped_region.normal_axis
+            snapped.plane_index
+            if axis == snapped.normal_axis
             else round((tangent.start + tangent.stop - 1) / 2)
         )
     else:
         return None
 
-    plane = int(np.clip(plane, 0, full_shape[dim] - 1))
     from beamz.devices.modes.plane import TENSOR_MODE_NORMAL_HALO
 
-    material_grid = runtime_fields.material_grid
-    halo = (
-        TENSOR_MODE_NORMAL_HALO
-        if material_grid.yee_tensors or getattr(material_grid, "magnetic_tensors", None)
-        else 0
-    )
-    start, stop = max(0, plane - 2 - halo), min(full_shape[dim], plane + 3 + halo)
-    crop = [slice(None)] * permittivity.ndim
-    crop[dim] = slice(start, stop)
-    origin = [0] * permittivity.ndim
-    origin[dim] = start
+    n = full_shape[dim]
+    plane = int(np.clip(plane, 0, n - 1))
+    material = runtime_fields.material_grid
+    radius = 2
+    if material.yee_tensors or getattr(material, "magnetic_tensors", None):
+        radius += TENSOR_MODE_NORMAL_HALO
+    start, stop = max(0, plane - radius), min(n, plane + radius + 1)
     key = dim, start, stop
     if cache is not None and key in cache:
         return cache[key]
-    region = _snapshot_material_region(runtime_fields, tuple(crop), origin)
+    crop = [slice(None)] * permittivity.ndim
+    crop[dim] = slice(start, stop)
+    region = _snapshot_material_region(
+        runtime_fields, tuple(crop), tuple(s.start or 0 for s in crop)
+    )
     if cache is not None:
         cache[key] = region
     return region
@@ -608,17 +610,16 @@ class SimulationMetadata:
         design = simulation.design
         shape = runtime_fields.permittivity.shape
         dims = len(shape)
-        shapes = {}
-        for name in _FIELD_COMPONENTS:
-            canonical = (
-                name
-                if simulation.is_3d
-                else canonical_component_2d(
-                    name, simulation.plane_2d, simulation.polarization
-                )
+        shapes: dict[str, tuple[int, ...]] = {c: (1, 1) for c in _FIELD_COMPONENTS}
+        names = (
+            {c: c for c in _FIELD_COMPONENTS}
+            if simulation.is_3d
+            else _CANONICAL_2D[simulation.polarization, simulation.plane_2d]
+        )
+        for public, component in names.items():
+            shapes[public] = getattr(
+                getattr(runtime_fields, component, None), "shape", (1, 1)
             )
-            component = getattr(runtime_fields, canonical, None) if canonical else None
-            shapes[name] = getattr(component, "shape", (1, 1))
         materials = None
         if store_full_materials:
             materials = _snapshot_material_region(
@@ -662,8 +663,8 @@ def _raw_dft_fields(
         values = np.empty(shape[1:], dtype=np.complex128)
         values.real = real[slot]
         values.imag = imag[slot]
-        if not config.is_3d and name in (
-            {"Ez", "Hx", "Hy"} if config.polarization_2d == "tm" else {"Ex", "Ey", "Hz"}
+        if not config.is_3d and name in _ACTIVE_2D.get(
+            config.polarization_2d, _ACTIVE_2D["te"]
         ):
             name, sign = public_component_2d(
                 name, config.plane_2d, config.polarization_2d
@@ -990,40 +991,35 @@ class MonitorResults:
         count = int(np.asarray(state.counts)[i])
         weights = np.asarray(state.dft_weight_sum)[spec.dft_weight_slice]
 
-        def history(values):
+        def history(values: Any) -> np.ndarray:
             return np.asarray(values[i, :count], dtype=float) if count else np.empty(0)
 
-        power_spectrum = (
-            np.asarray(state.freq_flux_re[i, :fc], dtype=np.float32)
-            + 1j * np.asarray(state.freq_flux_im[i, :fc], dtype=np.float32)
-            if spec.accumulate_frequency and fc > 0
-            else np.zeros((0,), dtype=np.complex64)
-        )
-        configured_frequencies = np.asarray(monitor.freqs, dtype=float).reshape(-1)
-        dft_frequencies = (
-            configured_frequencies[:fc]
-            if configured_frequencies.size >= fc
-            else np.asarray(spec.freq_hz[:fc], dtype=float)
-        )
+        spectrum = np.empty(0, dtype=np.complex64)
+        if spec.accumulate_frequency and fc > 0:
+            spectrum = np.asarray(
+                state.freq_flux_re[i, :fc], dtype=np.float32
+            ) + 1j * np.asarray(state.freq_flux_im[i, :fc], dtype=np.float32)
+        frequencies = np.asarray(monitor.freqs, dtype=float).reshape(-1)
+        if frequencies.size < fc:
+            frequencies = np.asarray(spec.freq_hz[:fc], dtype=float)
         return cls(
             monitor=monitor,
             fields={},
             power_history=history(state.powers),
             power_timestamps=history(state.timestamps),
-            power_spectrum=np.asarray(power_spectrum, dtype=np.complex64),
+            power_spectrum=spectrum,
             dft_fields=_OwnedFields(_raw_dft_fields(spec, state, config)),
-            dft_frequencies=dft_frequencies,
+            dft_frequencies=frequencies[:fc],
             dft_weight_sum=weights.astype(float, copy=False),
             dft_base_dt=float(config.dt),
             dft_amplitude_scale=1.0
             if np.iscomplexobj(getattr(state, "ex", 0.0))
             else 2.0,
-            resolution=float(config.resolution),
-            normal_axis=int(spec.normal_axis),
-            normal_sign=float(spec.normal_sign),
-            power_scale=float(spec.power_scale),
+            resolution=config.resolution,
+            normal_axis=spec.normal_axis,
+            normal_sign=spec.normal_sign,
+            power_scale=spec.power_scale,
             integration_weights=np.asarray(spec.integration_weights),
-            objective_value=None,
             sample_region=spec.sample_region,
         )
 
@@ -1120,9 +1116,7 @@ class SimulationResults:
                 )
         object.__setattr__(self, "monitors", MappingProxyType(dict(self.monitors)))
         object.__setattr__(self, "sources", immutable_snapshot(tuple(self.sources)))
-        launch_powers = tuple(self.source_launch_powers)
-        if not launch_powers:
-            launch_powers = (None,) * len(self.sources)
+        launch_powers = tuple(self.source_launch_powers) or (None,) * len(self.sources)
         if len(launch_powers) != len(self.sources):
             raise ValueError(
                 "SimulationResults.source_launch_powers must match the number of sources."
