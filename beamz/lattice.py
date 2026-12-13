@@ -252,20 +252,12 @@ def linear_interpolation_plan(source, target):
     target = np.asarray(target, dtype=np.float64).reshape(-1)
     if source.size == 0:
         raise ValueError("Yee interpolation source coordinates cannot be empty.")
-    if source.size == 1:
-        indices = np.zeros(target.size, dtype=np.int32)
-        return (
-            indices,
-            indices,
-            np.ones(target.size, dtype=np.float32),
-            np.zeros(target.size, dtype=np.float32),
-        )
-    high = np.clip(np.searchsorted(source, target, side="right"), 1, source.size - 1)
-    low = high - 1
-    low[target <= source[0]] = 0
-    high[target <= source[0]] = 0
-    low[target >= source[-1]] = source.size - 1
-    high[target >= source[-1]] = source.size - 1
+    high = np.searchsorted(source, target, side="right")
+    low = np.maximum(0, high - 1)
+    high = np.minimum(high, source.size - 1)
+    # Endpoints collapse to a single sample, including singleton axes.
+    low[target <= source[0]] = high[target <= source[0]] = 0
+    low[target >= source[-1]] = high[target >= source[-1]] = source.size - 1
     denominator = source[high] - source[low]
     alpha = np.divide(
         target - source[low],
@@ -273,11 +265,22 @@ def linear_interpolation_plan(source, target):
         out=np.zeros_like(target),
         where=(high != low) & (np.abs(denominator) > 0.0),
     )
-    weight_high = alpha.astype(np.float32)
-    weight_low = (1.0 - alpha).astype(np.float32)
-    weight_low[high == low] = 1.0
-    weight_high[high == low] = 0.0
-    return low.astype(np.int32), high.astype(np.int32), weight_low, weight_high
+    return (
+        low.astype(np.int32),
+        high.astype(np.int32),
+        (1.0 - alpha).astype(np.float32),
+        alpha.astype(np.float32),
+    )
+
+
+def _component_coordinates_m(
+    component: str, grid_shape: tuple, resolution: float, grid: Any
+) -> dict[str, np.ndarray]:
+    """Use the same physical sample locations in the plane gather and mode response."""
+    if grid is not None:
+        return component_coordinates_rectilinear(component, grid)
+    samples = component_coordinates_3d_um(component, grid_shape, float(resolution / µm))
+    return {axis: values * µm for axis, values in samples.items()}
 
 
 def normal_plane_wave_transfer(
@@ -296,16 +299,9 @@ def normal_plane_wave_transfer(
     before normalizing the measured basis to unit discrete Poynting flux.
     Transverse quadrature and temporal leapfrog phases are separate operations.
     """
-    coordinates = (
-        component_coordinates_rectilinear(component, grid)
-        if grid is not None
-        else {
-            key: value * float(µm)
-            for key, value in component_coordinates_3d_um(
-                component, grid_shape, float(resolution / µm)
-            ).items()
-        }
-    )[axis]
+    coordinates = _component_coordinates_m(component, grid_shape, resolution, grid)[
+        axis
+    ]
     low, high, wlow, whigh = linear_interpolation_plan(coordinates, [plane_position])
     phase = np.exp(1j * wave_number * (coordinates - plane_position))
     return complex((wlow * phase[low] + whigh * phase[high])[0])
@@ -336,55 +332,25 @@ def _component_plane_plan_3d(
     field_shape: tuple[int, int, int],
     grid=None,
 ):
-    axis0, axis1 = plane_axes_3d(normal_axis)
-    if grid is None:
-        component_coords = {
-            axis: values * µm
-            for axis, values in component_coordinates_3d_um(
-                component,
-                grid_shape,
-                float(resolution / µm),
-            ).items()
-        }
-    else:
-        offsets = component_axis_offsets_3d(component)
-        component_coords = {
-            axis: (
-                np.asarray(grid.axis_edges(axis))
-                if offsets[axis] == 0.0
-                else np.asarray(grid.centers(axis))
-            )
-            for axis in ("x", "y", "z")
-        }
-    lengths: dict[str, int] = dict(zip(("z", "y", "x"), field_shape, strict=True))
-    source0 = np.asarray(component_coords[axis0])[: lengths[axis0]]
-    source1 = np.asarray(component_coords[axis1])[: lengths[axis1]]
-    source_normal = np.asarray(component_coords[normal_axis])[: lengths[normal_axis]]
-    # A sample plane is a Cartesian product. Interpolate each axis once, then
-    # form only the corner channels needed by the native and JAX gather ABI.
-    coords0, coords1 = (np.asarray(values).reshape(-1) for values in coordinates)
-    plans = (
-        linear_interpolation_plan(source0, coords0),
-        linear_interpolation_plan(source1, coords1),
-        linear_interpolation_plan(
-            source_normal, np.full(1, plane_position, dtype=coords0.dtype)
-        ),
-    )
+    axes = (*plane_axes_3d(normal_axis), normal_axis)
+    sources = _component_coordinates_m(component, grid_shape, resolution, grid)
+    lengths = dict(zip("zyx", field_shape, strict=True))
+    # A Cartesian product only needs one interpolation per coordinate axis.
+    coords0, coords1 = map(np.ravel, coordinates)
+    position = np.full(1, plane_position, dtype=coords0.dtype)
+    plans = [
+        linear_interpolation_plan(sources[axis][: lengths[axis]], target)
+        for axis, target in zip(axes, (coords0, coords1, position), strict=True)
+    ]
     shape = (coords0.size, coords1.size)
     size = math.prod(shape)
     dtype = np.int64 if math.prod(field_shape) > np.iinfo(np.int32).max else np.int32
     if not size:
         return np.empty((0, 8), dtype), np.empty((0, 8), np.float32)
-    strides: dict[str, int] = dict(
-        zip(
-            ("z", "y", "x"),
-            (field_shape[1] * field_shape[2], field_shape[2], 1),
-            strict=True,
-        )
-    )
+    strides = {"z": field_shape[1] * field_shape[2], "y": field_shape[2], "x": 1}
     offsets = [
         [index.astype(dtype, copy=False) * strides[axis] for index in plan[:2]]
-        for plan, axis in zip(plans, (axis0, axis1, normal_axis), strict=True)
+        for plan, axis in zip(plans, axes, strict=True)
     ]
     weights = [plan[2:] for plan in plans]
     threshold = 4.0 * np.finfo(np.float32).eps
