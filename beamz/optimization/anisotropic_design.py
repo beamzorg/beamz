@@ -33,6 +33,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from beamz import lattice
 from beamz._cache_tokens import cache_token
 from beamz.constitutive import (
     collocate_yee_component,
@@ -46,13 +47,6 @@ from beamz.design.anisotropic import (
     packed_to_matrix,
 )
 from beamz.design.materials import Material
-from beamz.lattice import (
-    _ACTIVE_2D,
-    _FIELD_COMPONENTS,
-    _TENSOR,
-    _axis_index,
-    component_shapes,
-)
 
 
 def _validate_design_material(material, name: str) -> None:
@@ -152,9 +146,11 @@ class AnisotropicDesignBinding:
         self.mask = np.asarray(mask, dtype=bool)
         shape = tuple(material_grid.shape)
         pol = material_grid.polarization or "tm"
-        active = _FIELD_COMPONENTS if len(shape) == 3 else _ACTIVE_2D[pol]
+        active = (
+            lattice._FIELD_COMPONENTS if len(shape) == 3 else lattice._ACTIVE_2D[pol]
+        )
         self.components = tuple(c for c in active if c.startswith("E"))
-        shapes = component_shapes(shape, pol)
+        shapes = lattice.component_shapes(shape, pol)
         self.shapes = {c: shapes[c] for c in self.components}
         self.node_shape = tuple(n + 1 for n in shape)
         self.coupled = len(self.components) > 1
@@ -168,7 +164,7 @@ class AnisotropicDesignBinding:
         if self.coupled:
             sites["Node"] = self.node_shape
         for c, extent in sites.items():
-            name = _TENSOR[c]
+            name = lattice._TENSOR[c]
             if name in material_grid.yee_tensors:
                 base = expand_packed(material_grid.yee_tensors[name])
             else:
@@ -176,7 +172,7 @@ class AnisotropicDesignBinding:
                     [_collocate_numpy(v, c, extent) for v in self.base_cell]
                 )
                 if c != "Node" and name in material_grid.yee_materials:
-                    base[_axis_index(c)] = material_grid.yee_materials[name]
+                    base[lattice._axis_index(c)] = material_grid.yee_materials[name]
             self.base_supports[c] = base
             self.mask_supports[c] = _collocate_numpy(mask_cells, c, extent)
         self.eps = [
@@ -275,15 +271,15 @@ class AnisotropicDesignBinding:
             k: np.asarray(v, dtype=np.float64) for k, v in self.supports(rho).items()
         }
         cell = np.asarray(self._cell_tensor(rho), dtype=np.float64)
-        indices = [_axis_index(c) for c in self.components]
+        indices = [lattice._axis_index(c) for c in self.components]
         grid = self.material_grid
         yee_materials = dict(grid.yee_materials)
         for c in self.components:
-            yee_materials[_TENSOR[c]] = supports[c][_axis_index(c)]
+            yee_materials[lattice._TENSOR[c]] = supports[c][lattice._axis_index(c)]
         full = any(np.any(np.abs(v[3:]) > 1e-10) for v in supports.values())
         yee_tensors = dict(grid.yee_tensors)
         if full:
-            yee_tensors.update({_TENSOR[c]: v for c, v in supports.items()})
+            yee_tensors.update({lattice._TENSOR[c]: v for c, v in supports.items()})
         fractions = [
             (entry.medium, np.asarray(self._fraction(entry, rho)))
             for entry in self.entries
@@ -319,12 +315,14 @@ class AnisotropicDesignBinding:
         if not coefficients.e_inverse_offdiagonal.size:
             from beamz.simulation.differentiable import _bind_permittivity
 
-            values = ((c, supports[c][_axis_index(c)]) for c in self.components)
+            values = ((c, supports[c][lattice._axis_index(c)]) for c in self.components)
             return _bind_permittivity(program, values)
         updates = {}
         for c in self.components:
             inverse = inverse_permittivity_components(supports[c], xp=jnp)
-            updates["e_inverse_diagonal_" + c[-1]] = inverse[..., _axis_index(c)]
+            updates["e_inverse_diagonal_" + c[-1]] = inverse[
+                ..., lattice._axis_index(c)
+            ]
         if self.coupled:
             inverse = inverse_permittivity_components(supports["Node"], xp=jnp)
             updates["e_inverse_offdiagonal"] = inverse[..., 3:]
@@ -369,7 +367,7 @@ class AnisotropicDesignBinding:
         diagonal = []
         for c, part, _ in box._sites:
             local = supports[c][(slice(None), *part)]
-            i = _axis_index(c)
+            i = lattice._axis_index(c)
             diagonal.append(
                 inverse_permittivity_components(local, xp=jnp)[..., i]
                 if full

@@ -6,14 +6,8 @@ from typing import Any
 
 import numpy as np
 
+from beamz import lattice
 from beamz.devices._placement import SnappedRegion, _monitor_plane
-from beamz.lattice import (
-    common_grid_shape_3d,
-    component_coordinates_2d_um,
-    component_coordinates_3d_um,
-    component_coordinates_rectilinear,
-    yee_plane_coordinates_3d,
-)
 
 
 def _component_coordinates(
@@ -28,14 +22,14 @@ def _component_coordinates(
 ) -> dict[str, np.ndarray]:
     # Rectilinear edges are in metres. Uniform Yee coordinates are in micrometres.
     if grid is not None:
-        values = component_coordinates_rectilinear(
+        values = lattice.component_coordinates_rectilinear(
             name, grid, plane=plane or None, polarization=polarization
         )
         return values if unit == 1.0 else {axis: v / unit for axis, v in values.items()}
     values = (
-        component_coordinates_2d_um(name, shape, step_um, plane, polarization)
+        lattice.component_coordinates_2d_um(name, shape, step_um, plane, polarization)
         if plane
-        else component_coordinates_3d_um(name, shape, step_um)
+        else lattice.component_coordinates_3d_um(name, shape, step_um)
     )
     return {axis: v * (1e-6 / unit) for axis, v in values.items()}
 
@@ -50,14 +44,14 @@ def monitor_plane_coordinates_3d(
     grid = getattr(metadata, "grid", None)
     if region is None:
         shape = (
-            common_grid_shape_3d(getattr(metadata, "fields", None))
+            lattice.common_grid_shape_3d(getattr(metadata, "fields", None))
             if grid is None
             else None
         )
         region = _monitor_plane(
             monitor, grid, getattr(metadata, "resolution", None), shape
         )
-    coord0, coord1 = yee_plane_coordinates_3d(
+    coord0, coord1 = lattice.yee_plane_coordinates_3d(
         monitor.center, monitor.size, monitor.plane_normal, region, grid=grid
     )
     return region, np.asarray(coord0, dtype=float), np.asarray(coord1, dtype=float)

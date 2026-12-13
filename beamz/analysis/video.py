@@ -8,14 +8,11 @@ from typing import Any
 
 import numpy as np
 
+from beamz import lattice
 from beamz.analysis._coordinates import (
     _axis_extent,
     _component_coordinates,
     monitor_plane_coordinates_3d,
-)
-from beamz.lattice import (
-    coordinates_in_public_frame,
-    plane_axes_3d,
 )
 from beamz.simulation.results import MonitorResults, SimulationResults
 
@@ -113,7 +110,7 @@ def _video_data(results, recording, *, field, plane, index):
                 "a 2D line recorder cannot be exported as a field video."
             )
         normal = monitor.plane_normal
-        vertical, horizontal = plane_axes_3d(normal)
+        vertical, horizontal = lattice.plane_axes_3d(normal)
         region, coord0, coord1 = monitor_plane_coordinates_3d(
             metadata, monitor, region=recording.sample_region
         )
@@ -160,7 +157,7 @@ def _video_data(results, recording, *, field, plane, index):
             )
         selected %= size
         frames = planes[selected]
-        vertical, horizontal = plane_axes_3d(normal)
+        vertical, horizontal = lattice.plane_axes_3d(normal)
     else:
         horizontal, vertical = metadata.plane_2d
 
@@ -173,7 +170,7 @@ def _video_data(results, recording, *, field, plane, index):
         polarization=metadata.polarization_2d,
         unit=_UM,
     )
-    coordinates = coordinates_in_public_frame(local, offsets_um)
+    coordinates = lattice.coordinates_in_public_frame(local, offsets_um)
     x_extent = _axis_extent(coordinates[horizontal], fallback_step=resolution_um)
     y_extent = _axis_extent(coordinates[vertical], fallback_step=resolution_um)
     label = None

@@ -7,16 +7,10 @@ from typing import Any
 
 import numpy as np
 
+from beamz import lattice
 from beamz.devices.modes.fields import _normalize_profiles
-from beamz.lattice import (
-    normal_plane_wave_transfer,
-)
 
-from .geometry import (
-    _analysis_grid,
-    _indexed_coordinates,
-    _monitor_component_plane_coords_3d,
-)
+from . import geometry
 
 
 def _interpolate_plane_matrix_2d(
@@ -57,7 +51,7 @@ def _colocate_monitor_component_matrix_3d(
     target0: np.ndarray,
     target1: np.ndarray,
 ) -> np.ndarray:
-    src0, src1 = _monitor_component_plane_coords_3d(
+    src0, src1 = geometry._monitor_component_plane_coords_3d(
         sim,
         monitor,
         component,
@@ -116,7 +110,7 @@ def _colocate_field_components_to_projection_3d(
 def _discrete_mode_samples(
     sim: Any, mode: Any, profiles: Mapping, axis: str, components: tuple, targets: tuple
 ) -> dict[str, np.ndarray]:
-    grid = _analysis_grid(sim)
+    grid = geometry._analysis_grid(sim)
     if grid is not None and grid.metric_kind == "isotropic_uniform":
         grid = None
     samples = {}
@@ -127,7 +121,7 @@ def _discrete_mode_samples(
         arr = np.asarray(profiles[name], dtype=np.complex128)
         if arr.ndim == 1:
             arr = arr[:, None]
-        first, second = _indexed_coordinates(sim, name, index, axis, grid)
+        first, second = geometry._indexed_coordinates(sim, name, index, axis, grid)
         rows, cols = min(len(arr), len(first)), min(arr.shape[1], len(second))
         if rows and cols:
             samples[name] = _interpolate_plane_matrix_2d(
@@ -163,7 +157,7 @@ def _sample_modal_basis_normal_3d(
     """
     sampled = {}
     for name, values in profiles.items():
-        transfer = normal_plane_wave_transfer(
+        transfer = lattice.normal_plane_wave_transfer(
             name,
             axis=axis,
             plane_position=plane_position,

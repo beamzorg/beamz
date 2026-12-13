@@ -12,6 +12,7 @@ from typing import Any, Literal
 
 import numpy as np
 
+from beamz import lattice
 from beamz._cache_tokens import cache_token
 from beamz._helpers import env_bool, positive_float
 
@@ -40,12 +41,6 @@ from beamz.devices.monitors.monitors import (
     _Monitor,
 )
 from beamz.devices.sources import CANONICAL_SOURCE_TYPES
-from beamz.lattice import (
-    grid_vector_to_physical_2d,
-    in_plane_vector_2d,
-    normalize_polarization_2d,
-    physical_vector_to_grid_2d,
-)
 from beamz.simulation.compile import CompiledProgramKey as CompiledProgramKey
 from beamz.simulation.compile import (
     _resolved_setup_device_context as _resolved_setup_device_context,
@@ -124,7 +119,7 @@ def _shift_devices(
         planar = position is not None and len(position) == 2
         shifted.append(
             device.shifted(
-                in_plane_vector_2d(offset, plane)
+                lattice.in_plane_vector_2d(offset, plane)
                 if planar and len(offset) == 3
                 else offset
             )
@@ -494,7 +489,7 @@ class Simulation:
         normalize_source: int | None = 0,
         raster_options=None,
     ):
-        polarization = normalize_polarization_2d(polarization)
+        polarization = lattice.normalize_polarization_2d(polarization)
         plane_2d = _normalize_plane_2d(plane_2d)
         if time is not None and run_time is not None:
             raise ValueError("Pass only one of time=... or run_time=....")
@@ -554,7 +549,7 @@ class Simulation:
             dt = clock.resolve_time_step(grid, dims=3 if is_3d else 2)
             time = np.arange(0.0, float(run_time) + 0.5 * dt, dt)
         if not is_3d:
-            offset = grid_vector_to_physical_2d(offset, plane_2d)
+            offset = lattice.grid_vector_to_physical_2d(offset, plane_2d)
         if any(offset):
             sources = _shift_devices(sources, offset, plane_2d)
             monitors = _shift_devices(monitors, offset, plane_2d)
@@ -777,7 +772,9 @@ class Simulation:
             return type(self)(**values)
         spec = values["grid_spec"]
         local = (
-            offset if self.is_3d else physical_vector_to_grid_2d(offset, self.plane_2d)
+            offset
+            if self.is_3d
+            else lattice.physical_vector_to_grid_2d(offset, self.plane_2d)
         )
         if spec is not None and any(offset):
             values["grid_spec"] = _shift_grid_spec_to_domain(spec, local)
@@ -785,7 +782,7 @@ class Simulation:
         # Keep mesh constraints public so later copies translate exactly once.
         object.__setattr__(result, "grid_spec", spec)
         if not self.is_3d and str(values["plane_2d"]) != self.plane_2d:
-            offset = grid_vector_to_physical_2d(local, str(values["plane_2d"]))
+            offset = lattice.grid_vector_to_physical_2d(local, str(values["plane_2d"]))
         object.__setattr__(result, "coordinate_offset", offset)
         return result
 

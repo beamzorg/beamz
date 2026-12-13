@@ -16,15 +16,8 @@ import jax.numpy as jnp
 import numpy as np
 
 import beamz.simulation.kernels as ops
+from beamz import _region_array
 from beamz._cache_tokens import HashToken, cache_token
-from beamz._region_array import (
-    RegionArray,
-    any_nonzero,
-    broadcast_base,
-    constant_array,
-    tiles,
-    uniform_value,
-)
 from beamz.design.discretization import MaterialGrid
 from beamz.devices._boundary_compile import BoundaryData, lower_boundaries
 from beamz.devices._immutable import immutable_snapshot
@@ -38,6 +31,7 @@ from beamz.lattice import (
     component_shapes,
     yee_curl_terms,
 )
+from beamz.simulation import region_materials
 from beamz.simulation.model import (
     BoundaryPlan,
     CompiledGrid,
@@ -53,12 +47,6 @@ from beamz.simulation.model import (
     UpdateCoefficients,
 )
 from beamz.simulation.preparation_trace import preparation_phase, trace_preparation
-from beamz.simulation.region_materials import (
-    electric_coefficients,
-    magnetic_coefficients,
-    mapped_material,
-    sample_material,
-)
 
 from .backend import _FIELD_PADDING, _CudaOptions, _resolve_run
 from .observe import MONITOR_FIELDS, _monitor_layout
@@ -134,7 +122,9 @@ def _elide_zero_conductivity_grid(value):
 
     # Zero padding/disabled state explicitly so non-physical cells cannot inject
     # energy.
-    if (isinstance(value, RegionArray) or np.size(value)) and not any_nonzero(value):
+    if (
+        isinstance(value, _region_array.RegionArray) or np.size(value)
+    ) and not _region_array.any_nonzero(value):
         return jnp.asarray(0, dtype=getattr(value, "dtype", jnp.float32))
     return value
 
@@ -142,10 +132,10 @@ def _elide_zero_conductivity_grid(value):
 def _elide_uniform_grid(value, *, compact=False):
     """Represent an exactly uniform CUDA coefficient with one scalar value."""
 
-    first = uniform_value(value)
+    first = _region_array.uniform_value(value)
     if first is None:
         return (
-            broadcast_base(value)
+            _region_array.broadcast_base(value)
             if compact and isinstance(value, np.ndarray)
             else value
         )
@@ -162,24 +152,24 @@ def _permeable_h_coefficients(
     if mu.ndim == 0 and float(np.asarray(mu)) == 1:
         return precompute(sigma, dt)
     if (
-        isinstance(mu, RegionArray)
-        or isinstance(sigma, RegionArray)
+        isinstance(mu, _region_array.RegionArray)
+        or isinstance(sigma, _region_array.RegionArray)
         or isinstance(mu, np.ndarray)
         and 0 in mu.strides
     ):
         shape = mu.shape if mu.ndim else sigma.shape
         base = np.asarray(ops.precompute_h_update_coefficients(np.float32(0), dt)[1])
-        alpha = mapped_material(
+        alpha = region_materials.mapped_material(
             shape,
             lambda a, b: (a / b) * np.float32(dt) / np.float32(2 * ops.MU_0),
             sigma,
             mu,
         )
         return (
-            mapped_material(
+            region_materials.mapped_material(
                 shape, lambda a: (np.float32(1) - a) / (np.float32(1) + a), alpha
             ),
-            mapped_material(
+            region_materials.mapped_material(
                 shape, lambda a, b: (base / b) / (np.float32(1) + a), alpha, mu
             ),
         )
@@ -416,7 +406,7 @@ def _compile_grid(
     field_dtype = jnp.complex64 if complex_fields else jnp.float32
     components = {
         component: (
-            constant_array(shape, 0, dtype=field_dtype)
+            _region_array.constant_array(shape, 0, dtype=field_dtype)
             if region_setup or request.run.backend in {"cuda_streamed", "cuda_mstep"}
             else jnp.zeros(shape, dtype=field_dtype)
         )
@@ -448,14 +438,16 @@ def _compile_grid(
         from beamz._plane_array import plane_owner
 
         for name, raw in boundary_data.yee_materials.items():
-            value = raw if isinstance(raw, RegionArray) else array(raw)
+            value = raw if isinstance(raw, _region_array.RegionArray) else array(raw)
             if (
                 region_setup
                 and value.ndim
-                and not isinstance(value, RegionArray)
+                and not isinstance(value, _region_array.RegionArray)
                 and plane_owner(value) is None
             ):
-                value = RegionArray(value.shape, value.dtype, value.__getitem__)
+                value = _region_array.RegionArray(
+                    value.shape, value.dtype, value.__getitem__
+                )
             direct[name] = value
 
     def seam(value: Any) -> Any:
@@ -473,7 +465,7 @@ def _compile_grid(
     materials = _assemble_materials(
         SimpleNamespace(**values),
         direct,
-        regional=sample_material if region_setup else None,
+        regional=region_materials.sample_material if region_setup else None,
         seam=seam if boundary_data.periodic_axes else None,
     )
     return CompiledGrid(**values, materials=materials, **dict(materials.items()))
@@ -503,7 +495,7 @@ def _compile_boundary(
 def _minimum_material(values: Any = "") -> float:
     from beamz._plane_array import material_planes
 
-    array = broadcast_base(np.asarray(values))
+    array = _region_array.broadcast_base(np.asarray(values))
     physical = material_planes(array, unique=True)
     if physical is not None:
         return min(float(np.min(plane)) for plane in physical)
@@ -541,7 +533,7 @@ def _check_magnetic_cfl(request: Any = "") -> None:
     for tensor in materials.yee_tensors.values():
         if tensor.shape[0] != 6:
             continue
-        for part in tiles(tensor.shape[1:], tensor.dtype, budget=1 << 18):
+        for part in _region_array.tiles(tensor.shape[1:], tensor.dtype, budget=1 << 18):
             block = tensor[(slice(None), *part)]
             matrix = np.zeros((*block.shape[1:], 3, 3), dtype=np.float64)
             for axis in range(3):
@@ -644,7 +636,7 @@ def _electric_pairs(
 
     def component(shape, sigma, epsilon, region):
         pair = (
-            electric_coefficients(shape, sigma, epsilon, config.dt)
+            region_materials.electric_coefficients(shape, sigma, epsilon, config.dt)
             if region_setup
             else ops.precompute_e_update_coefficients(
                 shape, sigma, epsilon, config.dt, region
@@ -705,15 +697,15 @@ def _compile_coefficients(
     empty = jnp.zeros((0, 0, 0), dtype=jnp.float32)
     compute_h = (
         not use_material_grids
-        or uniform_value(request.materials.permeability) != 1
+        or _region_array.uniform_value(request.materials.permeability) != 1
         or any(
-            uniform_value(value) != 1
+            _region_array.uniform_value(value) != 1
             for name, value in request.materials.yee_materials.items()
             if name.startswith("mu_h")
         )
     )
     precompute_h = (
-        magnetic_coefficients
+        region_materials.magnetic_coefficients
         if region_setup and not native
         else ops.precompute_h_update_coefficients
     )

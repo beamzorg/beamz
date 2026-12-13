@@ -10,11 +10,7 @@ import numpy as np
 
 from beamz._region_array import active_bounds
 from beamz.const import EPS_0
-from beamz.simulation.interface_dispersion import (
-    advance_interface,
-    compile_interfaces,
-    interface_history,
-)
+from beamz.simulation import interface_dispersion
 
 
 @dataclass(frozen=True)
@@ -110,7 +106,7 @@ def compile_dispersion(
             if component not in alpha:
                 alpha[component] = np.zeros(weight.shape, dtype=np.float64)
             alpha[component][slices] += response * cropped
-    interfaces = compile_interfaces(
+    interfaces = interface_dispersion.compile_interfaces(
         grid, dt, periodic_axes, complex_fields=complex_fields
     )
     for interface in interfaces:
@@ -216,7 +212,7 @@ def update_dispersion(old, state, plan):
     interface_states = poles[bulk_end:scalar_end]
     for interface, q in zip(plan.interfaces, interface_states, strict=True):
         name = interface.component
-        history, context = interface_history(
+        history, context = interface_dispersion.interface_history(
             interface, q, getattr(old, name), complex_fields=plan.complex_fields
         )
         contexts.append(context)
@@ -235,7 +231,7 @@ def update_dispersion(old, state, plan):
         drive = getattr(old, name)[part] + fields[name][part]
         poles[i] = region.a * poles[i] + region.b * region.weights * drive
     for i, interface in enumerate(plan.interfaces):
-        poles[bulk_end + i] = advance_interface(
+        poles[bulk_end + i] = interface_dispersion.advance_interface(
             interface, interface_states[i], contexts[i], fields[interface.component]
         )
     return state._replace(**fields, polarization=tuple(poles))

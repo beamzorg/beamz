@@ -16,11 +16,8 @@ import numpy as np
 from scipy import sparse
 from scipy.sparse import linalg as spla
 
+from beamz import constitutive
 from beamz.const import EPS_0, LIGHT_SPEED, MU_0
-from beamz.constitutive import (
-    electric_tensor_coefficients,
-    magnetic_tensor_coefficients,
-)
 
 from ._yee import _E_COMPONENTS, _H_COMPONENTS, _mode_fields, _yee_curl_operators
 from ._yee import transverse_grid_metrics as transverse_metrics
@@ -61,7 +58,7 @@ def _inverse_family(profiles, indices, tensors, grid, *, magnetic: bool):
     nz, ny = profiles[names[0]].shape
     site = indices[names[0]]
     if magnetic:
-        diagonal, cross = magnetic_tensor_coefficients(tensors)
+        diagonal, cross = constitutive.magnetic_tensor_coefficients(tensors)
         if profiles["Hy"].shape != (nz, ny + 1) or profiles["Hz"].shape != (nz + 1, ny):
             raise ValueError("Tensor magnetic profiles do not share one cell aperture")
         if grid is not None and profiles["Ex"].shape != (nz + 1, ny + 1):
@@ -69,7 +66,7 @@ def _inverse_family(profiles, indices, tensors, grid, *, magnetic: bool):
         z, y, x = site
         site = z, y, min(int(x), np.asarray(cross).shape[2] - 1)
     else:
-        diagonal, cross = electric_tensor_coefficients(tensors)
+        diagonal, cross = constitutive.electric_tensor_coefficients(tensors)
     weights = (None, None) if grid is None else transverse_metrics(indices, grid)[1]
     values = np.asarray(cross[site])
     if values.shape != (nz, ny, 3):

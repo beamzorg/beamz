@@ -7,15 +7,9 @@ import numpy as np
 
 from beamz.analysis import mode_projection as _mp
 from beamz.analysis.data import analysis_inputs
-from beamz.analysis.modal_projection.colocation import (
-    _colocate_field_components_to_projection_3d,
-)
+from beamz.analysis.modal_projection import colocation, geometry
 from beamz.analysis.modal_projection.diagnostics import (
     _modal_projection_reconstruction_residual,
-)
-from beamz.analysis.modal_projection.geometry import (
-    _apply_modal_projection_spatial_phase,
-    _monitor_projection_phase,
 )
 from beamz.devices._immutable import immutable_snapshot, readonly_array
 from beamz.devices.ports import Port
@@ -193,7 +187,7 @@ def _sample_monitor_component_dft(data, monitor, component, frequencies):
     values_src = _resample_complex_matrix(freq_src, values_src, freq_src)
     freq_dst = np.atleast_1d(np.asarray(frequencies, dtype=float))
     sampled = _resample_complex_matrix(freq_src, values_src, freq_dst)
-    phase = _monitor_projection_phase(component, freq_dst, data.dt)
+    phase = geometry._monitor_projection_phase(component, freq_dst, data.dt)
     sampled = sampled * phase[:, None]
     return freq_dst, sampled
 
@@ -296,13 +290,13 @@ def _extract_port_waves_dft(
                 "components", (first["e_component"], first["h_component"])
             )
             raw = {
-                c: _apply_modal_projection_spatial_phase(
+                c: geometry._apply_modal_projection_spatial_phase(
                     c, dft_cache[monitor.name, c][idx], frequency, first
                 )
                 for c in names
             }
             if context.is_3d:
-                fields = _colocate_field_components_to_projection_3d(
+                fields = colocation._colocate_field_components_to_projection_3d(
                     data, monitor, raw, first
                 )
                 pairs, residual, condition, diag = (

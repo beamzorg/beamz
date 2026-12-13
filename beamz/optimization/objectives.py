@@ -10,10 +10,7 @@ import numpy as np
 from jax.scipy.special import logsumexp
 
 from beamz.analysis.data import analysis_data
-from beamz.analysis.modal_projection.geometry import (
-    _modal_projection_spatial_phase,
-    _monitor_projection_phase,
-)
+from beamz.analysis.modal_projection import geometry
 from beamz.analysis.mode_projection import (
     _build_port_projection,
     _modal_coefficient_rows_3d,
@@ -310,8 +307,8 @@ class ModePower(ModalObjective):
             delay = projection.get("modal_plane_delay_s", 0.0)
             phase_rows.append(
                 [
-                    _monitor_projection_phase(c, [frequency], data.dt)[0]
-                    * _modal_projection_spatial_phase(c, [frequency], delay)[0]
+                    geometry._monitor_projection_phase(c, [frequency], data.dt)[0]
+                    * geometry._modal_projection_spatial_phase(c, [frequency], delay)[0]
                     for c in components
                 ]
             )

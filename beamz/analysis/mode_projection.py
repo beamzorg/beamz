@@ -3,10 +3,7 @@ from dataclasses import replace
 import numpy as np
 
 from beamz.analysis.data import AnalysisData
-from beamz.analysis.modal_projection.colocation import (
-    _discrete_mode_samples,
-    _sample_modal_basis_normal_3d,
-)
+from beamz.analysis.modal_projection import colocation
 from beamz.analysis.modal_projection.diagnostics import (
     _modal_projection_reconstruction_diagnostics_from_matrix,
 )
@@ -16,11 +13,8 @@ from beamz.analysis.modal_projection.geometry import (
     _mode_components_for_port,
     _monitor_analysis_plane_3d,
 )
-from beamz.devices._placement import (
-    _monitor_plane,
-    line_region_points,
-    plane_region_slices,
-)
+from beamz.devices import _placement
+from beamz.devices.modes import line
 from beamz.devices.modes.discrete import DISCRETE_MODE_CONTRACT
 from beamz.devices.modes.discrete import (
     _solve_cached_beamz_mode as solve_beamz_mode,
@@ -29,12 +23,6 @@ from beamz.devices.modes.fields import (
     _TANGENTIAL_COMPONENTS,
     _modal_overlap,
     _normalize_profiles,
-)
-from beamz.devices.modes.line import (
-    ModeLineContext,
-    cell_permeability,
-    prepare_mode_line,
-    solve_mode_line,
 )
 from beamz.devices.modes.plane import solve_mode_plane_3d, solve_modes
 from beamz.devices.modes.specs import ModeSpec
@@ -80,7 +68,7 @@ def _monitor_profile_slice(sim, monitor, axis, mode_spec=None):
     # now owns padding, including for a Port backed by a plain FieldMonitor.
     if not isinstance(mode_spec, ModeSpec):
         mode_spec = getattr(monitor, "mode_spec", ModeSpec())
-    context = prepare_mode_line(
+    context = line.prepare_mode_line(
         permittivity=perm,
         center=monitor.center,
         size=monitor.size,
@@ -90,7 +78,7 @@ def _monitor_profile_slice(sim, monitor, axis, mode_spec=None):
         grid=grid,
         origin=origin,
         full_shape=full_shape,
-        permeability=cell_permeability(materials),
+        permeability=line.cell_permeability(materials),
     )
     # Acquisition samples retain their own Yee support; they do not redefine
     # the cell-material eigenproblem or add an independent solve halo.
@@ -99,7 +87,7 @@ def _monitor_profile_slice(sim, monitor, axis, mode_spec=None):
         grid is not None and grid.metric_kind_for(("x", "y")) != "isotropic_uniform"
     )
     points = (
-        line_region_points(context.snapped)
+        _placement.line_region_points(context.snapped)
         if metric_grid
         else monitor.get_grid_points_2d(sim.resolution, sim.resolution)
     )
@@ -142,13 +130,13 @@ def _build_discrete_port_projection_3d(
     metric_grid = (
         grid if grid is not None and grid.metric_kind != "isotropic_uniform" else None
     )
-    snapped_region = _monitor_plane(
+    snapped_region = _placement._monitor_plane(
         monitor, metric_grid, sim.resolution, full_shape, axis
     )
     if metric_grid is not None:
         plane_index = int(snapped_region.plane_index)
     else:
-        normal = plane_region_slices(snapped_region)[axis_index]
+        normal = _placement.plane_region_slices(snapped_region)[axis_index]
         count = full_shape[axis_index]
         if isinstance(normal, slice):
             start = int(normal.start or 0)
@@ -213,7 +201,7 @@ def _build_discrete_port_projection_3d(
         integration_weights = float(d_area)
 
     def measured(profiles: dict, direction: int) -> dict:
-        fields = _discrete_mode_samples(
+        fields = colocation._discrete_mode_samples(
             sim,
             discrete_mode,
             profiles,
@@ -233,7 +221,7 @@ def _build_discrete_port_projection_3d(
             max_scale=1e6,
         )
         # Keep the directional interpolation response and the source's flux watt.
-        return _sample_modal_basis_normal_3d(
+        return colocation._sample_modal_basis_normal_3d(
             fields,
             axis=axis,
             plane_position=center["xyz".index(axis)],
@@ -309,7 +297,7 @@ def _build_port_projection_2d(
     if prepared:
         context = prepared[0]
     else:
-        context = ModeLineContext(
+        context = line.ModeLineContext(
             np.asarray(eps_profile),
             slice(0, len(eps_profile)),
             slice(int(np.min(local_idx)), int(np.max(local_idx)) + 1),
@@ -317,7 +305,7 @@ def _build_port_projection_2d(
             None,
             "y" if parts["axis"] == "x" else "x",
         )
-    neffs, e_fields, h_fields = solve_mode_line(
+    neffs, e_fields, h_fields = line.solve_mode_line(
         context,
         spec=mode_spec,
         frequency=frequency,

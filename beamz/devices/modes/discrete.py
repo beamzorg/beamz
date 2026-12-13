@@ -21,13 +21,8 @@ from beamz.design.grid import RectilinearGrid
 from beamz.devices._immutable import immutable_snapshot, readonly_array
 from beamz.lattice import component_axis_offsets_3d
 
+from . import _sampling
 from ._cache import _SolveCache
-from ._sampling import (
-    _mode_planes,
-    collocate_result,
-    launch_samples,
-    plane_material_samples,
-)
 from ._symmetry import material_symmetric, mirror_closed, project_mode_symmetry
 from ._yee import (
     refine_x_mode_at_fixed_beta,
@@ -494,7 +489,7 @@ def _resolve_mode_basis(
             if first == second:
                 value = diagonal.get(first * 2, fallback)
                 if not coupled:
-                    value = plane_material_samples(
+                    value = _sampling.plane_material_samples(
                         spec, kind + first, components, value
                     )
             else:
@@ -935,12 +930,12 @@ def _boundary_refractive_index(permittivity: np.ndarray) -> float:
 
 
 def _candidate_modes(result, spec: ModePlaneSpec) -> list[_ModeCandidate]:
-    result = collocate_result(
+    result = _sampling.collocate_result(
         result,
         spec.transverse_axes,
         tuple(_axis_edges(spec, axis) / 1e-6 for axis in spec.transverse_axes),
     )
-    fields = _mode_planes(result, spec.axis, spec.transverse_axes)
+    fields = _sampling._mode_planes(result, spec.axis, spec.transverse_axes)
     planes = {name: np.asarray(fields[name], dtype=complex) for name in _COMPONENTS}
     return [
         _ModeCandidate(
@@ -1074,7 +1069,7 @@ def _build_profiles(
     indices: dict[str, ComponentIndex] = {}
     profiles, weights = {}, {}
     for name in _COMPONENTS:
-        values = launch_samples(fields[name], name, spec)
+        values = _sampling.launch_samples(fields[name], name, spec)
         offsets = component_axis_offsets_3d(name)
         slices = []
         for axis, size in zip((row, column), values.shape, strict=True):

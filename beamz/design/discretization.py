@@ -8,23 +8,20 @@ from typing import Any, Literal
 import numpy as np
 import numpy.typing as npt
 
+from beamz import lattice
 from beamz._cache_tokens import HashToken, dataclass_cache_spec
 from beamz._plane_array import material_planes, mean_diagonal, plane_owner
 from beamz._region_array import broadcast_base, tiles
 from beamz.design.grid import RectilinearGrid
 from beamz.devices._immutable import readonly_array
-from beamz.lattice import (
-    _ACTIVE_2D,
-    _MATERIAL_SUPPORTS,
-    component_shapes,
-    normalize_polarization_2d,
-)
 
 _SUPPORTS = {
-    None: _MATERIAL_SUPPORTS,
+    None: lattice._MATERIAL_SUPPORTS,
     **{
-        pol: {k: s for k, s in _MATERIAL_SUPPORTS.items() if s.component in active}
-        for pol, active in _ACTIVE_2D.items()
+        pol: {
+            k: s for k, s in lattice._MATERIAL_SUPPORTS.items() if s.component in active
+        }
+        for pol, active in lattice._ACTIVE_2D.items()
     },
 }
 
@@ -51,7 +48,7 @@ def _support_diagonal(values, axis: int) -> np.ndarray:
 def _cell_mean(tensor: np.ndarray, family: str, plane: str | None) -> np.ndarray:
     diagonal = _tensor_diagonal(tensor)
     if plane is not None:
-        if family + "z" in _ACTIVE_2D[plane]:
+        if family + "z" in lattice._ACTIVE_2D[plane]:
             return diagonal[2, 0]
         return 0.5 * (diagonal[0, 0] + diagonal[1, 0])
     if plane_owner(diagonal) is not None:
@@ -233,7 +230,7 @@ class MaterialGrid:
         object.__setattr__(self, "shape", shape)
         polarization = self.polarization
         if len(shape) == 2:
-            polarization = normalize_polarization_2d(polarization or "tm")
+            polarization = lattice.normalize_polarization_2d(polarization or "tm")
         elif polarization is not None:
             raise ValueError("MaterialGrid polarization applies only to 2D grids.")
         object.__setattr__(self, "polarization", polarization)
@@ -253,7 +250,7 @@ class MaterialGrid:
                 for key, value in dict(getattr(self, name)).items()
             }
             object.__setattr__(self, name, MappingProxyType(values))
-        shapes = component_shapes(self.shape, self.polarization or "tm")
+        shapes = lattice.component_shapes(self.shape, self.polarization or "tm")
         self._validate_dispersion(shapes)
         smoothing = str(self.smoothing).strip().lower()
         if self.dispersion_interfaces and smoothing != "farjadpour_diagonal":
@@ -291,13 +288,13 @@ class MaterialGrid:
             # differencing may differ from it by a few floating-point ulps.
             realized_resolution = resolution
         object.__setattr__(self, "resolution", realized_resolution)
-        unknown_yee = self.yee_materials.keys() - _MATERIAL_SUPPORTS.keys()
+        unknown_yee = self.yee_materials.keys() - lattice._MATERIAL_SUPPORTS.keys()
         if unknown_yee:
             raise ValueError(
                 f"Unknown Yee material fields: {', '.join(sorted(unknown_yee))}."
             )
         for name, values in self.yee_materials.items():
-            support = _MATERIAL_SUPPORTS[name]
+            support = lattice._MATERIAL_SUPPORTS[name]
             if support.cell == "permeability":
                 _validate_permeability(values)
             expected = shapes[support.component]
@@ -361,7 +358,7 @@ class MaterialGrid:
                 continue
             expected_shapes = {
                 k: shapes[s.component]
-                for k, s in _MATERIAL_SUPPORTS.items()
+                for k, s in lattice._MATERIAL_SUPPORTS.items()
                 if s.cell == cell
             }
             expected_shapes[extra] = shape
@@ -488,7 +485,7 @@ class MaterialGrid:
                 )
         if dimensions not in (2, 3):
             raise ValueError("dimensions must be 2 or 3.")
-        polarization = normalize_polarization_2d(polarization)
+        polarization = lattice.normalize_polarization_2d(polarization)
         plane = None if dimensions == 3 else polarization
         supports = _SUPPORTS[plane]
         missing = {s.raster for s in supports.values()} - set(support_tensors)

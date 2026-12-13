@@ -5,20 +5,16 @@ from typing import Any
 
 import numpy as np
 
+from beamz import lattice
 from beamz._region_array import TILE_BYTES, RegionArray, broadcast_base
 from beamz.const import EPS_0, MU_0
-from beamz.lattice import (
-    _assemble_materials,
-    _sample_yee_axes,
-    component_axis_offsets_3d,
-)
 
 
 def sample_material(grid, component, shape):
     """Match lattice.py's axis-ordered interpolation using only local input cells."""
     if grid.ndim == 0 or (isinstance(grid, np.ndarray) and not any(grid.strides)):
         return np.asarray(grid[(0,) * grid.ndim], dtype=np.float32)
-    offsets = component_axis_offsets_3d(component)
+    offsets = lattice.component_axis_offsets_3d(component)
 
     def read(region):
         # Read the bounding cells and one lower neighbor on averaged E axes.
@@ -31,7 +27,7 @@ def sample_material(grid, component, shape):
             bounds.append(slice(start, min(n, key.stop)))
             indices.append(np.arange(key.start - start, key.stop - start))
         local = np.asarray(grid[tuple(bounds)], dtype=np.float32)
-        return _sample_yee_axes(local, component, indices, np)
+        return lattice._sample_yee_axes(local, component, indices, np)
 
     if isinstance(grid, np.ndarray) and 0 in grid.strides:
         # Translation along a repeated axis does not change Yee interpolation.
@@ -73,7 +69,7 @@ def mapped_material(shape, function, *values):
 
 
 def build_region_materials(fields):
-    return _assemble_materials(fields, {}, regional=sample_material)
+    return lattice._assemble_materials(fields, {}, regional=sample_material)
 
 
 def lossless_electric_source(epsilon, dt, eps0=EPS_0):

@@ -3,24 +3,14 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 
 from beamz._helpers import positive_integer
-from beamz.devices._immutable import (
-    finite_tuple,
-    nonnegative_finite_extents,
-    readonly_1d_array,
-    shifted_center,
-)
-from beamz.devices._placement import (
-    plane_region_slices,
-    snap_axis_aligned_line_region,
-    snap_plane_region,
-)
+from beamz.devices import _immutable, _placement
 from beamz.devices.modes.specs import ModeSpec, snapshot_mode_spec
 from beamz.lattice import _FIELD_COMPONENTS, yee_plane_coordinates_3d
 
 
 def _normalize_center_size(center, size):
-    center = finite_tuple(center, name="Monitor center")
-    size = nonnegative_finite_extents(size, name="Monitor size")
+    center = _immutable.finite_tuple(center, name="Monitor center")
+    size = _immutable.nonnegative_finite_extents(size, name="Monitor size")
     if len(center) == 2:
         center = (center[0], center[1], 0.0)
     if len(size) == 2:
@@ -76,7 +66,7 @@ class _Monitor:
 
     def __post_init__(self) -> None:
         center, size = _normalize_center_size(self.center, self.size)
-        frequencies = readonly_1d_array(self.freqs, dtype=float)
+        frequencies = _immutable.readonly_1d_array(self.freqs, dtype=float)
         if np.any(~np.isfinite(frequencies)) or np.any(frequencies <= 0.0):
             raise ValueError("Monitor frequencies must be finite and positive.")
         object.__setattr__(self, "center", center)
@@ -196,7 +186,7 @@ class _Monitor:
         """
         snapped = self.get_snapped_region(dx=dx, dy=dy, dz=dz, field_shape=field_shape)
         if snapped is not None:
-            return plane_region_slices(snapped)
+            return _placement.plane_region_slices(snapped)
 
         normal = "xyz".index(self.plane_normal)
         start, end = self.start, self.end
@@ -239,12 +229,12 @@ class _Monitor:
             return None
         shape = tuple(map(int, field_shape))
         if len(shape) != 3:
-            return snap_axis_aligned_line_region(
+            return _placement.snap_axis_aligned_line_region(
                 self.start, self.end, float(dx), float(dy), shape
             )
         if dz is None:
             return None
-        return snap_plane_region(
+        return _placement.snap_plane_region(
             start=self.start,
             end=self.end,
             plane_normal=self.plane_normal,
@@ -261,7 +251,9 @@ class _Monitor:
 
     def shifted(self, offset):
         """Return a translated monitor."""
-        return self.updated_copy(center=shifted_center(self.center, offset, "Monitor"))
+        return self.updated_copy(
+            center=_immutable.shifted_center(self.center, offset, "Monitor")
+        )
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)

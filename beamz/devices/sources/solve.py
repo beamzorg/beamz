@@ -7,11 +7,7 @@ from typing import Any, Literal, cast
 import numpy as np
 
 from beamz._region_array import any_nonzero
-from beamz.devices.modes.line import (
-    cell_permeability,
-    prepare_mode_line,
-    solve_mode_line,
-)
+from beamz.devices.modes import line
 from beamz.devices.modes.plane import SignedAxis, _local_diagonal_materials, solve_modes
 from beamz.devices.modes.specs import ModeData, ModeSpec
 
@@ -226,7 +222,7 @@ def solve_mode_plane(
         polarization = spec.polarization or getattr(grid_view, "polarization", None)
         if polarization is None:
             polarization = getattr(fields, "polarization_2d", "tm")
-        context = prepare_mode_line(
+        context = line.prepare_mode_line(
             permittivity=grid_view.permittivity,
             center=center,
             size=plane.size,
@@ -234,7 +230,7 @@ def solve_mode_plane(
             spec=spec,
             resolution=simulation.resolution,
             grid=geometry,
-            permeability=cell_permeability(materials or grid_view),
+            permeability=line.cell_permeability(materials or grid_view),
         )
         signed = _resolve_solver_direction(axis, direction)
         graded = (
@@ -242,7 +238,7 @@ def solve_mode_plane(
             and geometry.metric_kind_for(("x", "y")) != "isotropic_uniform"
         )
         solved = [
-            solve_mode_line(
+            line.solve_mode_line(
                 context,
                 spec=spec,
                 frequency=f,

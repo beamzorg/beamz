@@ -12,10 +12,7 @@ import numpy as np
 from beamz._plane_array import physical_crop
 from beamz.constitutive import expand_packed
 from beamz.design.grid import RectilinearGrid
-from beamz.devices._placement import (
-    snap_centered_extent,
-    snap_rectilinear_edge_interval,
-)
+from beamz.devices import _placement
 from beamz.lattice import (
     _TENSOR,
     component_shapes,
@@ -370,12 +367,12 @@ def _local_mode_plane_spec(
         if interval is None:
             mid, extent = centers[name], extents[name]
             if grid is None:
-                interval = snap_centered_extent(
+                interval = _placement.snap_centered_extent(
                     mid, extent, float(resolution), counts[name], min_cells=2
                 )
             else:
                 half = 0.5 * extent
-                interval = snap_rectilinear_edge_interval(
+                interval = _placement.snap_rectilinear_edge_interval(
                     mid - half, mid + half, grid.axis_edges(name), min_cells=2
                 )
         start, stop = solve_interval(

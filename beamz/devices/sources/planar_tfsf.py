@@ -11,22 +11,13 @@ import jax.numpy as jnp
 import numpy as np
 from numpy.typing import DTypeLike
 
+from beamz import lattice
 from beamz._plane_array import physical_crop
 from beamz._region_array import active_bounds
 from beamz.design.grid import RectilinearGrid
 from beamz.devices._immutable import readonly_array
 from beamz.devices.modes.discrete import ComponentIndex
 from beamz.devices.modes.fields import _axis_coordinate, _axis_index, _phase_delay
-from beamz.lattice import (
-    advance_e_field,
-    advance_h_field,
-    build_h_boundary_views_for_e_3d,
-    component_axis_offsets_3d,
-    curl_e_to_h_3d,
-    curl_e_to_h_3d_metric,
-    curl_h_to_e_3d,
-    curl_h_to_e_3d_metric,
-)
 
 from .specs import FieldProfile3D
 
@@ -114,7 +105,9 @@ def build_incident_3d_phasor_state(
         target = field_arrays[name]
         source = np.asarray(profile, dtype=np.complex128)
         base_time = float(t_e if name.startswith("E") else t_h)
-        mask_at = ref_coord if component_axis_offsets_3d(name)[axis] else plane_coord
+        mask_at = (
+            ref_coord if lattice.component_axis_offsets_3d(name)[axis] else plane_coord
+        )
         support = list(index)
         for i in _shifted_planes(index, axis, target.shape, max_shift):
             coord = _component_axis_coordinate(fields, name, axis, i, resolution)
@@ -188,7 +181,7 @@ def launched_side_component_mask_3d(
     """Return a broadcast mask for the component-local launched side."""
     axis = field_profile.axis
     axis_pos = _AXIS_POS_3D[axis]
-    staggered = component_axis_offsets_3d(component)[axis]
+    staggered = lattice.component_axis_offsets_3d(component)[axis]
     count = int(shape[axis_pos])
     grid = getattr(field_profile, "grid", None)
     if grid is None or grid.metric_kind == "isotropic_uniform":
@@ -240,7 +233,7 @@ def component_slices_to_cell_bbox(
     component: str,
     index: tuple[slice, slice, slice],
 ) -> tuple[tuple[int, int], tuple[int, int], tuple[int, int]]:
-    offsets = component_axis_offsets_3d(component)
+    offsets = lattice.component_axis_offsets_3d(component)
     bounds: list[tuple[int, int]] = []
     for axis_name, item in zip(("z", "y", "x"), index, strict=True):
         start = int(item.start or 0)
@@ -302,7 +295,7 @@ def component_slices_from_cell_bounds(
     cell_bounds: tuple[tuple[int, int], tuple[int, int], tuple[int, int]],
     field_shape: tuple[int, int, int],
 ) -> tuple[slice, slice, slice]:
-    offsets = component_axis_offsets_3d(component)
+    offsets = lattice.component_axis_offsets_3d(component)
     out: list[slice] = []
     for axis, (lo, hi), dim in zip(
         ("z", "y", "x"), cell_bounds, field_shape, strict=True
@@ -525,7 +518,7 @@ def _cropped_rectilinear_grid(
             count = int(slices[array_axis].stop or 0) - int(
                 slices[array_axis].start or 0
             )
-            node = component_axis_offsets_3d(component)[axis] == 0.0
+            node = lattice.component_axis_offsets_3d(component)[axis] == 0.0
             if int(slices[array_axis].start or 0) != lo or count != hi - lo + int(node):
                 return None
         edges.append(parent_edges[lo : hi + 1])
@@ -561,12 +554,12 @@ def dense_3d_delta_residuals(
 def _incident_h_step(state, sigma, dt, *, resolution, grid):
     ex, ey, ez, hx, hy, hz = (state[c] for c in _FIELD_COMPONENTS_3D)
     curls = (
-        curl_e_to_h_3d(ex, ey, ez, resolution)
+        lattice.curl_e_to_h_3d(ex, ey, ez, resolution)
         if grid is None or grid.metric_kind == "isotropic_uniform"
-        else curl_e_to_h_3d_metric(ex, ey, ez, grid)
+        else lattice.curl_e_to_h_3d_metric(ex, ey, ez, grid)
     )
     return tuple(
-        advance_h_field(field, curl, loss, dt)
+        lattice.advance_h_field(field, curl, loss, dt)
         for field, curl, loss in zip((hx, hy, hz), curls, sigma, strict=True)
     )
 
@@ -660,12 +653,12 @@ def _incident_e_step(
         ex_shape=ex.shape,
         ey_shape=ey.shape,
         ez_shape=ez.shape,
-        boundary_views=build_h_boundary_views_for_e_3d(hx, hy, hz, edges),
+        boundary_views=lattice.build_h_boundary_views_for_e_3d(hx, hy, hz, edges),
     )
     curls = (
-        curl_h_to_e_3d(hx, hy, hz, resolution, **kwargs)
+        lattice.curl_h_to_e_3d(hx, hy, hz, resolution, **kwargs)
         if grid is None or grid.metric_kind == "isotropic_uniform"
-        else curl_h_to_e_3d_metric(hx, hy, hz, grid, **kwargs)
+        else lattice.curl_h_to_e_3d_metric(hx, hy, hz, grid, **kwargs)
     )
     if coupled:
         from beamz.constitutive import advance_e_tensor_dense
@@ -684,7 +677,7 @@ def _incident_e_step(
             ),
         )
     return tuple(
-        advance_e_field(
+        lattice.advance_e_field(
             field, curl, sigma, epsilon, dt, tuple(slice(*bounds) for bounds in region)
         )
         for field, curl, (sigma, epsilon), region in zip(

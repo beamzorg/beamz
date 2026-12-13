@@ -6,15 +6,12 @@ from typing import Any, cast
 
 import numpy as np
 
+from beamz import lattice
 from beamz.analysis._coordinates import _component_coordinates
 from beamz.analysis.data import AnalysisData, static_fields
 from beamz.const import LIGHT_SPEED, µm
 from beamz.design.grid import Axis
 from beamz.devices._placement import _monitor_plane
-from beamz.lattice import (
-    plane_axes_3d,
-    yee_plane_coordinates_3d,
-)
 
 
 def _grid_shape(sim):
@@ -118,7 +115,7 @@ def _mode_components_for_port(spec):
     axis = spec.axis
     if axis not in {"x", "y", "z"}:
         raise ValueError(f"Unsupported port axis '{axis}'.")
-    high, low = plane_axes_3d(axis)
+    high, low = lattice.plane_axes_3d(axis)
     e, h = (high, low) if spec.polarization == "tm" else (low, high)
     e_comp, h_comp = "E" + e, "H" + h
     # E cross H points along the normal for cyclic permutations of xyz.
@@ -170,7 +167,7 @@ def _indexed_coordinates(
     coords = _component_coordinates(
         component, _grid_shape(sim), float(sim.resolution / µm), grid
     )
-    first, second = plane_axes_3d(axis)
+    first, second = lattice.plane_axes_3d(axis)
 
     def samples(name: str) -> np.ndarray:
         values = coords[name][index["zyx".index(name)]]
@@ -191,7 +188,7 @@ def _monitor_analysis_plane_3d(
     method = getattr(monitor, "get_analysis_plane_coords_3d", None)
     if grid is not None and grid.metric_kind != "isotropic_uniform":
         snapped = _monitor_plane(monitor, grid, step, None, axis)
-        a, b = yee_plane_coordinates_3d(
+        a, b = lattice.yee_plane_coordinates_3d(
             monitor.center, monitor.size, axis, snapped, grid=grid
         )
     elif callable(method):
@@ -210,7 +207,7 @@ def _monitor_analysis_plane_3d(
             if snapped is None:
                 raise ValueError(f"Monitor '{monitor.name}' has no snapped 3D region.")
             coords = []
-            for name in plane_axes_3d(axis):
+            for name in lattice.plane_axes_3d(axis):
                 span = snapped.axis_interval(name)
                 if span is None:
                     raise ValueError(

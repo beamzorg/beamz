@@ -10,6 +10,7 @@ from typing import Any, cast
 
 import numpy as np
 
+from beamz import lattice
 from beamz._region_array import any_nonzero
 from beamz.const import EPS_0, LIGHT_SPEED, MU_0
 from beamz.design.grid import Axis, RectilinearGrid
@@ -19,6 +20,7 @@ from beamz.devices._placement import (
     snap_mode_source_region,
     snap_mode_source_region_grid,
 )
+from beamz.devices.modes import line
 from beamz.devices.modes.discrete import (
     DiscreteMode,
     _solve_beamz_mode,
@@ -26,20 +28,10 @@ from beamz.devices.modes.discrete import (
     solve_solver_mode,
 )
 from beamz.devices.modes.fields import _modal_power, _numeric_wave_number
-from beamz.devices.modes.line import (
-    cell_permeability,
-    prepare_mode_line,
-    solve_mode_line,
-)
 from beamz.devices.modes.plane import (
     solve_mode_plane_3d,
     solve_modes,
     solve_solver_plane_3d,
-)
-from beamz.lattice import (
-    common_grid_shape_3d,
-    compile_yee_plane_quadrature_3d,
-    yee_flux,
 )
 
 from . import planar_tfsf
@@ -308,7 +300,7 @@ def _plan_2d_mode_source(
     )
     if snapped.companion_index is None:
         raise ValueError("A mode source launch needs a companion Yee plane.")
-    context = prepare_mode_line(
+    context = line.prepare_mode_line(
         permittivity=permittivity,
         center=source.center,
         size=source.size,
@@ -317,9 +309,9 @@ def _plan_2d_mode_source(
         resolution=resolution,
         grid=grid,
         snapped=snapped,
-        permeability=cell_permeability(getattr(fields, "material_grid", None)),
+        permeability=line.cell_permeability(getattr(fields, "material_grid", None)),
     )
-    neffs, electric, magnetic = solve_mode_line(
+    neffs, electric, magnetic = line.solve_mode_line(
         context,
         spec=source.mode_spec,
         frequency=source.frequency,
@@ -648,7 +640,7 @@ def _yee_plane_power_3d(
         component: tuple(getattr(fields, component).shape)
         for component in ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
     }
-    grid_shape = common_grid_shape_3d(fields)
+    grid_shape = lattice.common_grid_shape_3d(fields)
     geometry = getattr(fields, "geometry", None)
     metric_grid = (
         geometry
@@ -663,7 +655,7 @@ def _yee_plane_power_3d(
         resolution,
         metric_grid,
     )
-    quadrature = compile_yee_plane_quadrature_3d(
+    quadrature = lattice.compile_yee_plane_quadrature_3d(
         center=source.center,
         size=source.size,
         normal_axis=source.axis,
@@ -682,7 +674,7 @@ def _yee_plane_power_3d(
         masked=False,
         max_shift=12,
     )
-    power = yee_flux(
+    power = lattice.yee_flux(
         quadrature.sample(state),
         quadrature.normal_axis,
         normal_sign=float(field_profile.direction_sign),

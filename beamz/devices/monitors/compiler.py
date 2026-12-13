@@ -10,6 +10,7 @@ from typing import Any
 import jax.numpy as jnp
 import numpy as np
 
+from beamz import lattice
 from beamz.devices._placement import (
     SnappedRegion,
     _monitor_plane,
@@ -22,16 +23,6 @@ from beamz.devices.monitors.monitors import (
     ModeMonitor,
     _line_normal_2d,
     _Monitor,
-)
-from beamz.lattice import (
-    _FIELD_COMPONENTS,
-    canonical_component_2d,
-    common_grid_shape_3d,
-    compile_yee_plane_quadrature_3d,
-    component_coordinates_2d_um,
-    component_coordinates_rectilinear,
-    linear_interpolation_plan,
-    public_component_2d,
 )
 
 _Array = jnp.ndarray | np.ndarray
@@ -167,11 +158,11 @@ def dft_sizes(specs):
 def _interpolate_2d(fields, component, resolution, grid, targets):
     plane = fields.plane_2d
     if grid is not None:
-        coords = component_coordinates_rectilinear(
+        coords = lattice.component_coordinates_rectilinear(
             component, grid, plane=plane, polarization=fields.polarization_2d
         )
     else:
-        coords = component_coordinates_2d_um(
+        coords = lattice.component_coordinates_2d_um(
             component,
             fields.permittivity.shape,
             resolution,
@@ -179,8 +170,8 @@ def _interpolate_2d(fields, component, resolution, grid, targets):
             fields.polarization_2d,
         )
     # The gather ABI stores each row's left and right neighbours together.
-    x0, x1, wx0, wx1 = linear_interpolation_plan(coords["x"], targets[0])
-    y0, y1, wy0, wy1 = linear_interpolation_plan(coords["y"], targets[1])
+    x0, x1, wx0, wx1 = lattice.linear_interpolation_plan(coords["x"], targets[0])
+    y0, y1, wy0, wy1 = lattice.linear_interpolation_plan(coords["y"], targets[1])
     rows = np.column_stack((y0, y0, y1, y1))
     cols = np.column_stack((x0, x1, x0, x1))
     indices = np.ravel_multi_index((rows, cols), getattr(fields, component).shape)
@@ -219,9 +210,9 @@ def _compile_sampling(
     """Share placement and weighted gathers between recorders and DFT monitors."""
     resolution = fields.resolution
     if fields.permittivity.ndim == 3:
-        shape = common_grid_shape_3d(fields)
+        shape = lattice.common_grid_shape_3d(fields)
         region = _monitor_plane(monitor, grid, resolution, shape)
-        plane = compile_yee_plane_quadrature_3d(
+        plane = lattice.compile_yee_plane_quadrature_3d(
             center=monitor.center,
             size=monitor.size,
             normal_axis=monitor.plane_normal,
@@ -373,12 +364,14 @@ def compile_monitor_specs(
         components = (
             monitor.components
             if recorder
-            else getattr(monitor, "dft_components", _FIELD_COMPONENTS)
+            else getattr(monitor, "dft_components", lattice._FIELD_COMPONENTS)
         )
         if not is_3d:
             canonical = []
             for component in components:
-                name = canonical_component_2d(component, plane_2d, polarization_2d)
+                name = lattice.canonical_component_2d(
+                    component, plane_2d, polarization_2d
+                )
                 if name is not None:
                     canonical.append(name)
                 elif recorder:
@@ -395,7 +388,7 @@ def compile_monitor_specs(
             plans, shape, geometry = _compile_sampling(
                 monitor, fields, components, grid, padded_shapes, plane_2d
             )
-            order = components if recorder else _FIELD_COMPONENTS
+            order = components if recorder else lattice._FIELD_COMPONENTS
             gathers = {
                 name: (_sampling_indices(idx, host=host), static_array(w))
                 for name, (idx, w) in plans.items()
@@ -430,7 +423,9 @@ def compile_monitor_specs(
             region = geometry["sample_region"]
             shapes = (shape,) * len(components)
         signs = tuple(
-            1.0 if is_3d else public_component_2d(name, plane_2d, polarization_2d)[1]
+            1.0
+            if is_3d
+            else lattice.public_component_2d(name, plane_2d, polarization_2d)[1]
             for name in components
         )
         buffers = range(buffer_index, buffer_index + len(components))

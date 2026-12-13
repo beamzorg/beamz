@@ -10,29 +10,16 @@ from typing import Any, Protocol
 
 import numpy as np
 
+from beamz import lattice
 from beamz._cache_tokens import cache_token
 from beamz.design.grid import RectilinearGrid
 from beamz.devices._immutable import immutable_snapshot, readonly_array
 from beamz.devices._placement import SnappedRegion
 from beamz.devices.monitors.compiler import CompiledMonitorSpec
 from beamz.devices.monitors.monitors import _Monitor
-from beamz.lattice import (
-    _ACTIVE_2D,
-    _CANONICAL_2D,
-    _FIELD_COMPONENTS,
-    public_component_2d,
-)
 
+from . import observe
 from .model import CompiledGrid, SimulationState
-from .observe import (
-    _normalization_index,
-    _OwnedFields,
-    monitor_dft_component,
-    monitor_dft_flux,
-    monitor_flux,
-    monitor_frequencies,
-    renormalize_result,
-)
 
 
 class _MonitorBuffers(Protocol):
@@ -610,11 +597,13 @@ class SimulationMetadata:
         design = simulation.design
         shape = runtime_fields.permittivity.shape
         dims = len(shape)
-        shapes: dict[str, tuple[int, ...]] = {c: (1, 1) for c in _FIELD_COMPONENTS}
+        shapes: dict[str, tuple[int, ...]] = {
+            c: (1, 1) for c in lattice._FIELD_COMPONENTS
+        }
         names = (
-            {c: c for c in _FIELD_COMPONENTS}
+            {c: c for c in lattice._FIELD_COMPONENTS}
             if simulation.is_3d
-            else _CANONICAL_2D[simulation.polarization, simulation.plane_2d]
+            else lattice._CANONICAL_2D[simulation.polarization, simulation.plane_2d]
         )
         for public, component in names.items():
             shapes[public] = getattr(
@@ -659,14 +648,14 @@ def _raw_dft_fields(
     for slot, component in enumerate(components):
         if mask[component] <= 0.0:
             continue
-        name = _FIELD_COMPONENTS[component]
+        name = lattice._FIELD_COMPONENTS[component]
         values = np.empty(shape[1:], dtype=np.complex128)
         values.real = real[slot]
         values.imag = imag[slot]
-        if not config.is_3d and name in _ACTIVE_2D.get(
-            config.polarization_2d, _ACTIVE_2D["te"]
+        if not config.is_3d and name in lattice._ACTIVE_2D.get(
+            config.polarization_2d, lattice._ACTIVE_2D["te"]
         ):
-            name, sign = public_component_2d(
+            name, sign = lattice.public_component_2d(
                 name, config.plane_2d, config.polarization_2d
             )
             if sign == -1:
@@ -781,7 +770,7 @@ class MonitorResults:
             values = getattr(self, name)
             if not isinstance(values, Mapping):
                 raise TypeError("MonitorResults field collections must be mappings.")
-            if not isinstance(values, _OwnedFields):
+            if not isinstance(values, observe._OwnedFields):
                 object.__setattr__(self, name, immutable_snapshot(values))
         for name in (
             "power_history",
@@ -807,7 +796,9 @@ class MonitorResults:
         power = self._raw_power_spectrum
         if fields is None:
             fields = self.dft_fields
-        elif fields is not self.dft_fields and not isinstance(fields, _OwnedFields):
+        elif fields is not self.dft_fields and not isinstance(
+            fields, observe._OwnedFields
+        ):
             fields = immutable_snapshot(fields)
         if power is None:
             power = self.power_spectrum
@@ -830,7 +821,7 @@ class MonitorResults:
         by BeamZ analysis adapters. The returned data is derived from this immutable
         result and does not access simulation state.
         """
-        return monitor_frequencies(self)
+        return observe.monitor_frequencies(self)
 
     def get_dft_component(self, component: str):
         """Return one complex frequency-domain field component.
@@ -854,7 +845,7 @@ class MonitorResults:
         --------
         >>> ez = results["frequency_fields"].get_dft_component("Ez")
         """
-        return monitor_dft_component(self, component)
+        return observe.monitor_dft_component(self, component)
 
     def get_dft_flux(self):
         """Return the monitor's complex frequency-domain flux.
@@ -869,7 +860,7 @@ class MonitorResults:
         Orientation, integration scale, and source normalization have already been
         applied to this result view.
         """
-        return monitor_dft_flux(self)
+        return observe.monitor_dft_flux(self)
 
     @property
     def flux(self):
@@ -885,7 +876,7 @@ class MonitorResults:
         --------
         >>> transmitted = results["output"].flux
         """
-        return monitor_flux(self)
+        return observe.monitor_flux(self)
 
     def snapshot(self, component: str, index: int = -1) -> Mapping[str, Any]:
         """Return one immutable view of a recorded field frame.
@@ -976,7 +967,7 @@ class MonitorResults:
             }
             return cls(
                 monitor=monitor,
-                fields=_OwnedFields(fields) if owned_recordings else fields,
+                fields=observe._OwnedFields(fields) if owned_recordings else fields,
                 power_history=np.empty(0),
                 power_timestamps=np.empty(0),
                 power_spectrum=np.empty(0, dtype=np.complex64),
@@ -1008,7 +999,7 @@ class MonitorResults:
             power_history=history(state.powers),
             power_timestamps=history(state.timestamps),
             power_spectrum=spectrum,
-            dft_fields=_OwnedFields(_raw_dft_fields(spec, state, config)),
+            dft_fields=observe._OwnedFields(_raw_dft_fields(spec, state, config)),
             dft_frequencies=frequencies[:fc],
             dft_weight_sum=weights.astype(float, copy=False),
             dft_base_dt=float(config.dt),
@@ -1126,7 +1117,9 @@ class SimulationResults:
             "source_launch_powers",
             tuple(None if value is None else float(value) for value in launch_powers),
         )
-        source = _normalization_index(self.normalization_source, len(self.sources))
+        source = observe._normalization_index(
+            self.normalization_source, len(self.sources)
+        )
         object.__setattr__(self, "normalization_source", source)
         for name, expected in (
             ("termination", RunTermination),
@@ -1310,7 +1303,7 @@ class SimulationResults:
         The result remains raw if any acquired spectrum has no usable normalization
         from the selected source.
         """
-        result = renormalize_result(self, source)
+        result = observe.renormalize_result(self, source)
         object.__setattr__(result, "_cuda_plan", self._cuda_plan)
         return result
 
