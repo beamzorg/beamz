@@ -40,13 +40,6 @@ def _shifted_planes(
     )
 
 
-def _shape3(shape) -> tuple[int, int, int]:
-    values = tuple(int(v) for v in shape)
-    if len(values) != 3:
-        raise ValueError(f"Expected a 3D shape, got {values!r}.")
-    return (values[0], values[1], values[2])
-
-
 @dataclass(frozen=True)
 class ModeSource3DResidual:
     """Compact local 3D source residual emitted by ModeSource compilation."""
@@ -353,21 +346,19 @@ def local_3d_phasor_context(
         geometry = None
     axis = field_profile.axis
     axis_pos = _AXIS_POS_3D[axis]
-    field_shapes = {
-        component: _shape3(getattr(fields, component).shape)
-        for component in _FIELD_COMPONENTS_3D
-    }
-    # These bounds describe node supports: component_slices_from_cell_bounds
-    # removes one endpoint for center-aligned components. Clamping to the
-    # material-cell count would lose the outer Yee node (and truncate profiles
-    # spanning that plane), so use the complete node lattice here.
-    grid_shape = tuple(
-        max(shape[d] for shape in field_shapes.values()) for d in range(3)
+    field_shapes = {}
+    for component in _FIELD_COMPONENTS_3D:
+        dims = tuple(map(int, getattr(fields, component).shape))
+        if len(dims) != 3:
+            raise ValueError(f"Expected a 3D shape, got {dims!r}.")
+        field_shapes[component] = dims
+    # Uniform profiles can reach the last Yee node. A metric crop takes its
+    # cell count from the parent and adds the staggered endpoints below.
+    grid_shape = (
+        geometry.shape[::-1]
+        if geometry is not None
+        else tuple(map(max, zip(*field_shapes.values(), strict=True)))
     )
-    if geometry is not None:
-        # Component slices add the node endpoints required by each staggering.
-        # The metric crop itself needs exactly one edge more than its cells.
-        grid_shape = tuple(reversed(geometry.shape))
     boxes = []
     for name, profile in field_profile.components.items():
         index = field_profile.indices.get(name)
@@ -399,13 +390,22 @@ def local_3d_phasor_context(
 
     local_geometry = None
     if geometry is not None:
-        # Give the window the parent's own edges (absolute coordinates, so phase
-        # references need no offset) and keep the parent's metric class. The window
-        # carries a halo where the incident state vanishes, so the window-edge
-        # metric differs from the parent's only where it multiplies zero fields.
-        local_geometry = _cropped_rectilinear_grid(geometry, component_slices)
-        if local_geometry is None:
-            return None
+        # Keep absolute parent coordinates and the parent metric class. All
+        # six cropped supports must span the same complete cells and nodes.
+        edges = []
+        for i, a in enumerate("zyx"):
+            cells = component_slices["E" + a][i]
+            parent = np.asarray(geometry.axis_edges(a))
+            if cells.stop >= parent.size:
+                return None
+            for name, spans in component_slices.items():
+                node = lattice.component_axis_offsets_3d(name)[a] == 0
+                if spans[i] != slice(cells.start, cells.stop + node):
+                    return None
+            edges.append(parent[cells.start : cells.stop + 1])
+        local_geometry = _CroppedRectilinearGrid(
+            *reversed(edges), parent_metric_kind=str(geometry.metric_kind)
+        )
 
     cell_slice = tuple(slice(lo, hi) for lo, hi in cell_bounds)
     cell_shape = tuple(hi - lo for lo, hi in cell_bounds)
@@ -497,34 +497,6 @@ class _CroppedRectilinearGrid(RectilinearGrid):
         return self.parent_metric_kind
 
 
-def _cropped_rectilinear_grid(
-    geometry,
-    component_slices: dict[str, tuple[slice, slice, slice]],
-) -> _CroppedRectilinearGrid | None:
-    """Slice ``geometry`` to the cell window that the component slices describe.
-
-    Ex/Ey/Ez are cell-centred along x/y/z, so their slice along that axis is the
-    window's cell range; every component must then agree with it. Returns None
-    when they do not, so the caller keeps the exact dense path.
-    """
-    edges = []
-    for axis, centred, array_axis in (("x", "Ex", 2), ("y", "Ey", 1), ("z", "Ez", 0)):
-        cells = component_slices[centred][array_axis]
-        lo, hi = int(cells.start or 0), int(cells.stop or 0)
-        parent_edges = np.asarray(geometry.axis_edges(axis))
-        if hi <= lo or hi + 1 > parent_edges.size:
-            return None
-        for component, slices in component_slices.items():
-            count = int(slices[array_axis].stop or 0) - int(
-                slices[array_axis].start or 0
-            )
-            node = lattice.component_axis_offsets_3d(component)[axis] == 0.0
-            if int(slices[array_axis].start or 0) != lo or count != hi - lo + int(node):
-                return None
-        edges.append(parent_edges[lo : hi + 1])
-    return _CroppedRectilinearGrid(*edges, parent_metric_kind=str(geometry.metric_kind))
-
-
 def dense_3d_delta_residuals(
     delta: dict[str, np.ndarray],
     *,
@@ -569,28 +541,18 @@ def advance_incident_h_3d(
 ) -> dict[str, np.ndarray]:
     """Advance a static incident state with one compiled H half-step."""
     grid = getattr(fields, "geometry", None)
+    components = _H_COMPONENTS_3D
+    sigma = tuple(getattr(fields, "sigma_m_h" + a) for a in "xyz")
     updated = _incident_h_step(
         {c: jnp.asarray(state[c]) for c in _FIELD_COMPONENTS_3D},
-        tuple(jnp.asarray(getattr(fields, "sigma_m_h" + a)) for a in "xyz"),
+        tuple(map(jnp.asarray, sigma)),
         float(dt),
         resolution=resolution,
         grid=grid,
     )
-    advanced: dict[str, np.ndarray] = dict(
-        zip(_H_COMPONENTS_3D, map(np.asarray, updated), strict=True)
+    after: dict[str, np.ndarray] = dict(
+        zip(components, map(np.asarray, updated), strict=True)
     )
-    return _map_through_permeability(fields, state, advanced, dt, grid)
-
-
-def _map_through_permeability(fields, before, after, dt, grid):
-    """Apply the propagation's tensor-permeability correction to an H advance.
-
-    The time step advances H with vacuum permeability and then maps the
-    (semi-implicit, possibly lossy) increment through the inverse of the packed
-    permeability tensor: diagonals on H sites, cross terms on cell centers.
-    The incident state must follow the same update, or a mode source in a
-    magnetic medium injects mu times the intended magnetic increment.
-    """
     tensors = getattr(fields, "magnetic_tensors", None)
     if tensors is None:
         tensors = getattr(
@@ -601,42 +563,36 @@ def _map_through_permeability(fields, before, after, dt, grid):
     from beamz.const import MU_0
     from beamz.constitutive import apply_tensor_dense, lossy_tensor_inverse
 
-    components = _H_COMPONENTS_3D
+    # Recover the semi-implicit vacuum increment before applying the packed
+    # inverse permeability. The incident wave must follow the propagation law.
     losses = {
-        c: dt
-        * np.asarray(getattr(fields, "sigma_m_h" + c[-1].lower()), dtype=np.float64)
-        / (2.0 * MU_0)
-        for c in components
+        c: dt * np.asarray(v, dtype=np.float64) / (2.0 * MU_0)
+        for c, v in zip(components, sigma, strict=True)
     }
     diagonal, cross = lossy_tensor_inverse(
-        {c: tensors["mu_h" + c[-1].lower()] for c in components},
+        {c: tensors["mu_" + c.lower()] for c in components},
         tensors["mu_cell"],
         losses,
         "Cell",
     )
     increments = []
-    for c in components:
-        beta, old = losses[c], np.asarray(before[c])
-        increments.append(
-            jnp.asarray(
-                (after[c] - (1.0 - beta) / (1.0 + beta) * old) * (1.0 + beta)
-                - 2.0 * beta * old
-            )
-        )
+    for c, beta in losses.items():
+        old = np.asarray(state[c])
+        delta = (after[c] - (1.0 - beta) / (1.0 + beta) * old) * (1.0 + beta)
+        increments.append(jnp.asarray(delta - 2.0 * beta * old))
+    widths = None
+    if grid is not None and grid.metric_kind != "isotropic_uniform":
+        widths = tuple(np.asarray(grid.cell_widths(a)) for a in "xyz")
     mapped = apply_tensor_dense(
         tuple(increments),
         tuple(jnp.asarray(diagonal[c]) for c in components),
         jnp.asarray(cross),
         components,
         "Cell",
-        cell_widths=(
-            tuple(np.asarray(grid.cell_widths(a)) for a in "xyz")
-            if grid is not None and grid.metric_kind != "isotropic_uniform"
-            else None
-        ),
+        cell_widths=widths,
     )
     return {
-        c: np.asarray(before[c]) + np.asarray(m)
+        c: np.asarray(state[c]) + np.asarray(m)
         for c, m in zip(components, mapped, strict=True)
     }
 
