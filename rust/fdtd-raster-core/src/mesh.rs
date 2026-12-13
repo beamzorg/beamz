@@ -8,7 +8,10 @@ use parry3d_f64::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::geometry::{InterfaceEvidence, PlanarPatch, cross, dot3 as dot, sub};
+use crate::geometry::{
+    InterfaceEvidence, PlanarPatch, clip_face, cross, dot3 as dot, normalize, sub, triangles, unit,
+};
+use crate::spatial::{Bvh, Lattice};
 use crate::{Aabb, RasterError, Result, Vec3};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -29,12 +32,8 @@ pub struct TriangleMesh {
     pub vertices: Vec<Vec3>,
     pub triangles: Vec<[u32; 3]>,
     bounds: Aabb,
-    #[serde(skip, default = "default_acceleration")]
+    #[serde(skip)]
     acceleration: Arc<OnceLock<MeshBvh>>,
-}
-
-fn default_acceleration() -> Arc<OnceLock<MeshBvh>> {
-    Arc::new(OnceLock::new())
 }
 
 impl PartialEq for TriangleMesh {
@@ -46,18 +45,18 @@ impl PartialEq for TriangleMesh {
 }
 
 impl TriangleMesh {
-    pub fn new(vertices: Vec<Vec3>, triangles: Vec<[u32; 3]>) -> Result<Self> {
+    pub fn new(vertices: Vec<Vec3>, mut triangles: Vec<[u32; 3]>) -> Result<Self> {
         let (report, bounds) = validate_closed(&vertices, &triangles, None)?;
-        let triangles = if report.signed_volume < 0.0 {
-            triangles.into_iter().map(|[a, b, c]| [a, c, b]).collect()
-        } else {
-            triangles
-        };
+        if report.signed_volume < 0.0 {
+            for triangle in &mut triangles {
+                triangle.swap(1, 2);
+            }
+        }
         Ok(Self {
             vertices,
             triangles,
             bounds,
-            acceleration: default_acceleration(),
+            acceleration: Arc::default(),
         })
     }
 
@@ -80,23 +79,28 @@ impl TriangleMesh {
         let acceleration = self.acceleration();
         acceleration
             .occupancy
-            .state_at(point)
+            .as_ref()
+            .and_then(|bins| bins.states[bins.bin_of(point)?])
             .unwrap_or_else(|| acceleration.ray_parity(&self.vertices, &self.triangles, point))
     }
 
+    fn faces(&self, volume: &Aabb) -> impl Iterator<Item = [Vec3; 3]> {
+        self.acceleration()
+            .tree
+            .query(volume)
+            .map(|index| self.triangles[index].map(|vertex| self.vertices[vertex as usize]))
+    }
+
     pub fn surface_may_intersect(&self, volume: &Aabb) -> bool {
-        if !self.bounds.intersects(volume) {
-            return false;
-        }
-        let acceleration = self.acceleration();
-        if acceleration.occupancy.clear_around(volume) {
-            return false;
-        }
-        acceleration.aabb_candidates(volume).any(|index| {
-            let triangle = &self.triangles[index];
-            let [a, b, c] = triangle.map(|i| self.vertices[i as usize]);
-            triangle_crosses_interior(a, b, c, volume)
-        })
+        self.bounds.intersects(volume)
+            && !self
+                .acceleration()
+                .occupancy
+                .as_ref()
+                .is_some_and(|bins| bins.clear_around(volume))
+            && self
+                .faces(volume)
+                .any(|face| Aabb::around(&face).intersects(volume))
     }
 
     /// Integrate a closed, connected polyhedral surface exactly (up to
@@ -123,13 +127,10 @@ impl TriangleMesh {
         let height = volume.max[2] - volume.min[2];
         let mut total = 0.0;
         let mut correction = 0.0;
-        for index in acceleration.aabb_candidates(&column) {
-            let triangle = self.triangles[index];
+        for triangle in self.faces(&column) {
             // Work relative to the support to avoid subtracting large world
             // coordinates in the area/volume sum.
-            let mut polygon: Vec<Vec3> = triangle
-                .map(|vertex| sub(self.vertices[vertex as usize], volume.min))
-                .to_vec();
+            let mut polygon = triangle.map(|point| sub(point, volume.min)).to_vec();
             for axis in 0..2 {
                 polygon = clip_polygon(&polygon, axis, 0.0, true);
                 polygon = clip_polygon(&polygon, axis, volume.max[axis] - volume.min[axis], false);
@@ -155,21 +156,16 @@ impl TriangleMesh {
         Some(total.abs().min(volume.volume()))
     }
 
-    pub(crate) fn planar_patches(&self, volume: &Aabb) -> Vec<PlanarPatch> {
-        self.acceleration()
-            .aabb_candidates(volume)
-            .filter_map(|index| {
-                let face = self.triangles[index];
-                let [a, b, c] = face.map(|vertex| self.vertices[vertex as usize]);
-                (triangle_crosses_interior(a, b, c, volume)
-                    && clipped_triangle_area(a, b, c, volume) > 0.0)
-                    .then(|| PlanarPatch {
-                        point: a,
-                        normal: cross(sub(b, a), sub(c, a)),
-                        plane_points: [a, b, c],
-                    })
-            })
-            .collect()
+    pub(crate) fn patches(&self, volume: &Aabb) -> impl Iterator<Item = (PlanarPatch, f64)> {
+        self.faces(volume).filter_map(move |face| {
+            if !Aabb::around(&face).intersects(volume) {
+                return None;
+            }
+            let [origin, second, third] = face;
+            let area = clipped_triangle_area(origin, second, third, volume);
+            let normal = cross(sub(second, origin), sub(third, origin));
+            (area > 0.0).then_some((PlanarPatch::new(face, normal), area))
+        })
     }
 
     pub(crate) fn interface_evidence(
@@ -178,24 +174,15 @@ impl TriangleMesh {
         minimum_alignment: f64,
     ) -> InterfaceEvidence {
         let mut evidence = InterfaceEvidence::new(minimum_alignment);
-        for index in self.acceleration().aabb_candidates(volume) {
-            let triangle = self.triangles[index];
-            let [a, b, c] = triangle.map(|i| self.vertices[i as usize]);
-            if !triangle_crosses_interior(a, b, c, volume) {
-                continue;
-            }
-            let normal = cross(sub(b, a), sub(c, a));
-            let clipped_area = clipped_triangle_area(a, b, c, volume);
-            if clipped_area > 0.0 {
-                evidence.add(normal, clipped_area);
-            }
+        for (patch, area) in self.patches(volume) {
+            evidence.add(patch.normal, area);
         }
         evidence
     }
 
     fn acceleration(&self) -> &MeshBvh {
         self.acceleration.get_or_init(|| {
-            let count = triangle_components(&self.triangles).0;
+            let count = topology(&self.triangles).0.connected_components;
             let mut index = MeshBvh::build(&self.vertices, &self.triangles, count);
             index.occupancy = Occupancy::build(&index, &self.vertices, &self.triangles);
             index
@@ -205,33 +192,20 @@ impl TriangleMesh {
 
 #[derive(Debug)]
 struct MeshBvh {
-    nodes: Vec<BvhNode>,
+    tree: Bvh,
     single_component: bool,
-    occupancy: Occupancy,
-}
-
-#[derive(Debug)]
-struct BvhNode {
-    bounds: Aabb,
-    kind: BvhKind,
-}
-
-#[derive(Debug)]
-enum BvhKind {
-    Leaf(Vec<usize>),
-    Branch(usize, usize),
+    occupancy: Option<Occupancy>,
 }
 
 impl MeshBvh {
     fn build(vertices: &[Vec3], triangles: &[[u32; 3]], components: usize) -> Self {
-        let mut result = Self {
-            nodes: Vec::new(),
+        let face = |index: usize| triangles[index].map(|vertex| vertices[vertex as usize]);
+        let tree = Bvh::build(triangles.len(), face);
+        Self {
+            tree,
             single_component: components == 1,
-            occupancy: Occupancy::default(),
-        };
-        let mut indices: Vec<usize> = (0..triangles.len()).collect();
-        result.build_node(vertices, triangles, &mut indices);
-        result
+            occupancy: None,
+        }
     }
 
     /// Parity of a ray cast from `point`: whether it lies inside the closed surface.
@@ -239,77 +213,26 @@ impl MeshBvh {
         // A nearly axis-aligned ray keeps BVH traversal narrow while the two
         // irrational perturbations avoid systematic vertex/edge coincidences.
         let direction = normalize([1.0, 1.234_567_89e-7, 9.876_543_21e-8]);
-        let minimum_distance = 256.0 * f64::EPSILON * diagonal(&self.nodes[0].bounds);
+        let minimum_distance = 256.0 * f64::EPSILON * diagonal(&self.tree.bounds());
+        let inverse = direction.map(f64::recip);
+        let ray = |bounds: &Aabb| {
+            let mut near = 0.0_f64;
+            let mut far = f64::INFINITY;
+            for axis in 0..3 {
+                near = near.max((bounds.min[axis] - point[axis]) * inverse[axis]);
+                far = far.min((bounds.max[axis] - point[axis]) * inverse[axis]);
+            }
+            far > 0.0 && near <= far
+        };
         let hits = self
-            .ray_candidates(point, direction)
+            .tree
+            .candidates(ray)
             .filter(|&index| {
-                let [a, b, c] = triangles[index].map(|vertex| vertices[vertex as usize]);
-                ray_triangle_distance(point, direction, a, b, c, minimum_distance).is_some()
+                let face = triangles[index].map(|vertex| vertices[vertex as usize]);
+                ray_hits(point, direction, face, minimum_distance)
             })
             .count();
         hits % 2 == 1
-    }
-
-    fn build_node(
-        &mut self,
-        vertices: &[Vec3],
-        triangles: &[[u32; 3]],
-        indices: &mut [usize],
-    ) -> usize {
-        let bounds = indices
-            .iter()
-            .map(|index| triangle_bounds(triangles[*index].map(|i| vertices[i as usize])))
-            .reduce(Aabb::union)
-            .expect("BVH nodes are never empty");
-        let node_index = self.nodes.len();
-        self.nodes.push(BvhNode {
-            bounds,
-            kind: BvhKind::Leaf(Vec::new()),
-        });
-        if indices.len() <= 8 {
-            self.nodes[node_index].kind = BvhKind::Leaf(indices.to_vec());
-            return node_index;
-        }
-        let extents = bounds.extents();
-        let axis = (0..3)
-            .max_by(|left, right| extents[*left].total_cmp(&extents[*right]))
-            .unwrap();
-        indices.sort_unstable_by(|left, right| {
-            triangle_centroid(vertices, triangles[*left])[axis]
-                .total_cmp(&triangle_centroid(vertices, triangles[*right])[axis])
-        });
-        let middle = indices.len() / 2;
-        let (left_indices, right_indices) = indices.split_at_mut(middle);
-        let left = self.build_node(vertices, triangles, left_indices);
-        let right = self.build_node(vertices, triangles, right_indices);
-        self.nodes[node_index].kind = BvhKind::Branch(left, right);
-        node_index
-    }
-
-    fn aabb_candidates<'a>(&'a self, query: &'a Aabb) -> impl Iterator<Item = usize> + 'a {
-        // BVH bounds can be flat (e.g. a leaf containing only a mesh cap).
-        // Use closed intersection here; callers decide whether touching
-        // a support boundary contributes area, flux, or neither.
-        self.candidates(move |bounds| {
-            (0..3).all(|axis| {
-                bounds.max[axis] >= query.min[axis] && bounds.min[axis] <= query.max[axis]
-            })
-        })
-    }
-
-    fn ray_candidates(&self, origin: Vec3, direction: Vec3) -> impl Iterator<Item = usize> + '_ {
-        self.candidates(move |bounds| ray_intersects_aabb(origin, direction, bounds))
-    }
-
-    /// Leaf triangles of the nodes `visit` accepts, depth first, without allocating.
-    fn candidates<F: Fn(&Aabb) -> bool>(&self, visit: F) -> Candidates<'_, F> {
-        Candidates {
-            nodes: &self.nodes,
-            stack: [0; BVH_STACK],
-            depth: 1,
-            leaf: [].iter(),
-            visit,
-        }
     }
 }
 
@@ -317,10 +240,9 @@ impl MeshBvh {
 /// that no triangle touches lies entirely inside or outside the surface, so
 /// point and surface queries within it need no ray cast or triangle test;
 /// bins the surface touches are `None` and keep the exact queries.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Occupancy {
-    bounds: Option<Aabb>,
-    shape: [usize; 3],
+    grid: Lattice,
     states: Vec<Option<bool>>,
 }
 
@@ -328,73 +250,45 @@ impl Occupancy {
     /// Target bin count; bins are roughly cubes, at most 128 per axis.
     const BINS: usize = 32_768;
 
-    fn build(bvh: &MeshBvh, vertices: &[Vec3], triangles: &[[u32; 3]]) -> Self {
-        let bounds = bvh.nodes[0].bounds;
+    fn build(bvh: &MeshBvh, vertices: &[Vec3], triangles: &[[u32; 3]]) -> Option<Self> {
+        let bounds = bvh.tree.bounds();
         let extent = bounds.extents();
         let side = (extent.iter().product::<f64>() / Self::BINS as f64).cbrt();
         if side.is_nan() || side <= 0.0 {
-            return Self::default();
+            return None;
         }
         let shape = extent.map(|length| ((length / side).ceil() as usize).clamp(1, 128));
-        let mut occupancy = Self {
-            bounds: Some(bounds),
+        let grid = Lattice {
+            domain: bounds,
             shape,
-            states: Vec::new(),
         };
         // Enlarge each bin slightly so roundoff in the separating-axis test
         // cannot mark a bin clear when a triangle touches its boundary.
         let margin = 1024.0 * f64::EPSILON * diagonal(&bounds);
-        occupancy.states = (0..shape.iter().product())
+        let states = (0..shape.iter().product())
             .map(|flat| {
-                let bin = occupancy.bin_bounds(flat);
+                let bin = grid.cell(flat);
                 let touched = Aabb {
                     min: bin.min.map(|value| value - margin),
                     max: bin.max.map(|value| value + margin),
                 };
-                let clear = bvh.aabb_candidates(&touched).all(|index| {
+                let clear = bvh.tree.query(&touched).all(|index| {
                     let [a, b, c] = triangles[index].map(|vertex| vertices[vertex as usize]);
                     !triangle_box_intersects(a, b, c, &touched)
                 });
                 clear.then(|| bvh.ray_parity(vertices, triangles, bin.center()))
             })
             .collect();
-        occupancy
-    }
-
-    fn bin_bounds(&self, flat: usize) -> Aabb {
-        let bounds = self.bounds.expect("bins exist only with bounds");
-        let index = [
-            flat % self.shape[0],
-            flat / self.shape[0] % self.shape[1],
-            flat / (self.shape[0] * self.shape[1]),
-        ];
-        let edge = |axis: usize, i: usize| {
-            bounds.min[axis]
-                + (bounds.max[axis] - bounds.min[axis]) * i as f64 / self.shape[axis] as f64
-        };
-        Aabb {
-            min: std::array::from_fn(|axis| edge(axis, index[axis])),
-            max: std::array::from_fn(|axis| edge(axis, index[axis] + 1)),
-        }
+        Some(Self { grid, states })
     }
 
     /// The bin whose closed bounds contain `point`, if there is one.
     fn bin_of(&self, point: Vec3) -> Option<usize> {
-        let bounds = self.bounds?;
-        let index: [usize; 3] = std::array::from_fn(|axis| {
-            let fraction = (point[axis] - bounds.min[axis]) / (bounds.max[axis] - bounds.min[axis]);
-            ((fraction * self.shape[axis] as f64).floor().max(0.0) as usize)
-                .min(self.shape[axis] - 1)
-        });
-        let flat = index[0] + self.shape[0] * (index[1] + self.shape[1] * index[2]);
-        let bin = self.bin_bounds(flat);
+        let flat = self.grid.flat(self.grid.index(point));
+        let bin = self.grid.cell(flat);
         (0..3)
             .all(|axis| bin.min[axis] <= point[axis] && point[axis] <= bin.max[axis])
             .then_some(flat)
-    }
-
-    fn state_at(&self, point: Vec3) -> Option<bool> {
-        self.states[self.bin_of(point)?]
     }
 
     /// Whether `volume` lies within one bin that no triangle touches.
@@ -402,46 +296,6 @@ impl Occupancy {
         match (self.bin_of(volume.min), self.bin_of(volume.max)) {
             (Some(low), Some(high)) => low == high && self.states[low].is_some(),
             _ => false,
-        }
-    }
-}
-
-/// Median splits halve every branch, so a stack this deep covers any mesh
-/// with fewer than 2^60 triangles.
-const BVH_STACK: usize = 64;
-
-struct Candidates<'a, F> {
-    nodes: &'a [BvhNode],
-    stack: [usize; BVH_STACK],
-    depth: usize,
-    leaf: std::slice::Iter<'a, usize>,
-    visit: F,
-}
-
-impl<F: Fn(&Aabb) -> bool> Iterator for Candidates<'_, F> {
-    type Item = usize;
-
-    fn next(&mut self) -> Option<usize> {
-        loop {
-            if let Some(&index) = self.leaf.next() {
-                return Some(index);
-            }
-            if self.depth == 0 {
-                return None;
-            }
-            self.depth -= 1;
-            let node = &self.nodes[self.stack[self.depth]];
-            if !(self.visit)(&node.bounds) {
-                continue;
-            }
-            match &node.kind {
-                BvhKind::Leaf(indices) => self.leaf = indices.iter(),
-                BvhKind::Branch(left, right) => {
-                    self.stack[self.depth] = *left;
-                    self.stack[self.depth + 1] = *right;
-                    self.depth += 2;
-                }
-            }
         }
     }
 }
@@ -493,33 +347,22 @@ fn inspect_mesh(
             "mesh vertices must be finite".into(),
         ));
     }
-    let mut min = [f64::INFINITY; 3];
-    let mut max = [f64::NEG_INFINITY; 3];
-    for vertex in vertices {
-        for axis in 0..3 {
-            min[axis] = min[axis].min(vertex[axis]);
-            max[axis] = max[axis].max(vertex[axis]);
-        }
-    }
+    let Aabb { min, max } = Aabb::around(vertices);
     let bounds = Aabb::new(min, max)?;
-    let mut report = MeshReport {
-        vertices: vertices.len(),
-        triangles: triangles.len(),
-        ..MeshReport::default()
-    };
-    let mut edges: HashMap<(u32, u32), (usize, i32)> = HashMap::new();
+    if triangles
+        .iter()
+        .flatten()
+        .any(|&index| index as usize >= vertices.len())
+    {
+        return Err(RasterError::InvalidMesh(
+            "triangle index is out of range".into(),
+        ));
+    }
+    let (mut report, labels) = topology(triangles);
+    report.vertices = vertices.len();
     let mut volume6 = 0.0;
-    let volume_origin = bounds.min;
-    for triangle in triangles {
-        if triangle
-            .iter()
-            .any(|index| *index as usize >= vertices.len())
-        {
-            return Err(RasterError::InvalidMesh(
-                "triangle index is out of range".into(),
-            ));
-        }
-        if triangle[0] == triangle[1] || triangle[1] == triangle[2] || triangle[2] == triangle[0] {
+    for &triangle in triangles {
+        if repeated_vertex(triangle) {
             report.degenerate_triangles += 1;
             continue;
         }
@@ -533,37 +376,12 @@ fn inspect_mesh(
         if dot(normal, normal) <= relative_tolerance.powi(2) * edge_scale2.powi(2) {
             report.degenerate_triangles += 1;
         }
-        volume6 += dot(
-            sub(a, volume_origin),
-            cross(sub(b, volume_origin), sub(c, volume_origin)),
-        );
-        for [from, to] in [
-            [triangle[0], triangle[1]],
-            [triangle[1], triangle[2]],
-            [triangle[2], triangle[0]],
-        ] {
-            let key = if from < to { (from, to) } else { (to, from) };
-            let orientation = if from < to { 1 } else { -1 };
-            let entry = edges.entry(key).or_insert((0, 0));
-            entry.0 += 1;
-            entry.1 += orientation;
-        }
-    }
-    for (count, orientation) in edges.values() {
-        if *count == 1 {
-            report.boundary_edges += 1;
-        } else if *count != 2 {
-            report.nonmanifold_edges += 1;
-        } else if *orientation != 0 {
-            report.inconsistent_edges += 1;
-        }
+        volume6 += volume_term([a, b, c], bounds.min);
     }
     report.signed_volume = volume6 / 6.0;
-    let (count, labels) = triangle_components(triangles);
-    report.connected_components = count;
     if report.is_manifold() && !triangles.is_empty() {
         // Intersection testing only needs the BVH, not the occupancy grid.
-        let index = MeshBvh::build(vertices, triangles, count);
+        let index = MeshBvh::build(vertices, triangles, report.connected_components);
         report.self_intersections = count_self_intersections(vertices, triangles, &index);
     }
     Ok((report, bounds, labels))
@@ -577,8 +395,8 @@ fn count_self_intersections(
     let pose = Pose::IDENTITY;
     let mut intersections = 0;
     for (left_index, left) in triangles.iter().enumerate() {
-        let left_bounds = triangle_bounds(left.map(|i| vertices[i as usize]));
-        for right_index in acceleration.aabb_candidates(&left_bounds) {
+        let left_bounds = Aabb::around(&left.map(|i| vertices[i as usize]));
+        for right_index in acceleration.tree.query(&left_bounds) {
             if right_index <= left_index {
                 continue;
             }
@@ -643,8 +461,8 @@ fn resolved_component_volumes(
     for (triangle, label) in triangles.iter().zip(labels) {
         let [a, b, c] = triangle.map(|i| vertices[i as usize]);
         let origin = *origins[label].get_or_insert(a);
-        shells[label] = shells[label].union(triangle_bounds([a, b, c]));
-        let term = dot(sub(a, origin), cross(sub(b, origin), sub(c, origin)));
+        shells[label] = shells[label].union(Aabb::around(&[a, b, c]));
+        let term = volume_term([a, b, c], origin);
         let adjusted = term - corrections[label];
         let next = sums[label] + adjusted;
         corrections[label] = (next - sums[label]) - adjusted;
@@ -656,57 +474,64 @@ fn resolved_component_volumes(
     })
 }
 
-fn triangle_components(triangles: &[[u32; 3]]) -> (usize, Vec<usize>) {
+fn volume_term(face: [Vec3; 3], origin: Vec3) -> f64 {
+    let [first, second, third] = face.map(|point| sub(point, origin));
+    dot(first, cross(second, third))
+}
+
+fn repeated_vertex([first, second, third]: [u32; 3]) -> bool {
+    first == second || first == third || second == third
+}
+
+fn topology(triangles: &[[u32; 3]]) -> (MeshReport, Vec<usize>) {
     // Surface shells are connected through edges. Two solids meeting at just
     // one vertex may have independent winding and must not share a signed
-    // volume integral.
-    let edges = |[a, b, c]: [u32; 3]| [[a, b], [b, c], [c, a]].map(|[u, v]| (u.min(v), u.max(v)));
-    let mut edge_to_triangles: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
-    for (index, triangle) in triangles.iter().enumerate() {
-        for edge in edges(*triangle) {
-            edge_to_triangles.entry(edge).or_default().push(index);
-        }
-    }
-    let mut seen = vec![usize::MAX; triangles.len()];
-    let mut components = 0;
-    for start in 0..triangles.len() {
-        if seen[start] != usize::MAX {
-            continue;
-        }
-        let mut stack = vec![start];
-        seen[start] = components;
-        while let Some(index) = stack.pop() {
-            for edge in edges(triangles[index]) {
-                for &neighbor in &edge_to_triangles[&edge] {
-                    if seen[neighbor] == usize::MAX {
-                        seen[neighbor] = components;
-                        stack.push(neighbor);
-                    }
-                }
+    // volume integral. Link roots to the current face so a reverse pass can
+    // assign shell labels from the same edge table used for manifold checks.
+    let mut report = MeshReport {
+        triangles: triangles.len(),
+        ..MeshReport::default()
+    };
+    let mut edges = HashMap::new();
+    let mut parents: Vec<_> = (0..triangles.len()).collect();
+    for (index, &face) in triangles.iter().enumerate() {
+        let [first, second, third] = face;
+        for (from, to) in [(first, second), (second, third), (third, first)] {
+            let key = (from.min(to), from.max(to));
+            let (root, count, balance) = edges.entry(key).or_insert((index, 0usize, 0i32));
+            while *root != parents[*root] {
+                parents[*root] = parents[parents[*root]];
+                *root = parents[*root];
+            }
+            parents[*root] = index;
+            if !repeated_vertex(face) {
+                *count += 1;
+                *balance += if from < to { 1 } else { -1 };
             }
         }
-        components += 1;
     }
-    (components, seen)
-}
-
-fn triangle_bounds([a, b, c]: [Vec3; 3]) -> Aabb {
-    Aabb {
-        min: std::array::from_fn(|i| a[i].min(b[i]).min(c[i])),
-        max: std::array::from_fn(|i| a[i].max(b[i]).max(c[i])),
+    for (_, count, balance) in edges.into_values() {
+        match (count, balance) {
+            (0, _) | (2, 0) => {}
+            (1, _) => report.boundary_edges += 1,
+            (2, _) => report.inconsistent_edges += 1,
+            _ => report.nonmanifold_edges += 1,
+        }
     }
-}
-
-fn triangle_centroid(vertices: &[Vec3], triangle: [u32; 3]) -> Vec3 {
-    let [a, b, c] = triangle.map(|i| vertices[i as usize]);
-    std::array::from_fn(|i| (a[i] + b[i] + c[i]) / 3.0)
+    for index in (0..parents.len()).rev() {
+        if parents[index] == index {
+            parents[index] = report.connected_components;
+            report.connected_components += 1;
+        } else {
+            parents[index] = parents[parents[index]];
+        }
+    }
+    (report, parents)
 }
 
 fn diagonal(bounds: &Aabb) -> f64 {
-    (0..3)
-        .map(|axis| (bounds.max[axis] - bounds.min[axis]).powi(2))
-        .sum::<f64>()
-        .sqrt()
+    let size = bounds.extents();
+    dot(size, size).sqrt()
 }
 
 fn triangle_box_intersects(a: Vec3, b: Vec3, c: Vec3, bounds: &Aabb) -> bool {
@@ -725,11 +550,7 @@ fn triangle_box_intersects(a: Vec3, b: Vec3, c: Vec3, bounds: &Aabb) -> bool {
         .into_iter()
         .flat_map(|edge| basis.map(|axis| cross(edge, axis)));
     basis.into_iter().chain([normal]).chain(axes).all(|axis| {
-        let length = dot(axis, axis).sqrt();
-        if !length.is_finite() || length == 0.0 {
-            return true;
-        }
-        let axis = axis.map(|value| value / length);
+        let Some(axis) = unit(axis) else { return true };
         let projections = vertices.map(|v| dot(v, axis));
         let min = projections[0].min(projections[1]).min(projections[2]);
         let max = projections[0].max(projections[1]).max(projections[2]);
@@ -738,78 +559,33 @@ fn triangle_box_intersects(a: Vec3, b: Vec3, c: Vec3, bounds: &Aabb) -> bool {
     })
 }
 
-fn triangle_crosses_interior(a: Vec3, b: Vec3, c: Vec3, bounds: &Aabb) -> bool {
-    triangle_bounds([a, b, c]).intersects(bounds)
-}
-
 fn projected_flux(polygon: &[Vec3], constant_height: Option<f64>) -> f64 {
-    if polygon.len() < 3 {
-        return 0.0;
-    }
-    let a = polygon[0];
-    (1..polygon.len() - 1)
-        .map(|index| {
-            let b = polygon[index];
-            let c = polygon[index + 1];
-            let area = 0.5 * cross(sub(b, a), sub(c, a))[2];
-            area * constant_height.unwrap_or((a[2] + b[2] + c[2]) / 3.0)
+    triangles(polygon)
+        .map(|[origin, second, third]| {
+            let area = 0.5 * cross(sub(second, origin), sub(third, origin))[2];
+            area * constant_height.unwrap_or((origin[2] + second[2] + third[2]) / 3.0)
         })
         .sum()
 }
 
-fn ray_intersects_aabb(origin: Vec3, direction: Vec3, bounds: &Aabb) -> bool {
-    let mut near = 0.0f64;
-    let mut far = f64::INFINITY;
-    for axis in 0..3 {
-        let inverse = 1.0 / direction[axis];
-        let mut first = (bounds.min[axis] - origin[axis]) * inverse;
-        let mut second = (bounds.max[axis] - origin[axis]) * inverse;
-        if first > second {
-            std::mem::swap(&mut first, &mut second);
-        }
-        near = near.max(first);
-        far = far.min(second);
-        if far < near {
-            return false;
-        }
-    }
-    far > 0.0
-}
-
-fn ray_triangle_distance(
-    origin: Vec3,
-    direction: Vec3,
-    a: Vec3,
-    b: Vec3,
-    c: Vec3,
-    minimum_distance: f64,
-) -> Option<f64> {
+fn ray_hits(origin: Vec3, direction: Vec3, [a, b, c]: [Vec3; 3], minimum_distance: f64) -> bool {
     let edge1 = sub(b, a);
     let edge2 = sub(c, a);
     let p = cross(direction, edge2);
     let determinant = dot(edge1, p);
     let determinant_scale = dot(edge1, edge1).sqrt() * dot(edge2, edge2).sqrt();
     if determinant.abs() <= 64.0 * f64::EPSILON * determinant_scale {
-        return None;
+        return false;
     }
-    let inv = 1.0 / determinant;
-    let tvec = sub(origin, a);
-    let u = dot(tvec, p) * inv;
-    if !(0.0..1.0).contains(&u) {
-        return None;
+    let inverse = 1.0 / determinant;
+    let relative = sub(origin, a);
+    let first = dot(relative, p) * inverse;
+    if !(0.0..1.0).contains(&first) {
+        return false;
     }
-    let q = cross(tvec, edge1);
-    let v = dot(direction, q) * inv;
-    if v < 0.0 || u + v >= 1.0 {
-        return None;
-    }
-    let distance = dot(edge2, q) * inv;
-    (distance > minimum_distance).then_some(distance)
-}
-
-fn normalize(value: Vec3) -> Vec3 {
-    let length = dot(value, value).sqrt();
-    value.map(|v| v / length)
+    let transverse = cross(relative, edge1);
+    let second = dot(direction, transverse) * inverse;
+    second >= 0.0 && first + second < 1.0 && dot(edge2, transverse) * inverse > minimum_distance
 }
 
 fn clipped_triangle_area(a: Vec3, b: Vec3, c: Vec3, bounds: &Aabb) -> f64 {
@@ -821,47 +597,25 @@ fn clipped_triangle_area(a: Vec3, b: Vec3, c: Vec3, bounds: &Aabb) -> f64 {
             return 0.0;
         }
     }
-    let origin = polygon[0];
-    (1..polygon.len() - 1)
-        .map(|index| {
-            let area_vector = cross(sub(polygon[index], origin), sub(polygon[index + 1], origin));
+    triangles(&polygon)
+        .map(|[origin, second, third]| {
+            let area_vector = cross(sub(second, origin), sub(third, origin));
             0.5 * dot(area_vector, area_vector).sqrt()
         })
         .sum()
 }
 
 fn clip_polygon(points: &[Vec3], axis: usize, bound: f64, keep_above: bool) -> Vec<Vec3> {
-    if points.is_empty() {
-        return Vec::new();
-    }
-    let inside = |point: Vec3| {
-        if keep_above {
-            point[axis] >= bound
-        } else {
-            point[axis] <= bound
-        }
-    };
-    let mut output = Vec::with_capacity(points.len() + 1);
-    let mut previous = points[points.len() - 1];
-    let mut previous_inside = inside(previous);
-    for &current in points {
-        let current_inside = inside(current);
-        if current_inside != previous_inside {
-            let denominator = current[axis] - previous[axis];
-            if denominator != 0.0 {
-                let fraction = (bound - previous[axis]) / denominator;
-                output.push(std::array::from_fn(|component| {
-                    previous[component] + fraction * (current[component] - previous[component])
-                }));
-            }
-        }
-        if current_inside {
-            output.push(current);
-        }
-        previous = current;
-        previous_inside = current_inside;
-    }
-    output
+    clip_face(
+        points,
+        |point| point[axis],
+        |value| match keep_above {
+            true => value >= bound,
+            false => value <= bound,
+        },
+        |previous, current| (bound - previous) / (current - previous),
+        |_| {},
+    )
 }
 
 #[cfg(test)]

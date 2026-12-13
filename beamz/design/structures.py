@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from itertools import pairwise
 from typing import Any
 
 import numpy as np
@@ -28,16 +29,14 @@ def _vertices(values, z=0.0, *, ccw=True):
     result = []
     for vertex in values or ():
         if len(vertex) == 2:
-            result.append((float(vertex[0]), float(vertex[1]), float(z)))
-        elif len(vertex) == 3:
-            result.append(tuple(float(v) for v in vertex))
-        else:
+            vertex = (*vertex, z)
+        if len(vertex) != 3:
             raise ValueError(f"Vertex must have 2 or 3 coordinates, got {len(vertex)}")
+        result.append(tuple(map(float, vertex)))
     if ccw and len(result) >= 3:
         area = sum(
-            result[i][0] * result[(i + 1) % len(result)][1]
-            - result[(i + 1) % len(result)][0] * result[i][1]
-            for i in range(len(result))
+            left[0] * right[1] - right[0] * left[1]
+            for left, right in pairwise((*result, result[0]))
         )
         if area < 0:
             result.reverse()
@@ -46,6 +45,13 @@ def _vertices(values, z=0.0, *, ccw=True):
 
 def _path_center(path):
     return tuple(sum(vertex[i] for vertex in path) / len(path) for i in range(3))
+
+
+def _outline(shape):
+    def ring(path):
+        return tuple((float(x), float(y)) for x, y, *_ in path)
+
+    return ring(shape.vertices), tuple(map(ring, getattr(shape, "interiors", ())))
 
 
 def _positive(name, value, *, allow_zero=False):
@@ -59,31 +65,23 @@ def _positive(name, value, *, allow_zero=False):
 
 def _normalize_common(structure):
     """Normalize fields shared by public immutable structure specs."""
-    field_names = structure.__dataclass_fields__
-    if (
-        "material" in field_names
-        and structure.material is not None
-        and not isinstance(structure.material, MaterialProtocol)
+    if structure.material is not None and not isinstance(
+        structure.material, MaterialProtocol
     ):
         raise TypeError(
             f"{type(structure).__name__}.material must satisfy MaterialProtocol."
         )
-    if "color" in field_names:
-        object.__setattr__(
-            structure,
-            "color",
-            DEFAULT_COLOR if structure.color is None else str(structure.color),
-        )
-    if "facecolor" in field_names and structure.facecolor is not None:
-        object.__setattr__(structure, "facecolor", str(structure.facecolor))
-    for name in ("optimize", "sidewall_angle", "width_to_z"):
-        if name in field_names:
-            value = (
-                bool(getattr(structure, name))
-                if name == "optimize"
-                else float(getattr(structure, name) or 0.0)
-            )
-            object.__setattr__(structure, name, value)
+    if isinstance(structure, Box):
+        return
+    if isinstance(structure, CircularBend):
+        if structure.facecolor is not None:
+            object.__setattr__(structure, "facecolor", str(structure.facecolor))
+    else:
+        color = DEFAULT_COLOR if structure.color is None else str(structure.color)
+        object.__setattr__(structure, "color", color)
+    object.__setattr__(structure, "optimize", bool(structure.optimize))
+    for name in ("sidewall_angle", "width_to_z"):
+        object.__setattr__(structure, name, float(getattr(structure, name) or 0))
 
 
 class Structure:
@@ -92,16 +90,7 @@ class Structure:
     __slots__ = ()
 
     def updated_copy(self, **changes):
-        try:
-            return replace(self, **changes)  # type: ignore[arg-type]
-        except TypeError as exc:
-            fields = getattr(self, "__dataclass_fields__", {})
-            unknown = sorted(set(changes) - fields.keys())
-            if unknown:
-                raise TypeError(
-                    f"Unexpected update fields: {', '.join(unknown)}"
-                ) from None
-            raise exc
+        return replace(self, **changes)  # type: ignore[arg-type]
 
     def with_material(self, material):
         return self.updated_copy(material=material)
@@ -111,7 +100,7 @@ class Structure:
 
     def _mesh_feature_sizes(self):
         """Return optional axis-specific physical sizes for automatic meshing."""
-        return None
+        return tuple(getattr(self, name, None) for name in ("width", "height", "depth"))
 
 
 class PlanarStructure(Structure):
@@ -129,15 +118,16 @@ class PlanarStructure(Structure):
     optimize: bool
     position: tuple[float, float, float]
 
+    def _normalize_depth(self, value):
+        object.__setattr__(self, "depth", _positive("depth", value, allow_zero=True))
+
     def _normalize_profile(self, *dimensions: str) -> None:
         position = _position(self.position, self.z)
         object.__setattr__(self, "position", position)
         object.__setattr__(self, "z", position[2])
         for name in dimensions:
             object.__setattr__(self, name, _positive(name, getattr(self, name)))
-        object.__setattr__(
-            self, "depth", _positive("depth", self.depth, allow_zero=True)
-        )
+        self._normalize_depth(self.depth)
         _normalize_common(self)
 
     def _transform(self, transform, *, depth: float) -> Polygon:
@@ -154,18 +144,9 @@ class PlanarStructure(Structure):
         )
 
     def shift(self, x, y, z=0):
-        dx, dy, dz = float(x), float(y), float(z)
-        if hasattr(self, "position") and not isinstance(self, Polygon):
-            px, py, pz = self.position
-            return self.updated_copy(position=(px + dx, py + dy, pz + dz), z=pz + dz)
-        return self.updated_copy(
-            vertices=tuple((vx + dx, vy + dy, vz + dz) for vx, vy, vz in self.vertices),
-            interiors=tuple(
-                tuple((vx + dx, vy + dy, vz + dz) for vx, vy, vz in path)
-                for path in self.interiors
-            ),
-            z=self.z + dz,
-        )
+        px, py, pz = self.position
+        position = px + float(x), py + float(y), pz + float(z)
+        return self.updated_copy(position=position, z=position[2])
 
     def scale(self, s_x, s_y=None, s_z=None):
         s_x = float(s_x)
@@ -221,20 +202,23 @@ class Polygon(PlanarStructure):
     def __post_init__(self):
         z = float(0.0 if self.z is None else self.z)
         object.__setattr__(self, "z", z)
-        object.__setattr__(
-            self,
-            "depth",
-            _positive(
-                "depth", 0.0 if self.depth is None else self.depth, allow_zero=True
-            ),
-        )
+        self._normalize_depth(0.0 if self.depth is None else self.depth)
         object.__setattr__(self, "vertices", _vertices(self.vertices, z))
-        object.__setattr__(
-            self,
-            "interiors",
-            tuple(_vertices(path, z, ccw=False) for path in (self.interiors or ())),
-        )
+        holes = (_vertices(path, z, ccw=False) for path in self.interiors or ())
+        object.__setattr__(self, "interiors", tuple(holes))
         _normalize_common(self)
+
+    def shift(self, x, y, z=0):
+        dx, dy, dz = float(x), float(y), float(z)
+
+        def shifted(path):
+            return tuple((vx + dx, vy + dy, vz + dz) for vx, vy, vz in path)
+
+        return self.updated_copy(
+            vertices=shifted(self.vertices),
+            interiors=tuple(map(shifted, self.interiors)),
+            z=self.z + dz,
+        )
 
 
 @dataclass(frozen=True, eq=False, slots=True)
@@ -270,13 +254,11 @@ class Rectangle(PlanarStructure):
             depth=self.depth * float(s_z),
         )
 
-    def _mesh_feature_sizes(self):
-        return self.width, self.height, self.depth or None
-
 
 def _arc(position: tuple, radius: float, theta: np.ndarray) -> tuple:
     x, y, z = position
-    return tuple((x + radius * np.cos(t), y + radius * np.sin(t), z) for t in theta)
+    xs, ys = x + radius * np.cos(theta), y + radius * np.sin(theta)
+    return tuple((px, py, z) for px, py in zip(xs, ys, strict=True))
 
 
 def _circle_angles(points: int) -> np.ndarray:

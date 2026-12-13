@@ -9,14 +9,20 @@ from dataclasses import replace
 
 import numpy as np
 
+from beamz.design.anisotropic import _needs_fraction
 from beamz.design.discretization import _SUPPORTS, _cell_mean, _support_diagonal
 from beamz.design.dispersion import PoleResidue
 from beamz.design.dispersive_interfaces import DispersiveInterface
 from beamz.design.materials import Material
 from beamz.lattice import component_shapes
 
-from . import _native  # type: ignore[attr-defined]
-from .engine import RasterOptions, rasterize, staircase_materials
+from .engine import (
+    CompiledScene,
+    RasterOptions,
+    compile_scene,
+    rasterize,
+    staircase_materials,
+)
 
 
 def _indicators(scene, grid, select, plane, quality, periodic_axes, cache, metals=None):
@@ -27,15 +33,14 @@ def _indicators(scene, grid, select, plane, quality, periodic_axes, cache, metal
         periodic_axes=periodic_axes,
         components="all" if plane is None else f"two_dimensional_{plane}",
     )
+    inactive, active = Material(), Material(conductivity=1.0)
     for index, medium in enumerate(scene.materials):
         if not select(medium):
             continue
-        indicators = tuple(
-            Material(1.0, conductivity=float(i == index))
-            for i in range(len(scene.materials))
-        )
+        indicators = [inactive] * len(scene.materials)
+        indicators[index] = active
         result = rasterize(
-            replace(scene, materials=indicators),
+            replace(scene, materials=tuple(indicators)),
             grid,
             options=options,
             cache_directory=cache,
@@ -68,12 +73,13 @@ def rasterize_dispersion(
     reference_frequency=None,
     periodic_axes=(),
 ):
-    metals = staircase_materials(
-        scene,
-        RasterOptions(
-            metal_smoothing=metal_smoothing, reference_frequency=reference_frequency
-        ),
+    native = None
+    if isinstance(scene, CompiledScene):
+        native, scene = scene._native, scene._scene
+    options = RasterOptions(
+        metal_smoothing=metal_smoothing, reference_frequency=reference_frequency
     )
+    metals = staircase_materials(scene, options)
     interfaces = []
     normal_weights = {}
     if smoothing == "farjadpour_full":
@@ -83,7 +89,8 @@ def rasterize_dispersion(
     if smoothing == "farjadpour_diagonal":
         # Geometry integration classifies laminar supports even when all material
         # epsilon-infinity values are equal. No permittivity-gradient normal guess.
-        native = _native.compile_scene(scene.to_json())
+        if native is None:
+            native = compile_scene(scene)._native
         samples = native.interface_samples(
             tuple(e.tolist() for e in grid.edges),
             quality,
@@ -100,28 +107,26 @@ def rasterize_dispersion(
             )
             normals = np.asarray(record["normal_squared"])
             # A 2D electric support uses the first of the identical extruded z planes.
-            keep = indices < np.prod(shapes[component])
-            indices, fractions, normals = indices[keep], fractions[keep], normals[keep]
+            mask = np.zeros(shapes[component], dtype=float)
             groups = {}
-            for row, f in enumerate(fractions):
-                owners = tuple(np.flatnonzero(f > 1e-12))
+            for row in np.flatnonzero(indices < mask.size):
+                owners = tuple(np.flatnonzero(fractions[row] > 1e-12))
                 if len(owners) > 1 and any(
                     isinstance(scene.materials[j], PoleResidue) for j in owners
                 ):
                     groups.setdefault(owners, []).append(row)
-            mask = np.zeros(shapes[component], dtype=float)
             for owners, rows in groups.items():
-                f = fractions[rows][:, owners].T
-                f /= f.sum(axis=0)
+                weights = fractions[rows][:, owners].T
+                weights /= weights.sum(axis=0)
                 interface = DispersiveInterface(
                     component,
                     indices[rows],
-                    f,
+                    weights,
                     normals[rows],
                     tuple(scene.materials[j] for j in owners),
                 )
                 interfaces.append(interface)
-                mask.reshape(-1)[interface.indices] = interface.normal_squared
+                mask.flat[interface.indices] = interface.normal_squared
             normal_weights[component] = mask
     regions = []
     plane = _indicator_plane(kind, polarization, resolution)
@@ -136,8 +141,10 @@ def rasterize_dispersion(
         for spec in _SUPPORTS[plane].values():
             if spec.cell != "conductivity":
                 continue
-            diagonal = _support_diagonal(result.yee_tensors[spec.raster], spec.diagonal)
-            weight = np.clip(diagonal if plane is None else diagonal[0], 0.0, 1.0)
+            diagonal = _support_diagonal(
+                result.yee_tensors[spec.raster], spec.diagonal, plane
+            )
+            weight = np.clip(diagonal, 0.0, 1.0)
             component = spec.component
             if component in normal_weights:
                 weight = weight * (1 - normal_weights[component])
@@ -176,12 +183,3 @@ def rasterize_tensor_dispersion(
 
 def has_tensor_dispersion(scene) -> bool:
     return any(_needs_fraction(m) for m in scene.materials)
-
-
-def _needs_fraction(medium) -> bool:
-    """Tensor poles and box-local static tensor terms both need a cell fraction."""
-    from beamz.design.anisotropic import AnisotropicMedium
-
-    return isinstance(medium, AnisotropicMedium) and (
-        medium.is_dispersive or medium.requires_static_correction
-    )

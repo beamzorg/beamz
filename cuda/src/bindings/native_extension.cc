@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <map>
 #include <memory>
@@ -40,14 +41,9 @@
 #endif
 #include "graph.h"
 cudaError_t BeamzEnqueueTemporalDft(cudaStream_t,const BeamzLaunch&,const BeamzLaunch&,const BeamzDftGroupLaunch&,int,int,int,float*,const uint64_t*,const int32_t*,const void*,int,uint64_t);
-int BeamzLaunchTracedProgram(void*,const BeamzProgramLaunch&);
 cudaError_t BeamzEnqueueShardFace(cudaStream_t, BeamzBuffer, BeamzBuffer, int, int);
 bool BeamzValidateNativeShard(const BeamzLaunch&);
 int BeamzEnqueueNativeShard(void*, const BeamzLaunch&, const int*);
-
-
-
-
 cudaError_t BeamzEnqueueElectricCoefficients(cudaStream_t,const float*,float*,int,float,float);
 namespace nb = nanobind;
 using namespace nb::literals;
@@ -98,12 +94,12 @@ void EnablePeerPair(int a, int b) {
 
 struct DeviceMemory {
   void* data = nullptr;
-  size_t bytes = 0;
-  explicit DeviceMemory(size_t size) : bytes(size) {
+  explicit DeviceMemory(size_t size) {
     // Zero-length ABI placeholders must still have a non-null device pointer.
     Check(cudaMalloc(&data, std::max(size, size_t{1})), "cudaMalloc");
   }
   ~DeviceMemory() { if (data) cudaFree(data); }
+  DeviceMemory(DeviceMemory&& other) noexcept : data(std::exchange(other.data, nullptr)) {}
   DeviceMemory(const DeviceMemory&) = delete;
   DeviceMemory& operator=(const DeviceMemory&) = delete;
 };
@@ -128,38 +124,39 @@ struct CheckpointStorage {
 struct Stream {
   cudaStream_t value = nullptr;
   Stream() { Check(cudaStreamCreateWithFlags(&value, cudaStreamNonBlocking), "create stream"); }
+  Stream(const Stream&) = delete;
   ~Stream() { if (value) { cudaStreamSynchronize(value); cudaStreamDestroy(value); } }
+  void Finish(const char* operation) const { Check(cudaStreamSynchronize(value), operation); }
+  template <class Value> void Upload(void* target, const Value& source, const char* operation) const {
+    Check(cudaMemcpyAsync(target, &source, sizeof(Value), cudaMemcpyHostToDevice, value), operation);
+  }
+  template <class Value> void Download(Value& target, const void* source, const char* operation) const {
+    Check(cudaMemcpyAsync(&target, source, sizeof(Value), cudaMemcpyDeviceToHost, value), operation);
+  }
 };
 
 struct Event {
   cudaEvent_t value = nullptr;
-  Event() { Check(cudaEventCreate(&value), "create event"); }
+  explicit Event(unsigned flags = cudaEventDefault, const char* operation = "create event") {
+    Check(cudaEventCreateWithFlags(&value, flags), operation);
+  }
+  Event(const Event&) = delete;
   ~Event() { if (value) cudaEventDestroy(value); }
+  void Record(cudaStream_t stream, const char* operation) const { Check(cudaEventRecord(value, stream), operation); }
+  void Wait(cudaStream_t stream, const char* operation) const { Check(cudaStreamWaitEvent(stream, value, 0), operation); }
+  float Since(const Event& start, const char* operation) const {
+    float elapsed;
+    Check(cudaEventElapsedTime(&elapsed, start.value, value), operation);
+    return elapsed;
+  }
 };
 
 #include "../runtime/sharded/halo/transport.inc"
 
-struct ShardResources {
-  int axis = -1, origin = 0;
-  std::array<int, 2> neighbors{-2, -2};  // -1 physical wall, -2 unspecified by a raw caller
-  size_t bytes = 0;
-  struct Phase {
-    BeamzBuffer geometry{}, faces[6]{};
-    std::array<int, 27> host_geometry{};
-    std::unique_ptr<DeviceMemory> geometry_storage, receive[3], send[3];
-    cudaEvent_t packed = nullptr, copied = nullptr;
-    ~Phase() {
-      if (packed) cudaEventDestroy(packed);
-      if (copied) cudaEventDestroy(copied);
-    }
-  } phases[2];
-};
-
 #if BEAMZ_CUDA_NATIVE_MOVING_PARALLEL_POLICIES
-struct MovingDependencyEvent {
-  cudaEvent_t value=nullptr;
-  MovingDependencyEvent(){Check(cudaEventCreateWithFlags(&value,cudaEventDisableTiming),"create moving dependency event");}
-  ~MovingDependencyEvent(){if(value)cudaEventDestroy(value);}
+struct MovingPolicy {
+  Stream stream;
+  Event done{cudaEventDisableTiming, "create moving dependency event"};
 };
 #endif
 
@@ -173,38 +170,60 @@ struct CompiledZeroBuffer {
  size_t nbytes()const{return elements*sizeof(float);}
 };
 
+void* ArrayData(nb::handle array) {
+  const auto interface = nb::cast<nb::dict>(array.attr("__array_interface__"));
+  return reinterpret_cast<void*>(nb::cast<uintptr_t>(nb::cast<nb::tuple>(interface["data"])[0]));
+}
+
 struct HostBuffer {
-  nb::object array;
-  nb::object dtype;
+  nb::object array, dtype;
   nb::tuple shape;
   BeamzBuffer descriptor{};
   const void* data = nullptr;
   size_t bytes = 0;
-  bool literal_zero=false;
+  bool literal_zero = false;
 
+  bool Is(int type, int rank) const {
+    return descriptor.element_type == type && descriptor.rank == rank;
+  }
   bool Matches(const HostBuffer& other) const {
-    return bytes == other.bytes && descriptor.rank == other.descriptor.rank &&
-           descriptor.element_type == other.descriptor.element_type &&
+    return bytes == other.bytes && Is(other.descriptor.element_type, other.descriptor.rank) &&
            std::equal(descriptor.dims, descriptor.dims + descriptor.rank, other.descriptor.dims);
+  }
+  template <class Value> const Value* Values() const { return static_cast<const Value*>(data); }
+  void Capture(const nb::module_& numpy) {
+    array = numpy.attr("array")(array, "copy"_a=true, "order"_a="C");
+    data = ArrayData(array);
+  }
+  void Release() {
+    array.reset();
+    data = nullptr;
   }
 };
 
 struct DeviceUploads {
   cudaStream_t stream = nullptr;
   size_t bytes = 0;
-  std::vector<std::unique_ptr<DeviceMemory>> allocations;
+  std::vector<DeviceMemory> allocations;
 
-  void* operator()(const void* source, size_t count, bool zero = false) {
-    auto memory = std::make_unique<DeviceMemory>(count);
-    auto* pointer = memory->data;
+  void* operator()(const void* source, size_t count, bool zero = false,
+                   cudaMemcpyKind kind = cudaMemcpyHostToDevice) {
+    auto* pointer = allocations.emplace_back(count).data;
     if (count && zero)
       Check(cudaMemsetAsync(pointer, 0, count, stream), "initialize native workspace");
     else if (count && source)
-      Check(cudaMemcpyAsync(pointer, source, count, cudaMemcpyHostToDevice, stream),
+      Check(cudaMemcpyAsync(pointer, source, count, kind, stream),
             "upload native buffer");
     bytes += count;
-    allocations.push_back(std::move(memory));
     return pointer;
+  }
+
+  template <class Value> Value* Copy(const std::vector<Value>& values, bool enabled = true) {
+    return static_cast<Value*>((*this)(values.data(), enabled ? values.size() * sizeof(Value) : 0));
+  }
+
+  template <class Value> Value* Allocate(size_t count, bool zero = false) {
+    return static_cast<Value*>((*this)(nullptr, count * sizeof(Value), zero));
   }
 
   BeamzBuffer operator()(const HostBuffer& host, bool synchronize = true) {
@@ -218,18 +237,33 @@ struct DeviceUploads {
   }
 };
 
-struct NativeRecording {
-  BeamzNativeRecorder plan;
-  nb::object owner;
-  float* history;
-  int64_t capacity;
-  HostBuffer host_indices;
+struct ShardResources {
+  int axis = -1, origin = 0;
+  std::array<int, 2> neighbors{-2, -2};  // -1 physical wall, -2 unspecified by a raw caller
+  DeviceUploads storage;
+  struct Phase {
+    BeamzBuffer geometry{}, faces[6]{};
+    std::array<int, 27> host_geometry{};
+    void* send[3]{};
+    Event packed{cudaEventDisableTiming, "create shard pack event"};
+    Event copied{cudaEventDisableTiming, "create shard copy event"};
+  } phases[2];
 };
 
 struct RecordingDestination {
   nb::object owner;
   float* data;
   int64_t frames, points;
+};
+
+struct NativeRecording {
+  BeamzNativeRecorder plan;
+  RecordingDestination destination;
+  HostBuffer host_indices;
+  BeamzBuffer moving_indices{};
+
+  int Through(int step) const { return std::min(int(destination.frames), step / plan.interval); }
+  int Count(int first, int steps) const { return Through(first + steps) - Through(first); }
 };
 
 RecordingDestination DescribeRecordingDestination(nb::handle value,const nb::object& numpy) {
@@ -242,9 +276,8 @@ RecordingDestination DescribeRecordingDestination(nb::handle value,const nb::obj
     throw std::invalid_argument("native recorder history requires writable contiguous FP32");
   const auto shape=nb::cast<nb::tuple>(owner.attr("shape"));
   if(shape.size()!=2)throw std::invalid_argument("native recorder requires [frames, points] history");
-  const auto interface=nb::cast<nb::dict>(owner.attr("__array_interface__"));
-  const auto location=nb::cast<nb::tuple>(interface["data"]);
-  return {std::move(owner),reinterpret_cast<float*>(nb::cast<uintptr_t>(location[0])),
+  auto* data = static_cast<float*>(ArrayData(owner));
+  return {std::move(owner), data,
           nb::cast<int64_t>(shape[0]),nb::cast<int64_t>(shape[1])};
 }
 
@@ -291,66 +324,36 @@ BeamzProgramAttributes Attributes(const nb::dict& attributes) {
   return a;
 }
 
-HostBuffer Describe(nb::handle value, const nb::module_& numpy, bool copy) {
-  if(nb::isinstance<CompiledZeroBuffer>(value)){
-    const auto&zero=nb::cast<const CompiledZeroBuffer&>(value);HostBuffer result;
-    result.array=nb::borrow<nb::object>(value);result.dtype=numpy.attr("dtype")(zero.dtype);
-    result.shape=nb::steal<nb::tuple>(PyTuple_New(zero.shape.size()));
-    result.descriptor.rank=int(zero.shape.size());
-    result.descriptor.element_type=zero.dtype=="float32"?kBeamzF32:kBeamzS32;
-    for(int a=0;a<4;++a)result.descriptor.dims[a]=a<int(zero.shape.size())?zero.shape[a]:1;
-    for(size_t a=0;a<zero.shape.size();++a)PyTuple_SET_ITEM(result.shape.ptr(),a,PyLong_FromLongLong(zero.shape[a]));
-    if(zero.shape.size()==3){result.descriptor.row_stride=int(zero.shape[2]);result.descriptor.plane_stride=int(zero.shape[1]*zero.shape[2]);}
-    result.bytes=zero.nbytes();result.literal_zero=true;return result;
-  }
-
-  if (!nb::isinstance(value, numpy.attr("ndarray")))
+HostBuffer Describe(nb::handle value, const nb::module_& numpy) {
+  HostBuffer host;
+  host.literal_zero = nb::isinstance<CompiledZeroBuffer>(value);
+  if (!host.literal_zero && !nb::isinstance(value, numpy.attr("ndarray")))
     throw std::invalid_argument("native inputs must be NumPy ndarrays");
-  HostBuffer result;
-  result.array = copy ? numpy.attr("array")(value, "copy"_a=true, "order"_a="C")
-                      : nb::borrow<nb::object>(value);
-  if (!nb::cast<bool>(result.array.attr("flags").attr("c_contiguous")))
-    throw std::invalid_argument("native inputs must be C-contiguous");
-  result.dtype = result.array.attr("dtype");
-  const std::string name = nb::cast<std::string>(result.dtype.attr("name"));
-  if (name == "float32") result.descriptor.element_type = kBeamzF32;
-  else if (name == "int32") result.descriptor.element_type = kBeamzS32;
+  host.array = nb::borrow<nb::object>(value);
+  if (!host.literal_zero) {
+    host.data = ArrayData(value);
+    if (!nb::cast<bool>(host.array.attr("flags").attr("c_contiguous")))
+      throw std::invalid_argument("native inputs must be C-contiguous");
+  }
+  host.dtype = host.array.attr("dtype");
+  const nb::object shape = host.array.attr("shape");
+  host.shape = nb::tuple(shape);
+  host.bytes = nb::cast<size_t>(host.array.attr("nbytes"));
+  const auto name = nb::cast<std::string>(host.dtype.attr("name"));
+  auto& buffer = host.descriptor;
+  if (name == "float32") buffer.element_type = kBeamzF32;
+  else if (name == "int32") buffer.element_type = kBeamzS32;
   else throw std::invalid_argument("native inputs support float32 and int32");
-  if (!nb::cast<bool>(result.dtype.attr("isnative")))
+  if (!nb::cast<bool>(host.dtype.attr("isnative")))
     throw std::invalid_argument("native inputs require native byte order");
-  result.shape = nb::cast<nb::tuple>(result.array.attr("shape"));
-  if (result.shape.size() > 4) throw std::invalid_argument("native buffer rank exceeds four");
-  result.descriptor.rank = static_cast<int>(result.shape.size());
-  for (int axis = 0; axis < 4; ++axis) result.descriptor.dims[axis] = 1;
-  int64_t elements = 1;
-  for (size_t axis = 0; axis < result.shape.size(); ++axis) {
-    const auto dimension = nb::cast<int64_t>(result.shape[axis]);
-    if (dimension < 0 || dimension > INT32_MAX ||
-        (dimension && elements > INT32_MAX / dimension))
-      throw std::invalid_argument("native buffer offsets exceed int32");
-    result.descriptor.dims[axis] = dimension;
-    elements *= dimension;
-  }
-  if (result.shape.size() == 3) {
-    result.descriptor.row_stride = static_cast<int>(result.descriptor.dims[2]);
-    result.descriptor.plane_stride = static_cast<int>(
-        result.descriptor.dims[1] * result.descriptor.dims[2]);
-  }
-  const nb::dict interface = nb::cast<nb::dict>(result.array.attr("__array_interface__"));
-  const nb::tuple data = nb::cast<nb::tuple>(interface["data"]);
-  result.data = reinterpret_cast<const void*>(nb::cast<uintptr_t>(data[0]));
-  result.bytes = nb::cast<size_t>(result.array.attr("nbytes"));
-  return result;
-}
-
-nb::object CopyHostArray(const nb::module_& numpy, nb::tuple shape,
-                          const char* dtype, const void* source, size_t bytes) {
-  nb::object result = numpy.attr("empty")(shape, "dtype"_a=dtype);
-  const nb::dict interface = nb::cast<nb::dict>(result.attr("__array_interface__"));
-  const nb::tuple data = nb::cast<nb::tuple>(interface["data"]);
-  if (bytes)
-    std::memcpy(reinterpret_cast<void*>(nb::cast<uintptr_t>(data[0])), source, bytes);
-  return result;
+  if (host.shape.size() > 4) throw std::invalid_argument("native buffer rank exceeds four");
+  buffer.rank = int(host.shape.size());
+  for (int axis = 0; axis < 4; ++axis)
+    buffer.dims[axis] = axis < buffer.rank ? nb::cast<int64_t>(host.shape[axis]) : 1;
+  if (BeamzCheckedElements(buffer) < 0)
+    throw std::invalid_argument("native buffer offsets exceed int32");
+  if (buffer.rank == 3) BeamzDenseStrides(buffer);
+  return host;
 }
 
 HostBuffer DiagnosticArray(nb::handle value, const nb::module_& numpy,
@@ -367,17 +370,25 @@ HostBuffer DiagnosticArray(nb::handle value, const nb::module_& numpy,
       !nb::cast<bool>(host.array.attr("flags").attr("c_contiguous")))
     throw std::invalid_argument(std::string("diagnostic arrays require contiguous native ") + dtype + " vectors");
   host.bytes = nb::cast<size_t>(host.array.attr("nbytes"));
-  const auto interface = nb::cast<nb::dict>(host.array.attr("__array_interface__"));
-  host.data = reinterpret_cast<const void*>(nb::cast<uintptr_t>(
-      nb::cast<nb::tuple>(interface["data"])[0]));
+  host.data = ArrayData(host.array);
   return host;
+}
+
+void CheckOffsets(const HostBuffer& ends, int64_t count, const char* invalid, const char* incomplete) {
+  int32_t previous = 0;
+  for (size_t index = 0; index < ends.bytes / sizeof(int32_t); ++index) {
+    const auto next = ends.Values<int32_t>()[index];
+    if (next <= previous || next > count) throw std::invalid_argument(invalid);
+    previous = next;
+  }
+  if (previous != count) throw std::invalid_argument(incomplete);
 }
 
 nb::dict DeepObservationPlan(nb::sequence field_shapes, nb::handle packed_indices) {
   if (nb::len(field_shapes) != 6)
     throw std::invalid_argument("deep observation plan requires six field shapes");
   const auto numpy = nb::module_::import_("numpy");
-  const auto indices = Describe(packed_indices, numpy, false);
+  const auto indices = Describe(packed_indices, numpy);
   BeamzBuffer fields[6]{};
   for (int c = 0; c < 6; ++c) {
     const auto shape = nb::borrow<nb::sequence>(field_shapes[c]);
@@ -386,67 +397,183 @@ nb::dict DeepObservationPlan(nb::sequence field_shapes, nb::handle packed_indice
     for (int axis = 0; axis < 3; ++axis)
       fields[c].dims[axis] = nb::cast<int64_t>(shape[axis]);
   }
-  const auto plan = BeamzBuildNativeDeepPlan(fields, indices.descriptor,
-                                              static_cast<const int32_t*>(indices.data));
+  const auto plan = BeamzBuildNativeDeepPlan(fields, indices.descriptor, indices.Values<int32_t>());
+  const auto copy = [&](const auto& values, const char* dtype, nb::tuple shape) {
+    auto array = numpy.attr("empty")(shape, "dtype"_a=dtype);
+    if (!values.empty()) std::memcpy(ArrayData(array), values.data(), values.size() * sizeof(values[0]));
+    return array;
+  };
   nb::dict result;
-  result["keys"] = CopyHostArray(numpy, nb::make_tuple(plan.keys.size()), "int64",
-                                 plan.keys.data(), plan.keys.size() * sizeof(int64_t));
-  result["remapped_indices"] = CopyHostArray(numpy, indices.shape, "int32",
-      plan.remapped_indices.data(), plan.remapped_indices.size() * sizeof(int32_t));
-  result["publication_words"] = CopyHostArray(numpy,
-      nb::make_tuple(plan.publication_words.size()), "int32",
-      plan.publication_words.data(), plan.publication_words.size() * sizeof(uint32_t));
-  result["field_base"] = CopyHostArray(numpy, nb::make_tuple(6), "int64",
-                                        plan.field_base.data(), 6 * sizeof(int64_t));
-  result["mask_shape_zyx"] = CopyHostArray(numpy, nb::make_tuple(3), "int32",
-                                           plan.mask_shape.data(), 3 * sizeof(int));
+  result["keys"] = copy(plan.keys, "int64", nb::make_tuple(plan.keys.size()));
+  result["remapped_indices"] = copy(plan.remapped_indices, "int32", indices.shape);
+  result["publication_words"] = copy(plan.publication_words, "int32", nb::make_tuple(plan.publication_words.size()));
+  result["field_base"] = copy(plan.field_base, "int64", nb::make_tuple(6));
+  result["mask_shape_zyx"] = copy(plan.mask_shape, "int32", nb::make_tuple(3));
   result["key_count"] = plan.keys.size();
   result["staged_bytes_d4"] = plan.keys.size() * 4 * sizeof(float);
   return result;
 }
 
 
-// Validate the host row table once before using it for ownership or device gathers.
-void BindPackedDftGather(BeamzBuffer& indices, const HostBuffer& index_host,
-                         const HostBuffer& weights, const HostBuffer& counts,
-                         const HostBuffer& masks, int monitors) {
-  if (indices.rank != 2) return;
-  const auto& w = weights.descriptor;
-  const auto& c = counts.descriptor;
-  const auto& m = masks.descriptor;
-  const int64_t neighbors = indices.dims[1];
-  if (monitors < 1 || neighbors < 1 ||
-      indices.element_type != kBeamzS32 || w.element_type != kBeamzF32 ||
-      w.rank != 2 || w.dims[0] != indices.dims[0] || w.dims[1] != neighbors ||
-      c.rank != 2 || c.element_type != kBeamzS32 || c.dims[0] != monitors ||
-      c.dims[1] != 5 || m.rank != 2 || m.element_type != kBeamzF32 ||
-      m.dims[0] != monitors || m.dims[1] != 6 ||
-      !index_host.data || !counts.data || !masks.data)
-    throw std::invalid_argument("invalid packed DFT gather descriptors");
-  int64_t next = (int64_t(6) * monitors + neighbors - 1) / neighbors;
-  if (next > indices.dims[0])
-    throw std::invalid_argument("packed DFT gather omits its row header");
-  const auto* rows = static_cast<const int32_t*>(index_host.data);
-  const auto* sizes = static_cast<const int32_t*>(counts.data);
-  const auto* active = static_cast<const float*>(masks.data);
-  int maximum = 0;
-  for (int i = 0; i < monitors; ++i) {
-    const int points = sizes[5LL * i + 1];
-    if (points < 1 || sizes[5LL * i] < 1)
-      throw std::invalid_argument("packed DFT gather requires positive point and frequency counts");
-    maximum = std::max(maximum, points);
-    for (int axis = 0; axis < 6; ++axis) {
-      const int64_t slot = 6LL * i + axis;
-      const bool used = active[slot] != 0.0f;
-      if (rows[slot] != (used ? next : -1))
-        throw std::invalid_argument("packed DFT gather row offsets do not cover the declared points");
-      if (used) next += points;
+struct PreparedPacket {
+  enum Role { Immutable, State, Final, Scratch, Phase, Plan };
+  enum Lifetime { Upload, Planning, Session };
+  struct Input : HostBuffer {
+    Role role = Immutable;
+    Lifetime keep = Upload;
+    bool deferred = false, zero = false, material = false;
+    void* snapshot = nullptr;
+  };
+  BeamzProgramAttributes attributes;
+  int graph, electric, source, monitor;
+  int64_t waveform_limit = INT32_MAX;
+  std::vector<Input> host;
+  std::vector<BeamzBuffer> inputs;
+  std::vector<int> state, aliases;
+  size_t bytes[Plan + 1]{};
+
+  // Validate the host row table once before using it for ownership or device gathers.
+  void BindPackedDftGather() {
+    auto& indices = inputs[monitor];
+    const int monitors = attributes.monitor_count;
+    const auto* descriptors = host.data() + monitor;
+    if (indices.rank != 2) return;
+    const auto& weights = descriptors[kMonitorWeightsInput];
+    const auto& counts = descriptors[kMonitorCountsInput];
+    const auto& masks = descriptors[kMonitorComponentMasksInput];
+    const int64_t neighbors = indices.dims[1];
+    if (monitors < 1 || neighbors < 1 || indices.element_type != kBeamzS32 ||
+        !weights.Is(kBeamzF32, 2) || weights.descriptor.dims[0] != indices.dims[0] ||
+        weights.descriptor.dims[1] != neighbors || !counts.Is(kBeamzS32, 2) ||
+        counts.descriptor.dims[0] != monitors || counts.descriptor.dims[1] != 5 ||
+        !masks.Is(kBeamzF32, 2) || masks.descriptor.dims[0] != monitors || masks.descriptor.dims[1] != 6 ||
+        !descriptors[kMonitorIndicesInput].data || !counts.data || !masks.data)
+      throw std::invalid_argument("invalid packed DFT gather descriptors");
+    int64_t next = (int64_t(6) * monitors + neighbors - 1) / neighbors;
+    if (next > indices.dims[0])
+      throw std::invalid_argument("packed DFT gather omits its row header");
+    const auto* rows = descriptors[kMonitorIndicesInput].Values<int32_t>();
+    const auto* sizes = counts.Values<int32_t>();
+    const auto* active = masks.Values<float>();
+    int maximum = 0;
+    for (int i = 0; i < monitors; ++i) {
+      const int points = sizes[5LL * i + 1];
+      if (points < 1 || sizes[5LL * i] < 1)
+        throw std::invalid_argument("packed DFT gather requires positive point and frequency counts");
+      maximum = std::max(maximum, points);
+      for (int axis = 0; axis < 6; ++axis) {
+        const int64_t slot = 6LL * i + axis;
+        const bool used = active[slot] != 0.0f;
+        if (rows[slot] != (used ? next : -1))
+          throw std::invalid_argument("packed DFT gather row offsets do not cover the declared points");
+        if (used) next += points;
+      }
     }
+    if (next != indices.dims[0])
+      throw std::invalid_argument("packed DFT gather row capacity differs");
+    indices.row_stride = maximum;
   }
-  if (next != indices.dims[0])
-    throw std::invalid_argument("packed DFT gather row capacity differs");
-  indices.row_stride = maximum;
-}
+
+  void Read(nb::sequence values, const nb::module_& numpy, bool moving, bool price = false) {
+    const auto count = nb::len(values);
+    constexpr size_t workspace = 2 * kFieldCount + kMstepPlanBufferCount;
+    if (price) attributes.cpml_enabled = count != attributes.InputCount() + workspace;
+    if (count == attributes.InputCount() + workspace) attributes.workspace_count = 2 * kFieldCount;
+    else if (moving || count != size_t(attributes.InputCount()))
+      throw std::invalid_argument(price ? "moving plan requires a prepared Yee packet" :
+                                  "input count does not match the prepared native ABI");
+    graph = attributes.GraphCount();
+    electric = attributes.cpml_enabled ? kCpmlEInputOffset : 12;
+    source = attributes.SourceOffset();
+    monitor = attributes.MonitorOffset();
+    host.reserve(count);
+    inputs.reserve(count);
+    for (size_t index = 0; index < count; ++index) {
+      host.push_back({Describe(values[index], numpy)});
+      inputs.push_back(host.back().descriptor);
+    }
+    if (price) attributes.monitor_count = int(inputs[monitor + kMonitorCountsInput].dims[0]);
+    BindPackedDftGather();
+    for (int group = 0; group < int(kSourceGroupCount); ++group) {
+      const int offset = source + group * kSourceGroupBufferCount;
+      const auto& coefficients = inputs[offset];
+      const int64_t sources = coefficients.dims[0];
+      if (sources) waveform_limit = std::min(waveform_limit, inputs[offset + kSourceGroupWaveformsInput].dims[1]);
+      const bool coincident = sources > 1 && (attributes.coincident_source_group_mask >> group & 1);
+      if (!sources || (!coincident && !price)) continue;
+      const auto& starts = host[offset + kSourceGroupStartsInput];
+      if (!starts.data || !starts.Is(kBeamzS32, 2) || starts.descriptor.dims[0] != sources ||
+          starts.descriptor.dims[1] != 3 || (coincident && coefficients.rank != 4))
+        throw std::invalid_argument(price ? "moving source starts require int32[G,3] host storage" :
+                                    "coincident sources require matching int32 starts");
+      const auto* positions = starts.Values<int32_t>();
+      if (coincident && !std::equal(positions + 3, positions + 3 * sources, positions))
+        throw std::invalid_argument("coincident source starts differ");
+    }
+    if (price) return;
+    const auto assign = [&](int start, int size, Role role, bool output = true) {
+      for (int index = start; index < start + size; ++index) {
+        auto& input = host[index];
+        input.role = role;
+        input.deferred = role == Plan || role == Scratch || (role == Final && !moving);
+        bytes[role] += input.bytes;
+        if (output) aliases.push_back(index);
+        if (role == State) state.push_back(index);
+      }
+    };
+    assign(0, kFieldCount, State);
+    if (attributes.cpml_enabled) {
+      assign(kCpmlHPsiInputOffset, kCpmlTermCount, State);
+      assign(kCpmlEPsiInputOffset, kCpmlTermCount, State);
+    }
+    if (attributes.workspace_count) {
+      assign(graph, kFieldCount, Final);
+      assign(graph + kFieldCount, kFieldCount, Scratch);
+      assign(attributes.InputCount(), kMstepPlanBufferCount, Plan, false);
+    }
+    assign(monitor + kMonitorDftReInput, 3, State);
+    assign(monitor + kMonitorPhaseSinInput, 3, Phase);
+    assign(monitor + kMonitorTimeInput, 3, State, false);
+  }
+
+  const int32_t* CpmlTerms(int phase, const char* error) const {
+    const auto& meta = host[phase ? electric + 6 : 12];
+    if (!meta.data || !meta.Is(kBeamzS32, 2) || meta.descriptor.dims[0] != kCpmlTermCount ||
+        meta.descriptor.dims[1] != 5) throw std::invalid_argument(error);
+    return meta.Values<int32_t>();
+  }
+
+  void ValidateRolling(int index) const {
+    const auto& code = host[index];
+    const auto& table = host[index - 3];
+    if (!code.Is(kBeamzS32, 2) || code.descriptor.dims[0] != 1 || !table.Is(kBeamzF32, 1))
+      throw std::invalid_argument("rolling requires block-coded electric coefficients");
+    const auto& field = inputs[index - electric];
+    const auto cells = BeamzCheckedElements(field);
+    if (field.rank != 3 || cells < 1) throw std::invalid_argument("invalid rolling support");
+    if (code.descriptor.dims[1] != (cells + 31) / 32)
+      throw std::invalid_argument("invalid rolling coefficient header count");
+    BeamzValidateMovingBlockHeaders(code.Values<int32_t>(), cells, table.descriptor.dims[0]);
+  }
+
+  void PlanInput(int index, bool moving, bool rolling, bool preserve) {
+    auto& input = host[index];
+    const bool stateful = input.role == State || input.deferred;
+    if (input.literal_zero && !stateful && input.role != Final)
+      throw std::invalid_argument("zero descriptors are admitted only for evolving state and workspace");
+    input.zero = stateful && (input.literal_zero || BeamzNativeAllPositiveZero(input.data, input.bytes));
+    input.material = index >= electric && index < electric + 6;
+    if (rolling && input.material && index >= electric + 3) ValidateRolling(index);
+    if (stateful && !input.zero && (input.deferred || !preserve)) input.keep = Session;
+#if BEAMZ_CUDA_NATIVE_MOVING
+    if (attributes.cpml_enabled && (index == 12 || index == electric + 6)) input.keep = Session;
+    const bool starts = index >= source && index < monitor && (index - source) % 3 == 2;
+    if (moving && ((index >= 6 && index < 12 && !input.descriptor.rank) || starts ||
+                   (input.material && !rolling) || index == monitor || index == monitor + int(kMonitorCountsInput)))
+      input.keep = Planning;
+#endif
+  }
+};
 
 // The sliding window shares the ordinary field addresses outside its kernel.
 size_t RollingGuardBytes(const BeamzBuffer& buffer,size_t index,int band){
@@ -462,21 +589,7 @@ size_t RollingGuardBytes(const BeamzBuffer& buffer,size_t index,int band){
 }
 
 #if BEAMZ_CUDA_NATIVE_MOVING
-beamz::cuda::moving::CpmlWidths MovingCpmlWidths(const HostBuffer* host, bool cpml) {
-  beamz::cuda::moving::CpmlWidths widths{};
-  if(!cpml)return widths;
-  for(int phase=0;phase<2;++phase){
-    const auto& meta=host[phase?kCpmlEInputOffset+6:12];
-    const auto& b=meta.descriptor;
-    if(!meta.data||b.rank!=2||b.element_type!=kBeamzS32||b.dims[0]!=6||b.dims[1]!=5)
-      throw std::invalid_argument("moving CPML metadata requires int32[6,5] host storage");
-    const auto* data=static_cast<const int32_t*>(meta.data);
-    for(int term=0;term<6;++term)widths[6*phase+term]={data[5*term+2],data[5*term+3]};
-  }
-  return widths;
-}
-
-unsigned TransparentCpmlFaces(const HostBuffer* host, int boundary_code) {
+unsigned TransparentCpmlFaces(const PreparedPacket::Input* host, int boundary_code) {
   if (boundary_code != (12 << 8)) return 0;
   unsigned faces = 63;
   for (int phase = 0; phase < 2; ++phase) {
@@ -585,34 +698,187 @@ std::vector<int32_t> MovingMonitorRows(const BeamzBuffer&indices,const BeamzBuff
 }
 
 struct MovingFootprint {
-  size_t indices, offsets, lookup, samples, phases, effects;
+  size_t indices = 0, offsets = 0, lookup = 0, samples = 0, phases = 0, effects = 0;
   size_t Observations(int slots) const { return indices + offsets + lookup + samples * slots; }
   size_t Rolling(const BeamzNativeMovingPlan& plan) const {
     return plan.tile_flags.size() + sizeof(int32_t) + Observations(1) + phases + effects;
   }
-  size_t Wavefront(BeamzNativeMovingPlan& plan, const BeamzNativeMovingMacroSlab& slab,
-                   size_t base_metadata, bool tensor) const {
-    using namespace beamz::cuda::moving;
-    const size_t faces = tensor ? 0 : FaceLines(plan.counts);
-    const size_t slots = (plan.tile_ids.size() + faces) * slab.macro_count;
-    if (!slab.slots.empty() && slab.slots.size() != slots)
-      throw std::logic_error("temporal slot allocation differs from plan");
-    plan.metadata_bytes = base_metadata + faces * sizeof(int32_t) +
-        size_t(plan.epochs) * (slab.max_frontier - plan.max_frontier) * sizeof(uint64_t);
-    plan.trail_floats = TrailOwners(slab.max_frontier, tensor) *
-                        ((tensor ? 9 : 6) * plan.depth - 3) * plan.surface_points;
-    return plan.metadata_bytes + plan.trail_floats * sizeof(float) + slab.device_bytes() +
-           slots * sizeof(int32_t) + Observations(slab.observation_slots) + phases + effects;
-  }
 };
 
-MovingFootprint MovingStorage(int depth, size_t keys, const BeamzBuffer& frequencies,
-                              size_t indices, size_t rows, size_t lookup, size_t scatters,
-                              size_t recorder_bytes) {
-  return {indices, rows * sizeof(int32_t), lookup, size_t(depth) * keys * sizeof(float),
-          size_t(depth) * frequencies.dims[0] * frequencies.dims[1] * 3 * sizeof(float),
-          scatters * sizeof(beamz::cuda::moving::Scatter) + recorder_bytes};
-}
+struct MovingPreparation {
+  const PreparedPacket& packet;
+  int depth;
+  bool tensor;
+  std::array<int, 3> cut;
+  beamz::cuda::moving::CpmlWidths widths{};
+  BeamzNativeDeepPlan observation;
+  BeamzNativeRowObservation sparse;
+  MovingFootprint storage;
+  std::vector<int32_t> rows;
+  std::array<int, 2> source_z{};
+  std::array<int, 3> shape{INT32_MAX, INT32_MAX, INT32_MAX};
+  size_t width = 4, volumes = 0;
+  double volume_rate = 0;
+  uint64_t dft_tiles = 0;
+
+  MovingPreparation(const PreparedPacket& packet, int depth, bool tensor, std::array<int, 3> cut)
+      : packet(packet), depth(depth), tensor(tensor), cut(cut) {
+    if (tensor && depth != 4) throw std::invalid_argument("tensor moving execution uses four-step blocks");
+    if (packet.attributes.cpml_enabled) for (int phase = 0; phase < 2; ++phase) {
+      const auto* terms = packet.CpmlTerms(phase, "moving CPML metadata requires int32[6,5] host storage");
+      for (int term = 0; term < 6; ++term)
+        widths[6 * phase + term] = {terms[5 * term + 2], terms[5 * term + 3]};
+    }
+    const auto* fields = packet.inputs.data();
+    for (int component = 0; component < int(kFieldCount); ++component)
+      for (int axis = 0; axis < 3; ++axis)
+        shape[axis] = std::min(shape[axis], int(fields[component].dims[axis]));
+    if (cut != std::array<int, 3>{-1, -1, -1}) {
+      const auto [axis, low, high] = cut;
+      if (axis < 0 || axis > 2 || low < -1 || high < -1 ||
+          (low < 0 && high < 0) || (high >= 0 && low >= high))
+        throw std::invalid_argument("invalid temporal resource-plan partition cut");
+      for (int component = 0; component < int(kFieldCount); ++component)
+        if (std::max(low, high) > fields[component].dims[axis])
+          throw std::invalid_argument("temporal resource-plan cut exceeds field extent");
+    }
+    const auto* monitor = fields + packet.monitor;
+    const auto* host = packet.host.data() + packet.monitor;
+    const auto* counts = host[kMonitorCountsInput].Values<int32_t>();
+    const auto& frequencies = monitor[kMonitorFrequenciesInput];
+    rows = MovingMonitorRows(monitor[0], monitor[kMonitorCountsInput], counts);
+    if (host[0].bytes && !host[0].data) throw std::invalid_argument("moving monitor indices require host storage");
+    observation = BeamzBuildNativeMovingKeyPlan(fields, monitor[0], host[0].Values<int32_t>(),
+                                               counts, packet.attributes.monitor_count);
+    storage.offsets = rows.size() * sizeof(int32_t);
+    storage.phases = size_t(depth) * frequencies.dims[0] * frequencies.dims[1] * 3 * sizeof(float);
+  }
+
+  bool LosslessMagnetic(BeamzNativeMovingWorkspace* workspace = nullptr) const {
+    bool lossless = true;
+    for (int component = 0; component < 3; ++component) {
+      const auto& decay = packet.host[6 + component];
+      const auto& drive = packet.host[9 + component];
+      if (decay.descriptor.rank || drive.descriptor.rank) {
+        lossless = false;
+        continue;
+      }
+      if (!decay.Is(kBeamzF32, 0) || !drive.Is(kBeamzF32, 0) || !decay.data || !drive.data) {
+        if (workspace) throw std::invalid_argument("moving requires FP32 H coefficients");
+        return false;
+      }
+      float factor, source;
+      std::memcpy(&factor, decay.data, sizeof(float));
+      std::memcpy(&source, drive.data, sizeof(float));
+      if (workspace) {
+        if (!std::isfinite(factor) || !std::isfinite(source))
+          throw std::invalid_argument("moving requires finite H coefficients");
+        workspace->h_decay[component] = factor;
+        workspace->h_source[component] = source;
+      }
+      lossless = lossless && factor == 1.f && !std::memcmp(packet.host[9].data, drive.data, sizeof(float));
+    }
+    return lossless;
+  }
+
+  bool CanRoll(int boundary_code) const {
+    if (!packet.attributes.cpml_enabled || boundary_code != (12 << 8) || tensor || depth % 8 ||
+        *std::min_element(shape.begin(), shape.end()) < 24 || !LosslessMagnetic()) return false;
+    for (int component = 0; component < 3; ++component)
+      if (!packet.host[packet.electric + 3 + component].Is(kBeamzS32, 2)) return false;
+    for (int term = 0; term < 6; ++term)
+      if (packet.inputs[kCpmlHPsiInputOffset + term].element_type != kBeamzF32 ||
+          packet.inputs[kCpmlEPsiInputOffset + term].element_type != kBeamzF32) return false;
+    return true;
+  }
+
+  void Record(int component, int interval, const HostBuffer& indices) {
+    if (indices.bytes) {
+      AppendMovingRecorderKeys(observation, packet.inputs.data(), component, indices);
+      storage.effects += indices.bytes;
+    } else {
+      if (interval < 1) throw std::invalid_argument("invalid moving recorder cadence");
+      volume_rate += 1.0 / interval;
+      ++volumes;
+    }
+  }
+
+  bool RecordVolume() const { return volumes && !RecordVolumesAtBoundaries(volume_rate, depth); }
+
+  BeamzNativeMovingPlan Build(const std::vector<beamz::cuda::moving::SourceCell>& cells,
+                             size_t scatters, bool rolling, unsigned neutral_faces) {
+    using namespace beamz::cuda::moving;
+    const auto* fields = packet.inputs.data();
+    if (storage.effects) SortMovingKeys(observation);
+    const auto& keys = observation.keys;
+    storage.samples = size_t(depth) * keys.size() * sizeof(float);
+    storage.effects += scatters * sizeof(Scatter) + (RecordVolume() ? volumes * sizeof(VolumeRecording) : 0);
+    BeamzSourceGroupLaunch groups[kSourceGroupCount]{};
+    const int32_t* starts[kSourceGroupCount]{};
+    for (int group = 0; group < int(kSourceGroupCount); ++group) {
+      const int offset = packet.source + group * kSourceGroupBufferCount;
+      groups[group].coefficients = fields[offset];
+      starts[group] = packet.host[offset + kSourceGroupStartsInput].Values<int32_t>();
+    }
+    if (rolling) source_z = MovingSourceZSpan(cells, groups, starts);
+    return BeamzBuildNativeMovingPlan(fields, depth, {}, groups, starts, widths,
+        bool(BEAMZ_CUDA_NATIVE_MOVING_POLICIES), cells, RecordVolume(), tensor, keys,
+        neutral_faces & SyntheticFaces(cut));
+  }
+
+  template <bool Materialize> void PrepareObservations() {
+    const auto* fields = packet.inputs.data();
+    const auto& indices = fields[packet.monitor];
+    const auto* host = packet.host.data() + packet.monitor;
+    const auto& keys = observation.keys;
+    width = BeamzMovingIndexWidth(BeamzDftNeighbors(indices), keys.size());
+    storage.indices = width * (rows.empty() ? host->bytes / sizeof(int32_t) : size_t(rows.back()));
+#if BEAMZ_CUDA_NATIVE_SPARSE_OBSERVATION
+    if (!keys.empty()) sparse = BeamzBuildNativeMovingRowObservation<Materialize>(fields, keys);
+    storage.lookup = sparse.device_bytes;
+#endif
+    if constexpr (Materialize) {
+      const auto* counts = host[kMonitorCountsInput].Values<int32_t>();
+      if (fields[packet.monitor + kMonitorFrequenciesInput].dims[1] >= beamz::cuda::temporal::kDftFrequencyBatch)
+        for (int row = 0; row < packet.attributes.monitor_count; ++row)
+          dft_tiles += beamz::cuda::temporal::DftWorkFor(counts[5 * row], counts[5 * row + 1]).blocks;
+#if BEAMZ_CUDA_NATIVE_SPARSE_OBSERVATION
+      if (!keys.empty()) {
+        BeamzRemapNativeMovingRows(fields, indices, host->Values<int32_t>(), observation, sparse,
+                                   rows, counts, packet.attributes.monitor_count, width);
+        if (storage.indices != observation.remapped_indices.size() * sizeof(int32_t))
+          throw std::logic_error("temporal gather allocation differs from plan");
+      } else storage.indices = 0;
+#else
+      storage.indices = 0;
+#endif
+    }
+  }
+
+  size_t Wavefront(BeamzNativeMovingPlan& plan, BeamzNativeMovingMacroSlab& slab,
+                   int macros, int raw_slots, int scheduling_sms, bool materialize,
+                   int minimum_overlap = 0, size_t budget = SIZE_MAX) const {
+    using namespace beamz::cuda::moving;
+    const size_t faces = tensor ? 0 : FaceLines(plan.counts);
+    const size_t slots = (plan.tile_ids.size() + faces) * macros;
+    const size_t metadata = plan.metadata_bytes + faces * sizeof(int32_t);
+    for (;; --raw_slots) {
+      slab = BeamzBuildNativeMovingMacroSlab(plan, macros, raw_slots, materialize,
+          observation.keys.empty() ? 0 : scheduling_sms, cut);
+      if (materialize && !tensor) {
+        BeamzColorMovingFaces(plan.slots, plan.counts, 0, -1, plan.max_frontier);
+        BeamzColorMovingFaces(slab.slots, plan.counts, slab.macro_level_stride, cut[0], slab.max_frontier);
+      }
+      if (materialize && slab.slots.size() != slots)
+        throw std::logic_error("temporal slot allocation differs from plan");
+      plan.metadata_bytes = metadata + size_t(plan.epochs) * (slab.max_frontier - plan.max_frontier) * sizeof(uint64_t);
+      plan.trail_floats = TrailOwners(slab.max_frontier, tensor) * ((tensor ? 9 : 6) * depth - 3) * plan.surface_points;
+      const size_t bytes = plan.metadata_bytes + plan.trail_floats * sizeof(float) + slab.device_bytes() +
+          slots * sizeof(int32_t) + storage.Observations(slab.observation_slots) + storage.phases + storage.effects;
+      if (bytes <= budget || raw_slots == minimum_overlap) return bytes;
+    }
+  }
+};
 
 nb::dict MovingResourcePlan(nb::sequence inputs,int depth,int raw_slots,nb::sequence scatters,nb::sequence recorders,bool tensor,size_t budget,int minimum_overlap,int scheduling_sms,int macros,std::array<int,3> cut,int boundary_code,int rolling_band){
   if(macros<2||macros>kSlabMacros||macros%2)throw std::invalid_argument("macro slab count must be even and within the compiled limit");
@@ -620,89 +886,36 @@ nb::dict MovingResourcePlan(nb::sequence inputs,int depth,int raw_slots,nb::sequ
   if(minimum_overlap<2||minimum_overlap>raw_slots)throw std::invalid_argument("minimum macro overlap exceeds the requested overlap range");
   if(raw_slots<2||raw_slots>16)throw std::invalid_argument("raw bank count must be2..16");
   if(!beamz::cuda::moving::ValidDepth(depth))throw std::invalid_argument("temporal depth must be a multiple of four from 4 to 32");
-  if(tensor&&depth!=4)throw std::invalid_argument("tensor moving execution uses four-step blocks");
-  constexpr size_t extra=12+kSourceGroupCount*kSourceGroupBufferCount+kMonitorInputCount+kMstepPlanBufferCount;
-  const size_t count=nb::len(inputs);
-  const bool cpml=count==kCpmlGraphInputCount+extra;
-  if(!cpml&&count!=kYeeGraphInputCount+extra)throw std::invalid_argument("moving plan requires a prepared Yee packet");
-  const size_t source=(cpml?kCpmlGraphInputCount:kYeeGraphInputCount)+12;
-  const size_t monitor=source+kSourceGroupCount*kSourceGroupBufferCount;
-  auto numpy=nb::module_::import_("numpy");std::vector<HostBuffer> host;host.reserve(count);
-  std::vector<BeamzBuffer> fields;fields.reserve(count);
-  for(size_t i=0;i<count;++i){host.push_back(Describe(inputs[i],numpy,false));fields.push_back(host.back().descriptor);}
-  if (cut != std::array<int, 3>{-1, -1, -1}) {
-    const int axis = cut[0];
-    if (axis < 0 || axis > 2 || cut[1] < -1 || cut[2] < -1 ||
-        (cut[1] < 0 && cut[2] < 0) || (cut[1] >= 0 && cut[2] >= 0 && cut[1] >= cut[2]))
-      throw std::invalid_argument("invalid temporal resource-plan partition cut");
-    for (int c = 0; c < 6; ++c)
-      if (std::max(cut[1], cut[2]) > fields[c].dims[axis])
-        throw std::invalid_argument("temporal resource-plan cut exceeds field extent");
-  }
-  const auto* counts = static_cast<const int32_t*>(host[monitor+4].data);
-  const int monitors = int(fields[monitor+4].dims[0]);
-  BindPackedDftGather(fields[monitor], host[monitor], host[monitor+1], host[monitor+4], host[monitor+3], monitors);
-  const auto rows=MovingMonitorRows(fields[monitor],fields[monitor+4],counts);
-  if(host[monitor].bytes&&!host[monitor].data)throw std::invalid_argument("moving monitor indices require host storage");
-  auto obs=BeamzBuildNativeMovingKeyPlan(fields.data(),fields[monitor],static_cast<const int32_t*>(host[monitor].data),counts,monitors);
-  size_t recorder_bytes=0;
-  double volume_frames_per_step=0;
-  size_t volume_count=0;
-  for(nb::handle entry:recorders){
-    const auto spec=nb::cast<nb::sequence>(entry);
-    if(nb::len(spec)!=6)throw std::invalid_argument("invalid moving recorder descriptor");
-    const auto indices=Describe(spec[3],numpy,false);
-    AppendMovingRecorderKeys(obs,fields.data(),nb::cast<int>(spec[0]),indices);
-    if(indices.bytes)recorder_bytes+=indices.bytes;
-    else{
-      const int interval=nb::cast<int>(spec[1]);
-      if(interval<1)throw std::invalid_argument("invalid moving recorder cadence");
-      volume_frames_per_step+=1.0/interval;
-      ++volume_count;
-    }
-  }
-  const bool record_volume=volume_count&&!RecordVolumesAtBoundaries(volume_frames_per_step,depth);
-  if(record_volume)recorder_bytes+=volume_count*sizeof(beamz::cuda::moving::VolumeRecording);
-  if(nb::len(recorders))SortMovingKeys(obs);
-  const size_t index_count=rows.empty()?host[monitor].bytes/sizeof(int32_t):size_t(rows.back());
-  const size_t index_width=BeamzMovingIndexWidth(BeamzDftNeighbors(fields[monitor]),obs.keys.size());
-  int scatter_sweep_planes=0;
-  BeamzNativeMovingPlan p;{
-  BeamzSourceGroupLaunch groups[9]{};const int32_t*starts[9]{};
-  for(int g=0;g<9;++g){groups[g].coefficients=fields[source+3*g];const auto&positions=fields[source+3*g+2];starts[g]=static_cast<const int32_t*>(host[source+3*g+2].data);
-    if(groups[g].coefficients.dims[0]&&(!starts[g]||positions.element_type!=kBeamzS32||positions.rank!=2||positions.dims[0]!=groups[g].coefficients.dims[0]||positions.dims[1]!=3))throw std::invalid_argument("moving source starts require int32[G,3] host storage");
+  const auto numpy = nb::module_::import_("numpy");
+  PreparedPacket packet{};
+  packet.Read(inputs, numpy, true, true);
+  const auto& host = packet.host;
+  const auto& fields = packet.inputs;
+  const bool cpml = packet.attributes.cpml_enabled;
+  MovingPreparation prepared(packet, depth, tensor, cut);
+  for (nb::handle entry : recorders) {
+    const auto spec = nb::cast<nb::sequence>(entry);
+    if (nb::len(spec) != 6) throw std::invalid_argument("invalid moving recorder descriptor");
+    const auto indices = Describe(spec[3], numpy);
+    prepared.Record(nb::cast<int>(spec[0]), indices.bytes ? 0 : nb::cast<int>(spec[1]), indices);
   }
   std::vector<beamz::cuda::moving::SourceCell> sparse;
   for(nb::handle entry:scatters){
     const auto spec=nb::cast<nb::sequence>(entry);
     if(nb::len(spec)!=6)throw std::invalid_argument("invalid moving sparse source descriptor");
-    AppendMovingSourceCells(sparse,fields.data(),nb::cast<int>(spec[0]),nb::cast<int>(spec[1]),Describe(spec[2],numpy,false));
+    AppendMovingSourceCells(sparse,fields.data(),nb::cast<int>(spec[0]),nb::cast<int>(spec[1]),Describe(spec[2],numpy));
   }
-  if(rolling_band){
-    const auto span=MovingSourceZSpan(sparse,groups,starts);
-    scatter_sweep_planes=span[1]-span[0];
-  }
-  p=BeamzBuildNativeMovingPlan(fields.data(),depth,{},groups,starts,MovingCpmlWidths(host.data(),cpml),bool(BEAMZ_CUDA_NATIVE_MOVING_POLICIES),sparse,record_volume,tensor,obs.keys,cpml && cut[0]>=0 ? TransparentCpmlFaces(host.data(),boundary_code)&SyntheticFaces(cut) : 0u);
-  }
-  BeamzCompactNativeMovingUniformTiles(p,false);
-  size_t lookup_bytes=0;
-#if BEAMZ_CUDA_NATIVE_SPARSE_OBSERVATION
-  if(!obs.keys.empty()){
-    lookup_bytes=BeamzBuildNativeMovingRowObservation<false>(fields.data(),obs.keys).device_bytes;
-  }
-#endif
-  const auto storage = MovingStorage(depth, obs.keys.size(), fields[monitor+kMonitorFrequenciesInput],
-      index_count * index_width, rows.size(), lookup_bytes, nb::len(scatters), recorder_bytes);
-  const size_t field_metadata = p.metadata_bytes;
-  // Keys, recorders, source geometry and physical tile policies are shared by
-  // all legal overlaps at this depth. Recompute only the slab liveness bounds.
+  const unsigned neutral = cpml && cut[0] >= 0 ? TransparentCpmlFaces(host.data(), boundary_code) : 0;
+  auto p = prepared.Build(sparse, nb::len(scatters), rolling_band != 0, neutral);
+  decltype(sparse)().swap(sparse);
+  prepared.PrepareObservations<false>();
+  BeamzCompactNativeMovingUniformTiles(p, false);
+  const auto& storage = prepared.storage;
+  const auto& obs = prepared.observation;
+  const int scatter_sweep_planes = prepared.source_z[1] - prepared.source_z[0];
   BeamzNativeMovingMacroSlab slab;
-  size_t extra_bytes;
-  for(;;--raw_slots){
-    slab=BeamzBuildNativeMovingMacroSlab(p,macros,raw_slots,false,obs.keys.empty()?0:scheduling_sms,cut);
-    extra_bytes = storage.Wavefront(p, slab, field_metadata, tensor);
-    if(extra_bytes<=budget||raw_slots==minimum_overlap)break;
-  }
+  const size_t extra_bytes = prepared.Wavefront(p, slab, macros, raw_slots, scheduling_sms,
+                                                false, minimum_overlap, budget);
   // Both schedules consume the same frozen material, sources and DFT maps.
   // Only their live field storage, raw observations and tile indexing differ.
   nb::dict r;
@@ -712,37 +925,21 @@ nb::dict MovingResourcePlan(nb::sequence inputs,int depth,int raw_slots,nb::sequ
   r["field_frontier_bytes"]=tensor?0:size_t(slab.max_frontier)*(6*depth-3)*p.surface_points*sizeof(float);
   if(rolling_band){
     if(rolling_band<32||rolling_band>512||rolling_band%32)throw std::invalid_argument("invalid CUDA rolling band");
-    bool admitted=cpml&&boundary_code==(12<<8)&&!tensor&&depth%8==0;
-    uint32_t reference=0;
-    for(int c=0;admitted&&c<3;++c){
-      const auto&decay=host[6+c];const auto&drive=host[9+c];
-      admitted=decay.data&&drive.data&&!decay.descriptor.rank&&!drive.descriptor.rank&&
-        decay.descriptor.element_type==kBeamzF32&&drive.descriptor.element_type==kBeamzF32&&
-        *static_cast<const float*>(decay.data)==1.f&&fields[kCpmlEInputOffset+3+c].rank==2&&
-        fields[kCpmlEInputOffset+3+c].element_type==kBeamzS32;
-      if(admitted){uint32_t bits;std::memcpy(&bits,drive.data,4);if(c)admitted=bits==reference;else reference=bits;}
-    }
-    for(int i=0;admitted&&i<6;++i)admitted=fields[kCpmlHPsiInputOffset+i].element_type==kBeamzF32&&fields[kCpmlEPsiInputOffset+i].element_type==kBeamzF32;
-    if(admitted){
-      std::array<int,3> shape{};
-      for(int axis=0;axis<3;++axis){shape[axis]=int(fields[0].dims[axis]);for(int c=1;c<6;++c)shape[axis]=std::min(shape[axis],int(fields[c].dims[axis]));}
-      if(*std::min_element(shape.begin(),shape.end())>=24){
-        const size_t shared_bytes = storage.Rolling(p);
-        const auto bytes=[&](int band){
-          size_t size=shared_bytes+beamz::cuda::rolling::MakePlan(shape,band).mask_bytes;
-          for(size_t i=0;i<fields.size();++i)size+=RollingGuardBytes(fields[i],i,band);
-          return size;
-        };
-        nb::dict alternatives;
-        for(int band=32;band<rolling_band;band*=2)alternatives[nb::int_(band)]=bytes(band);
-        const auto preferred=bytes(rolling_band);
-        alternatives[nb::int_(rolling_band)]=preferred;
-        r["rolling_extra_bytes"]=preferred;
-        r["rolling_band_bytes"]=alternatives;
-      }
+    if (prepared.CanRoll(boundary_code)) {
+      const auto bytes = [&](int band) {
+        size_t size = storage.Rolling(p) + beamz::cuda::rolling::MakePlan(prepared.shape, band).mask_bytes;
+        for (size_t index = 0; index < fields.size(); ++index) size += RollingGuardBytes(fields[index], index, band);
+        return size;
+      };
+      nb::dict alternatives;
+      for (int band = 32; band < rolling_band; band *= 2) alternatives[nb::int_(band)] = bytes(band);
+      const auto preferred = bytes(rolling_band);
+      alternatives[nb::int_(rolling_band)] = preferred;
+      r["rolling_extra_bytes"] = preferred;
+      r["rolling_band_bytes"] = alternatives;
     }
   }
-  r["depth"]=depth;r["counts_zyx"]=nb::make_tuple(p.counts[0],p.counts[1],p.counts[2]);r["tile_count"]=p.tile_ids.size();r["rank_count"]=p.bulk_counts.size();r["max_frontier"]=slab.max_frontier;r["rank_frontier"]=p.max_frontier;r["raw_slots"]=raw_slots;r["observation_slots"]=obs.keys.empty()?0:slab.observation_slots;r["observation_end"]=slab.observation_end;r["macro_level_stride"]=slab.macro_level_stride;r["macro_levels"]=slab.level_count;r["epochs"]=p.epochs;r["surface_points"]=p.surface_points;r["trail_bytes"]=p.trail_floats*4;r["metadata_bytes"]=p.metadata_bytes;r["observation_bytes"]=storage.Observations(slab.observation_slots);r["observation_keys"]=obs.keys.size();r["direct_lookup_bytes"]=lookup_bytes;r["extra_gpu_bytes"]=extra_bytes;r["temporal_dft_phase_bytes"]=storage.phases;r["macro_slab_count"]=macros;
+  r["depth"]=depth;r["counts_zyx"]=nb::make_tuple(p.counts[0],p.counts[1],p.counts[2]);r["tile_count"]=p.tile_ids.size();r["rank_count"]=p.bulk_counts.size();r["max_frontier"]=slab.max_frontier;r["rank_frontier"]=p.max_frontier;r["raw_slots"]=slab.overlap_slots;r["observation_slots"]=obs.keys.empty()?0:slab.observation_slots;r["observation_end"]=slab.observation_end;r["macro_level_stride"]=slab.macro_level_stride;r["macro_levels"]=slab.level_count;r["epochs"]=p.epochs;r["surface_points"]=p.surface_points;r["trail_bytes"]=p.trail_floats*4;r["metadata_bytes"]=p.metadata_bytes;r["observation_bytes"]=storage.Observations(slab.observation_slots);r["observation_keys"]=obs.keys.size();r["direct_lookup_bytes"]=storage.lookup;r["extra_gpu_bytes"]=extra_bytes;r["temporal_dft_phase_bytes"]=storage.phases;r["macro_slab_count"]=macros;
   r["monitor_index_bytes"]=storage.indices;r["monitor_index_offsets_bytes"]=storage.offsets;
   std::vector<int64_t>policy_counts(6,0);
   for(size_t rank=0;rank<p.bulk_counts.size();++rank)if(!p.policy_offsets.empty())for(int policy=0;policy<6;++policy)policy_counts[policy]+=p.policy_offsets[7*rank+policy+1]-p.policy_offsets[7*rank+policy];
@@ -806,6 +1003,18 @@ void TransferField(const BeamzBuffer& field, const void* dense, size_t bytes,
   if (bounded && !bytes && !upload) Check(cudaStreamSynchronize(stream), "finish empty native download");
 }
 
+void ReleaseMappedPages(nb::handle original, cudaStream_t stream) {
+  const auto mode = nb::getattr(original, "mode", nb::none());
+  if (!nb::isinstance<nb::str>(mode) || nb::cast<std::string>(mode) != "r") return;
+  const auto mapping = nb::getattr(original, "_mmap", nb::none());
+  if (!nb::hasattr(mapping, "madvise")) return;
+  const auto mmap = nb::module_::import_("mmap");
+  if (nb::hasattr(mmap, "MADV_DONTNEED")) {
+    Check(cudaStreamSynchronize(stream), "finish bounded mapped input upload");
+    mapping.attr("madvise")(mmap.attr("MADV_DONTNEED"));
+  }
+}
+
 class NativeSession {
   struct PartitionRun {
     DeviceScope restore;
@@ -863,7 +1072,7 @@ class NativeSession {
  public:
   NativeSession(nb::sequence inputs, nb::dict attributes, bool preserve_inputs,
                 std::string kind, bool initialize_scratch)
-      : attributes_(Attributes(attributes)), preserve_(preserve_inputs),
+      : packet_{Attributes(attributes)}, preserve_(preserve_inputs),
         mstep_(kind == "mstep"), generated_(kind == "generated" || kind == "sharded"),
         shard_layout_(kind == "sharded"),
         numpy_(nb::module_::import_("numpy")) {
@@ -872,183 +1081,26 @@ class NativeSession {
       throw std::invalid_argument("invalid temporal macro count");
     allow_peer_packets_=AttributeInt(attributes,"allow_peer_packets",1)!=0;
     rolling_band_=AttributeInt(attributes,"rolling_band",0);
-    if(rolling_band_&&(!BEAMZ_CUDA_NATIVE_MOVING||!mstep_||!attributes_.cpml_enabled||attributes_.metric_kind||
-       attributes_.boundary_code!=(12<<8)||rolling_band_<32||rolling_band_>512||rolling_band_%32))
+    if(rolling_band_&&(!BEAMZ_CUDA_NATIVE_MOVING||!mstep_||!packet_.attributes.cpml_enabled||packet_.attributes.metric_kind||
+       packet_.attributes.boundary_code!=(12<<8)||rolling_band_<32||rolling_band_>512||rolling_band_%32))
       throw std::invalid_argument("invalid rolling CUDA storage contract");
     clamp_source_tails_ = AttributeInt(attributes, "clamp_source_tails", 0) != 0;
     (void)initialize_scratch; // Compatibility argument; unused workspace stays deferred.
     if (shard_layout_ && preserve_) throw std::invalid_argument("sharded layout requires owned fields");
     if (!mstep_ && !generated_ && kind != "program")
       throw std::invalid_argument("kind must be mstep, program, generated or sharded");
-    if (mstep_ && ((attributes_.metric_kind < 0 || attributes_.metric_kind > 2) ||
-        AttributeInt(attributes, "temporal_steps", 2) != 2 ||
+    if (mstep_ && (AttributeInt(attributes, "temporal_steps", 2) != 2 ||
         AttributeInt(attributes, "program_layout", 0) != 0))
       throw std::invalid_argument("mstep requires the Cartesian two-step layout");
-    graph_count_ = attributes_.GraphCount();
-    const size_t program_count = attributes_.InputCount();
-    const size_t input_count = nb::len(inputs);
-    if (input_count == program_count + 2 * kFieldCount + kMstepPlanBufferCount)
-      attributes_.workspace_count = 2 * kFieldCount;
-    else if (mstep_ || input_count != program_count)
-      throw std::invalid_argument("input count does not match the prepared native ABI");
-    source_offset_ = attributes_.SourceOffset();
-    monitor_offset_ = attributes_.MonitorOffset();
-    const auto alias = [&](int start, int count) {
-      for (int index = start; index < start + count; ++index) output_aliases_.push_back(index);
-    };
-    alias(0, kFieldCount);
-    if (attributes_.cpml_enabled) {
-      alias(kCpmlHPsiInputOffset, kCpmlTermCount);
-      alias(kCpmlEPsiInputOffset, kCpmlTermCount);
-    }
-    persistent_.insert(output_aliases_.begin(), output_aliases_.end());
-    alias(graph_count_, attributes_.workspace_count);
-    alias(monitor_offset_ + kMonitorDftReInput, 6);
-    for (int component = 0; component < 3; ++component) {
-      persistent_.insert(monitor_offset_ + kMonitorDftReInput + component);
-      persistent_.insert(monitor_offset_ + kMonitorTimeInput + component);
-    }
-    host_.reserve(input_count);
-    base_inputs_.reserve(input_count);
-    allocations_.reserve(input_count);
-    std::vector<nb::object> original_inputs;original_inputs.reserve(input_count);
-    std::map<std::string,int> immutable_inputs;
-    const size_t electric=attributes_.cpml_enabled?kCpmlEInputOffset:12;
-
-    for (size_t i = 0; i < input_count; ++i) {
-      original_inputs.push_back(nb::borrow<nb::object>(inputs[i]));const auto&original_input=original_inputs.back();
-      // Moving reconstructs its own plan; one-bank ordinary ignores workspace.
-      const bool defer_plan=attributes_.workspace_count&&i>=size_t(monitor_offset_+16);
-      const bool defer_scratch=attributes_.workspace_count&&
-          ((!mstep_&&i>=size_t(graph_count_)&&i<size_t(graph_count_+6))||(i>=size_t(graph_count_+6)&&i<size_t(graph_count_+12))||defer_plan);
-      if(defer_scratch)deferred_scratch_.insert(int(i));
-      auto view = Describe(original_input, numpy_, false);
-      if(view.literal_zero&&!(persistent_.count(i)||(attributes_.workspace_count&&i>=size_t(graph_count_)&&i<size_t(graph_count_+12))||defer_plan))throw std::invalid_argument("zero descriptors are admitted only for evolving state and workspace");
-
-      const bool zero_initial = (persistent_.count(i) || defer_scratch) && (view.literal_zero||BeamzNativeAllPositiveZero(view.data, view.bytes));
-      if (zero_initial) zero_reset_.insert(int(i));
-      if(rolling_band_ && i>=electric+3 && i<electric+6){
-        const auto& code=view.descriptor;
-        const auto& table=base_inputs_[i-3];
-        const auto& field=base_inputs_[i-electric];
-        if(code.element_type!=kBeamzS32 || code.rank!=2 || code.dims[0]!=1 ||
-           table.element_type!=kBeamzF32 || table.rank!=1)
-          throw std::invalid_argument("rolling requires block-coded electric coefficients");
-        int64_t cells=1;
-        for(int axis=0;axis<3;++axis){
-          if(field.dims[axis]<1||cells>INT32_MAX/field.dims[axis])
-            throw std::invalid_argument("invalid rolling support");
-          cells*=field.dims[axis];
-        }
-        if(code.dims[1]!=(cells+31)/32)
-          throw std::invalid_argument("invalid rolling coefficient header count");
-        BeamzValidateMovingBlockHeaders(static_cast<const int32_t*>(view.data),cells,table.dims[0]);
-      }
-      const bool capture=defer_scratch||(!preserve_&&persistent_.count(i)!=0)||
-          (BEAMZ_CUDA_NATIVE_MOVING&&attributes_.cpml_enabled&&(i==12||i==electric+6))||
-          (BEAMZ_CUDA_NATIVE_MOVING&&mstep_&&((i>=6&&i<12&&view.descriptor.rank==0)||(!rolling_band_&&i>=electric&&i<electric+6)||
-           i==size_t(monitor_offset_)||i==size_t(monitor_offset_+4)||
-           (i>=size_t(source_offset_)&&i<size_t(monitor_offset_)&&(i-source_offset_)%3==2)));
-      const bool immutable=!persistent_.count(i)&&!defer_plan&&
-          !(i>=size_t(graph_count_)&&i<size_t(graph_count_+attributes_.workspace_count))&&
-          !(i>=size_t(monitor_offset_+10)&&i<size_t(monitor_offset_+13));
-      if(immutable&&view.bytes){
-        const uintptr_t identity=reinterpret_cast<uintptr_t>(original_input.ptr());
-        std::string key(reinterpret_cast<const char*>(&identity),sizeof(identity));
-        // Keep the alias classes identical between ordinary and moving plans.
-        key.push_back(capture||(i>=electric&&i<electric+6));
-        key.append(reinterpret_cast<const char*>(&view.bytes),sizeof(view.bytes));BeamzAppendBufferKey(&key,view.descriptor);
-        const auto previous=immutable_inputs.find(key);
-        if(previous!=immutable_inputs.end()){
-          host_.push_back(host_[previous->second]);base_inputs_.push_back(base_inputs_[previous->second]);
-          allocations_.push_back(std::make_unique<DeviceMemory>(0));++immutable_aliases_;immutable_gpu_alias_bytes_+=view.bytes;
-          if(capture)immutable_host_alias_bytes_+=view.bytes;
-          continue;
-        }
-        immutable_inputs.emplace(std::move(key),int(i));
-      }
-      host_.push_back(zero_initial?std::move(view):Describe(original_input,numpy_,capture));
-      const bool alias_final=mstep_&&i>=size_t(graph_count_)&&i<size_t(graph_count_+6);
-      auto descriptor = host_.back().descriptor;
-      const size_t guard=RollingGuardBytes(descriptor,i,rolling_band_);
-      auto memory = std::make_unique<DeviceMemory>((defer_scratch||alias_final)?0:host_.back().bytes+guard);
-      descriptor.data = alias_final?base_inputs_[i-graph_count_].data:static_cast<char*>(memory->data)+guard;
-      if (shard_layout_ && i < 6 && descriptor.rank == 3 && descriptor.element_type == kBeamzF32) {
-        const int nx = int(descriptor.dims[2]);
-        if (nx >= 64 && nx % 32) {
-          descriptor.compact_ny = -1;
-          descriptor.row_stride = nx / 32 * 32;
-          descriptor.plane_stride = descriptor.row_stride * int(descriptor.dims[1]);
-        }
-      }
-      if(!defer_scratch&&!alias_final&&host_.back().bytes){
-        if(host_.back().literal_zero)Check(cudaMemsetAsync(memory->data,0,memory->bytes,stream_.value),"initialize literal zero state");
-        else TransferField(descriptor, host_.back().data, host_.back().bytes,
-                           cudaMemcpyHostToDevice, stream_.value);
-      }
-      resident_bytes_ += memory->bytes;
-      allocations_.push_back(std::move(memory));
-      base_inputs_.push_back(descriptor);
-      // A mapped input is staging storage. Finish this bounded upload before
-      // dropping its file pages, while private snapshots retain their bytes.
-      // Never discard private modifications in copy-on-write caller mappings.
-      const auto mode=nb::getattr(original_input,"mode",nb::none());
-      if(nb::isinstance<nb::str>(mode)&&nb::cast<std::string>(mode)=="r"&&nb::hasattr(original_input,"_mmap")){
-        const auto mapping=original_input.attr("_mmap");
-        if(!mapping.is_none()&&nb::hasattr(mapping,"madvise")){
-          const auto mmap=nb::module_::import_("mmap");
-          if(nb::hasattr(mmap,"MADV_DONTNEED")){
-            Check(cudaStreamSynchronize(stream_.value), "finish bounded mapped input upload");
-            mapping.attr("madvise")(mmap.attr("MADV_DONTNEED"));
-          }
-        }
-      }
-    }
-#if BEAMZ_CUDA_NATIVE_MOVING
-    if (mstep_ && attributes_.cpml_enabled)
-      neutral_faces_ = TransparentCpmlFaces(host_.data(), attributes_.boundary_code);
-#endif
-    BindPackedDftGather(base_inputs_[monitor_offset_], host_[monitor_offset_],
-                        host_[monitor_offset_ + 1], host_[monitor_offset_ + 4],
-                        host_[monitor_offset_ + 3], attributes_.monitor_count);
-    ValidateClock(monitor_offset_ + 13, kBeamzF32);
-    ValidateClock(monitor_offset_ + 14, kBeamzS32);
-    ValidateClock(monitor_offset_ + 15, kBeamzS32);
-    std::memcpy(&initial_step_, host_[monitor_offset_ + 14].data, sizeof(int));
-    std::memcpy(&initial_elapsed_, host_[monitor_offset_ + 15].data, sizeof(int));
-    std::memcpy(&origin_, host_[monitor_offset_ + 13].data, sizeof(float));
-    if (initial_step_ < 0 || initial_elapsed_ < 0 || !std::isfinite(origin_))
-      throw std::invalid_argument("native clocks require nonnegative steps and finite origin");
-    clock_time_ = std::make_unique<DeviceMemory>(sizeof(float));
-    resident_bytes_ += sizeof(float);
-    if (preserve_) {
-      for (int index : persistent_) {
-        if(zero_reset_.count(index))continue;
-        auto snapshot = std::make_unique<DeviceMemory>(host_[index].bytes);
-        if (host_[index].bytes)
-          Check(cudaMemcpyAsync(snapshot->data, base_inputs_[index].data,
-                                host_[index].bytes, cudaMemcpyDeviceToDevice,
-                                stream_.value), "create preserved device state");
-        preserve_bytes_ += snapshot->bytes;
-        snapshots_.emplace_back(index, std::move(snapshot));
-      }
-    }
-    for(int g=0;g<9;++g){const int offset=source_offset_+3*g;const auto&coeff=base_inputs_[offset];
-      if(coeff.dims[0]<=1||!((attributes_.coincident_source_group_mask>>g)&1))continue;
-      const auto&starts=base_inputs_[offset+2];
-      if(coeff.rank!=4||starts.rank!=2||starts.element_type!=kBeamzS32||starts.dims[0]!=coeff.dims[0]||starts.dims[1]!=3)
-        throw std::invalid_argument("coincident sources require matching int32 starts");
-      const auto*positions=static_cast<const int32_t*>(host_[offset+2].data);
-      for(int64_t source=1;source<coeff.dims[0];++source)for(int axis=0;axis<3;++axis)
-        if(positions[3*source+axis]!=positions[axis])throw std::invalid_argument("coincident source starts differ");
-    }
-    outputs_.reserve(output_aliases_.size());
-    for (int index : output_aliases_) outputs_.push_back(base_inputs_[index]);
-    BindInitial();
+    packet_.Read(inputs, numpy_, mstep_);
+    PrepareBuffers();
     step_ = initial_step_;
     elapsed_ = initial_elapsed_;
+    outputs_.reserve(packet_.aliases.size());
+    for (int index : packet_.aliases) outputs_.push_back(packet_.inputs[index]);
+    launch_.Bind(packet_.attributes, packet_.inputs.data(), outputs_.data());
     UpdateClocks(0);
-    Check(cudaStreamSynchronize(stream_.value), "finish native preparation");
+    stream_.Finish("finish native preparation");
 #if BEAMZ_CUDA_NATIVE_MOVING
     RetireUploadedHostArrays();
 #endif
@@ -1062,8 +1114,7 @@ class NativeSession {
     if(cudaStreamSynchronize(stream_.value)==cudaSuccess)
       BeamzReleaseStreamGraphs(device_,stream_.value);
 #if BEAMZ_CUDA_NATIVE_MOVING_PARALLEL_POLICIES
-    for(const auto& stream:moving_policy_streams_)
-      if(stream&&stream->value)cudaStreamSynchronize(stream->value);
+    if (policies_) for (const auto& policy : *policies_) cudaStreamSynchronize(policy.stream.value);
 #endif
     cudaSetDevice(previous);
   }
@@ -1071,20 +1122,10 @@ class NativeSession {
   void Reset() {
     auto guard = LockOpen();
     nb::gil_scoped_release release;
-    Check(cudaStreamSynchronize(stream_.value), "synchronize before reset");
-    if(preserve_)RestorePreservedState();
-    else for(int index:persistent_){
-      if(!host_[index].bytes)continue;
-      if(zero_reset_.count(index))
-        Check(cudaMemsetAsync(base_inputs_[index].data,0,host_[index].bytes,stream_.value),"reset captured zero state");
-      else TransferField(base_inputs_[index], host_[index].data, host_[index].bytes,
-                         cudaMemcpyHostToDevice, stream_.value);
-    }
-    BindInitial();
-    step_ = initial_step_;
-    elapsed_ = initial_elapsed_;
+    stream_.Finish("synchronize before reset");
+    RestoreInitial();
     UpdateClocks(0);
-    Check(cudaStreamSynchronize(stream_.value), "finish native reset");
+    stream_.Finish("finish native reset");
   }
 
   void ConfigureShard(nb::sequence geometries, std::array<int,2> neighbors) {
@@ -1095,6 +1136,7 @@ class NativeSession {
     Check(cudaSetDevice(device_), "select shard allocation device");
     auto shard = std::make_unique<ShardResources>();
     shard->neighbors = neighbors;
+    shard->storage.stream = stream_.value;
     std::array<bool,2> stage{};
     for (int side = 0; side < 2; ++side) {
       const int peer = neighbors[side];
@@ -1102,12 +1144,12 @@ class NativeSession {
       stage[side] = peer == -2 || (peer >= 0 && !HasDirectExchange(device_,peer));
     }
     for (int phase = 0; phase < 2; ++phase) {
-      const auto host = Describe(geometries[phase], numpy_, false);
+      const auto host = Describe(geometries[phase], numpy_);
       const auto& shape = host.descriptor;
-      if (shape.rank != 2 || shape.element_type != kBeamzS32 ||
+      if (!host.Is(kBeamzS32, 2) ||
           shape.dims[0] != 9 || shape.dims[1] != 3 || !host.data)
         throw std::invalid_argument("shard geometry must be a 9 x 3 int32 array");
-      const auto* geometry = static_cast<const int32_t*>(host.data);
+      const auto* geometry = host.Values<int32_t>();
       if (geometry[0] < 0 || geometry[0] > 2 || geometry[1] < 0 || geometry[2] != 0 ||
           (phase && (geometry[0] != shard->axis || geometry[1] != shard->origin)))
         throw std::invalid_argument("invalid owned shard coordinates");
@@ -1116,7 +1158,7 @@ class NativeSession {
       auto& local = shard->phases[phase];
       std::copy_n(geometry, local.host_geometry.size(), local.host_geometry.begin());
       for (int index = 0; index < 6; ++index) {
-        const auto& field = current_[(phase * 3 + index) % 6];
+        const auto& field = outputs_[(phase * 3 + index) % 6];
         for (int d = 0; d < 3; ++d) {
           const auto logical = geometry[3 + index * 3 + d];
           if (field.dims[d] < 1 ||
@@ -1125,20 +1167,14 @@ class NativeSession {
             throw std::invalid_argument("owned field does not fit its global Yee support");
         }
       }
-      if (attributes_.cpml_enabled) {
-        const int material = phase == 0 ? 6 : kCpmlEInputOffset;
-        const auto& meta = host_[material + 6];
-        if (!meta.data || meta.descriptor.element_type != kBeamzS32 ||
-            meta.descriptor.rank != 2 || meta.descriptor.dims[0] != 6 ||
-            meta.descriptor.dims[1] != 5)
-          throw std::invalid_argument("invalid packed shard CPML metadata");
-        const auto* terms = static_cast<const int32_t*>(meta.data);
+      if (packet_.attributes.cpml_enabled) {
+        const auto* terms = packet_.CpmlTerms(phase, "invalid packed shard CPML metadata");
         for (int term = 0; term < 6; ++term) {
           const int axis = terms[5 * term + 1];
           if (axis < 0 || axis > 2) throw std::invalid_argument("invalid shard CPML axis");
           const int component = term / 2;
           const auto& psi = outputs_[kFieldCount + phase * kCpmlTermCount + term];
-          const auto& target = current_[phase * 3 + component];
+          const auto& target = outputs_[phase * 3 + component];
           const int stop = geometry[3 + component * 3 + axis];
           const int low = terms[5 * term + 2], high = terms[5 * term + 3];
           const int base = geometry[21 + term];
@@ -1158,36 +1194,22 @@ class NativeSession {
               throw std::invalid_argument("shard CPML transverse dimensions differ from its field");
         }
       }
-      local.geometry_storage = std::make_unique<DeviceMemory>(host.bytes);
-      local.geometry = shape;
-      local.geometry.data = local.geometry_storage->data;
-      Check(cudaMemcpy(local.geometry.data, host.data, host.bytes, cudaMemcpyHostToDevice),
-            "upload shard geometry");
-      shard->bytes += host.bytes;
-      Check(cudaEventCreateWithFlags(&local.packed, cudaEventDisableTiming), "create shard pack event");
-      Check(cudaEventCreateWithFlags(&local.copied, cudaEventDisableTiming), "create shard copy event");
+      local.geometry = shard->storage(host);
       for (int component = 0; component < 3; ++component) {
-        const auto& field = current_[(1 - phase) * 3 + component];
+        const auto& field = outputs_[(1 - phase) * 3 + component];
         auto face = field;
         face.dims[shard->axis] = 1;
-        face.row_stride = int(face.dims[2]);
-        face.plane_stride = int(face.dims[1] * face.dims[2]);
+        BeamzDenseStrides(face);
         const size_t bytes = size_t(face.dims[0]) * face.plane_stride * sizeof(float);
         const bool exchanged = component != 2 - shard->axis;
-        if (exchanged && stage[1-phase]) {
-          local.receive[component] = std::make_unique<DeviceMemory>(bytes);
-          face.data = local.receive[component]->data;
-          shard->bytes += bytes;
-        }
-        if (exchanged && shard->axis != 0 && stage[phase]) {
-          local.send[component] = std::make_unique<DeviceMemory>(bytes);
-          shard->bytes += bytes;
-        }
+        if (exchanged && stage[1-phase]) face.data = shard->storage(nullptr, bytes);
+        if (exchanged && shard->axis != 0 && stage[phase])
+          local.send[component] = shard->storage(nullptr, bytes);
         local.faces[2 * component] = local.faces[2 * component + 1] = face;
       }
     }
-    Check(cudaStreamSynchronize(stream_.value), "finish shard preparation");
-    resident_bytes_ += shard->bytes;
+    stream_.Finish("finish shard preparation");
+    resident_bytes_ += shard->storage.bytes;
     shard_ = std::move(shard);
   }
 
@@ -1196,15 +1218,20 @@ class NativeSession {
       throw std::invalid_argument("sharded CUDA requires at least two partitions and one step");
     PartitionRun run(owners, steps);
     const auto& shards = run.ranks;
-    std::vector<BeamzProgramStorage> launches(shards.size());
+    struct Rank {
+      BeamzLaunch magnetic, electric, source;
+      const Event* copied[2]{};
+    };
+    std::vector<Rank> launches(shards.size());
+    std::vector<size_t> pre_electric;
     const int axis = shards.front()->shard_ ? shards.front()->shard_->axis : -1;
     int origin = 0;
     for (size_t rank = 0; rank < shards.size(); ++rank) {
       auto& shard = *shards[rank];
       if (axis < 0 || !shard.shard_ || shard.shard_->axis != axis || shard.shard_->origin != origin)
         throw std::invalid_argument("shards must have adjacent ownership");
-      for (int field = 0; field < kFieldCount; ++field)
-        if (shard.current_[field].dims[axis] > INT32_MAX - origin)
+      for (int field = 0; field < int(kFieldCount); ++field)
+        if (shard.outputs_[field].dims[axis] > INT32_MAX - origin)
           throw std::invalid_argument("shard extents exceed int32");
       for (int side = 0; side < 2; ++side) {
         const int peer = int(rank) + 2*side - 1;
@@ -1213,131 +1240,135 @@ class NativeSession {
         if (expected != -2 && expected != actual)
           throw std::invalid_argument("shard neighbor differs from prepared transfer route");
       }
-      origin += int(shard.current_[0].dims[axis]);
-      shard.BindProgram(launches[rank], shard.attributes_.nsteps);
-      auto& program = launches[rank].program;
+      origin += int(shard.outputs_[0].dims[axis]);
+      const auto& program = shard.launch_.program;
+      auto& local_rank = launches[rank];
+      if (std::any_of(program.source_groups, program.source_groups + 3,
+                      [](const auto& group) { return group.coefficients.dims[0] != 0; }))
+        pre_electric.push_back(rank);
       for (int phase = 0; phase < 2; ++phase) {
-        auto& launch = phase == 0 ? program.h_ab : program.e_ab;
+        auto& launch = phase ? local_rank.electric : local_rank.magnetic;
+        launch = phase ? program.e_ab : program.h_ab;
         const auto& local = shard.shard_->phases[phase];
         launch.shard_geometry = local.geometry;
         std::copy_n(local.faces, 6, launch.shard_halos);
         if (!BeamzValidateNativeShard(launch))
           throw std::invalid_argument("invalid prepared shard phase");
       }
-      for (const auto& group : launches[rank].groups)
-        if (group.coefficients.dims[0] && int64_t(shard.step_) + steps > group.waveforms.dims[1])
-          throw std::invalid_argument("sharded execution exceeds prepared source waveforms");
+      if (int64_t(shard.step_) + steps > shard.packet_.waveform_limit)
+        throw std::invalid_argument("sharded execution exceeds prepared source waveforms");
     }
     run.EnablePeers();
-    std::vector<bool> direct(shards.size() - 1);
-    for (size_t rank = 0; rank + 1 < shards.size(); ++rank) {
-      auto& low = *shards[rank];
-      auto& high = *shards[rank + 1];
+    struct Plane {
+      BeamzBuffer field, packed;
+      void* target;
+      size_t bytes;
+      int plane;
+    };
+    struct Link {
+      NativeSession &sender, &receiver;
+      std::vector<Plane> planes;
+    };
+    std::vector<Link> links[2];
+    for (size_t edge = 0; edge + 1 < shards.size(); ++edge) {
+      const auto& low = *shards[edge];
+      const auto& high = *shards[edge + 1];
       const bool prepared = low.shard_->neighbors[1] >= 0 || high.shard_->neighbors[0] >= 0;
-      direct[rank] = (prepared || (low.shard_layout_ && high.shard_layout_)) && HasDirectExchange(low.device_, high.device_);
-      if (!direct[rank]) continue;
-      for (int c = 0; c < 3; ++c) {
-        auto h = low.current_[c], e = high.current_[3 + c];
-        h.rank = e.rank = 4;
-        h.dims[3] = h.dims[axis] - 1;
-        e.dims[3] = 0;
-        launches[rank].program.h_ab.shard_halos[2*c + 1] = e;
-        launches[rank + 1].program.e_ab.shard_halos[2*c] = h;
+      const bool direct = (prepared || (low.shard_layout_ && high.shard_layout_)) &&
+                          HasDirectExchange(low.device_, high.device_);
+      for (int phase = 0; phase < 2; ++phase) {
+        const size_t from = edge + 1 - phase, to = edge + phase;
+        auto& link = links[phase].emplace_back(Link{*shards[from], *shards[to], {}});
+        auto& launch = phase ? launches[to].electric : launches[to].magnetic;
+        const auto& outgoing = link.sender.shard_->phases[phase];
+        const auto& incoming = link.receiver.shard_->phases[phase];
+        if (!direct) launches[from].copied[phase] = &incoming.copied;
+        for (int component = 0; component < 3; ++component) {
+          auto field = link.sender.outputs_[(1 - phase) * 3 + component];
+          const int plane = phase ? int(field.dims[axis]) - 1 : 0;
+          if (direct) {
+            field.rank = 4;
+            field.dims[3] = plane;
+            launch.shard_halos[2 * component + 1 - phase] = field;
+          } else if (component != 2 - axis) {
+            auto packed = outgoing.faces[2 * component];
+            const auto& target = incoming.faces[2 * component];
+            const size_t bytes = size_t(packed.dims[0]) * packed.plane_stride * sizeof(float);
+            if (bytes != size_t(target.dims[0]) * target.plane_stride * sizeof(float))
+              throw std::invalid_argument("shard peer faces have different sizes");
+            packed.data = axis ? outgoing.send[component] : static_cast<char*>(field.data) + plane * bytes;
+            link.planes.push_back({field, packed, target.data, bytes, plane});
+          }
+        }
       }
     }
+    for (size_t rank = 0; rank < shards.size(); ++rank) {
+      auto& source = launches[rank].source;
+      source = launches[rank].magnetic;
+      if (rank) source.metallic_edges &= ~(1 << (2 * axis));
+      if (rank + 1 < shards.size()) source.metallic_edges &= ~(1 << (2 * axis + 1));
+    }
+    const auto inject = [&](size_t rank, int timing, int step) {
+      const auto& local = launches[rank];
+      const auto& program = shards[rank]->launch_.program;
+      Check(BeamzEnqueueSourcePhase(shards[rank]->stream_.value, timing ? local.source : local.magnetic,
+            local.electric, program.source_groups, program.source_group_count, timing, step),
+            timing ? "inject source on owned cells" : "inject pre-electric source on owned cells");
+    };
     return run.Run([&] {
       for (int step = 0; step < steps; ++step) {
-        for (size_t rank = 0; rank < shards.size(); ++rank) {
-          auto& shard = *shards[rank];
-          const auto& program = launches[rank].program;
-          if (!program.source_groups[0].coefficients.dims[0] &&
-              !program.source_groups[1].coefficients.dims[0] &&
-              !program.source_groups[2].coefficients.dims[0]) continue;
-          Check(cudaSetDevice(shard.device_), "select pre-electric source device");
-          Check(BeamzEnqueueSourcePhase(shard.stream_.value, program.h_ab, program.e_ab,
-                program.source_groups, program.source_group_count, 0, step),
-                "inject pre-electric source on owned cells");
+        for (size_t rank : pre_electric) {
+          Check(cudaSetDevice(shards[rank]->device_), "select pre-electric source device");
+          inject(rank, 0, step);
         }
         for (int phase = 0; phase < 2; ++phase) {
-          const int direction = phase == 0 ? 1 : -1;
-          for (int rank = 0; rank < int(shards.size()); ++rank) {
-            auto& shard = *shards[rank];
-            if (rank - direction < 0 || rank - direction >= int(shards.size())) continue;
-            Check(cudaSetDevice(shard.device_), "select halo packing device");
-            auto& local = shard.shard_->phases[phase];
-            for (int c = 0; c < 3; ++c) {
-              if (direct[std::min(rank,rank-direction)] || !local.send[c]) continue;
-              auto face = local.faces[2 * c];
-              face.data = local.send[c]->data;
-              const auto field = shard.current_[(1 - phase) * 3 + c];
-              const int plane = phase == 0 ? 0 : int(field.dims[axis]) - 1;
-              Check(BeamzEnqueueShardFace(shard.stream_.value, field, face, axis, plane),
-                    "pack outgoing halo");
-            }
-            Check(cudaEventRecord(local.packed, shard.stream_.value), "record outgoing halo");
+          for (const auto& link : links[phase]) {
+            Check(cudaSetDevice(link.sender.device_), "select halo packing device");
+            const auto stream = link.sender.stream_.value;
+            if (axis) for (const auto& face : link.planes)
+              Check(BeamzEnqueueShardFace(stream, face.field, face.packed, axis, face.plane), "pack outgoing halo");
+            link.sender.shard_->phases[phase].packed.Record(stream, "record outgoing halo");
           }
-          for (int rank = 0; rank < int(shards.size()); ++rank) {
-            auto& shard = *shards[rank];
-            const int neighbor = rank + direction;
-            if (neighbor < 0 || neighbor >= int(shards.size())) continue;
-            const auto& source = *shards[neighbor];
-            auto& local = shard.shard_->phases[phase];
-            const auto& other = source.shard_->phases[phase];
-            Check(cudaSetDevice(shard.device_), "select halo receiving device");
-            Check(cudaStreamWaitEvent(shard.stream_.value, other.packed, 0), "wait for outgoing halo");
-            if (direct[std::min(rank,neighbor)]) continue;
-            for (int c = 0; c < 3; ++c) {
-              if (!local.receive[c]) continue;
-              const auto bytes = local.receive[c]->bytes;
-              if (bytes != size_t(other.faces[2*c].dims[0]) * other.faces[2*c].plane_stride * sizeof(float))
-                throw std::invalid_argument("shard peer faces have different sizes");
-              const auto* field = static_cast<const char*>(source.current_[(1 - phase) * 3 + c].data);
-              const void* data = other.send[c] ? other.send[c]->data :
-                  field + (phase == 0 ? 0 : (source.current_[c].dims[0] - 1) * bytes);
-              auto* target = local.receive[c]->data;
-              const auto& layout = source.current_[(1 - phase) * 3 + c];
-              if (axis == 0 && BeamzSplitRows(layout)) {
-                const size_t rows = layout.dims[1];
-                CopyShardRows(layout, target, cudaMemcpyDeviceToDevice, shard.stream_.value,
-                              phase == 0 ? 0 : (layout.dims[0] - 1) * rows, rows,
-                              source.device_, shard.device_);
-                continue;
+          for (const auto& link : links[phase]) {
+            const int from = link.sender.device_, to = link.receiver.device_;
+            Check(cudaSetDevice(to), "select halo receiving device");
+            const auto stream = link.receiver.stream_.value;
+            link.sender.shard_->phases[phase].packed.Wait(stream, "wait for outgoing halo");
+            if (link.planes.empty()) continue;
+            for (const auto& face : link.planes) {
+              if (!axis && BeamzSplitRows(face.field)) {
+                const size_t rows = face.field.dims[1];
+                CopyShardRows(face.field, face.target, cudaMemcpyDeviceToDevice, stream,
+                              face.plane * rows, rows, from, to);
+              } else {
+                Check(from == to
+                    ? cudaMemcpyAsync(face.target, face.packed.data, face.bytes, cudaMemcpyDeviceToDevice, stream)
+                    : cudaMemcpyPeerAsync(face.target, to, face.packed.data, from, face.bytes, stream), "copy halo face");
               }
-              const auto status = source.device_ == shard.device_
-                  ? cudaMemcpyAsync(target, data, bytes, cudaMemcpyDeviceToDevice, shard.stream_.value)
-                  : cudaMemcpyPeerAsync(target, shard.device_, data, source.device_, bytes, shard.stream_.value);
-              Check(status, "copy halo face");
             }
-            Check(cudaEventRecord(local.copied, shard.stream_.value), "record halo receipt");
+            link.receiver.shard_->phases[phase].copied.Record(stream, "record halo receipt");
           }
-          for (int rank = 0; rank < int(shards.size()); ++rank) {
-            auto& shard = *shards[rank];
+          for (size_t rank = 0; rank < shards.size(); ++rank) {
+            const auto& shard = *shards[rank];
+            const auto& local = launches[rank];
+            const auto stream = shard.stream_.value;
             Check(cudaSetDevice(shard.device_), "select sharded Yee update device");
-            auto& program = launches[rank].program;
-            const auto& launch = phase == 0 ? program.h_ab : program.e_ab;
-            Check(static_cast<cudaError_t>(BeamzEnqueueNativeShard(shard.stream_.value, launch, shard.shard_->phases[phase].host_geometry.data())),
-                  "advance owned Yee fields");
-            // A direct read finishes before the reverse Yee phase can update its donor plane.
-            const int recipient = rank - direction;
-            if (recipient >= 0 && recipient < int(shards.size()) && !direct[std::min(rank,recipient)])
-              Check(cudaStreamWaitEvent(shard.stream_.value,
-                  shards[recipient]->shard_->phases[phase].copied, 0), "retain halo until its copy completes");
-            auto source_launch = program.h_ab;
-            if (rank) source_launch.metallic_edges &= ~(1 << (2 * axis));
-            if (rank + 1 < int(shards.size())) source_launch.metallic_edges &= ~(1 << (2 * axis + 1));
-            Check(BeamzEnqueueSourcePhase(shard.stream_.value, source_launch, program.e_ab,
-                  program.source_groups, program.source_group_count, phase + 1, step),
-                  "inject source on owned cells");
-            if (phase == 1 && program.monitors)
-              Check(BeamzEnqueueDftGroups(shard.stream_.value, program.h_ab, program.e_ab,
-                      *program.monitors, step), "acquire sharded DFT rows");
+            const auto* geometry = shard.shard_->phases[phase].host_geometry.data();
+            Check(static_cast<cudaError_t>(BeamzEnqueueNativeShard(stream,
+                  phase ? local.electric : local.magnetic, geometry)), "advance owned Yee fields");
+            if (local.copied[phase]) local.copied[phase]->Wait(stream, "retain halo until its copy completes");
+            inject(rank, phase + 1, step);
+            const auto* monitors = shard.launch_.program.monitors;
+            if (phase && monitors)
+              Check(BeamzEnqueueDftGroups(stream, local.magnetic, local.electric, *monitors, step),
+                    "acquire sharded DFT rows");
           }
         }
       }
       for (auto* shard : shards) {
         Check(cudaSetDevice(shard->device_), "select sharded clock device");
         shard->UpdateClocks(steps);
-        Check(cudaStreamSynchronize(shard->stream_.value), "finish sharded solve");
+        shard->stream_.Finish("finish sharded solve");
       }
     });
   }
@@ -1348,47 +1379,32 @@ class NativeSession {
       throw std::invalid_argument("invalid native continuation clocks or ownership");
     // The persistent inputs are ordered as fields, CPML terms, DFT rows, then
     // clocks. Validate every leaf before touching the resident state.
-    if (nb::len(values) != persistent_.size() - 3)
+    if (nb::len(values) != packet_.state.size() - 3)
       throw std::invalid_argument("native continuation has the wrong number of state buffers");
     std::vector<HostBuffer> checkpoint;
     checkpoint.reserve(nb::len(values));
-    const int clock = monitor_offset_ + 13;
-    for (int index : persistent_) {
-      if (index >= clock) break;
-      auto value = Describe(values[checkpoint.size()], numpy_, false);
-      if (!value.Matches(host_[index]))
+    const int clock = packet_.monitor + kMonitorTimeInput;
+    for (size_t leaf = 0; leaf < nb::len(values); ++leaf) {
+      auto value = Describe(values[leaf], numpy_);
+      if (!value.Matches(packet_.host[packet_.state[leaf]]))
         throw std::invalid_argument("native continuation dtype/shape differs from the prepared state");
       checkpoint.push_back(std::move(value));
     }
 
     nb::gil_scoped_release release;
-    BindInitial();
-    size_t leaf = 0;
-    for (int index : persistent_) {
-      if (index >= clock) break;
-      const auto& value = checkpoint[leaf++];
-      if (value.literal_zero) {
-        if (value.bytes)
-          Check(cudaMemsetAsync(base_inputs_[index].data, 0, value.bytes, stream_.value),
-                "clear continuation state");
-      } else {
-        TransferField(base_inputs_[index], value.data, value.bytes, cudaMemcpyHostToDevice,
-                      stream_.value, true);
-      }
-    }
-    Check(cudaMemcpyAsync(base_inputs_[clock].data, &origin, sizeof(origin),
-                          cudaMemcpyHostToDevice, stream_.value), "restore observation origin");
-    Check(cudaMemcpyAsync(base_inputs_[clock + 1].data, &step, sizeof(step),
-                          cudaMemcpyHostToDevice, stream_.value), "restore absolute step");
-    Check(cudaMemcpyAsync(base_inputs_[clock + 2].data, &elapsed, sizeof(elapsed),
-                          cudaMemcpyHostToDevice, stream_.value), "restore observation step");
+    last_nsteps_ = 0;
+    for (size_t leaf = 0; leaf < checkpoint.size(); ++leaf)
+      RestoreBuffer(packet_.state[leaf], &checkpoint[leaf]);
+    stream_.Upload(packet_.inputs[clock].data, origin, "restore observation origin");
+    stream_.Upload(packet_.inputs[clock + 1].data, step, "restore absolute step");
+    stream_.Upload(packet_.inputs[clock + 2].data, elapsed, "restore observation step");
     step_ = step; elapsed_ = elapsed;
     UpdateClocks(0);
-    Check(cudaStreamSynchronize(stream_.value), "finish continuation restore");
+    stream_.Finish("finish continuation restore");
   }
 
   nb::dict Run(int nsteps) {
-    if (nsteps < 0) nsteps = attributes_.nsteps;
+    if (nsteps < 0) nsteps = packet_.attributes.nsteps;
     return RunSchedule({nsteps});
   }
 
@@ -1420,12 +1436,12 @@ class NativeSession {
       throw std::invalid_argument("diagnostics require six field materials, optional tensor terms, and a positive domain measure");
     DeviceUploads upload{stream_.value};
     std::vector<BeamzDiagnosticMaterial> materials(terms);
-    auto nodes = current_[3];
+    auto nodes = outputs_[3];
     if (terms == 9) {
       ++nodes.dims[2];
       for (int component = 0; component < 3; ++component)
         for (int axis = 0; axis < 3; ++axis)
-          if (current_[3 + component].dims[axis] != nodes.dims[axis] - (axis == 2 - component))
+          if (outputs_[3 + component].dims[axis] != nodes.dims[axis] - (axis == 2 - component))
             throw std::invalid_argument("tensor diagnostics require complete Yee supports");
     }
     const size_t interpolation_count = nb::len(interpolation);
@@ -1435,8 +1451,21 @@ class NativeSession {
     if (cut_axis < -1 || cut_axis > 2 ||
         (cut_axis >= 0 && (terms != 6 || owned[1] < 0 || (owned[2] != -1 && owned[2] <= owned[1]))))
       throw std::invalid_argument("invalid diagnostics ownership interval");
+    const auto upload_width = [&](nb::handle value, int64_t count, bool interpolate) {
+      const auto width = DiagnosticArray(value, numpy_, "float64");
+      const auto* values = width.Values<double>();
+      if (width.bytes / sizeof(double) != size_t(count))
+        throw std::invalid_argument(interpolate ? "invalid tensor diagnostic interpolation widths" :
+                                                "diagnostic width length differs from field support");
+      const bool allow_zero = interpolation_count && !interpolate;
+      for (int64_t index = 0; index < count; ++index)
+        if (!std::isfinite(values[index]) || (allow_zero ? values[index] < 0 : values[index] <= 0))
+          throw std::invalid_argument(interpolate ? "invalid tensor diagnostic interpolation widths" :
+                                                  "invalid diagnostic integration width");
+      return static_cast<const double*>(upload(width, false).data);
+    };
     for (size_t component = 0; component < terms; ++component) {
-      auto field = component < 6 ? current_[component] : nodes;
+      auto field = component < 6 ? outputs_[component] : nodes;
       if (cut_axis >= 0) {
         const int64_t end = owned[2] < 0 ? field.dims[cut_axis] : owned[2];
         if (end > field.dims[cut_axis] || end <= owned[1])
@@ -1464,15 +1493,8 @@ class NativeSession {
       if (ends.bytes) {
         if (ends.bytes / sizeof(int32_t) != size)
           throw std::invalid_argument("diagnostic RLE values/ends size differs");
-        const auto* boundaries = static_cast<const int32_t*>(ends.data);
-        int32_t previous = 0;
-        for (size_t index = 0; index < size; ++index) {
-          if (boundaries[index] <= previous || boundaries[index] > count)
-            throw std::invalid_argument("diagnostic RLE ends must increase within the field");
-          previous = boundaries[index];
-        }
-        if (previous != count)
-          throw std::invalid_argument("diagnostic RLE must cover the full field");
+        CheckOffsets(ends, count, "diagnostic RLE ends must increase within the field",
+                     "diagnostic RLE must cover the full field");
         material.encoding = 2;
       } else if (size == 1) material.encoding = 0;
       else if (int64_t(size) == count) material.encoding = 1;
@@ -1482,36 +1504,18 @@ class NativeSession {
       const auto widths = nb::cast<nb::sequence>(axes[component]);
       if (nb::len(widths) != 3)
         throw std::invalid_argument("diagnostic axes require z, y, x widths");
-      for (int axis = 0; axis < 3; ++axis) {
-        const auto width = DiagnosticArray(widths[axis], numpy_, "float64");
-        if (width.bytes / sizeof(double) != size_t(field.dims[axis]))
-          throw std::invalid_argument("diagnostic width length differs from field support");
-        const auto* host_widths = static_cast<const double*>(width.data);
-        for (int64_t index = 0; index < field.dims[axis]; ++index)
-          if (!std::isfinite(host_widths[index]) ||
-              (interpolation_count ? host_widths[index] < 0 : host_widths[index] <= 0))
-            throw std::invalid_argument("invalid diagnostic integration width");
-        material.widths[axis] = static_cast<const double*>(upload(width, false).data);
-      }
+      for (int axis = 0; axis < 3; ++axis)
+        material.widths[axis] = upload_width(widths[axis], field.dims[axis], false);
     }
     std::array<const double*, 3> interpolation_widths;
     for (int component = 0; component < 3; ++component) {
       const int axis = 2 - component;
-      auto& widths = interpolation_widths[component];
-      widths = materials[3 + component].widths[axis];
-      if (interpolation_count) {
-        const auto width = DiagnosticArray(interpolation[component], numpy_, "float64");
-        const auto count = current_[3 + component].dims[axis];
-        const auto* host = static_cast<const double*>(width.data);
-        if (width.bytes / sizeof(double) != size_t(count) ||
-            std::any_of(host, host + count, [](double x) { return !std::isfinite(x) || x <= 0; }))
-          throw std::invalid_argument("invalid tensor diagnostic interpolation widths");
-        widths = static_cast<const double*>(upload(width, false).data);
-      }
+      interpolation_widths[component] = interpolation_count
+          ? upload_width(interpolation[component], outputs_[3 + component].dims[axis], true)
+          : materials[3 + component].widths[axis];
     }
-    auto* partials = static_cast<BeamzDiagnosticPartial*>(upload(
-        nullptr, terms * kBeamzDiagnosticBlocks * sizeof(BeamzDiagnosticPartial)));
-    Check(cudaStreamSynchronize(stream_.value), "finish diagnostic preparation");
+    auto* partials = upload.Allocate<BeamzDiagnosticPartial>(terms * kBeamzDiagnosticBlocks);
+    stream_.Finish("finish diagnostic preparation");
     resident_bytes_ = resident_bytes_ - diagnostics_.bytes + upload.bytes;
     diagnostic_domain_measure_ = domain_measure;
     diagnostic_materials_ = std::move(materials);
@@ -1539,7 +1543,7 @@ class NativeSession {
 #endif
     BeamzTensorLaunch tensor_plan{};
     auto count_field = [&](int component) {
-      const auto& field = base_inputs_.at(component);
+      const auto& field = packet_.inputs.at(component);
       if (field.rank != 3 || field.element_type != kBeamzF32)
         throw std::invalid_argument("native effects require rank-three FP32 fields");
       return field.dims[0] * field.dims[1] * field.dims[2];
@@ -1554,16 +1558,11 @@ class NativeSession {
     };
     const auto tensor_size = nb::len(tensor);
     if (tensor_size) {
-      if (tensor_size != 8)
+      if (tensor_size != kTensorInputCount)
         throw std::invalid_argument("native tensor effect requires eight descriptors");
-      // Final three descriptors describe uninitialized per-step curl scratch.
-      for (size_t i = 0; i < tensor_size; ++i) {
-        auto buffer = upload(Describe(tensor[i], numpy_, false));
-        if (i == 0) tensor_plan.cross = buffer;
-        else if (i == 1) tensor_plan.origin = buffer;
-        else if (i < 5) tensor_plan.widths[i - 2] = buffer;
-        else tensor_plan.curls[i - 5] = buffer;
-      }
+      BeamzBuffer buffers[kTensorInputCount];
+      for (size_t index = 0; index < tensor_size; ++index) buffers[index] = upload(Describe(tensor[index], numpy_));
+      tensor_plan = BeamzTensor(buffers, buffers + 5);
     }
     for (nb::handle entry : scatters) {
       const auto spec = nb::cast<nb::sequence>(entry);
@@ -1572,35 +1571,24 @@ class NativeSession {
       const int timing = nb::cast<int>(spec[0]), component = nb::cast<int>(spec[1]);
       if (timing < 0 || timing > 2 || component < 0 || component > 2)
         throw std::invalid_argument("invalid native scatter timing/component");
-      const auto indices = Describe(spec[2], numpy_, false);
-      const auto ends = Describe(spec[3], numpy_, false);
-      const auto coefficients = Describe(spec[4], numpy_, false);
-      const auto waveform = Describe(spec[5], numpy_, false);
+      const auto indices = Describe(spec[2], numpy_);
+      const auto ends = Describe(spec[3], numpy_);
+      const auto coefficients = Describe(spec[4], numpy_);
+      const auto waveform = Describe(spec[5], numpy_);
       checked_indices(indices, count_field((timing == 1 ? 0 : 3) + component));
       const auto n = indices.descriptor.dims[0], ncoeff = coefficients.descriptor.dims[0];
-      if (indices.descriptor.rank != 1 || !n || ends.descriptor.rank != 1 ||
-          ends.descriptor.element_type != kBeamzS32 ||
-          coefficients.descriptor.rank != 1 || coefficients.descriptor.element_type != kBeamzF32 ||
-          waveform.descriptor.rank != 1 || waveform.descriptor.element_type != kBeamzF32 ||
+      if (indices.descriptor.rank != 1 || !n || !ends.Is(kBeamzS32, 1) ||
+          !coefficients.Is(kBeamzF32, 1) || !waveform.Is(kBeamzF32, 1) ||
           !waveform.bytes || waveform.literal_zero || coefficients.literal_zero ||
           (ends.bytes ? ends.descriptor.dims[0] != n || ends.literal_zero : ncoeff != n))
         throw std::invalid_argument("invalid native scatter shape/type");
-      const auto* cells = static_cast<const int32_t*>(indices.data);
+      const auto* cells = indices.Values<int32_t>();
       for (int64_t i = 1; i < n; ++i)
         if (cells[i - 1] >= cells[i])
           throw std::invalid_argument("native scatter cells must be distinct and ordered");
-      if (ends.bytes) {
-        const auto* offsets = static_cast<const int32_t*>(ends.data);
-        int last = 0;
-        for (int64_t i = 0; i < n; ++i) {
-          if (offsets[i] <= last || offsets[i] > ncoeff)
-            throw std::invalid_argument("invalid native scatter offsets");
-          last = offsets[i];
-        }
-        if (last != ncoeff) throw std::invalid_argument("native scatter offsets are incomplete");
-      }
+      if (ends.bytes) CheckOffsets(ends, ncoeff, "invalid native scatter offsets", "native scatter offsets are incomplete");
 #if BEAMZ_CUDA_NATIVE_MOVING
-      if(mstep_)AppendMovingSourceCells(source_cells,base_inputs_.data(),timing,component,indices);
+      if(mstep_)AppendMovingSourceCells(source_cells,packet_.inputs.data(),timing,component,indices);
 #endif
       scatter_plans.push_back({upload(indices), upload(ends), upload(coefficients),
                                upload(waveform), timing, component});
@@ -1613,8 +1601,8 @@ class NativeSession {
       const float sign = nb::cast<float>(spec[2]);
       if (component < 0 || component > 5 || interval < 1 || std::abs(sign) != 1)
         throw std::invalid_argument("invalid native recorder component/cadence");
-      const auto indices = Describe(spec[3], numpy_, false);
-      const auto weights = Describe(spec[4], numpy_, false);
+      auto indices = Describe(spec[3], numpy_);
+      const auto weights = Describe(spec[4], numpy_);
       checked_indices(indices, count_field(component));
       // The host history can exceed int32 total elements. Only a bounded
       // interval of history resides on the GPU, with positive int32 points.
@@ -1631,17 +1619,17 @@ class NativeSession {
       if (gather_at_boundaries && !indices.bytes)
         throw std::invalid_argument("boundary gathers require interpolation indices");
       const int64_t staging_count = std::min(capacity, int64_t(gather_at_boundaries?1:1+(chunk_steps-1)/interval));
-      HostBuffer scratch;
-      scratch.descriptor = {nullptr, 2, kBeamzF32, {staging_count, points, 1, 1}};
-      scratch.bytes = size_t(staging_count) * points * sizeof(float);
-      scratch.literal_zero = true;
-      recordings.push_back({{upload(indices), upload(weights), upload(scratch),
-                             component, interval, sign}, std::move(destination.owner), destination.data, capacity,
-                            mstep_&&!gather_at_boundaries&&indices.bytes?Describe(spec[3],numpy_,true):HostBuffer{}});
+      auto* frames = staging_count ? upload.Allocate<float>(size_t(staging_count) * points) : nullptr;
+      BeamzBuffer scratch{frames, 2, kBeamzF32, {staging_count, points, 1, 1}};
+      BeamzNativeRecorder plan{upload(indices), upload(weights), scratch, component, interval, sign};
+      if (mstep_ && !gather_at_boundaries && indices.bytes) indices.Capture(numpy_);
+      else indices = {};
+      recordings.push_back({plan, std::move(destination), std::move(indices)});
     }
     tensor_enabled_ = tensor_size != 0;
     recording_chunk_steps_ = chunk_steps;
     tensor_ = tensor_plan;
+    launch_.program.e_ab.tensor = tensor_enabled_ ? &tensor_ : nullptr;
     scatters_ = std::move(scatter_plans);
 #if BEAMZ_CUDA_NATIVE_MOVING
     moving_source_cells_=std::move(source_cells);
@@ -1661,14 +1649,12 @@ class NativeSession {
     for(size_t i=0;i<recordings_.size();++i){
       auto destination=DescribeRecordingDestination(histories[i],numpy_);
       const auto& record=recordings_[i];
-      if(destination.frames!=record.capacity||destination.points!=record.plan.frames.dims[1])
+      if(destination.frames!=record.destination.frames||destination.points!=record.plan.frames.dims[1])
         throw std::invalid_argument("native recorder destination shape differs");
       destinations.push_back(std::move(destination));
     }
-    for(size_t i=0;i<recordings_.size();++i){
-      recordings_[i].owner=std::move(destinations[i].owner);
-      recordings_[i].history=destinations[i].data;
-    }
+    for (size_t index = 0; index < recordings_.size(); ++index)
+      recordings_[index].destination = std::move(destinations[index]);
   }
 
   nb::dict FieldDiagnostics() {
@@ -1679,7 +1665,7 @@ class NativeSession {
     {
       nb::gil_scoped_release release;
       for (int component = 0; component < 6; ++component) {
-        auto field = current_[component];
+        auto field = outputs_[component];
         const auto [axis, begin, end] = diagnostic_ownership_;
         if (axis >= 0) {
           const int64_t strides[] = {field.plane_stride, field.row_stride, 1};
@@ -1692,13 +1678,13 @@ class NativeSession {
                 component * kBeamzDiagnosticBlocks), "reduce native field diagnostics");
       }
       if (diagnostic_materials_.size() == 9) {
-        auto nodes = current_[3];
+        auto nodes = outputs_[3];
         ++nodes.dims[2];
         constexpr int pairs[3][2] = {{0, 1}, {0, 2}, {1, 2}};
         for (int term = 0; term < 3; ++term) {
           const int left = pairs[term][0], right = pairs[term][1];
           Check(BeamzEnqueueTensorDiagnostics(
-              stream_.value, current_[3 + left], 2 - left, current_[3 + right], 2 - right,
+              stream_.value, outputs_[3 + left], 2 - left, outputs_[3 + right], 2 - right,
               nodes, diagnostic_materials_[6 + term],
               diagnostic_interpolation_[left], diagnostic_interpolation_[right], diagnostic_domain_measure_,
               diagnostic_partials_ +
@@ -1708,7 +1694,7 @@ class NativeSession {
       Check(cudaMemcpyAsync(partials.data(), diagnostic_partials_,
           partials.size() * sizeof(BeamzDiagnosticPartial), cudaMemcpyDeviceToHost,
           stream_.value), "read diagnostic partials");
-      Check(cudaStreamSynchronize(stream_.value), "finish native field diagnostics");
+      stream_.Finish("finish native field diagnostics");
     }
     nb::list sums, maxima, finite;
     for (size_t component = 0; component < diagnostic_materials_.size(); ++component) {
@@ -1741,7 +1727,7 @@ class NativeSession {
       throw std::invalid_argument("monitor diagnostics need matching packed FP32 DFT vectors");
     size_t previous_values = 0, max_partials = 0;
     int64_t end = 0;
-    std::vector<MonitorDiagnosticRow> ranges;
+    MonitorReduction reduction;
     for (const auto& row : rows) {
       if (row.size() != 3 || row[0] < end || row[1] <= 0 || row[2] <= 0 ||
           row[1] > std::numeric_limits<int>::max() || row[2] > std::numeric_limits<int>::max())
@@ -1751,7 +1737,7 @@ class NativeSession {
         throw std::invalid_argument("monitor diagnostic range exceeds DFT arena");
       const size_t partials = row[1] * (1 + (row[2] - 1) / kBeamzDftDiagnosticTile);
       if (partials > std::numeric_limits<int>::max()) return -1;
-      ranges.push_back({size_t(row[0]), previous_values, int(row[1]), int(row[2])});
+      reduction.rows.push_back({size_t(row[0]), previous_values, int(row[1]), int(row[2])});
       max_partials = std::max(max_partials, partials);
       previous_values += count;
       end = row[0] + count;
@@ -1763,47 +1749,38 @@ class NativeSession {
     size_t free_bytes = 0, total_bytes = 0;
     Check(cudaMemGetInfo(&free_bytes, &total_bytes), "read monitor diagnostic capacity");
     if (bytes > budget || bytes > free_bytes) return -1;
-    auto previous = std::make_unique<DeviceMemory>(previous_bytes);
-    auto partials = std::make_unique<DeviceMemory>(partial_bytes);
-    auto residual = std::make_unique<DeviceMemory>(sizeof(BeamzDftResidual));
-    monitor_diagnostic_rows_ = std::move(ranges);
-    monitor_previous_ = std::move(previous);
-    monitor_partials_ = std::move(partials);
-    monitor_residual_ = std::move(residual);
-    monitor_real_ = real;
-    monitor_imag_ = imag;
-    monitor_previous_values_ = previous_values;
-    resident_bytes_ += bytes;
-    monitor_diagnostic_bytes_ = bytes;
-    return bytes;
+    auto& upload = reduction.storage;
+    reduction.previous = upload.Allocate<float>(2 * previous_values);
+    reduction.partials = upload.Allocate<BeamzDftNorms>(max_partials);
+    reduction.residual = upload.Allocate<BeamzDftResidual>(1);
+    reduction.previous_imag = reduction.previous + previous_values;
+    reduction.real = static_cast<const float*>(outputs_[real].data);
+    reduction.imag = static_cast<const float*>(outputs_[imag].data);
+    monitor_ = std::move(reduction);
+    resident_bytes_ += monitor_.storage.bytes;
+    return monitor_.storage.bytes;
   }
 
   nb::tuple MonitorDiagnostics() {
     auto guard = LockOpen();
-    if (!monitor_residual_) return nb::make_tuple(nb::none(), true);
+    if (!monitor_.residual) return nb::make_tuple(nb::none(), true);
     BeamzDftResidual result{};
-    const bool compare = monitor_diagnostic_ready_;
     {
       nb::gil_scoped_release release;
-      auto* previous = static_cast<float*>(monitor_previous_->data);
-      auto* residual = static_cast<BeamzDftResidual*>(monitor_residual_->data);
-      Check(cudaMemsetAsync(residual, 0, sizeof(*residual), stream_.value),
+      Check(cudaMemsetAsync(monitor_.residual, 0, sizeof(result), stream_.value),
             "reset monitor diagnostic reduction");
-      for (const auto& row : monitor_diagnostic_rows_)
+      for (const auto& row : monitor_.rows)
         Check(BeamzEnqueueDftDiagnostics(stream_.value,
-            static_cast<const float*>(outputs_[monitor_real_].data) + row.offset,
-            static_cast<const float*>(outputs_[monitor_imag_].data) + row.offset,
-            previous + row.previous, previous + monitor_previous_values_ + row.previous,
-            row.frequencies, row.points, compare,
-            static_cast<BeamzDftNorms*>(monitor_partials_->data), residual),
+            monitor_.real + row.offset, monitor_.imag + row.offset,
+            monitor_.previous + row.previous, monitor_.previous_imag + row.previous,
+            row.frequencies, row.points, monitor_.ready, monitor_.partials, monitor_.residual),
             "reduce native DFT change");
-      Check(cudaMemcpyAsync(&result, residual, sizeof(result), cudaMemcpyDeviceToHost,
-                            stream_.value), "read monitor diagnostic reduction");
-      Check(cudaStreamSynchronize(stream_.value), "finish monitor diagnostics");
+      stream_.Download(result, monitor_.residual, "read monitor diagnostic reduction");
+      stream_.Finish("finish monitor diagnostics");
     }
     double change = 0;
     std::memcpy(&change, &result.maximum_bits, sizeof(change));
-    monitor_diagnostic_ready_ = true;
+    const bool compare = std::exchange(monitor_.ready, true);
     return nb::make_tuple(compare ? nb::cast(change) : nb::none(), !result.nonfinite);
   }
 
@@ -1813,19 +1790,14 @@ class NativeSession {
   }
 
   void ClearMonitorDiagnosticsUnlocked() {
-    monitor_previous_.reset();
-    monitor_partials_.reset();
-    monitor_residual_.reset();
-    monitor_diagnostic_rows_.clear();
-    monitor_diagnostic_ready_ = false;
-    resident_bytes_ -= monitor_diagnostic_bytes_;
-    monitor_diagnostic_bytes_ = 0;
+    resident_bytes_ -= monitor_.storage.bytes;
+    monitor_ = {};
   }
 
   nb::object Probe(const std::vector<std::vector<int>>&requests){
     auto guard = LockOpen();
     auto array=numpy_.attr("empty")(nb::make_tuple(requests.size()),"dtype"_a="int32");
-    const auto host=Describe(array,numpy_,false);auto*target=static_cast<int32_t*>(const_cast<void*>(host.data));
+    const auto host=Describe(array,numpy_);auto*target=static_cast<int32_t*>(const_cast<void*>(host.data));
     for(size_t i=0;i<requests.size();++i){const auto&r=requests[i];
       if(r.size()!=2||r[0]<0||size_t(r[0])>=outputs_.size()||!(r[0]<18||(r[0]>=30&&r[0]<=32)))throw std::invalid_argument("probe requires physical state or DFT outputs");
       const auto&value=outputs_[r[0]];int64_t size=1;for(int a=0;a<value.rank;++a)size*=value.dims[a];
@@ -1833,20 +1805,20 @@ class NativeSession {
       const int offset=value.rank==3?BeamzPhysicalIndex(value,r[1]):r[1];
       Check(cudaMemcpyAsync(target+i,static_cast<const float*>(value.data)+offset,4,cudaMemcpyDeviceToHost,stream_.value),"probe native state");
     }
-    Check(cudaStreamSynchronize(stream_.value),"finish state probe");return array;
+    stream_.Finish("finish state probe");return array;
   }
 
   nb::list Download() {
     auto guard = LockOpen();
     nb::list result;
     for (size_t i = 0; i < outputs_.size(); ++i) {
-      const auto& host = host_[output_aliases_[i]];
+      const auto& host = packet_.host[packet_.aliases[i]];
       nb::object array = numpy_.attr("empty")(host.shape, "dtype"_a=host.dtype);
-      const auto destination = Describe(array, numpy_, false);
+      const auto destination = Describe(array, numpy_);
       CopyOutput(i, destination, false);
       result.append(array);
     }
-    Check(cudaStreamSynchronize(stream_.value), "finish native download");
+    stream_.Finish("finish native download");
     return result;
   }
 
@@ -1855,13 +1827,13 @@ class NativeSession {
     std::vector<std::pair<size_t, size_t>> leaves;
     size_t bytes = 0;
     for (size_t i = 0; i < outputs_.size(); ++i) {
-      const int input = output_aliases_[i];
-      if (!persistent_.count(input)) continue;
+      const int input = packet_.aliases[i];
+      if (packet_.host[input].role != PreparedPacket::State) continue;
       if (outputs_[i].element_type != kBeamzF32)
         throw std::invalid_argument("native CUDA checkpoints require FP32 buffers");
       bytes = (bytes + 255) & ~size_t(255);
       leaves.emplace_back(i, bytes);
-      bytes += host_[input].bytes;
+      bytes += packet_.host[input].bytes;
     }
     const auto live = checkpoint_bytes_->load(std::memory_order_relaxed);
     if (live > budget || bytes > budget - live) return nb::none();
@@ -1879,11 +1851,11 @@ class NativeSession {
         checkpoint_bytes_->fetch_add(bytes, std::memory_order_relaxed);
         auto* destination = static_cast<unsigned char*>(checkpoint->data);
         for (const auto& [output, offset] : leaves) {
-          const auto length = host_[output_aliases_[output]].bytes;
+          const auto length = packet_.host[packet_.aliases[output]].bytes;
           TransferField(outputs_[output], destination + offset, length,
                         cudaMemcpyDeviceToDevice, stream_.value);
         }
-        Check(cudaStreamSynchronize(stream_.value), "finish native CUDA checkpoint");
+        stream_.Finish("finish native CUDA checkpoint");
       }
     }
     if (status == cudaErrorMemoryAllocation) {
@@ -1916,10 +1888,10 @@ class NativeSession {
       throw std::invalid_argument("native output index is out of range");
     // Describe retains the caller's ndarray (including a NumPy memmap) while
     // the GIL is released. No full-sized host staging array is allocated.
-    const auto destination = Describe(destination_value, numpy_, false);
+    const auto destination = Describe(destination_value, numpy_);
     if (!nb::cast<bool>(destination.array.attr("flags").attr("writeable")))
       throw std::invalid_argument("native download destination must be writable");
-    if (!destination.Matches(host_[output_aliases_[output_index]]))
+    if (!destination.Matches(packet_.host[packet_.aliases[output_index]]))
       throw std::invalid_argument("native download destination dtype/shape differs");
     nb::gil_scoped_release release;
     CopyOutput(output_index, destination, true);
@@ -1955,46 +1927,40 @@ class NativeSession {
     };
     using Face = TemporalFace;
     struct Part {
-      int device = -1;
-      ~Part() {
-        if (device >= 0) cudaSetDevice(device);
-      }
+      const int device;
+      explicit Part(int device) : device(device) {}
+      ~Part() { cudaSetDevice(device); }
       std::vector<Face> up, down;
       std::unique_ptr<TemporalPeerTransport> peer_transport;
       std::unique_ptr<Stage> upper_stage, lower_stage;
-      std::unique_ptr<Event> low, high, exchanged;
-      std::unique_ptr<Stream> transfer;
-      BeamzProgramStorage launch{};
+      Event low, high, exchanged;
+      Stream transfer;
       int low_done, high_needed;
+      std::array<int, 4> cuts{};
     };
-    std::vector<Part> parts(count);
+    std::deque<Part> parts;
     for (int i = 0; i < count; ++i) {
       auto& s = *ranks[i];
-      auto& p = parts[i];
       const auto [origin, begin, end] = spans[i];
-      const bool fixed_cpml = s.attributes_.boundary_code == (12 << 8);
+      const bool fixed_cpml = s.packet_.attributes.boundary_code == (12 << 8);
       const int low_guard = fixed_cpml && !(s.neutral_faces_ & (1 << (2 * axis))) ? 13 : 1;
       const int high_guard = fixed_cpml && !(s.neutral_faces_ & (2 << (2 * axis))) ? 13 : 1;
       if (origin < 0 || begin < origin || end <= begin ||
           (i ? begin != spans[i - 1][2] : begin != 0 || origin != 0) ||
           (i && begin - origin < exchange_width + low_guard) ||
-          (i + 1 < count && s.current_[0].dims[axis] - (end - origin) < exchange_width + high_guard) ||
+          (i + 1 < count && s.outputs_[0].dims[axis] - (end - origin) < exchange_width + high_guard) ||
           end - begin < exchange_width + 1 || !s.mstep_ || s.preserve_ ||
           s.tensor_enabled_ != tensor || s.boundary_gathers_ ||
           (!s.recordings_.empty() && s.recording_chunk_steps_ < window))
         throw std::invalid_argument("incompatible temporal partition or insufficient halo");
       Check(cudaSetDevice(s.device_), "select temporal partition");
       s.CheckHorizon(steps);
-      p.device = s.device_;
       s.EnsureMovingResources(depth, slots, 0, macros, {axis, i?begin-origin:-1, i+1<count?end-origin:-1});
       cudaStream_t st = s.stream_.value;
       Check(cudaMemsetAsync(s.moving_workspace_.bad, 0, sizeof(int), st),
             "clear temporal partition diagnostic");
-      p.low = std::make_unique<Event>();
-      p.high = std::make_unique<Event>();
-      p.exchanged = std::make_unique<Event>();
-      p.transfer = std::make_unique<Stream>();
-      s.BindProgram(p.launch, window);
+      auto& p = parts.emplace_back(s.device_);
+      s.launch_.program.nsteps = window;
       const auto& plan = s.moving_plan_;
       const auto& slab = s.moving_macro_slab_;
       // At version v a tile touches coordinates around tile*owned-v.
@@ -2007,14 +1973,18 @@ class NativeSession {
                                   (macros - 1) * slab.macro_level_stride,
                               1, slab.level_count);
       p.high_needed = std::clamp((end - origin - window - 3) / tile - 1, 0, slab.level_count);
+      if (!i || !asynchronous || s.rolling_band_) p.low_done = slab.level_count;
+      if (i + 1 == count || !asynchronous || s.rolling_band_) p.high_needed = 0;
+      p.cuts = {0, p.low_done, p.high_needed, slab.level_count};
+      std::sort(p.cuts.begin(), p.cuts.end());
     }
     run.EnablePeers();
     auto faces = [&](int from, int to, int cut, bool from_lower, std::vector<Face>& descriptors) {
       size_t bytes = 0;
       auto& s = *ranks[from];
       auto& d = *ranks[to];
-      const int n = s.attributes_.cpml_enabled ? 18 : 6;
-      if (n != (d.attributes_.cpml_enabled ? 18 : 6))
+      const int n = s.packet_.attributes.StateCount();
+      if (n != d.packet_.attributes.StateCount())
         throw std::invalid_argument("inconsistent partition CPML");
       auto append = [&](const BeamzBuffer& src, const BeamzBuffer& dst, int a, int b, int width) {
         if (width <= 0 || !src.dims[0] || !src.dims[1] || !src.dims[2]) return;
@@ -2038,7 +2008,7 @@ class NativeSession {
         q.extent = {size_t(element_bytes * (axis == 2 ? width : src.dims[2])), size_t(axis == 1 ? width : src.dims[1]),
                     size_t(axis == 0 ? width : src.dims[0])};
         descriptors.push_back({q, bytes});
-        bytes += q.extent.width * q.extent.height * q.extent.depth;
+        bytes += descriptors.back().Bytes();
       };
       for (int j = 0; j < n; ++j) {
         const int field = j < 6 ? j : (j - 6) / 2;
@@ -2051,7 +2021,7 @@ class NativeSession {
         const auto& dst = d.outputs_[j];
         if (j < 6 || beamz::cuda::moving::kCpmlAxes[(j - 6) % 6] != axis) {
           append(src, dst, first - source_origin, first - destination_origin, width);
-        } else if (!(s.attributes_.boundary_code >> 8)) {
+        } else if (!(s.packet_.attributes.boundary_code >> 8)) {
           // Normal-axis CPML history is packed into two physical intervals.
           // A thick absorber can cross an internal cut, so exchange each real
           // intersection using its packed offsets on the two owners.
@@ -2078,7 +2048,8 @@ class NativeSession {
       const int a = ranks[i]->device_, b = ranks[i + 1]->device_;
       const size_t up = faces(i, i + 1, spans[i][2], true, p.up);
       const size_t down = faces(i + 1, i, spans[i][2], false, p.down);
-      if (axis == 0 && !HasDirectExchange(a,b) && !p.up.empty() && p.up.size()==p.down.size() &&
+      if (HasDirectExchange(a, b)) continue;
+      if (axis == 0 && !p.up.empty() && p.up.size()==p.down.size() &&
           std::all_of(p.up.begin(),p.up.end(),Face::Linear) && std::all_of(p.down.begin(),p.down.end(),Face::Linear)) {
         const auto aligned = [](const Face& f) {
           return f.Bytes() % sizeof(unsigned) == 0 &&
@@ -2090,61 +2061,50 @@ class NativeSession {
                 ranks[i]->allow_peer_packets_ && ranks[i+1]->allow_peer_packets_ &&
                 std::all_of(p.up.begin(), p.up.end(), aligned) &&
                 std::all_of(p.down.begin(), p.down.end(), aligned));
-      } else if (axis != 0 && !HasDirectExchange(a, b)) {
+      } else if (axis != 0) {
         Check(cudaSetDevice(a), "select upper staging device");
         p.upper_stage = std::make_unique<Stage>(std::max(up, down));
         Check(cudaSetDevice(b), "select lower staging device");
         parts[i + 1].lower_stage = std::make_unique<Stage>(std::max(up, down));
       }
     }
-    auto direct_copy = [](const std::vector<Face>& faces, cudaStream_t stream) {
-      for (const Face& f : faces) {
-        const auto& q = f.region;
-        if (q.srcDevice == q.dstDevice) {
-          cudaMemcpy3DParms local{};
-          local.srcPtr = q.srcPtr;
-          local.dstPtr = q.dstPtr;
-          local.srcPos = q.srcPos;
-          local.dstPos = q.dstPos;
-          local.extent = q.extent;
-          local.kind = cudaMemcpyDeviceToDevice;
-          Check(cudaMemcpy3DAsync(&local, stream), "copy local temporal overlap");
-        } else
-          Check(cudaMemcpy3DPeerAsync(&q, stream), "copy peer temporal overlap");
-      }
-    };
-    auto local_stage = [](const std::vector<Face>& faces, Stage& stage, bool pack) {
-      for (const Face& f : faces) {
-        const auto& q = f.region;
-        auto* ptr = static_cast<char*>(pack ? stage.send.data : stage.receive.data) + f.offset;
-        cudaPitchedPtr linear{ptr, q.extent.width, q.extent.width, q.extent.height};
-        cudaMemcpy3DParms local{};
-        local.extent = q.extent;
-        local.kind = cudaMemcpyDeviceToDevice;
-        if (pack) {
-          local.srcPtr = q.srcPtr;
-          local.srcPos = q.srcPos;
-          local.dstPtr = linear;
-        } else {
-          local.srcPtr = linear;
-          local.dstPtr = q.dstPtr;
-          local.dstPos = q.dstPos;
+    const auto copy = [](const std::vector<Face>& faces, cudaStream_t stream,
+                         void* source = nullptr, void* target = nullptr) {
+      for (const auto& face : faces) {
+        const auto& region = face.region;
+        if (!source && !target && region.srcDevice != region.dstDevice) {
+          Check(cudaMemcpy3DPeerAsync(&region, stream), "copy peer temporal overlap");
+          continue;
         }
-        Check(cudaMemcpy3DAsync(&local, stage.stream.value), "stage temporal halo");
+        const auto linear = [&](void* base) {
+          return cudaPitchedPtr{static_cast<char*>(base) + face.offset, region.extent.width,
+                                region.extent.width, region.extent.height};
+        };
+        cudaMemcpy3DParms local{};
+        local.kind = cudaMemcpyDeviceToDevice;
+        local.extent = region.extent;
+        local.srcPtr = source ? linear(source) : region.srcPtr;
+        local.dstPtr = target ? linear(target) : region.dstPtr;
+        if (!source) local.srcPos = region.srcPos;
+        if (!target) local.dstPos = region.dstPos;
+        Check(cudaMemcpy3DAsync(&local, stream), source || target ? "stage temporal halo" : "copy local temporal overlap");
       }
     };
     auto exchange = [&]() {
       for (int i = 0; i + 1 < count; ++i) {
         auto& p = parts[i];
         Check(cudaSetDevice(ranks[i]->device_), "select temporal exchange device");
-        auto st = p.transfer->value;
-        Check(cudaStreamWaitEvent(st, p.high->value, 0), "wait for upper producer");
-        Check(cudaStreamWaitEvent(st, parts[i + 1].low->value, 0), "wait for lower producer");
+        auto st = p.transfer.value;
+        const auto wait = [&](cudaStream_t stream) {
+          p.high.Wait(stream, "wait for upper producer");
+          parts[i + 1].low.Wait(stream, "wait for lower producer");
+        };
+        wait(st);
         if (p.peer_transport) {
-          p.peer_transport->Exchange(p.up,p.down,*p.high,*parts[i+1].low,p.device,st);
+          p.peer_transport->Exchange(p.up, p.down, p.high, parts[i + 1].low, p.device, st);
         } else if (!p.upper_stage) {
-          direct_copy(p.up, st);
-          direct_copy(p.down, st);
+          copy(p.up, st);
+          copy(p.down, st);
         } else {
           auto& left = *p.upper_stage;
           auto& right = *parts[i + 1].lower_stage;
@@ -2153,30 +2113,28 @@ class NativeSession {
           auto send = [&](Stage& src, Stage& dst, const std::vector<Face>& fs) {
             Check(cudaSetDevice(src.device), "select sending GPU");
             auto stream = src.stream.value;
-            Check(cudaStreamWaitEvent(stream, p.high->value, 0), "wait for upper producer");
-            Check(cudaStreamWaitEvent(stream, parts[i + 1].low->value, 0), "wait for lower producer");
-            local_stage(fs, src, true);
+            wait(stream);
+            copy(fs, stream, nullptr, src.send.data);
             const auto& last = fs.back();
-            auto e = last.region.extent;
             Check(cudaMemcpyPeerAsync(dst.receive.data, dst.device, src.send.data, src.device,
-                                      last.offset + e.width * e.height * e.depth, stream),
+                                      last.offset + last.Bytes(), stream),
                   "transfer staged temporal halo");
-            Check(cudaEventRecord(src.sent.value, stream), "publish staged halo");
+            src.sent.Record(stream, "publish staged halo");
           };
           auto receive = [&](Stage& src, Stage& dst, const std::vector<Face>& fs) {
             Check(cudaSetDevice(dst.device), "select receiving GPU");
-            Check(cudaStreamWaitEvent(dst.stream.value, src.sent.value, 0), "wait for staged halo");
-            local_stage(fs, dst, false);
-            Check(cudaEventRecord(dst.unpacked.value, dst.stream.value), "publish unpacked halo");
+            src.sent.Wait(dst.stream.value, "wait for staged halo");
+            copy(fs, dst.stream.value, dst.receive.data);
+            dst.unpacked.Record(dst.stream.value, "publish unpacked halo");
           };
           send(left, right, p.up);
           send(right, left, p.down);
           receive(left, right, p.up);
           receive(right, left, p.down);
-          Check(cudaStreamWaitEvent(st, left.unpacked.value, 0), "join upper stage");
-          Check(cudaStreamWaitEvent(st, right.unpacked.value, 0), "join lower stage");
+          left.unpacked.Wait(st, "join upper stage");
+          right.unpacked.Wait(st, "join lower stage");
         }
-        Check(cudaEventRecord(p.exchanged->value, st), "publish temporal exchange");
+        p.exchanged.Record(st, "publish temporal exchange");
       }
     };
     return run.Run([&] {
@@ -2184,46 +2142,19 @@ class NativeSession {
         for (int i = 0; i < count; ++i) {
           auto& s = *ranks[i];
           auto& p = parts[i];
-          const auto& slab = s.moving_macro_slab_;
           const auto st = s.stream_.value;
           Check(cudaSetDevice(s.device_), "enqueue temporal partition");
-          std::vector<int> cuts = {0, slab.level_count};
-          const int low = i && asynchronous && !s.rolling_band_ ? p.low_done : slab.level_count;
-          const int high = i + 1 < count && asynchronous && !s.rolling_band_ ? p.high_needed : 0;
-          if (i) cuts.push_back(low);
-          if (i + 1 < count) cuts.push_back(high);
-          std::sort(cuts.begin(), cuts.end());
-          cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
-          for (size_t j = 0; j + 1 < cuts.size(); ++j) {
-            const int first = cuts[j], last = cuts[j + 1];
-            if (offset && i && !first)
-              Check(cudaStreamWaitEvent(st, parts[i - 1].exchanged->value, 0),
-                    "wait for lower temporal face");
-            if (offset && i + 1 < count && first == high)
-              Check(cudaStreamWaitEvent(st, p.exchanged->value, 0), "wait for upper temporal face");
-            const auto enqueue = [&] {
-              if (!s.rolling_band_) return s.EnqueueSlab(p.launch.program, 0, first, last);
-              for (int block = 0; block < macros; ++block) {
-                const auto error = s.EnqueueBlock(p.launch.program, s.other_, block * depth,
-                                                  slab.observation_end != 0);
-                if (error != cudaSuccess) return error;
-              }
-              return cudaSuccess;
-            };
-            std::string key = "distributed-frontier";
-            key.append(reinterpret_cast<const char*>(&s.moving_plan_id_), sizeof(s.moving_plan_id_));
-            key.append(reinterpret_cast<const char*>(&s.current_[0].data), sizeof(s.current_[0].data));
-            for (const int value : {first, last})
-              key.append(reinterpret_cast<const char*>(&value), sizeof(value));
-            key += s.RecordingKey(window);
-            Check(s.moving_direct_submission_
-                      ? enqueue()
-                      : BeamzLaunchGraph(st, key, (s.attributes_.cuda_flags & kBeamzGraphCache) != 0,
-                                         s.attributes_.graph_cache_capacity, enqueue),
-                  "advance temporal frontier");
-            if (i && last == low) Check(cudaEventRecord(p.low->value, st), "publish lower temporal face");
+          for (size_t split = 1; split < p.cuts.size(); ++split) {
+            const int first = p.cuts[split - 1], last = p.cuts[split];
+            if (first == last) continue;
+            if (offset && i && !first) parts[i - 1].exchanged.Wait(st, "wait for lower temporal face");
+            if (offset && i + 1 < count && first == p.high_needed) p.exchanged.Wait(st, "wait for upper temporal face");
+            s.SubmitMoving(first, last, "advance temporal frontier", [&] {
+              return s.EnqueueSlab(s.launch_.program, 0, first, last);
+            });
+            if (i && last == p.low_done) p.low.Record(st, "publish lower temporal face");
           }
-          Check(cudaEventRecord(p.high->value, st), "publish upper temporal face");
+          p.high.Record(st, "publish upper temporal face");
           s.CopyRecordings(window);
           s.UpdateClocks(window);
           s.step_ += window;
@@ -2237,15 +2168,15 @@ class NativeSession {
         Check(cudaSetDevice(s.device_), "select temporal tail");
         const auto st = s.stream_.value;
         if (steps >= window && i)
-          Check(cudaStreamWaitEvent(st, parts[i - 1].exchanged->value, 0), "drain lower temporal face");
+          parts[i - 1].exchanged.Wait(st, "drain lower temporal face");
         if (steps >= window && i + 1 < count)
-          Check(cudaStreamWaitEvent(st, parts[i].exchanged->value, 0), "drain upper temporal face");
+          parts[i].exchanged.Wait(st, "drain upper temporal face");
         if (tail) {
-          Check(s.EnqueueTail(parts[i].launch.program, 0, tail), "advance temporal tail");
+          Check(s.EnqueueTail(s.launch_.program, 0, tail), "advance temporal tail");
           s.CopyRecordings(tail);
           s.UpdateClocks(tail);
-          Check(cudaEventRecord(parts[i].low->value, st), "publish lower tail");
-          Check(cudaEventRecord(parts[i].high->value, st), "publish upper tail");
+          parts[i].low.Record(st, "publish lower tail");
+          parts[i].high.Record(st, "publish upper tail");
         }
       }
       if (tail) exchange();
@@ -2253,11 +2184,10 @@ class NativeSession {
         auto& s = *ranks[i];
         Check(cudaSetDevice(s.device_), "select final temporal partition");
         if (tail && i)
-          Check(cudaStreamWaitEvent(s.stream_.value, parts[i - 1].exchanged->value, 0),
-                "retire lower halo");
+          parts[i - 1].exchanged.Wait(s.stream_.value, "retire lower halo");
         if (tail && i + 1 < count)
-          Check(cudaStreamWaitEvent(s.stream_.value, parts[i].exchanged->value, 0), "retire upper halo");
-        Check(cudaStreamSynchronize(s.stream_.value), "complete temporal partition");
+          parts[i].exchanged.Wait(s.stream_.value, "retire upper halo");
+        s.stream_.Finish("complete temporal partition");
         int bad = 0;
         Check(cudaMemcpy(&bad, s.moving_workspace_.bad, sizeof(bad), cudaMemcpyDeviceToHost),
               "check temporal partition");
@@ -2279,14 +2209,13 @@ class NativeSession {
     auto chunks = BeamzAlignNativeMovingChunks(requested_chunks, depth, capacity);
     const int total = std::accumulate(chunks.begin(), chunks.end(), 0);
     CheckHorizon(total);
-    const bool volume_boundaries = MovingVolumesAtBoundaries(depth);
-    if (volume_boundaries) {
+    EnsureMovingResources(depth, raw_slots, scheduling_sms, moving_macros_);
+    if (volume_boundaries_) {
       const int first = preserve_ ? initial_step_ : step_;
       chunks = MovingVolumeChunks(first, first + total, depth, capacity);
     }
-    EnsureMovingResources(depth, raw_slots, scheduling_sms, moving_macros_);
     auto result = RunChunks(chunks, total, &moving_workspace_, [&](const BeamzProgramLaunch& program) {
-      LaunchMoving(program, volume_boundaries);
+      LaunchMoving(program);
     });
     int macros = 0;
     for (int count : chunks) macros += count / depth;
@@ -2310,15 +2239,12 @@ class NativeSession {
     auto guard = LockOpen();
     int step = 0, elapsed = 0;
     float time = 0, origin = 0;
-    Check(cudaMemcpyAsync(&origin, base_inputs_[monitor_offset_ + 13].data,
-                          sizeof(float), cudaMemcpyDeviceToHost, stream_.value), "download observation origin");
-    Check(cudaMemcpyAsync(&step, base_inputs_[monitor_offset_ + 14].data,
-                          sizeof(int), cudaMemcpyDeviceToHost, stream_.value), "download step");
-    Check(cudaMemcpyAsync(&elapsed, base_inputs_[monitor_offset_ + 15].data,
-                          sizeof(int), cudaMemcpyDeviceToHost, stream_.value), "download elapsed");
-    Check(cudaMemcpyAsync(&time, clock_time_->data, sizeof(float),
-                          cudaMemcpyDeviceToHost, stream_.value), "download time");
-    Check(cudaStreamSynchronize(stream_.value), "finish clock download");
+    const auto* monitor = packet_.inputs.data() + packet_.monitor;
+    stream_.Download(origin, monitor[kMonitorTimeInput].data, "download observation origin");
+    stream_.Download(step, monitor[kMonitorCurrentStepInput].data, "download step");
+    stream_.Download(elapsed, monitor[kMonitorElapsedStepsInput].data, "download elapsed");
+    stream_.Download(time, clock_time_, "download time");
+    stream_.Finish("finish clock download");
     nb::dict result;
     result["current_step"] = step;
     result["elapsed_steps"] = elapsed;
@@ -2330,63 +2256,42 @@ class NativeSession {
 
   nb::dict Metadata() const {
     auto guard = Guard();
-    nb::dict result;
+    auto result = ExecutionInfo();
     result["kind"] = mstep_ ? "mstep" : generated_ ? "generated" : "program";
-    result["input_count"] = host_.size();
-    result["output_count"] = output_aliases_.size();
+    result["input_count"] = packet_.host.size();
+    result["output_count"] = packet_.aliases.size();
     result["resident_bytes"] = closed_ ? 0 : resident_bytes_ + preserve_bytes_;
     result["checkpoint_device_bytes"] = checkpoint_bytes_->load(std::memory_order_relaxed);
     result["allocated_payload_bytes"] = resident_bytes_ + preserve_bytes_;
     result["diagnostics_gpu_bytes"] = diagnostics_.bytes;
-    result["monitor_diagnostic_gpu_bytes"] = monitor_diagnostic_bytes_;
+    result["monitor_diagnostic_gpu_bytes"] = monitor_.storage.bytes;
     result["effects_gpu_bytes"] = effects_.bytes;
     result["preserve_snapshot_bytes"] = preserve_bytes_;
     result["immutable_input_alias_count"]=immutable_aliases_;
     result["immutable_gpu_alias_bytes"]=immutable_gpu_alias_bytes_;
     result["immutable_host_alias_bytes"]=immutable_host_alias_bytes_;
-    size_t persistent_bytes = 0, scratch_bytes = 0, final_bytes = 0, phase_bytes = 0;
-    for (int index : persistent_) persistent_bytes += host_[index].bytes;
-    if (attributes_.workspace_count)
-      for (int c = 0; c < 6; ++c) {
-        scratch_bytes += host_[graph_count_ + 6 + c].bytes;
-        final_bytes += host_[graph_count_ + c].bytes;
-      }
-    for (int c = 0; c < 3; ++c) phase_bytes += host_[monitor_offset_ + 10 + c].bytes;
-    result["persistent_state_bytes"] = persistent_bytes;
-    result["scratch_bytes"] = scratch_bytes;
-    size_t deferred_bytes=0,deferred_plan_bytes=0;
-    for(int index:deferred_scratch_){
-      if(index>=monitor_offset_+16)deferred_plan_bytes+=host_[index].bytes;
-      else deferred_bytes+=host_[index].bytes;
-    }
-    result["deferred_plan_bytes"]=deferred_plan_bytes;
-    result["bounded_mapped_upload"]=true;
-    result["deferred_scratch_bytes"]=deferred_bytes;
-    size_t deferred_scratch_only=0,deferred_final_only=0;
-    for(int index:deferred_scratch_){
-      if(index>=graph_count_+6&&index<graph_count_+12)deferred_scratch_only+=host_[index].bytes;
-      if(index>=graph_count_&&index<graph_count_+6)deferred_final_only+=host_[index].bytes;
-    }
-    result["deferred_scratch_only_bytes"]=deferred_scratch_only;
-    result["deferred_final_workspace_bytes"]=deferred_final_only;
-    result["allocated_scratch_bytes"]=scratch_bytes-deferred_scratch_only;
-    result["aliased_final_workspace_bytes"]=mstep_?final_bytes:0;
-    result["allocated_final_workspace_bytes"]=mstep_?0:final_bytes-deferred_final_only;
-    result["final_workspace_bytes"] = final_bytes;
-    result["phase_workspace_bytes"] = phase_bytes;
+    const auto scratch = packet_.bytes[PreparedPacket::Scratch];
+    const auto final = packet_.bytes[PreparedPacket::Final];
+    result["persistent_state_bytes"] = packet_.bytes[PreparedPacket::State];
+    result["scratch_bytes"] = scratch;
+    result["deferred_plan_bytes"] = packet_.bytes[PreparedPacket::Plan];
+    result["bounded_mapped_upload"] = true;
+    result["deferred_scratch_bytes"] = scratch + (mstep_ ? 0 : final);
+    result["deferred_scratch_only_bytes"] = scratch;
+    result["deferred_final_workspace_bytes"] = mstep_ ? 0 : final;
+    result["allocated_scratch_bytes"] = 0;
+    result["aliased_final_workspace_bytes"] = mstep_ ? final : 0;
+    result["allocated_final_workspace_bytes"] = 0;
+    result["final_workspace_bytes"] = final;
+    result["phase_workspace_bytes"] = packet_.bytes[PreparedPacket::Phase];
     result["preserving_copy_bytes_per_run"] = preserve_ ? preserve_bytes_ : 0;
     result["scratch_zero_bytes_per_run"] = 0;
     result["final_phase_zero_bytes_per_run"] = 0;
     result["workspace_policy"] =
         "unused_workspace_deferred_no_scratch_fill";
     result["execution_policy"] = preserve_ ? "preserve_initial_state" : "owned_resident";
-    result["preserve_inputs"] = preserve_;
-    result["initialize_scratch"] = false;
     result["runs"] = runs_;
     result["last_nsteps"] = last_nsteps_;
-    result["output_bank"] = 0;
-    result["physical_field_bank"] =
-        current_[0].data == base_inputs_[0].data ? 0 : 1;
     result["closed"] = closed_;
     result["moving_compiled"]=bool(BEAMZ_CUDA_NATIVE_MOVING);
 #if BEAMZ_CUDA_NATIVE_MOVING
@@ -2405,7 +2310,7 @@ class NativeSession {
     result["moving_source_policy_tiles"]=nb::make_tuple(source_tiles[0],source_tiles[1],source_tiles[2]);
     result["moving_source_lowering"]="ordered_coincident_runtime";
     result["moving_geometry_lowering"]="canonical_geometry";
-    nb::list source_counts;for(int c=0;c<6;++c)source_counts.append(base_inputs_[source_offset_+3*(3+c)].dims[0]);
+    nb::list source_counts;for(int c=0;c<6;++c)source_counts.append(packet_.inputs[packet_.source+3*(3+c)].dims[0]);
     result["moving_source_counts"]=source_counts;
     result["moving_source_pending_barriers"]=5;
     result["moving_source_pending_shared_bytes"]=58744;result["moving_original_shared_bytes"]=51812;
@@ -2424,29 +2329,31 @@ class NativeSession {
     if (closed_) return;
     DeviceScope device_scope;
     Check(cudaSetDevice(device_), "select native session device for close");
-    Check(cudaStreamSynchronize(stream_.value), "close native session");
+    stream_.Finish("close native session");
     shard_.reset();
 #if BEAMZ_CUDA_NATIVE_MOVING_PARALLEL_POLICIES
-    for(const auto&stream:moving_policy_streams_)if(stream&&stream->value)Check(cudaStreamSynchronize(stream->value),"close moving policy stream");
+    if (policies_) for (const auto& policy : *policies_) policy.stream.Finish("close moving policy stream");
 #endif
     BeamzReleaseStreamGraphs(device_,stream_.value);
-    snapshots_.clear();
     diagnostics_ = {};
     diagnostic_partials_ = nullptr;
     diagnostic_materials_.clear();
     ClearMonitorDiagnosticsUnlocked();
 #if BEAMZ_CUDA_NATIVE_MOVING
 #if BEAMZ_CUDA_NATIVE_MOVING_PARALLEL_POLICIES
-    moving_policy_done_.clear();moving_policy_fork_.reset();moving_policy_streams_.clear();
+    policies_.reset();
+    moving_policy_fork_.reset();
 #endif
-    moving_uploads_ = {};moving_ready_=false;
+    moving_uploads_ = {};
+    moving_dft_.reset();
+    moving_ready_ = false;
 #endif
     effects_ = {};
     recordings_.clear();
     scatters_.clear();
-    allocations_.clear();
-    for(auto& host:host_){host.array=nb::object{};host.data=nullptr;}
-    clock_time_.reset();
+    allocations_ = {};
+    for (auto& host : packet_.host) host.Release();
+    clock_time_ = nullptr;
     chunk_events_.clear();
     for (Event* event : {&start_, &end_}) {
       Check(cudaEventDestroy(event->value), "destroy native event");
@@ -2459,14 +2366,14 @@ class NativeSession {
 
  private:
   void CopyOutput(size_t output, const HostBuffer& destination, bool bounded) const {
-    const int input = output_aliases_[output];
-    if (!deferred_scratch_.count(input)) {
+    const int input = packet_.aliases[output];
+    if (!packet_.host[input].deferred) {
       TransferField(outputs_[output], destination.data, destination.bytes, cudaMemcpyDeviceToHost,
                     stream_.value, bounded);
     } else if (destination.bytes) {
       void* target = const_cast<void*>(destination.data);
-      if (zero_reset_.count(input)) std::memset(target, 0, destination.bytes);
-      else std::memcpy(target, host_[input].data, destination.bytes);
+      if (packet_.host[input].zero) std::memset(target, 0, destination.bytes);
+      else std::memcpy(target, packet_.host[input].data, destination.bytes);
     }
   }
 
@@ -2475,12 +2382,17 @@ class NativeSession {
     const int elapsed = preserve_ ? initial_elapsed_ : elapsed_;
     if (std::max(first, elapsed) + steps > INT32_MAX)
       throw std::invalid_argument("native continuation clock exceeds int32");
-    if (clamp_source_tails_) return;
-    const auto* source = base_inputs_.data() + source_offset_;
-    for (int group = 0; group < kSourceGroupCount; ++group, source += kSourceGroupBufferCount)
-      if (source[kSourceGroupCoefficientsInput].dims[0] &&
-          first + steps > source[kSourceGroupWaveformsInput].dims[1])
-        throw std::invalid_argument("nsteps exceeds a prepared source waveform");
+    if (!clamp_source_tails_ && first + steps > packet_.waveform_limit)
+      throw std::invalid_argument("nsteps exceeds a prepared source waveform");
+  }
+
+  nb::dict ExecutionInfo() const {
+    nb::dict result;
+    result["output_bank"] = 0;
+    result["physical_field_bank"] = 0;
+    result["preserve_inputs"] = preserve_;
+    result["initialize_scratch"] = false;
+    return result;
   }
 
   template <typename Launch>
@@ -2490,46 +2402,32 @@ class NativeSession {
     const auto started = std::chrono::steady_clock::now();
     {
       nb::gil_scoped_release release;
-      while (chunk_events_.size() < chunks.size())
-        chunk_events_.push_back(std::make_unique<ChunkEvents>());
-      Check(cudaEventRecord(start_.value, stream_.value), "record native start");
-      if (preserve_) {
-        BindInitial();
-        RestorePreservedState();
-        step_ = initial_step_;
-        elapsed_ = initial_elapsed_;
-      }
+      if (chunk_events_.size() < chunks.size()) chunk_events_.resize(chunks.size());
+      start_.Record(stream_.value, "record native start");
+      if (preserve_) RestoreInitial();
       if (moving)
         Check(cudaMemsetAsync(moving->bad, 0, sizeof(int32_t), stream_.value),
               "clear moving invocation diagnostic");
       for (size_t chunk = 0; chunk < chunks.size(); ++chunk) {
         const int steps = chunks[chunk];
-        auto& events = *chunk_events_[chunk];
-        if (chunk) Check(cudaEventRecord(events.start.value, stream_.value), "record chunk start");
-        Check(cudaEventRecord(events.ready.value, stream_.value), "record chunk ready");
-        BeamzProgramStorage storage;
-        BindProgram(storage, steps);
-        launch(storage.program);
+        auto& events = chunk_events_[chunk];
+        if (chunk) events.start.Record(stream_.value, "record chunk start");
+        events.ready.Record(stream_.value, "record chunk ready");
+        launch_.program.nsteps = steps;
+        launch(launch_.program);
         CopyRecordings(steps);
-        if (moving && ((steps / moving->depth) & 1)) std::swap(current_, other_);
-        Check(cudaEventRecord(events.finished.value, stream_.value), "record chunk physics end");
+        events.finished.Record(stream_.value, "record chunk physics end");
         if (!moving) UpdateClocks(steps);
         step_ += steps;
         elapsed_ += steps;
       }
-      if (moving) BindOutputs();
-      Check(cudaEventRecord(end_.value, stream_.value), "record native end");
+      end_.Record(stream_.value, "record native end");
       Check(cudaEventSynchronize(end_.value), "synchronize native result");
-      Check(cudaEventElapsedTime(&cuda_ms, start_.value, end_.value), "measure native time");
+      cuda_ms = end_.Since(start_, "measure native time");
       for (size_t chunk = 0; chunk < chunks.size(); ++chunk) {
-        const auto& events = *chunk_events_[chunk];
-        float physics = 0, preparation = 0;
-        Check(cudaEventElapsedTime(&physics, events.ready.value, events.finished.value),
-              "measure physics time");
-        Check(cudaEventElapsedTime(&preparation, chunk ? events.start.value : start_.value,
-                                   events.ready.value), "measure input preparation");
-        physics_ms += physics;
-        copy_ms += preparation;
+        const auto& events = chunk_events_[chunk];
+        physics_ms += events.finished.Since(events.ready, "measure physics time");
+        copy_ms += events.ready.Since(chunk ? events.start : start_, "measure input preparation");
       }
       last_nsteps_ = total_steps;
       ++runs_;
@@ -2542,33 +2440,16 @@ class NativeSession {
     }
     const double host_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - started).count();
-    nb::dict result;
+    auto result = ExecutionInfo();
     result["cuda_ms"] = cuda_ms;
     result["physics_cuda_ms"] = physics_ms;
     result["prepare_cuda_ms"] = copy_ms;
     result["host_ms"] = host_ms;
     result["nsteps"] = total_steps;
     result["chunks"] = nb::cast(chunks);
-    result["output_bank"] = 0;
-    result["physical_field_bank"] =
-        current_[0].data == base_inputs_[0].data ? 0 : 1;
-    result["preserve_inputs"] = preserve_;
-    result["initialize_scratch"] = false;
     result["scratch_zero_bytes"] = 0;
     result["preserving_copy_bytes"] = preserve_ ? preserve_bytes_ : 0;
     return result;
-  }
-
-  bool MovingVolumesAtBoundaries(int depth) const {
-    if(boundary_gathers_)return true;
-#if BEAMZ_CUDA_NATIVE_MOVING
-    double density=0;
-    for(const auto& record:recordings_)
-      if(!record.plan.indices.data)density+=1.0/record.plan.interval;
-    return RecordVolumesAtBoundaries(density,depth);
-#else
-    return false;
-#endif
   }
 
   std::vector<int> MovingVolumeChunks(int first,int last,int depth,int capacity) const {
@@ -2578,7 +2459,7 @@ class NativeSession {
       for(const auto& record:recordings_){
         if(record.plan.indices.data && !boundary_gathers_)continue;
         const int64_t frame=int64_t(step)/record.plan.interval+1;
-        if(frame<=record.capacity)next=int(std::min(int64_t(next),frame*record.plan.interval));
+        if(frame<=record.destination.frames)next=int(std::min(int64_t(next),frame*record.plan.interval));
       }
       const auto span=BeamzAlignNativeMovingChunks({next-step},depth,capacity);
       chunks.insert(chunks.end(),span.begin(),span.end());
@@ -2587,24 +2468,17 @@ class NativeSession {
     return chunks;
   }
 
-  cudaError_t EnqueueBoundaryVolumeFrames(const BeamzProgramLaunch& program,int count) {
-    for(const auto& record:recordings_){
-      if(record.plan.indices.data && !boundary_gathers_)continue;
-      const auto interval=record.plan.interval;
-      const int end=step_+count;
-      if(end%interval||end/interval>record.capacity)continue;
-      const auto error=BeamzEnqueueNativeRecorder(stream_.value,program,record.plan,
-                                                 end/interval-step_/interval-1);
-      if(error!=cudaSuccess)return error;
+  cudaError_t EnqueueFrames(cudaStream_t stream, const BeamzProgramLaunch& program,
+                            int end, bool boundaries_only) const {
+    for (const auto& record : recordings_) {
+      if (boundaries_only && record.plan.indices.data && !boundary_gathers_) continue;
+      const int interval = record.plan.interval;
+      if (end % interval || end / interval > record.destination.frames) continue;
+      const int frame = end / interval - step_ / interval - 1;
+      const auto error = BeamzEnqueueNativeRecorder(stream, program, record.plan, frame);
+      if (error != cudaSuccess) return error;
     }
     return cudaSuccess;
-  }
-
-  int RecordingCount(const NativeRecording& record, int nsteps) const {
-    const int interval = record.plan.interval;
-    const int start = step_ / interval;
-    return int(std::max(int64_t{0}, std::min(record.capacity,
-        int64_t((step_ + nsteps) / interval)) - start));
   }
 
   std::string RecordingKey(int nsteps) const {
@@ -2613,7 +2487,7 @@ class NativeSession {
     std::string recorder_key;
     bool recording = false;
     for (const auto& record : recordings_) {
-      const int count = RecordingCount(record, nsteps);
+      const int count = record.Count(step_, nsteps);
       const int phase = count ? step_ % record.plan.interval : 0;
       recorder_key.append(reinterpret_cast<const char*>(&count), sizeof(count));
       recorder_key.append(reinterpret_cast<const char*>(&phase), sizeof(phase));
@@ -2639,30 +2513,20 @@ class NativeSession {
                                      const BeamzProgramLaunch& program,
                                      int stage, int offset, const void* context) {
     const auto& owner = *static_cast<const NativeSession*>(context);
-    if (stage < 3) {
-      for (const auto& scatter : owner.scatters_) if (scatter.timing == stage) {
-        const auto error = BeamzEnqueueNativeScatter(stream, program, scatter, offset);
-        if (error != cudaSuccess) return error;
-      }
-    } else {
-      const int step = owner.step_ + offset + 1;
-      for (const auto& record : owner.recordings_) {
-        const int interval = record.plan.interval;
-        if (step % interval || step / interval > record.capacity) continue;
-        const int frame = step / interval - owner.step_ / interval - 1;
-        const auto error = BeamzEnqueueNativeRecorder(stream, program, record.plan, frame);
-        if (error != cudaSuccess) return error;
-      }
+    if (stage >= 3) return owner.EnqueueFrames(stream, program, owner.step_ + offset + 1, false);
+    for (const auto& scatter : owner.scatters_) if (scatter.timing == stage) {
+      const auto error = BeamzEnqueueNativeScatter(stream, program, scatter, offset);
+      if (error != cudaSuccess) return error;
     }
     return cudaSuccess;
   }
 
   void CopyRecordings(int nsteps) {
     for (const auto& record : recordings_) {
-      const int count = RecordingCount(record, nsteps);
+      const int count = record.Count(step_, nsteps);
       if (!count) continue;
       const size_t points = record.plan.frames.dims[1];
-      Check(cudaMemcpyAsync(record.history + size_t(step_ / record.plan.interval) * points,
+      Check(cudaMemcpyAsync(record.destination.data + size_t(step_ / record.plan.interval) * points,
                             record.plan.frames.data, size_t(count) * points * sizeof(float),
                             cudaMemcpyDeviceToHost, stream_.value), "drain native recorder frames");
     }
@@ -2675,150 +2539,26 @@ class NativeSession {
   std::vector<BeamzNativeScatter> scatters_;
   DeviceUploads effects_;
 
-// Included in NativeSession's private section by the private candidate patcher.
 #if BEAMZ_CUDA_NATIVE_MOVING
-  void RetireUploadedHostArrays(){
-    const size_t electric=attributes_.cpml_enabled?kCpmlEInputOffset:12;
-    const bool pending=mstep_&&!moving_ready_;
-    std::set<PyObject*> owners,coefficients;
-    for(size_t i=0;i<host_.size();++i){
-      auto& host=host_[i];
-      if(!host.array.is_valid())continue;
-      const bool material=i>=electric&&i<electric+6;
-      const bool cpml=attributes_.cpml_enabled&&(i==12||i==electric+6);
-      const bool source_start=i>=size_t(source_offset_)&&i<size_t(monitor_offset_)&&(i-source_offset_)%3==2;
-      if(((!preserve_&&persistent_.count(i))||deferred_scratch_.count(i))&&!zero_reset_.count(i))continue;
-      if(cpml||(i==size_t(monitor_offset_)&&pending))continue;
-      if(pending&&((material&&!rolling_band_)||(i>=6&&i<12&&host.descriptor.rank==0)||source_start||i==size_t(monitor_offset_+4)))continue;
-      if(owners.insert(host.array.ptr()).second)retired_upload_host_bytes_+=host.bytes;
-      if(mstep_&&material&&coefficients.insert(host.array.ptr()).second)retired_coefficient_host_bytes_+=host.bytes;
-      host.array=nb::object{};host.data=nullptr;
+  void RetireUploadedHostArrays() {
+    std::set<PyObject*> owners, coefficients;
+    for (auto& input : packet_.host) {
+      if (!input.array.is_valid() || input.keep == PreparedPacket::Session ||
+          (input.keep == PreparedPacket::Planning && !moving_ready_)) continue;
+      if (owners.insert(input.array.ptr()).second) retired_upload_host_bytes_ += input.bytes;
+      if (mstep_ && input.material && coefficients.insert(input.array.ptr()).second)
+        retired_coefficient_host_bytes_ += input.bytes;
+      input.Release();
     }
   }
-  void EnsureMovingResources(int depth,int raw_slots,int scheduling_sms,int macros=kSlabMacros,std::array<int,3> cut={-1,-1,-1}){
-    // Acquired slices sample the completed staggered fields. They need no per-step temporal observation keys.
-    std::vector<NativeRecording> empty;
-    auto& moving_recordings=boundary_gathers_?empty:recordings_;
-    if(moving_ready_){if(cut!=moving_cut_||macros!=moving_macro_slab_.macro_count||depth!=moving_workspace_.depth||raw_slots!=moving_macro_slab_.overlap_slots||scheduling_sms!=moving_macro_slab_.scheduling_sms)throw std::invalid_argument("moving depth and wavefront schedule are fixed per session");return;}
-    // A failed upload must not leave a half-built plan on a retry.
-    if(!moving_uploads_.allocations.empty()){
-      Check(cudaStreamSynchronize(stream_.value),"retire incomplete moving upload");
-      moving_uploads_ = {};
-    }
-    // Large multi-stream wavefront graphs can fault inside the driver on A100 SXM4.
-    // Direct submission retains policy-stream concurrency and the same dependencies.
-    cudaDeviceProp prop{};
-    Check(cudaGetDeviceProperties(&prop,device_),"query temporal submission capability");
-    moving_direct_submission_=std::string(prop.name)=="NVIDIA A100-SXM4-80GB";
-    moving_workspace_={};moving_temporal_dft_phases_=nullptr;moving_index_offsets_=nullptr;moving_workspace_.raw_slots=raw_slots;
-    if(!beamz::cuda::moving::ValidDepth(depth))throw std::invalid_argument("temporal depth must be a multiple of four from 4 to 32");
-    if(tensor_enabled_&&depth!=4)throw std::invalid_argument("tensor moving execution uses four-step blocks");
-    if(!mstep_||attributes_.workspace_count!=12||(attributes_.metric_kind<0||attributes_.metric_kind>2))throw std::invalid_argument("moving requires a Cartesian FP32 Mstep packet");
-    int minimum[3]{INT32_MAX,INT32_MAX,INT32_MAX};
-    constexpr int dz[6]={0,0,1,1,1,0},dy[6]={0,1,0,1,0,1},dx[6]={1,0,0,0,1,1};
-    for(int c=0;c<6;++c)for(int a=0;a<3;++a)minimum[a]=std::min(minimum[a],int(base_inputs_[c].dims[a]));
-    for(int c=0;c<6;++c){const auto&field=base_inputs_[c];const auto&final=other_[c];
-      if(field.rank!=3||field.element_type!=kBeamzF32||final.rank!=3||final.element_type!=kBeamzF32)throw std::invalid_argument("moving requires canonical FP32 field descriptors");
-      const int add[3]={dz[c],dy[c],dx[c]};
-      for(int a=0;a<3;++a)if(field.dims[a]!=minimum[a]+add[a]||final.dims[a]!=field.dims[a])throw std::invalid_argument("moving requires canonical staggered supports");
-      for(const auto*f:{&field,&final})if(f->row_stride!=f->dims[2]||f->plane_stride!=f->dims[1]*f->dims[2]||f->compact_slots)throw std::invalid_argument("moving requires dense canonical field pitches");
-    }
-    bool lossless=true;uint32_t source_bits[3]{};
-    for(int c=0;c<3;++c){
-      if(base_inputs_[6+c].rank||base_inputs_[9+c].rank){lossless=false;continue;}
-      for(int index:{6+c,9+c})if(base_inputs_[index].element_type!=kBeamzF32)throw std::invalid_argument("moving requires FP32 H coefficients");
-      std::memcpy(&moving_workspace_.h_decay[c],host_[6+c].data,4);std::memcpy(&moving_workspace_.h_source[c],host_[9+c].data,4);
-      std::memcpy(&source_bits[c],host_[9+c].data,4);
-      lossless&=moving_workspace_.h_decay[c]==1.f;
-      if(!std::isfinite(moving_workspace_.h_decay[c])||!std::isfinite(moving_workspace_.h_source[c]))throw std::invalid_argument("moving requires finite H coefficients");
-    }
-    const size_t electric=attributes_.cpml_enabled?kCpmlEInputOffset:12;
-    const bool packed_e=base_inputs_[electric+3].element_type==kBeamzS32;
-    if(packed_e&&lossless&&source_bits[0]==source_bits[1]&&source_bits[1]==source_bits[2])moving_workspace_.data_flags|=beamz::cuda::moving::kLosslessIsotropicH;
-    const int layout=base_inputs_[electric+3].rank;
-    if(packed_e)for(int c=0;c<3;++c){const auto&table=base_inputs_[electric+c];const auto&codes=base_inputs_[electric+3+c];
-      if(table.rank!=1||table.element_type!=kBeamzF32||table.dims[0]<1||table.dims[0]>INT32_MAX||codes.element_type!=kBeamzS32||codes.rank!=layout||(layout!=1&&layout!=2))throw std::invalid_argument("moving requires homogeneous byte/block packed E coefficients");
-    }
-    if(packed_e)moving_workspace_.data_flags|=layout==1?beamz::cuda::moving::kBytePackedE:beamz::cuda::moving::kBlockPackedE;
-    for(int g=0;g<9;++g){const int index=source_offset_+3*g;const auto&coeff=base_inputs_[index];
-      if(!coeff.dims[0])continue;
-      if(!((attributes_.coincident_source_group_mask>>g)&1))continue;
-      const auto*starts=static_cast<const int32_t*>(host_[index+2].data);
-      for(int s=1;s<coeff.dims[0];++s)for(int a=0;a<3;++a)if(starts[3*s+a]!=starts[a])throw std::invalid_argument("moving coincident source starts differ");
-    }
-    BeamzProgramStorage validate;
-    BindProgram(validate, std::min(depth, attributes_.nsteps));
-    Check(static_cast<cudaError_t>(BeamzValidateNativeProgram(validate.program)),"validate moving packet");
-    moving_workspace_.source_presence_mask=BeamzNativeMovingSourcePresenceMask(validate.program.source_groups,validate.program.source_group_count);
-    using beamz::cuda::moving::kCpmlAxes;
-    moving_workspace_.cpml_widths=MovingCpmlWidths(host_.data(),attributes_.cpml_enabled);
-    for(int family=0;family<2;++family){const auto&p=family?validate.program.e_ab:validate.program.h_ab;
-      for(int term=0;term<p.nterms;++term){const int axis=kCpmlAxes[term];const auto&target=p.outputs[term/2];const auto&psi=p.inputs[31+term];
-        const auto [low,high]=moving_workspace_.cpml_widths[6*family+term];
-        const int64_t packed=int64_t(low)+high;
-        if(low<0||high<0||packed>target.dims[axis]||
-           (p.uniform_cpml_thickness>0&&(low!=p.uniform_cpml_thickness||high!=p.uniform_cpml_thickness)))
-          throw std::invalid_argument("moving CPML metadata disagrees with the Yee supports");
-        if(psi.rank!=3||psi.element_type!=kBeamzF32||
-           p.outputs[3+term].element_type!=psi.element_type||p.outputs[3+term].data!=psi.data||psi.compact_slots)
-          throw std::invalid_argument("moving requires in-place FP32 packed psi");
-        for(int d=0;d<3;++d)if(psi.dims[d]!=(d==axis?packed:target.dims[d]))throw std::invalid_argument("moving packed psi shape differs");
-        if(!packed)continue;
-        if(psi.row_stride!=psi.dims[2]||psi.plane_stride!=psi.dims[1]*psi.dims[2])throw std::invalid_argument("moving psi must be canonical packed slabs");
-        for(int k=0;k<3;++k){const auto&profile=p.inputs[13+3*term+k];
-          if(profile.rank!=3||profile.element_type!=kBeamzF32)throw std::invalid_argument("moving profile type/rank differs");
-          for(int d=0;d<3;++d)if(profile.dims[d]!=(d==axis?packed:1))throw std::invalid_argument("moving profile dimensions differ");
-        }
-      }
-    }
-    const auto* host_counts = static_cast<const int32_t*>(host_[monitor_offset_+4].data);
-    moving_dft_tiles_=0;
-    if(base_inputs_[monitor_offset_+2].dims[1]>=beamz::cuda::temporal::kDftFrequencyBatch)
-     for(int m=0;m<attributes_.monitor_count;++m){
-      moving_dft_tiles_+=beamz::cuda::temporal::DftWorkFor(host_counts[5*m],host_counts[5*m+1]).blocks;
-    }
-    const auto index_rows=MovingMonitorRows(base_inputs_[monitor_offset_],base_inputs_[monitor_offset_+4],host_counts);
-    auto observation=BeamzBuildNativeMovingKeyPlan(base_inputs_.data(),base_inputs_[monitor_offset_],static_cast<const int32_t*>(host_[monitor_offset_].data),host_counts,attributes_.monitor_count);
-    if(attributes_.monitor_count&&observation.keys.empty())throw std::invalid_argument("moving monitor has no valid raw samples");
-    const bool volume_boundaries=MovingVolumesAtBoundaries(depth);
-    bool record_volume=false;
-    for(const auto& record:moving_recordings){
-      AppendMovingRecorderKeys(observation,base_inputs_.data(),record.plan.component,record.host_indices);
-      record_volume|=!volume_boundaries&&!record.host_indices.bytes;
-    }
-    if(!moving_recordings.empty())SortMovingKeys(observation);
-    std::array<int,2> source_z{};
-    {
-    const int32_t*starts[9]{};for(int g=0;g<9;++g)starts[g]=static_cast<const int32_t*>(host_[source_offset_+3*g+2].data);
-    // Only synthetic shard walls can discard their private normal histories.
-    // A physical identity profile must still clear restored nonzero CPML state.
-    moving_plan_=BeamzBuildNativeMovingPlan(base_inputs_.data(),depth,{},validate.groups,starts,moving_workspace_.cpml_widths,bool(BEAMZ_CUDA_NATIVE_MOVING_POLICIES),moving_source_cells_,record_volume,tensor_enabled_,observation.keys,neutral_faces_ & SyntheticFaces(cut));
-    if(rolling_band_)source_z=MovingSourceZSpan(moving_source_cells_,validate.groups,starts);
-    }
-    std::vector<beamz::cuda::moving::Scatter> moving_scatters;
-    moving_scatters.reserve(scatters_.size());
-    for(int group=0;group<9;++group){
-      for(const auto& s:scatters_)if(3*s.timing+s.component==group){
-        moving_scatters.push_back({static_cast<const int32_t*>(s.indices.data),
-          static_cast<const int32_t*>(s.ends.data),static_cast<const float*>(s.coefficients.data),
-          static_cast<const float*>(s.waveform.data),int(s.indices.dims[0]),int(s.waveform.dims[0])});
-      }
-      moving_workspace_.scatter_offsets[group+1]=int(moving_scatters.size());
-    }
-    std::vector<beamz::cuda::moving::VolumeRecording> volumes;
-    if(record_volume)for(int component=0;component<6;++component){
-      for(const auto& record:moving_recordings)if(record.plan.component==component&&!record.host_indices.bytes)
-        volumes.push_back({static_cast<float*>(record.plan.frames.data),int(record.plan.frames.dims[1]),
-                           record.plan.interval,int(record.capacity),record.plan.sign});
-      moving_workspace_.volume_offsets[component+1]=int(volumes.size());
-    }
-    size_t recorder_bytes=volumes.size()*sizeof(beamz::cuda::moving::VolumeRecording);
-    for(const auto& record:moving_recordings)recorder_bytes+=record.host_indices.bytes;
+
+  void CertifyMovingTiles(bool packed_e, int depth) {
     // Wavefront tiles use a frozen host palette. Rolling tiles trace the immutable device upload.
+    const int electric = packet_.electric;
     const void*table_data[3]{},*code_data[3]{};
-    for(int c=0;c<3;++c){table_data[c]=host_[electric+c].data;code_data[c]=host_[electric+3+c].data;}
-    const auto certificate=packed_e&&!rolling_band_?BeamzCertifyNativeMovingUniformE(base_inputs_.data(),base_inputs_.data()+electric,base_inputs_.data()+electric+3,table_data,code_data,moving_plan_):BeamzNativeMovingUniformE{};
-    const bool cached_cpml=attributes_.boundary_code==(12<<8);
+    for(int c=0;c<3;++c){table_data[c]=packet_.host[electric+c].data;code_data[c]=packet_.host[electric+3+c].data;}
+    const auto certificate=packed_e&&!rolling_band_?BeamzCertifyNativeMovingUniformE(packet_.inputs.data(),packet_.inputs.data()+electric,packet_.inputs.data()+electric+3,table_data,code_data,moving_plan_):BeamzNativeMovingUniformE{};
+    const bool cached_cpml=packet_.attributes.boundary_code==(12<<8);
     size_t certified_bulk=0,certified_noio=0,certified_observer=0;
     if(certificate.supported){
       std::copy(certificate.values.begin(),certificate.values.end(),moving_workspace_.common_e);
@@ -2826,11 +2566,11 @@ class NativeSession {
         if(!certificate.admitted[tile])continue;
         const uint8_t flags=moving_plan_.tile_flags[tile];
         if(flags==0){moving_plan_.tile_flags[tile]|=64;++certified_bulk;continue;}
-        if(!(moving_workspace_.data_flags&beamz::cuda::moving::kLosslessIsotropicH)||(beamz::cuda::moving::Policy(flags)<1||beamz::cuda::moving::Policy(flags)>5))continue;
+        if (!(moving_workspace_.data_flags & beamz::cuda::moving::kLosslessIsotropicH)) continue;
         // Count only real E update trajectories, not empty high-side boxes.
         const int q[3]={int(tile/(moving_plan_.counts[1]*moving_plan_.counts[2])),int((tile/moving_plan_.counts[2])%moving_plan_.counts[1]),int(tile%moving_plan_.counts[2])};
         bool has_e_update=false;
-        for(int c=0;c<3;++c){int64_t first=1,last=depth;const auto&f=base_inputs_[3+c];
+        for(int c=0;c<3;++c){int64_t first=1,last=depth;const auto&f=packet_.inputs[3+c];
           for(int axis=0;axis<3;++axis){const int64_t origin=int64_t(q[axis])*moving_plan_.owned[axis];
             first=std::max<int64_t>(first,origin-f.dims[axis]+1);
             last=std::min<int64_t>(last,origin+moving_plan_.owned[axis]-1);
@@ -2853,18 +2593,94 @@ class NativeSession {
     if(BEAMZ_CUDA_NATIVE_MOVING_POLICIES&&compact_enabled&&compact_count!=certified_noio)throw std::logic_error("compact NoIO certificate count differs");
     size_t observer_count=0;for(int count:moving_plan_.uniform_observer_counts)observer_count+=count;
     if(BEAMZ_CUDA_NATIVE_MOVING_POLICIES&&compact_enabled&&observer_count!=certified_observer)throw std::logic_error("compact observer certificate count differs");
-    moving_index_width_=int(BeamzMovingIndexWidth(BeamzDftNeighbors(base_inputs_[monitor_offset_]),observation.keys.size()));
-    BeamzNativeRowObservation sparse;
-#if BEAMZ_CUDA_NATIVE_SPARSE_OBSERVATION
-    if(!observation.keys.empty()){
-      sparse=BeamzBuildNativeMovingRowObservation(base_inputs_.data(),observation.keys);
-      BeamzRemapNativeMovingRows(base_inputs_.data(),base_inputs_[monitor_offset_],static_cast<const int32_t*>(host_[monitor_offset_].data),observation,sparse,index_rows,host_counts,attributes_.monitor_count,moving_index_width_);
+  }
+
+  void EnsureMovingResources(int depth,int raw_slots,int scheduling_sms,int macros=kSlabMacros,std::array<int,3> cut={-1,-1,-1}){
+    // Acquired slices sample the completed staggered fields. They need no per-step temporal observation keys.
+    std::vector<NativeRecording> empty;
+    auto& moving_recordings=boundary_gathers_?empty:recordings_;
+    if(moving_ready_){if(cut!=moving_cut_||macros!=moving_macro_slab_.macro_count||depth!=moving_workspace_.depth||raw_slots!=moving_macro_slab_.overlap_slots||scheduling_sms!=moving_macro_slab_.scheduling_sms)throw std::invalid_argument("moving depth and wavefront schedule are fixed per session");return;}
+    // A failed upload must not leave a half-built plan on a retry.
+    if(!moving_uploads_.allocations.empty()){
+      stream_.Finish("retire incomplete moving upload");
+      moving_uploads_ = {};
     }
-#endif
-    moving_storage_ = MovingStorage(depth, observation.keys.size(),
-        base_inputs_[monitor_offset_+kMonitorFrequenciesInput],
-        observation.remapped_indices.size() * sizeof(int32_t), index_rows.size(),
-        sparse.device_bytes, moving_scatters.size(), recorder_bytes);
+    // Large multi-stream wavefront graphs can fault inside the driver on A100 SXM4.
+    // Direct submission retains policy-stream concurrency and the same dependencies.
+    cudaDeviceProp prop{};
+    Check(cudaGetDeviceProperties(&prop,device_),"query temporal submission capability");
+    moving_direct_submission_=std::string(prop.name)=="NVIDIA A100-SXM4-80GB";
+    moving_workspace_ = {};
+    moving_dft_.reset();
+    if (!mstep_) throw std::invalid_argument("moving requires a Cartesian FP32 Mstep packet");
+    MovingPreparation prepared(packet_, depth, tensor_enabled_, cut);
+    for (int component = 0; component < int(kFieldCount); ++component) {
+      const auto& field = packet_.host[component];
+      const auto& final = packet_.host[packet_.graph + component];
+      if (!field.Is(kBeamzF32, 3) || !final.Is(kBeamzF32, 3))
+        throw std::invalid_argument("moving requires canonical FP32 field descriptors");
+      for (int axis = 0; axis < 3; ++axis)
+        if (field.descriptor.dims[axis] != int64_t(prepared.shape[axis]) + BeamzYeeStagger(component, axis) ||
+            final.descriptor.dims[axis] != field.descriptor.dims[axis])
+          throw std::invalid_argument("moving requires canonical staggered supports");
+    }
+    const bool lossless = prepared.LosslessMagnetic(&moving_workspace_);
+    const int electric = packet_.electric;
+    const bool packed_e=packet_.inputs[electric+3].element_type==kBeamzS32;
+    if(packed_e&&lossless)moving_workspace_.data_flags|=beamz::cuda::moving::kLosslessIsotropicH;
+    const int layout=packet_.inputs[electric+3].rank;
+    if(packed_e)for(int c=0;c<3;++c){const auto&table=packet_.inputs[electric+c];const auto&codes=packet_.inputs[electric+3+c];
+      if(table.rank!=1||table.element_type!=kBeamzF32||table.dims[0]<1||table.dims[0]>INT32_MAX||codes.element_type!=kBeamzS32||codes.rank!=layout||(layout!=1&&layout!=2))throw std::invalid_argument("moving requires homogeneous byte/block packed E coefficients");
+    }
+    if(packed_e)moving_workspace_.data_flags|=layout==1?beamz::cuda::moving::kBytePackedE:beamz::cuda::moving::kBlockPackedE;
+    auto& program = launch_.program;
+    program.nsteps = std::min(depth, packet_.attributes.nsteps);
+    Check(static_cast<cudaError_t>(BeamzValidateNativeProgram(program)),"validate moving packet");
+    moving_workspace_.source_presence_mask=BeamzNativeMovingSourcePresenceMask(program.source_groups,program.source_group_count);
+    moving_workspace_.cpml_widths = prepared.widths;
+    for (int family = 0; family < 2; ++family) {
+      const auto& phase = family ? program.e_ab : program.h_ab;
+      for (int term = 0; term < phase.nterms; ++term) {
+        const auto [low, high] = prepared.widths[6 * family + term];
+        const auto& psi = phase.inputs[kCpmlHPsiInputOffset + term];
+        const int axis = beamz::cuda::moving::kCpmlAxes[term], fixed = phase.uniform_cpml_thickness;
+        if (low < 0 || high < 0 || (fixed && (low != fixed || high != fixed)))
+          throw std::invalid_argument("moving CPML metadata disagrees with the Yee supports");
+        if (phase.outputs[3 + term].data != psi.data || psi.compact_slots)
+          throw std::invalid_argument("moving requires in-place FP32 packed psi");
+        if (psi.dims[axis] != int64_t(low) + high)
+          throw std::invalid_argument("moving packed psi shape differs");
+      }
+    }
+    const auto& observation = prepared.observation;
+    if (packet_.attributes.monitor_count && observation.keys.empty())
+      throw std::invalid_argument("moving monitor has no valid raw samples");
+    for (const auto& record : moving_recordings)
+      prepared.Record(record.plan.component, record.plan.interval, record.host_indices);
+    volume_boundaries_ = boundary_gathers_ || (prepared.volumes && !prepared.RecordVolume());
+    moving_plan_ = prepared.Build(moving_source_cells_, scatters_.size(), rolling_band_ != 0, neutral_faces_);
+    std::vector<beamz::cuda::moving::Scatter> moving_scatters;
+    moving_scatters.reserve(scatters_.size());
+    for(int group=0;group<9;++group){
+      for(const auto& s:scatters_)if(3*s.timing+s.component==group){
+        moving_scatters.push_back({static_cast<const int32_t*>(s.indices.data),
+          static_cast<const int32_t*>(s.ends.data),static_cast<const float*>(s.coefficients.data),
+          static_cast<const float*>(s.waveform.data),int(s.indices.dims[0]),int(s.waveform.dims[0])});
+      }
+      moving_workspace_.scatter_offsets[group+1]=int(moving_scatters.size());
+    }
+    std::vector<beamz::cuda::moving::VolumeRecording> volumes;
+    if(prepared.RecordVolume())for(int component=0;component<6;++component){
+      for(const auto& record:moving_recordings)if(record.plan.component==component&&!record.host_indices.bytes)
+        volumes.push_back({static_cast<float*>(record.plan.frames.data),int(record.plan.frames.dims[1]),
+                           record.plan.interval,int(record.destination.frames),record.plan.sign});
+      moving_workspace_.volume_offsets[component+1]=int(volumes.size());
+    }
+    CertifyMovingTiles(packed_e, depth);
+    prepared.PrepareObservations<true>();
+    const auto& sparse = prepared.sparse;
+    moving_dft_tiles_ = prepared.dft_tiles;
+    moving_storage_ = prepared.storage;
     moving_cut_=cut;
     if(rolling_band_){
       auto retained = cut;
@@ -2873,7 +2689,7 @@ class NativeSession {
         // That entire side must keep the original evolution across exchanges.
         auto first = observation.keys.begin();
         for (int component = 0; component < 6; ++component) {
-          const auto& field = base_inputs_[component];
+          const auto& field = packet_.inputs[component];
           const int64_t plane = field.dims[1] * field.dims[2];
           const int64_t base = observation.field_base[component];
           const auto end = std::lower_bound(first, observation.keys.end(), base + field.dims[0] * plane);
@@ -2885,43 +2701,39 @@ class NativeSession {
         }
       }
       rolling_plan_=std::make_unique<beamz::cuda::rolling::Plan>(beamz::cuda::rolling::MakePlan(
-          {minimum[0],minimum[1],minimum[2]},rolling_band_,retained,macros*depth,source_z));
+          prepared.shape, rolling_band_, retained, macros * depth, prepared.source_z));
       moving_workspace_.rolling=rolling_plan_.get();moving_workspace_.rolling_band=rolling_band_;
       moving_macro_slab_={};moving_macro_slab_.macro_count=macros;moving_macro_slab_.overlap_slots=raw_slots;
       moving_macro_slab_.observation_slots=1;moving_macro_slab_.observation_end=observation.keys.empty()?0:1;
       moving_macro_slab_.level_count=1;moving_macro_slab_.macro_level_stride=1;moving_macro_slab_.max_frontier=moving_plan_.max_frontier;
-    }else moving_macro_slab_=BeamzBuildNativeMovingMacroSlab(moving_plan_,macros,raw_slots,true,observation.keys.empty()?0:scheduling_sms,cut);
-    if(!rolling_band_&&!tensor_enabled_){
-      BeamzColorMovingFaces(moving_plan_.slots,moving_plan_.counts,0,-1,moving_plan_.max_frontier);
-      BeamzColorMovingFaces(moving_macro_slab_.slots,moving_plan_.counts,moving_macro_slab_.macro_level_stride,cut[0],moving_macro_slab_.max_frontier);
-    }
-    moving_macro_slab_.scheduling_sms=scheduling_sms;
-    const int observation_slots = moving_workspace_.raw_slots = moving_macro_slab_.observation_slots;
-    if (rolling_band_) {
       moving_plan_.trail_floats = 0;
       moving_extra_bytes_ = moving_storage_.Rolling(moving_plan_) + rolling_plan_->mask_bytes;
     } else {
-      moving_extra_bytes_ = moving_storage_.Wavefront(moving_plan_, moving_macro_slab_,
-                                                       moving_plan_.metadata_bytes, tensor_enabled_);
+      moving_extra_bytes_ = prepared.Wavefront(moving_plan_, moving_macro_slab_, macros, raw_slots,
+                                               scheduling_sms, true);
     }
+    moving_macro_slab_.scheduling_sms = scheduling_sms;
+    const int observation_slots = moving_workspace_.raw_slots = moving_macro_slab_.observation_slots;
 #if BEAMZ_CUDA_NATIVE_MOVING_PARALLEL_POLICIES
     if(!BEAMZ_CUDA_NATIVE_MOVING_POLICIES)throw std::invalid_argument("parallel moving requires policy partition");
-    while(moving_policy_streams_.size()<6)moving_policy_streams_.push_back(std::make_unique<Stream>());
-    while(moving_policy_done_.size()<6)moving_policy_done_.push_back(std::make_unique<MovingDependencyEvent>());
-    if(!moving_policy_fork_)moving_policy_fork_=std::make_unique<MovingDependencyEvent>();
-    for(int policy=0;policy<6;++policy){moving_workspace_.policy_streams[policy]=moving_policy_streams_[policy]->value;moving_workspace_.policy_done_events[policy]=moving_policy_done_[policy]->value;}
-    moving_workspace_.policy_fork_event=moving_policy_fork_->value;moving_workspace_.parallel_policies=true;
+    if (!policies_) policies_ = std::make_unique<Policies>();
+    if (!moving_policy_fork_) moving_policy_fork_ = std::make_unique<Event>(cudaEventDisableTiming, "create moving dependency event");
+    for (size_t index = 0; index < policies_->size(); ++index) {
+      moving_workspace_.policy_streams[index] = (*policies_)[index].stream.value;
+      moving_workspace_.policy_done_events[index] = (*policies_)[index].done.value;
+    }
+    moving_workspace_.policy_fork_event = moving_policy_fork_->value;
+    moving_workspace_.parallel_policies = true;
 #endif
     size_t free,total;Check(cudaMemGetInfo(&free,&total),"query moving admission");
     if(moving_extra_bytes_+(256ULL<<20)>free)throw std::invalid_argument("moving workspace plus256MiB reserve exceeds actual free GPU memory");
     auto& upload = moving_uploads_;
     upload.stream = stream_.value;
-    if(rolling_band_)moving_workspace_.rolling_masks=static_cast<uint8_t*>(upload(nullptr,rolling_plan_->mask_bytes));
-    moving_temporal_dft_phases_=static_cast<float*>(upload(nullptr,moving_storage_.phases));
-    if(!moving_scatters.empty())moving_workspace_.scatters=static_cast<const beamz::cuda::moving::Scatter*>(upload(moving_scatters.data(),moving_scatters.size()*sizeof(beamz::cuda::moving::Scatter)));
-    if(!volumes.empty())moving_workspace_.volumes=static_cast<const beamz::cuda::moving::VolumeRecording*>(upload(volumes.data(),volumes.size()*sizeof(beamz::cuda::moving::VolumeRecording)));
+    if (rolling_band_) moving_workspace_.rolling_masks = upload.Allocate<uint8_t>(rolling_plan_->mask_bytes);
+
+    if (!moving_scatters.empty()) moving_workspace_.scatters = upload.Copy(moving_scatters);
+    if (!volumes.empty()) moving_workspace_.volumes = upload.Copy(volumes);
     std::vector<std::vector<int32_t>> recorder_indices(moving_recordings.size());
-    moving_recorder_indices_.assign(moving_recordings.size(),{});
     for(size_t i=0;i<moving_recordings.size();++i){
       const auto& rec=moving_recordings[i];
       if(!rec.host_indices.bytes)continue;
@@ -2931,28 +2743,32 @@ class NativeSession {
       auto& output=recorder_indices[i];output.reserve(rec.host_indices.bytes/sizeof(int32_t));
       for(size_t j=0;j<rec.host_indices.bytes/sizeof(int32_t);++j){
         const auto key=base+input[j];
-        const auto& field=base_inputs_[component];
+        const auto& field=packet_.inputs[component];
         const int64_t nx=field.dims[2],ny=field.dims[1],index=input[j];
         const int raw=BeamzMovingRawOffset(sparse,component,int(index/(nx*ny)),int((index/nx)%ny),int(index%nx));
         if(raw<0||size_t(raw)>=observation.keys.size()||observation.keys[raw]!=key)
           throw std::logic_error("moving recorder key was lost");
         output.push_back(raw);
       }
-      auto& device=moving_recorder_indices_[i];device=rec.plan.indices;
-      device.data=upload(output.data(),rec.host_indices.bytes);
+      auto& device = moving_recordings[i].moving_indices;
+      device = rec.plan.indices;
+      device.data = upload.Copy(output);
     }
     moving_workspace_.slab_tile_ids_device=static_cast<int32_t*>(upload(moving_macro_slab_.tile_ids.data(),moving_macro_slab_.device_bytes()));
     moving_workspace_.slab_policy_offsets_host=moving_macro_slab_.policy_offsets.data();
     moving_workspace_.slab_noio_counts_host=moving_macro_slab_.uniform_noio_counts.data();moving_workspace_.slab_observer_counts_host=moving_macro_slab_.uniform_observer_counts.data();
     moving_workspace_.slab_level_count=moving_macro_slab_.level_count;
-    moving_workspace_.slab_slots_device=static_cast<int32_t*>(upload(moving_macro_slab_.slots.data(),moving_macro_slab_.slots.size()*4));
-    moving_workspace_.slab_max_frontier=moving_macro_slab_.max_frontier;moving_workspace_.slab_macro_stride=moving_macro_slab_.macro_level_stride;
-    moving_workspace_.tile_ids_device=static_cast<int32_t*>(upload(moving_plan_.tile_ids.data(),rolling_band_?0:moving_plan_.tile_ids.size()*4));
-    moving_workspace_.slots_device=static_cast<int32_t*>(upload(moving_plan_.slots.data(),rolling_band_?0:moving_plan_.slots.size()*4));
-    moving_workspace_.tile_flags_device=static_cast<uint8_t*>(upload(moving_plan_.tile_flags.data(),moving_plan_.tile_flags.size()));
-    moving_workspace_.trails=static_cast<float*>(upload(nullptr,moving_plan_.trail_floats*sizeof(float)));
-    moving_workspace_.owner_tags=static_cast<uint64_t*>(upload(nullptr,rolling_band_?0:size_t(moving_plan_.epochs)*moving_macro_slab_.max_frontier*sizeof(uint64_t),true));
-    moving_workspace_.epoch=static_cast<uint32_t*>(upload(nullptr,rolling_band_?0:4,true));moving_workspace_.bad=static_cast<int32_t*>(upload(nullptr,4,true));
+    moving_workspace_.slab_slots_device = upload.Copy(moving_macro_slab_.slots);
+    moving_workspace_.slab_max_frontier = moving_macro_slab_.max_frontier;
+    moving_workspace_.slab_macro_stride = moving_macro_slab_.macro_level_stride;
+    moving_workspace_.tile_ids_device = upload.Copy(moving_plan_.tile_ids, !rolling_band_);
+    moving_workspace_.slots_device = upload.Copy(moving_plan_.slots, !rolling_band_);
+    moving_workspace_.tile_flags_device = upload.Copy(moving_plan_.tile_flags);
+    moving_workspace_.trails = upload.Allocate<float>(moving_plan_.trail_floats);
+    const size_t tags = rolling_band_ ? 0 : size_t(moving_plan_.epochs) * moving_macro_slab_.max_frontier;
+    moving_workspace_.owner_tags = upload.Allocate<uint64_t>(tags, true);
+    moving_workspace_.epoch = upload.Allocate<uint32_t>(!rolling_band_, true);
+    moving_workspace_.bad = upload.Allocate<int32_t>(1, true);
     moving_workspace_.uniform_observer_counts_host=moving_plan_.uniform_observer_counts.data();
     moving_workspace_.uniform_noio_counts_host=moving_plan_.uniform_noio_counts.data();
     moving_workspace_.policy_offsets_host=moving_plan_.policy_offsets.empty()?nullptr:moving_plan_.policy_offsets.data();
@@ -2960,22 +2776,40 @@ class NativeSession {
     std::copy(moving_plan_.counts.begin(),moving_plan_.counts.end(),moving_workspace_.counts);std::copy(moving_plan_.owned.begin(),moving_plan_.owned.end(),moving_workspace_.owned);
     moving_workspace_.max_frontier=moving_plan_.max_frontier;moving_workspace_.rank_count=moving_plan_.bulk_counts.size();moving_workspace_.tile_count=moving_plan_.tile_ids.size();moving_workspace_.depth=depth;moving_workspace_.epochs=moving_plan_.epochs;moving_workspace_.trail_floats=moving_plan_.trail_floats;
 #if BEAMZ_CUDA_NATIVE_SPARSE_OBSERVATION
-    moving_workspace_.observation_tiles=static_cast<const int32_t*>(upload(sparse.coarse.data(),sparse.coarse.size()*4));
-    moving_workspace_.observation_leaf=static_cast<const int32_t*>(upload(sparse.leaf.data(),sparse.leaf.size()*8));
+    moving_workspace_.observation_tiles = upload.Copy(sparse.coarse);
+    moving_workspace_.observation_leaf = reinterpret_cast<const int32_t*>(upload.Copy(sparse.leaf));
     std::copy(sparse.origin.begin(),sparse.origin.end(),moving_workspace_.observation_origin);
     std::copy(sparse.grid.begin(),sparse.grid.end(),moving_workspace_.observation_grid);
 #endif
     auto&obs=moving_workspace_.observation;
-    obs.keys=nullptr;
-    obs.publication_words=nullptr;
-    moving_remapped_=base_inputs_[monitor_offset_];moving_remapped_.data=upload(observation.remapped_indices.data(),moving_storage_.indices);
-    if(!index_rows.empty())moving_index_offsets_=static_cast<const int32_t*>(upload(index_rows.data(),moving_storage_.offsets));
-    obs.values=static_cast<float*>(upload(nullptr,moving_storage_.samples * observation_slots));obs.key_count=observation.keys.size();
-    std::copy(observation.field_base.begin(),observation.field_base.end(),obs.field_base);obs.mask_nz=observation.mask_shape[0];obs.mask_ny=observation.mask_shape[1];obs.mask_nx=observation.mask_shape[2];
+    obs.values = upload.Allocate<float>(observation.keys.size() * depth * observation_slots);
+    obs.key_count = observation.keys.size();
+    std::copy(observation.field_base.begin(), observation.field_base.end(), obs.field_base);
+    obs.mask_nz = observation.mask_shape[0];
+    obs.mask_ny = observation.mask_shape[1];
+    obs.mask_nx = observation.mask_shape[2];
+    auto* phases = static_cast<float*>(upload(nullptr, moving_storage_.phases));
+    auto* remapped = upload.Copy(observation.remapped_indices);
+    const auto* offsets = prepared.rows.empty() ? nullptr : upload.Copy(prepared.rows);
+    if (program.monitors) {
+      moving_dft_ = std::make_unique<MovingDft>();
+      auto& dft = *moving_dft_;
+      dft.magnetic = program.h_ab;
+      dft.electric = program.e_ab;
+      dft.monitors = *program.monitors;
+      dft.width = int(prepared.width);
+      dft.phases = phases;
+      dft.remapped = remapped;
+      dft.offsets = offsets;
+      if (dft.width == 4) dft.monitors.indices.data = remapped;
+      const auto field = ObservationField(0);
+      for (int component = 0; component < 3; ++component)
+        dft.magnetic.outputs[component] = dft.electric.outputs[component] = field;
+    }
     static std::atomic<uint64_t> next_plan_id{1};
     moving_plan_id_=next_plan_id.fetch_add(1,std::memory_order_relaxed);
-    if(rolling_band_)Check(static_cast<cudaError_t>(BeamzPrepareNativeRolling(stream_.value,validate.program,other_,moving_workspace_)),"compile rolling CUDA tile effects");
-    Check(cudaStreamSynchronize(stream_.value),"finish moving workspace preparation");
+    if(rolling_band_)Check(static_cast<cudaError_t>(BeamzPrepareNativeRolling(stream_.value,program,outputs_.data(),moving_workspace_)),"compile rolling CUDA tile effects");
+    stream_.Finish("finish moving workspace preparation");
     if (upload.bytes != moving_extra_bytes_)
       throw std::logic_error("temporal allocation differs from planned storage");
     // Per-rank ranges stay live on the host. The device owns the tile maps.
@@ -3001,24 +2835,36 @@ class NativeSession {
     return cudaSuccess;
   }
 
-  cudaError_t EnqueueObservations(const BeamzProgramLaunch& program, int offset, int raw_step) {
-    const int error = EnqueueMovingDft(program, offset, raw_step);
-    return static_cast<cudaError_t>(error ? error : EnqueueMovingRecorders(offset, raw_step));
+  cudaError_t EnqueueObservations(int offset, int raw_step) {
+    if (moving_dft_) {
+      const auto& dft = *moving_dft_;
+      const auto error = BeamzEnqueueTemporalDft(stream_.value, dft.magnetic, dft.electric, dft.monitors,
+          offset, raw_step, moving_workspace_.depth, dft.phases, nullptr, dft.offsets,
+          dft.remapped, dft.width, moving_dft_tiles_);
+      if (error != cudaSuccess) return error;
+    }
+    return static_cast<cudaError_t>(EnqueueMovingRecorders(offset, raw_step));
   }
 
-  cudaError_t EnqueueBlock(const BeamzProgramLaunch& program, const BeamzBuffer* target,
-                           int offset, bool observe) {
-    const int error = BeamzEnqueueNativeAsymmetric(stream_.value, program, target, offset, moving_workspace_);
+  cudaError_t EnqueueBlock(const BeamzProgramLaunch& program, int offset, bool observe) {
+    const int error = BeamzEnqueueNativeAsymmetric(stream_.value, program, outputs_.data(), offset, moving_workspace_);
     if (error || !observe) return static_cast<cudaError_t>(error);
-    return EnqueueObservations(program, offset, 0);
+    return EnqueueObservations(offset, 0);
   }
 
   cudaError_t EnqueueSlab(const BeamzProgramLaunch& program, int offset, int first, int last) {
     const auto& slab = moving_macro_slab_;
     const int depth = moving_workspace_.depth;
+    if (rolling_band_) {
+      for (int block = 0; block < slab.macro_count; ++block) {
+        const auto error = EnqueueBlock(program, offset + block * depth, slab.observation_end != 0);
+        if (error != cudaSuccess) return error;
+      }
+      return cudaSuccess;
+    }
     const auto advance = [&](int stop) {
       return static_cast<cudaError_t>(BeamzEnqueueNativeMacroSlab(
-          stream_.value, program, other_, offset, moving_workspace_, first, stop, first == 0));
+          stream_.value, program, outputs_.data(), offset, moving_workspace_, first, stop, first == 0));
     };
     for (int block = 0; slab.observation_end && block < slab.macro_count; ++block) {
       const int stop = slab.observation_end + block * slab.macro_level_stride;
@@ -3026,73 +2872,67 @@ class NativeSession {
       auto error = advance(stop);
       if (error != cudaSuccess) return error;
       const int raw_step = (block % slab.observation_slots) * depth;
-      error = EnqueueObservations(program, offset + block * depth, raw_step);
+      error = EnqueueObservations(offset + block * depth, raw_step);
       if (error != cudaSuccess) return error;
       first = stop;
     }
     return first < last ? advance(last) : cudaSuccess;
   }
 
-  void LaunchMoving(const BeamzProgramLaunch& program, bool volume_boundaries) {
+  template <typename Enqueue>
+  void SubmitMoving(int first, int last, const char* operation, Enqueue enqueue) const {
+    if (moving_direct_submission_) return Check(enqueue(), operation);
+    std::string key = "native-temporal";
+    key.append(reinterpret_cast<const char*>(&moving_plan_id_), sizeof(moving_plan_id_));
+    const int steps = launch_.program.nsteps;
+    for (const int value : {steps, first, last})
+      key.append(reinterpret_cast<const char*>(&value), sizeof(value));
+    key += RecordingKey(steps);
+    const auto& attributes = packet_.attributes;
+    Check(BeamzLaunchGraph(stream_.value, key, attributes.cuda_flags & kBeamzGraphCache,
+                           attributes.graph_cache_capacity, enqueue), operation);
+  }
+
+  void LaunchMoving(const BeamzProgramLaunch& program) {
     const int steps = program.nsteps;
     const int depth = moving_workspace_.depth;
     const int slab_steps = moving_macro_slab_.macro_count * depth;
-    std::string key = BeamzGraphKey("native-temporal", stream_.value, program);
-    key.append(reinterpret_cast<const char*>(&moving_plan_id_), sizeof(moving_plan_id_));
-    for (int field = 0; field < kFieldCount; ++field) BeamzAppendBufferKey(&key, other_[field]);
-    key += RecordingKey(steps);
-    const auto enqueue = [&]() -> cudaError_t {
+    SubmitMoving(-1, -1, "execute native temporal schedule", [&]() -> cudaError_t {
       int offset = 0;
       while (!rolling_band_ && steps - offset >= slab_steps) {
         const auto error = EnqueueSlab(program, offset, 0, moving_macro_slab_.level_count);
         if (error != cudaSuccess) return error;
         offset += slab_steps;
       }
-      BeamzProgramStorage reverse;
-      if (steps - offset >= depth) BindProgram(reverse, steps, other_);
-      const auto* active = &program;
       while (steps - offset >= depth) {
-        const bool forward = active == &program;
-        const auto error = EnqueueBlock(*active, forward ? other_ : current_, offset, true);
+        const auto error = EnqueueBlock(program, offset, true);
         if (error != cudaSuccess) return error;
-        active = forward ? &reverse.program : &program;
         offset += depth;
       }
-      const auto error = offset < steps ? EnqueueTail(*active, offset, steps)
-          : volume_boundaries ? EnqueueBoundaryVolumeFrames(*active, steps) : cudaSuccess;
+      const auto error = offset < steps ? EnqueueTail(program, offset, steps)
+          : volume_boundaries_ ? EnqueueFrames(stream_.value, program, step_ + steps, true) : cudaSuccess;
       return error == cudaSuccess ? EnqueueClocks(steps) : error;
-    };
-    Check(moving_direct_submission_ ? enqueue() : BeamzLaunchGraph(
-              stream_.value, key, (attributes_.cuda_flags & kBeamzGraphCache) != 0,
-              attributes_.graph_cache_capacity, enqueue), "execute native temporal schedule");
+    });
   }
 
-  int EnqueueMovingDft(const BeamzProgramLaunch& program, int offset, int raw_step_offset) {
-    const auto&obs=moving_workspace_.observation;
-    if(!program.monitors||!program.monitors->monitor_count)return cudaSuccess;
-    auto h=program.h_ab,e=program.e_ab;auto monitors=*program.monitors;if(moving_index_width_==4)monitors.indices=moving_remapped_;
-    BeamzBuffer field{};field.rank=3;field.element_type=kBeamzF32;field.dims[0]=field.dims[1]=1;field.dims[2]=obs.key_count;field.row_stride=field.plane_stride=obs.key_count;field.data=obs.values;
-    for(int c=0;c<3;++c)h.outputs[c]=e.outputs[c]=field;
-    return BeamzEnqueueTemporalDft(stream_.value,h,e,monitors,offset,raw_step_offset,moving_workspace_.depth,moving_temporal_dft_phases_,nullptr,moving_index_offsets_,moving_remapped_.data,moving_index_width_,moving_dft_tiles_);
+  BeamzBuffer ObservationField(int raw) const {
+    const auto& obs = moving_workspace_.observation;
+    return {obs.values + size_t(raw) * obs.key_count, 3, kBeamzF32,
+            {1, 1, obs.key_count, 0}, obs.key_count, obs.key_count};
   }
 
-  int EnqueueMovingRecorders(int offset,int raw_step_offset) {
-    if(boundary_gathers_)return 0;
-    const auto& obs=moving_workspace_.observation;
-    for(size_t i=0;i<recordings_.size();++i){
-      if(!moving_recorder_indices_[i].data)continue;
-      const auto& record=recordings_[i];auto plan=record.plan;
-      plan.indices=moving_recorder_indices_[i];
-      const int interval=plan.interval;
-      const int previous=(step_+offset)/interval;
-      const int last=int(std::min(record.capacity,int64_t((step_+offset+moving_workspace_.depth)/interval)));
+  int EnqueueMovingRecorders(int offset, int raw_step_offset) {
+    for (const auto& record : recordings_) {
+      if (!record.moving_indices.data) continue;
+      auto plan = record.plan;
+      plan.indices = record.moving_indices;
+      const int interval = plan.interval;
+      const int previous = (step_ + offset) / interval;
+      const int last = record.Through(step_ + offset + moving_workspace_.depth);
       for(int frame=previous;frame<last;){
         ++frame;
         const int raw=raw_step_offset+frame*interval-step_-offset-1;
-        BeamzBuffer field{};field.rank=3;field.element_type=kBeamzF32;
-        field.dims[0]=field.dims[1]=1;field.dims[2]=obs.key_count;
-        field.row_stride=field.plane_stride=obs.key_count;
-        field.data=obs.values+size_t(raw)*obs.key_count;
+        const auto field = ObservationField(raw);
         const auto error=BeamzEnqueueNativeRecorderFrame(stream_.value,field,plan,frame-step_/interval-1);
         if(error!=cudaSuccess)return error;
       }
@@ -3111,12 +2951,25 @@ class NativeSession {
   }
 
 
-  void RestorePreservedState(){
-    for(int index:persistent_)if(zero_reset_.count(index)&&host_[index].bytes)
-      Check(cudaMemsetAsync(base_inputs_[index].data,0,host_[index].bytes,stream_.value),"restore captured zero state");
-    for(const auto& [index,snapshot]:snapshots_)if(host_[index].bytes)
-      Check(cudaMemcpyAsync(base_inputs_[index].data,snapshot->data,host_[index].bytes,
-                            cudaMemcpyDeviceToDevice,stream_.value),"restore preserved device state");
+  void RestoreBuffer(int index, const HostBuffer* checkpoint = nullptr) {
+    const auto& input = packet_.host[index];
+    const auto& field = packet_.inputs[index];
+    if (!input.bytes) return;
+    if (checkpoint ? checkpoint->literal_zero : input.zero)
+      Check(cudaMemsetAsync(field.data, 0, input.bytes, stream_.value),
+            checkpoint ? "clear continuation state" : "restore captured zero state");
+    else if (!checkpoint && input.snapshot)
+      Check(cudaMemcpyAsync(field.data, input.snapshot, input.bytes, cudaMemcpyDeviceToDevice,
+                            stream_.value), "restore preserved device state");
+    else TransferField(field, checkpoint ? checkpoint->data : input.data, input.bytes,
+                       cudaMemcpyHostToDevice, stream_.value, checkpoint != nullptr);
+  }
+
+  void RestoreInitial() {
+    last_nsteps_ = 0;
+    step_ = initial_step_;
+    elapsed_ = initial_elapsed_;
+    for (int index : packet_.state) RestoreBuffer(index);
   }
 
   std::unique_lock<std::mutex> LockOpen() const {
@@ -3125,37 +2978,82 @@ class NativeSession {
     return guard;
   }
 
-  void ValidateClock(int index, int type) const {
-    const auto& b = base_inputs_[index];
-    if (b.rank != 0 || b.element_type != type || host_[index].bytes != 4)
-      throw std::invalid_argument("native clocks must be scalar float32/int32");
-  }
-
-  void BindInitial() {
-    current_ = base_inputs_.data();
-    other_ = attributes_.workspace_count ? current_ + graph_count_ : nullptr;
-    last_nsteps_ = 0;
-    BindOutputs();
-  }
-
-  void BindProgram(BeamzProgramStorage& storage, int steps, const BeamzBuffer* fields = nullptr) const {
-    auto attributes = attributes_;
-    attributes.nsteps = steps;
-    storage.Bind(attributes, base_inputs_.data(), outputs_.data(), nullptr, fields ? fields : current_);
-    if (tensor_enabled_) storage.program.e_ab.tensor = &tensor_;
-  }
-
-  void BindOutputs() {
-    std::copy_n(current_, kFieldCount, outputs_.begin());
-    if (other_) std::copy_n(other_, kFieldCount, outputs_.begin() + attributes_.StateCount());
+  void PrepareBuffers() {
+    auto& upload = allocations_;
+    upload.stream = stream_.value;
+    upload.allocations.reserve(packet_.host.size());
+    std::map<std::string, int> immutable;
+    for (int index = 0; index < int(packet_.host.size()); ++index) {
+      packet_.PlanInput(index, mstep_, rolling_band_ != 0, preserve_);
+      auto& host = packet_.host[index];
+      auto& descriptor = packet_.inputs[index];
+      const bool capture = host.keep != PreparedPacket::Upload;
+      if (host.role == PreparedPacket::Immutable && host.bytes) {
+        auto identity = descriptor;
+        identity.data = host.array.ptr();
+        std::string key(1, capture || host.material);
+        BeamzAppendBufferKey(&key, identity);
+        const auto [entry, inserted] = immutable.emplace(std::move(key), index);
+        if (!inserted) {
+          static_cast<HostBuffer&>(host) = packet_.host[entry->second];
+          descriptor = packet_.inputs[entry->second];
+          ++immutable_aliases_;
+          immutable_gpu_alias_bytes_ += host.bytes;
+          if (capture) immutable_host_alias_bytes_ += host.bytes;
+          continue;
+        }
+      }
+      const auto original = host.array;
+      if (capture) host.Capture(numpy_);
+      if (shard_layout_ && index < int(kFieldCount) && host.Is(kBeamzF32, 3)) {
+        const int nx = int(descriptor.dims[2]);
+        if (nx >= 64 && nx % 32) {
+          descriptor.compact_ny = -1;
+          descriptor.row_stride = nx / 32 * 32;
+          descriptor.plane_stride = descriptor.row_stride * int(descriptor.dims[1]);
+        }
+      }
+      if (host.deferred) descriptor.data = upload(nullptr, 0);
+      else if (host.role == PreparedPacket::Final) descriptor.data = packet_.inputs[index - packet_.graph].data;
+      else {
+        const size_t guard = RollingGuardBytes(descriptor, index, rolling_band_);
+        auto* memory = static_cast<char*>(upload(nullptr, host.bytes + guard, host.literal_zero));
+        descriptor.data = memory + guard;
+        if (!host.literal_zero && host.bytes)
+          TransferField(descriptor, host.data, host.bytes, cudaMemcpyHostToDevice, stream_.value);
+      }
+      ReleaseMappedPages(original, stream_.value);
+    }
+#if BEAMZ_CUDA_NATIVE_MOVING
+    if (mstep_ && packet_.attributes.cpml_enabled)
+      neutral_faces_ = TransparentCpmlFaces(packet_.host.data(), packet_.attributes.boundary_code);
+#endif
+    const auto read = [&](int slot, int type, auto& target) {
+      const auto& host = packet_.host[packet_.monitor + slot];
+      if (!host.Is(type, 0) || host.bytes != sizeof(target))
+        throw std::invalid_argument("native clocks must be scalar float32/int32");
+      if (host.data) std::memcpy(&target, host.data, sizeof(target));
+    };
+    float origin = 0;
+    read(kMonitorTimeInput, kBeamzF32, origin);
+    read(kMonitorCurrentStepInput, kBeamzS32, initial_step_);
+    read(kMonitorElapsedStepsInput, kBeamzS32, initial_elapsed_);
+    if (initial_step_ < 0 || initial_elapsed_ < 0 || !std::isfinite(origin))
+      throw std::invalid_argument("native clocks require nonnegative steps and finite origin");
+    clock_time_ = upload.Allocate<float>(1);
+    resident_bytes_ = upload.bytes;
+    if (preserve_) for (int index : packet_.state) {
+      auto& host = packet_.host[index];
+      if (!host.zero) host.snapshot = upload(packet_.inputs[index].data, host.bytes, false, cudaMemcpyDeviceToDevice);
+    }
+    preserve_bytes_ = upload.bytes - resident_bytes_;
   }
 
   cudaError_t EnqueueClocks(int nsteps) {
-    return BeamzNativeAdvanceClocks(
-        stream_.value, static_cast<int*>(base_inputs_[monitor_offset_ + 14].data),
-        static_cast<int*>(base_inputs_[monitor_offset_ + 15].data),
-        static_cast<const float*>(base_inputs_[monitor_offset_ + 13].data),
-        static_cast<float*>(clock_time_->data), attributes_.dt, nsteps);
+    const auto* monitor = packet_.inputs.data() + packet_.monitor;
+    return BeamzNativeAdvanceClocks(stream_.value, static_cast<int*>(monitor[kMonitorCurrentStepInput].data),
+        static_cast<int*>(monitor[kMonitorElapsedStepsInput].data),
+        static_cast<const float*>(monitor[kMonitorTimeInput].data), clock_time_, packet_.attributes.dt, nsteps);
   }
 
   void UpdateClocks(int nsteps) {
@@ -3165,11 +3063,10 @@ class NativeSession {
 
 #if BEAMZ_CUDA_NATIVE_MOVING
   size_t moving_uniform_bulk_=0,moving_uniform_noio_=0,moving_uniform_observer_=0,moving_uniform_prefix_bytes_=0;
-  bool moving_ready_=false;
+  bool moving_ready_ = false, volume_boundaries_ = false;
   size_t retired_coefficient_host_bytes_=0;
   size_t moving_extra_bytes_ = 0;
   MovingFootprint moving_storage_{};
-  const int32_t*moving_index_offsets_=nullptr;
   std::array<int,3> moving_cut_{-1,-1,-1};
   BeamzNativeMovingMacroSlab moving_macro_slab_;
   BeamzNativeMovingPlan moving_plan_;
@@ -3178,31 +3075,32 @@ class NativeSession {
   bool moving_direct_submission_=false;
   BeamzNativeMovingWorkspace moving_workspace_{};
   std::vector<beamz::cuda::moving::SourceCell> moving_source_cells_;
-  std::vector<BeamzBuffer> moving_recorder_indices_;
-  BeamzBuffer moving_remapped_{};
-  int moving_index_width_=4;
+  struct MovingDft {
+    BeamzLaunch magnetic, electric;
+    BeamzDftGroupLaunch monitors;
+    float* phases;
+    const int32_t *offsets, *remapped;
+    int width;
+  };
+  std::unique_ptr<MovingDft> moving_dft_;
   uint64_t moving_dft_tiles_=0;
   DeviceUploads moving_uploads_;
   size_t retired_upload_host_bytes_=0;
   uint64_t moving_plan_id_=0;
 #if BEAMZ_CUDA_NATIVE_MOVING_PARALLEL_POLICIES
-  std::vector<std::unique_ptr<Stream>>moving_policy_streams_;
-  std::vector<std::unique_ptr<MovingDependencyEvent>>moving_policy_done_;
-  std::unique_ptr<MovingDependencyEvent>moving_policy_fork_;
+  using Policies = std::array<MovingPolicy, 6>;
+  std::unique_ptr<Policies> policies_;
+  std::unique_ptr<Event> moving_policy_fork_;
 #endif
 #endif
   bool allow_peer_packets_=true;
   int rolling_band_=0, moving_macros_=kSlabMacros;
-  BeamzProgramAttributes attributes_;
+  PreparedPacket packet_;
   mutable std::mutex mutex_;
-  float*moving_temporal_dft_phases_=nullptr;
   bool preserve_ = false, mstep_ = true, generated_ = false, shard_layout_ = false, closed_ = false;
-  int graph_count_ = 0;
-  int source_offset_ = 0, monitor_offset_ = 0;
   int initial_step_ = 0, initial_elapsed_ = 0, step_ = 0, elapsed_ = 0;
   int last_nsteps_ = 0;
   uint64_t runs_ = 0;
-  float origin_ = 0;
   size_t resident_bytes_ = 0, preserve_bytes_ = 0;
   std::shared_ptr<std::atomic<size_t>> checkpoint_bytes_ = std::make_shared<std::atomic<size_t>>(0);
   size_t immutable_aliases_=0,immutable_gpu_alias_bytes_=0,immutable_host_alias_bytes_=0;
@@ -3212,31 +3110,28 @@ class NativeSession {
   std::unique_ptr<ShardResources> shard_;
   struct ChunkEvents { Event start, ready, finished; };
   Event start_, end_;
-  std::vector<std::unique_ptr<ChunkEvents>> chunk_events_;
-  std::vector<HostBuffer> host_;
-  std::set<int>deferred_scratch_;
-  std::vector<std::unique_ptr<DeviceMemory>> allocations_;
-  std::unique_ptr<DeviceMemory> clock_time_;
+  std::deque<ChunkEvents> chunk_events_;
+  DeviceUploads allocations_;
+  float* clock_time_ = nullptr;
   std::array<const double*, 3> diagnostic_interpolation_{};
   std::array<int, 3> diagnostic_ownership_{-1, 0, 0};
   double diagnostic_domain_measure_ = 0;
   std::vector<BeamzDiagnosticMaterial> diagnostic_materials_;
   DeviceUploads diagnostics_;
   BeamzDiagnosticPartial* diagnostic_partials_ = nullptr;
-  struct MonitorDiagnosticRow { size_t offset, previous; int frequencies, points; };
-  std::vector<MonitorDiagnosticRow> monitor_diagnostic_rows_;
-  std::unique_ptr<DeviceMemory> monitor_previous_, monitor_partials_, monitor_residual_;
-  size_t monitor_diagnostic_bytes_ = 0, monitor_previous_values_ = 0;
-  int monitor_real_ = 0, monitor_imag_ = 0;
-  bool monitor_diagnostic_ready_ = false;
+  struct MonitorReduction {
+    struct Row { size_t offset, previous; int frequencies, points; };
+    std::vector<Row> rows;
+    DeviceUploads storage;
+    const float *real = nullptr, *imag = nullptr;
+    float *previous = nullptr, *previous_imag = nullptr;
+    BeamzDftNorms* partials = nullptr;
+    BeamzDftResidual* residual = nullptr;
+    bool ready = false;
+  } monitor_;
   bool clamp_source_tails_ = false;
-  std::vector<std::pair<int, std::unique_ptr<DeviceMemory>>> snapshots_;
-  std::set<int> persistent_;
-  std::set<int> zero_reset_;
-  std::vector<BeamzBuffer> base_inputs_, outputs_;
-  const BeamzBuffer* current_ = nullptr;
-  const BeamzBuffer* other_ = nullptr;
-  std::vector<int> output_aliases_;
+  std::vector<BeamzBuffer> outputs_;
+  BeamzProgramStorage launch_;
 };
 
 }  // namespace
@@ -3258,22 +3153,38 @@ nb::dict CompiledDeviceInfo(int device){
 }
 
 void RegisterNativeCuda(nb::module_& module) {
- module.attr("compiled_electric_coefficient_math")="cuda_fast_divide_f32";
- module.attr("compiled_tensor_diagnostics")=true;
- module.attr("compiled_coefficient_staging_bytes")=32<<20;
- module.attr("compiled_general_ordinary")=true;module.attr("compiled_immutable_aliases")=true;module.attr("compiled_compact_temporal_indices")=true;
- module.attr("compiled_clamped_source_tails") = true;
-  module.attr("compiled_compact_dft_components") = true;
+  module.attr("__version__") = kComponentVersion;
+  module.attr("__abi_version__") = kAbiVersion;
+  for (const char* capability : {
+      "compiled_tensor_diagnostics", "compiled_general_ordinary", "compiled_immutable_aliases",
+      "compiled_compact_temporal_indices", "compiled_clamped_source_tails", "compiled_compact_dft_components",
+      "compiled_rectilinear", "compiled_one_field_bank", "compiled_zero_descriptors", "compiled_shard_rows",
+      "generated_ordinary", "temporal_dft", "unified_temporal", "moving_key_only_observations",
+      "moving_observation_row_rank", "moving_terminal_e_pruning", "moving_unified_sources",
+      "compiled_rolling_tiles", "compiled_rolling_material_trace", "compiled_rolling_volume_windows",
+      "compiled_rolling_source_bounds", "compiled_boundary_acquisition", "moving_block_uniform_e",
+      "dynamic_macro_pipeline", "native_lazy_mstep_scratch", "moving_noio_uniform_e",
+      "moving_observer_uniform_1024", "moving_compact_observer_dispatch", "moving_compact_noio_dispatch",
+      "moving_noio_axis_bundle", "moving_noio_uniform_1024", "moving_noio_uniform_isotropic_only",
 #if BEAMZ_CUDA_NATIVE_SPARSE_OBSERVATION
-  module.attr("compiled_ragged_dft_gather") = true;
+      "compiled_ragged_dft_gather",
 #endif
+#if BEAMZ_CUDA_NATIVE_MOVING
+      "compiled_temporal_boundary_widths", "compiled_temporal_packet_links", "compiled_transparent_halos",
+      "compiled_shard_resource_cuts", "compiled_temporal_sources", "compiled_temporal_recorders",
+      "compiled_temporal_diagonal_materials", "compiled_temporal_tensor", "compiled_budgeted_overlap",
+      "compiled_observation_spacing",
+#endif
+      "jax_independent"}) module.attr(capability) = true;
+  module.attr("compiled_electric_coefficient_math") = "cuda_fast_divide_f32";
+  module.attr("compiled_coefficient_staging_bytes") = 32 << 20;
  module.def("electric_coefficient_table",[](nb::object values,float dt,float eps0){
    auto numpy=nb::module_::import_("numpy");
-   auto input=Describe(values,numpy,false);
+   auto input=Describe(values,numpy);
    if(input.descriptor.rank!=1||input.descriptor.element_type!=kBeamzF32||input.descriptor.dims[0]<1||input.descriptor.dims[0]>INT32_MAX)
      throw std::invalid_argument("A nonempty contiguous FP32 material table is required");
    auto output=numpy.attr("empty")(nb::make_tuple(input.descriptor.dims[0]),numpy.attr("float32"));
-   auto destination=Describe(output,numpy,false);
+   auto destination=Describe(output,numpy);
    {
      nb::gil_scoped_release release;
      const size_t size=input.descriptor.dims[0],capacity=std::min(size,size_t(1)<<22);
@@ -3282,21 +3193,19 @@ void RegisterNativeCuda(nb::module_& module) {
        Check(cudaMemcpyAsync(source.data,static_cast<const float*>(input.data)+start,bytes,cudaMemcpyHostToDevice,stream.value),"upload epsilon table");
        Check(BeamzEnqueueElectricCoefficients(stream.value,static_cast<const float*>(source.data),static_cast<float*>(target.data),int(count),dt,eps0),"lower electric coefficient table");
        Check(cudaMemcpyAsync(static_cast<float*>(const_cast<void*>(destination.data))+start,target.data,bytes,cudaMemcpyDeviceToHost,stream.value),"download electric coefficient table");
-       Check(cudaStreamSynchronize(stream.value),"finish electric coefficient tile");
+       stream.Finish("finish electric coefficient tile");
      }
    }
    return output;
  },"epsilon"_a,"dt"_a,"eps0"_a);
 
- module.attr("compiled_rectilinear")=true;module.attr("compiled_trail_surface_points")=beamz::cuda::moving::kTrailSurfacePoints;
- module.attr("compiled_one_field_bank")=true;
+  module.attr("compiled_trail_surface_points") = beamz::cuda::moving::kTrailSurfacePoints;
   nb::class_<CompiledZeroBuffer>(module,"ZeroBuffer")
     .def(nb::init<std::vector<int64_t>,std::string>(),"shape"_a,"dtype"_a="float32")
     .def_prop_ro("shape",[](const CompiledZeroBuffer&z){return nb::cast(z.shape);})
     .def_prop_ro("dtype",[](const CompiledZeroBuffer&z){return nb::module_::import_("numpy").attr("dtype")(z.dtype);})
     .def_prop_ro("nbytes",&CompiledZeroBuffer::nbytes)
     .def_prop_ro("size",[](const CompiledZeroBuffer&z){return z.elements;});
-  module.attr("compiled_zero_descriptors")=true;
 
   module.def("device_info",&CompiledDeviceInfo,"ordinal"_a=-1);
   module.def("_device_count", []{
@@ -3312,50 +3221,27 @@ void RegisterNativeCuda(nb::module_& module) {
   });
   module.attr("compiled_depths")=nb::make_tuple(4,8,12,16,20,24,28,32);
   module.attr("compiled_program_sha256")=BEAMZ_CUDA_PHYSICS_SHA256;
-  module.attr("generated_ordinary")=true;module.attr("temporal_dft")=true;module.attr("compiled_dft_frequency_batch")=8;module.attr("compiled_cta_threads")=1024;module.attr("compiled_shared_bytes")=51812;module.attr("compiled_profile_shared_bytes")=55268;module.attr("compiled_source_shared_bytes")=58744;module.attr("compiled_owned_zyx")=nb::make_tuple(7,15,31);
-  module.attr("unified_temporal")=true;module.attr("moving_key_only_observations")=true;module.attr("moving_observation_row_rank")=true;
-  module.attr("moving_terminal_e_pruning")=true;
-  module.attr("moving_unified_sources")=true;
-  module.attr("compiled_rolling_tiles")=true;
-  module.attr("compiled_rolling_material_trace")=true;
-  module.attr("compiled_rolling_volume_windows")=true;
-  module.attr("compiled_rolling_source_bounds")=true;
-  module.attr("compiled_boundary_acquisition")=true;
-  module.attr("moving_block_uniform_e")=true;
- module.attr("moving_macro_slab_count")=kSlabMacros;module.attr("moving_raw_ring_slots")=3;module.attr("compiled_raw_slots")=nb::make_tuple(2,3,4,6,8,12,16);module.attr("dynamic_macro_pipeline")=true;module.attr("native_lazy_mstep_scratch")=true;
-  module.attr("moving_noio_uniform_e")=true;
-  module.attr("moving_observer_uniform_1024")=true;
-  module.attr("moving_compact_observer_dispatch")=true;
-  module.attr("moving_compact_noio_dispatch")=true;
-  module.attr("moving_noio_uniform_gated")=false;
-  module.attr("moving_noio_axis_bundle")=true;
-  module.attr("moving_noio_uniform_1024")=true;
-  module.attr("moving_noio_uniform_threads")=1024;
-  module.attr("moving_noio_uniform_isotropic_only")=true;
-  module.attr("__version__") = kComponentVersion;
-  module.attr("__abi_version__") = kAbiVersion;
+  module.attr("compiled_dft_frequency_batch") = beamz::cuda::temporal::kDftFrequencyBatch;
+  module.attr("compiled_cta_threads") = 1024;
+  module.attr("compiled_shared_bytes") = 51812;
+  module.attr("compiled_profile_shared_bytes") = 55268;
+  module.attr("compiled_source_shared_bytes") = 58744;
+  module.attr("compiled_owned_zyx") = nb::make_tuple(7, 15, 31);
+  module.attr("moving_macro_slab_count") = kSlabMacros;
+  module.attr("moving_raw_ring_slots") = 3;
+  module.attr("compiled_raw_slots") = nb::make_tuple(2, 3, 4, 6, 8, 12, 16);
+  module.attr("moving_noio_uniform_gated") = false;
+  module.attr("moving_noio_uniform_threads") = 1024;
   module.attr("full_intermediates") = bool(BEAMZ_CUDA_MSTEP_FULL_INTERMEDIATES);
   module.attr("moving")=bool(BEAMZ_CUDA_NATIVE_MOVING);
 #if BEAMZ_CUDA_NATIVE_MOVING
-  module.attr("compiled_temporal_boundary_widths") = true;
   module.attr("temporal_peer_staging_bytes") = beamz::cuda::halo::kEndpointBytes;
-  module.attr("compiled_temporal_packet_links") = true;
-  module.attr("compiled_transparent_halos") = true;
-  module.attr("compiled_shard_resource_cuts") = true;
-  module.attr("compiled_temporal_sources") = true;
-  module.attr("compiled_temporal_recorders") = true;
-  module.attr("compiled_temporal_diagonal_materials") = true;
-  module.attr("compiled_temporal_tensor") = true;
-  module.attr("compiled_budgeted_overlap")=true;
-  module.attr("compiled_observation_spacing")=true;
   module.def("moving_resource_plan",&MovingResourcePlan,"inputs"_a,"depth"_a=16,"raw_slots"_a=3,"scatters"_a=nb::tuple(),"recorders"_a=nb::tuple(),"tensor"_a=false,"budget"_a=SIZE_MAX,"minimum_overlap"_a=0,"scheduling_sms"_a=0,"macro_slab_count"_a=kSlabMacros,"partition_cut"_a=std::array<int,3>{-1,-1,-1},"boundary_code"_a=0,"rolling_band"_a=0);
 #endif
-  module.attr("jax_independent") = true;
   module.attr("deep_d4") = false;
   module.attr("deep_admission_kind") = -1;
   module.def("deep_observation_plan", &DeepObservationPlan,
               "field_shapes"_a, "packed_indices"_a);
-  module.attr("compiled_shard_rows") = true;
   nb::class_<NativeSession>(module, "NativeSession")
       .def(nb::init<nb::sequence, nb::dict, bool, std::string, bool>(),
            "inputs"_a, "attributes"_a, "preserve_inputs"_a=false,

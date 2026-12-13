@@ -17,16 +17,23 @@ _TRANSFORM_STATIC_ARGS = (
 )
 
 
+def _conic_kernel(radius, ndim, xp):
+    # Sum sparse axes so a 3D filter only materializes the final distance grid.
+    axes = xp.ogrid[(slice(-radius, radius + 1),) * ndim]
+    if xp is jnp:
+        axes = reversed(axes)
+    distance = xp.sqrt(sum(axis**2 for axis in axes))
+    weights = xp.maximum(0.0, 1.0 - distance / radius)
+    return weights / xp.sum(weights)
+
+
 @partial(jax.jit, static_argnames=["radius"])
 def generate_conic_kernel(radius: int):
     """
     Generate a 2D conic kernel (linear decay).
     w(r) = max(0, 1 - r/R)
     """
-    radius = int(max(1, radius))
-    y, x = jnp.ogrid[-radius : radius + 1, -radius : radius + 1]
-    weights = jnp.maximum(0.0, 1.0 - jnp.sqrt(x**2 + y**2) / radius)
-    return weights / jnp.sum(weights)
+    return _conic_kernel(int(max(1, radius)), 2, jnp)
 
 
 @partial(jax.jit, static_argnames=["radius"])

@@ -123,7 +123,7 @@ void BeamzProgramStorage::Bind(const BeamzProgramAttributes& attributes,
   const auto* monitor = inputs + attributes.MonitorOffset();
   const auto& clock = monitor[attributes.monitor_packet ? kMonitorCurrentStepInput : 0];
   const auto* source = inputs + attributes.SourceOffset();
-  for (int index = 0; index < kSourceGroupCount; ++index, source += kSourceGroupBufferCount) {
+  for (int index = 0; index < int(kSourceGroupCount); ++index, source += kSourceGroupBufferCount) {
     auto& group = groups[index];
     group.coefficients = source[kSourceGroupCoefficientsInput];
     group.waveforms = source[kSourceGroupWaveformsInput];

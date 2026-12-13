@@ -3,28 +3,62 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING as TYPE_CHECKING
+from typing import Literal, cast, get_args
 
 import numpy as np
 
 from beamz.const import LIGHT_SPEED
-from beamz.lattice import component_axis_offsets_3d
+from beamz.lattice import component_axis_offsets_3d, plane_axes_3d
 
-if TYPE_CHECKING:
-    from .discrete import ComponentIndex
+AxisName = Literal["x", "y", "z"]
+DirectionName = Literal["+x", "-x", "+y", "-y", "+z", "-z"]
+ComponentIndex = tuple[slice | int, slice | int, slice | int]
+SIGNED_AXES = frozenset(get_args(DirectionName))
+AXES: tuple[AxisName, AxisName, AxisName] = ("x", "y", "z")
+CYCLIC_AXES: dict[AxisName, tuple[AxisName, AxisName]] = {
+    "x": ("y", "z"),
+    "y": ("z", "x"),
+    "z": ("x", "y"),
+}
 
 _TANGENTIAL_COMPONENTS = {
-    "x": ("Ey", "Ez", "Hz", "Hy"),
-    "y": ("Ez", "Ex", "Hx", "Hz"),
-    "z": ("Ex", "Ey", "Hy", "Hx"),
+    axis: ("E" + first, "E" + second, "H" + second, "H" + first)
+    for axis, (first, second) in CYCLIC_AXES.items()
 }
+
+
+def solver_axes(axis: str) -> tuple[AxisName, AxisName]:
+    """Cartesian tangents, distinct from storage order and the cyclic flux basis."""
+    return cast(tuple[AxisName, AxisName], plane_axes_3d(axis)[::-1])
+
+
+def _direction_sign(direction: str) -> float:
+    return 1.0 if str(direction).startswith("+") else -1.0
+
+
+def _dominant_phase(field: np.ndarray) -> float:
+    flat = np.asarray(field, dtype=np.complex128).reshape(-1)
+    return float(np.angle(flat[np.argmax(abs(flat))])) if flat.size else 0.0
 
 
 def _axis_index(indices: ComponentIndex | None, axis: str) -> int | None:
     if indices is None:
         return None
-    value = indices[{"x": 2, "y": 1, "z": 0}[axis]]
+    value = indices["zyx".index(axis)]
     return None if isinstance(value, slice) else int(value)
+
+
+def _axis_positions(component, indices, axis, resolution, grid, *, extend=False):
+    """Carrier coordinates on the compact launch lattice, including wall padding."""
+    stagger = component_axis_offsets_3d(component)[axis]
+    if grid is None:
+        return (indices + (0.5 + stagger)) * float(resolution)
+    positions = grid.axis_edges(axis)[1:] if stagger else grid.centers(axis)
+    clipped = np.clip(indices, 0, len(positions) - 1)
+    if extend:
+        return positions[clipped] + (indices - clipped) * grid.cell_widths(axis)[-1]
+    return positions[clipped]
 
 
 def _axis_coordinate(
@@ -32,15 +66,7 @@ def _axis_coordinate(
 ) -> float:
     if index is None:
         return 0.0
-    offset = 0.5 + component_axis_offsets_3d(component)[axis]
-    if grid is not None:
-        coordinates = (
-            np.asarray(grid.axis_edges(axis), dtype=float)[1:]
-            if offset == 1.0
-            else np.asarray(grid.centers(axis), dtype=float)
-        )
-        return float(coordinates[int(np.clip(index, 0, coordinates.size - 1))])
-    return (int(index) + offset) * float(resolution)
+    return float(_axis_positions(component, int(index), axis, resolution, grid))
 
 
 def _numeric_wave_number(
@@ -104,6 +130,18 @@ def _modal_power(
     return float(overlap.real)
 
 
+_TINY = float(np.finfo(float).tiny)
+
+
+def _unit_amplitude(power, *, minimum=_TINY, max_scale=None):
+    if not minimum < abs(power) < np.inf:
+        return 1.0
+    scale = np.sqrt(1.0 / abs(power))
+    if max_scale is not None:
+        scale = np.clip(scale, 1.0 / max_scale, max_scale)
+    return float(scale)
+
+
 def _normalize_profiles(
     profiles: dict[str, np.ndarray],
     axis: str,
@@ -113,10 +151,8 @@ def _normalize_profiles(
     max_scale: float | None = None,
 ) -> float:
     power = _modal_power(profiles, axis, measure, direction_sign)
-    if np.isfinite(power) and abs(power) > np.finfo(float).tiny:
-        scale = np.sqrt(1.0 / abs(power))
-        if max_scale is not None:
-            scale = np.clip(scale, 1.0 / max_scale, max_scale)
+    scale = _unit_amplitude(power, max_scale=max_scale)
+    if np.finfo(float).tiny < abs(power) < np.inf:
         for name, values in profiles.items():
             profiles[name] = np.asarray(values, dtype=np.complex128) * scale
     return power

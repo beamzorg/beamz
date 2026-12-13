@@ -10,6 +10,8 @@ from typing import Any
 import jax.numpy as jnp
 import numpy as np
 
+from beamz.constitutive import _as_material
+
 
 @dataclass(frozen=True)
 class InterfacePlan:
@@ -27,22 +29,53 @@ class InterfacePlan:
     shape: tuple[int, ...]
 
 
+def _trapezoid(pairs, dt):
+    poles, residues = np.asarray(pairs, dtype=complex).T
+    scaled = dt * poles
+    denominator = 2 - scaled
+    return (2 + scaled) / denominator, dt * residues / denominator
+
+
+def _pole_coefficients(decay, drive, axis, complex_fields, shape=None):
+    # A complex field drives conjugate poles independently.
+    response = 2 * drive.real.sum(axis=axis)
+    if complex_fields:
+        decay = np.concatenate((decay, decay.conj()), axis=axis)
+        drive = np.concatenate((drive, drive.conj()), axis=axis)
+    shape = shape or decay.shape
+    return (
+        jnp.asarray(decay.reshape(shape), jnp.complex64),
+        jnp.asarray(drive.reshape(shape), jnp.complex64),
+        response,
+    )
+
+
+def _pole_sum(values, axis, complex_fields):
+    total = jnp.sum(values, axis=axis)
+    return total if complex_fields else 2 * jnp.real(total)
+
+
+def _seam_widths(shape, cell_shape, periodic_axes, geometry):
+    axes = "zyx"[-len(shape) :]
+    for axis in sorted(periodic_axes):
+        if shape[axis] == cell_shape[axis] + 1:
+            widths = (1.0,) if geometry is None else geometry.cell_widths(axes[axis])
+            yield axis, widths[0], widths[-1]
+
+
 def _periodic_copies(interface, shape, periodic_axes, geometry):
     indices = np.asarray(interface.indices)
     fractions = np.asarray(interface.fractions)
     weights = np.asarray(interface.normal_squared)
-    for axis in sorted(periodic_axes):
-        if shape[axis] != geometry.shape_zyx[-len(shape) :][axis] + 1:
-            continue
+    cells = geometry.shape_zyx[-len(shape) :] if periodic_axes else ()
+    for axis, low, high in _seam_widths(shape, cells, periodic_axes, geometry):
         coordinates = np.array(np.unravel_index(indices, shape))
         first = coordinates[axis] == 0
         last = coordinates[axis] == shape[axis] - 1
         seam = first | last
         if not np.any(seam):
             continue
-        physical_axis = ("zyx" if len(shape) == 3 else "yx")[axis]
-        widths = geometry.cell_widths(physical_axis)
-        factors = np.where(first, widths[0], widths[-1]) / (widths[0] + widths[-1])
+        factors = np.where(first, low, high) / (low + high)
         weights = weights * np.where(seam, factors, 1)
         mirrors = coordinates[:, seam].copy()
         mirrors[axis] = shape[axis] - 1 - mirrors[axis]
@@ -60,21 +93,16 @@ def compile_interfaces(grid, dt, periodic_axes, *, complex_fields=False):
         indices, fractions, weights = _periodic_copies(
             interface, shape, periodic_axes, grid.geometry
         )
-        pole_lists: list[Any] = [getattr(m, "poles", ()) for m in interface.materials]
-        max_poles = max(map(len, pole_lists))
-        a = np.zeros((len(pole_lists), max_poles, 1), dtype=np.complex128)
+        media = interface.materials
+        pole_lists: list[Any] = [getattr(medium, "poles", ()) for medium in media]
+        a = np.zeros((len(pole_lists), max(map(len, pole_lists)), 1), dtype=complex)
         b = np.zeros_like(a)
-        for j, poles in enumerate(pole_lists):
-            for k, (pole, residue) in enumerate(poles):
-                a[j, k, 0] = (2 + dt * pole) / (2 - dt * pole)
-                b[j, k, 0] = dt * residue / (2 - dt * pole)
-        epsilon = np.array([float(m.permittivity) for m in interface.materials])[
-            :, None
-        ]
-        response = 2 * b.real.sum(axis=1)
-        if complex_fields:
-            a = np.concatenate((a, a.conj()), axis=1)
-            b = np.concatenate((b, b.conj()), axis=1)
+        for row, poles in enumerate(pole_lists):
+            if len(poles):
+                part = (row, slice(len(poles)), 0)
+                a[part], b[part] = _trapezoid(poles, dt)
+        epsilon = np.array([medium.permittivity for medium in media], float)[:, None]
+        a, b, response = _pole_coefficients(a, b, 1, complex_fields)
         if np.any(epsilon + response <= 0):
             raise ValueError(
                 "Dispersive interface has a nonpositive constituent step denominator."
@@ -86,15 +114,15 @@ def compile_interfaces(grid, dt, periodic_axes, *, complex_fields=False):
             InterfacePlan(
                 component=component,
                 indices=jnp.asarray(indices, dtype=jnp.int32),
-                fractions=jnp.asarray(fractions, dtype=jnp.float32),
-                weight=jnp.asarray(weights, dtype=jnp.float32),
-                epsilon=jnp.asarray(epsilon, dtype=jnp.float32),
-                a=jnp.asarray(a, dtype=jnp.complex64),
-                b=jnp.asarray(b, dtype=jnp.complex64),
-                response=jnp.asarray(response, dtype=jnp.float32),
-                harmonic_inf=jnp.asarray(harmonic_inf, dtype=jnp.float32),
-                harmonic_step=jnp.asarray(harmonic_step, dtype=jnp.float32),
-                delta=jnp.asarray(delta, dtype=jnp.float32),
+                fractions=_as_material(fractions),
+                weight=_as_material(weights),
+                epsilon=_as_material(epsilon),
+                a=a,
+                b=b,
+                response=_as_material(response),
+                harmonic_inf=_as_material(harmonic_inf),
+                harmonic_step=_as_material(harmonic_step),
+                delta=_as_material(delta),
                 shape=(len(pole_lists), a.shape[1], len(indices)),
             )
         )
@@ -103,15 +131,13 @@ def compile_interfaces(grid, dt, periodic_axes, *, complex_fields=False):
 
 def interface_history(plan, q, old_e, *, complex_fields=False):
     e = old_e.reshape(-1)[plan.indices]
-    total = jnp.sum(q, axis=1)
-    polarization = total if complex_fields else 2 * jnp.real(total)
+    polarization = _pole_sum(q, 1, complex_fields)
     normal_p = plan.harmonic_inf * jnp.sum(
         plan.fractions * polarization / plan.epsilon, axis=0
     )
     normal_d = plan.harmonic_inf * e + normal_p
     local_old = (normal_d - polarization) / plan.epsilon
-    total = jnp.sum(plan.a * q, axis=1)
-    h = (total if complex_fields else 2 * jnp.real(total)) + plan.response * local_old
+    h = _pole_sum(plan.a * q, 1, complex_fields) + plan.response * local_old
     harmonic_h = plan.harmonic_step * jnp.sum(
         plan.fractions * h / (plan.epsilon + plan.response), axis=0
     )

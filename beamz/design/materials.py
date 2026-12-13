@@ -19,6 +19,29 @@ class MaterialProtocol(Protocol):
 
 _UNSET = object()
 
+
+def _frequency_range(values):
+    band = tuple(map(float, values))
+    if len(band) != 2 or not 0 < band[0] < band[1] < np.inf:
+        raise ValueError("frequency_range must contain increasing positive Hz.")
+    return band
+
+
+def _frequencies(values):
+    samples = np.asarray(values, dtype=float)
+    if not np.isfinite(samples).all() or np.any(samples <= 0):
+        raise ValueError("Frequencies must be finite and positive.")
+    return samples
+
+
+def _static_values(material, defaults=(None, None, None)):
+    names = ("permittivity", "permeability", "conductivity")
+    return tuple(
+        getattr(material, name, fallback)
+        for name, fallback in zip(names, defaults, strict=True)
+    )
+
+
 # Both static materials and frequency-dependent poles store xx, yy, zz, xy, xz, yz.
 _PACKED_ENTRIES = ((0, 1, 2, 0, 0, 1), (0, 1, 2, 1, 2, 2))
 _MATRIX_INDEX = np.array(((0, 3, 4), (3, 1, 5), (4, 5, 2)))
@@ -54,13 +77,11 @@ def _tensor(
     packed = _packed_from_any(value, name, scaled=False)
     if not np.isfinite(packed).all():
         raise ValueError(f"{name} must contain finite values.")
-    matrix = packed[_MATRIX_INDEX]
-    eigenvalues = np.linalg.eigvalsh(matrix)
-    scale = max(1.0, float(np.max(np.abs(matrix))))
-    tolerance = 64.0 * np.finfo(float).eps * scale
-    if positive_definite and np.any(eigenvalues <= tolerance):
+    minimum = np.linalg.eigvalsh(packed[_MATRIX_INDEX])[0]
+    tolerance = 64.0 * np.finfo(float).eps * np.abs(packed).max(initial=1.0)
+    if positive_definite and minimum <= tolerance:
         raise ValueError(f"{name} must be positive definite.")
-    if not positive_definite and np.any(eigenvalues < -tolerance):
+    if not positive_definite and minimum < -tolerance:
         raise ValueError(f"{name} must be positive semidefinite.")
     return tuple(packed.tolist())
 
@@ -102,14 +123,12 @@ class Material:
             raise TypeError("Pass only one of permittivity or epsilon_r.")
         if permeability is not _UNSET and mu_r is not _UNSET:
             raise TypeError("Pass only one of permeability or mu_r.")
-        if epsilon_r is not _UNSET:
-            permittivity = epsilon_r
-        if mu_r is not _UNSET:
-            permeability = mu_r
-        eps = 1.0 if permittivity is _UNSET else permittivity
-        mu = 1.0 if permeability is _UNSET else permeability
-        object.__setattr__(self, "_epsilon_r", _tensor(eps, "permittivity"))
-        object.__setattr__(self, "_mu_r", _tensor(mu, "permeability"))
+        eps = permittivity if epsilon_r is _UNSET else epsilon_r
+        mu = permeability if mu_r is _UNSET else mu_r
+        epsilon = _tensor(1.0 if eps is _UNSET else eps, "permittivity")
+        magnetic = _tensor(1.0 if mu is _UNSET else mu, "permeability")
+        object.__setattr__(self, "_epsilon_r", epsilon)
+        object.__setattr__(self, "_mu_r", magnetic)
         sigma = _tensor(conductivity, "conductivity", positive_definite=False)
         object.__setattr__(self, "_conductivity", sigma)
 

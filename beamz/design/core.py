@@ -1,20 +1,24 @@
 from dataclasses import dataclass, field
 from itertools import chain
-from typing import Any, cast
+from typing import Any, Iterator, cast
 
-import numpy as np
 from shapely.geometry import Polygon as ShapelyPolygon
 from shapely.ops import unary_union
 
 from beamz._cache_tokens import cache_token
 from beamz.const import µm
-from beamz.design.materials import Material, MaterialProtocol
-from beamz.design.structures import (
-    Polygon,
-    Ring,
-)
+from beamz.design.materials import Material, MaterialProtocol, _static_values
+from beamz.design.structures import Polygon, Ring, Structure, _positive
 
 _DEFAULT_DOMAIN_SIZE = object()
+
+
+def _polygon_parts(area) -> Iterator[tuple[tuple, tuple]]:
+    for part in getattr(area, "geoms", (area,)):
+        if part.geom_type == "Polygon" and not part.is_empty:
+            polygon = cast(ShapelyPolygon, part)
+            holes = tuple(tuple(ring.coords[:-1]) for ring in polygon.interiors)
+            yield tuple(polygon.exterior.coords[:-1]), holes
 
 
 def _unify_polygons(structures: tuple) -> tuple:
@@ -35,10 +39,7 @@ def _unify_polygons(structures: tuple) -> tuple:
             key = (
                 material.cache_spec()
                 if hasattr(material, "cache_spec")
-                else tuple(
-                    getattr(material, k, None)
-                    for k in ("permittivity", "permeability", "conductivity")
-                )
+                else _static_values(material)
             )
             extrusion = tuple(getattr(shape, k, None) for k in placement)
             groups.setdefault((key, extrusion), {})[index] = polygon
@@ -50,10 +51,8 @@ def _unify_polygons(structures: tuple) -> tuple:
         merged = unary_union(list(group.values()))
         if merged.geom_type not in ("Polygon", "MultiPolygon"):
             continue
-        parts = cast(
-            tuple[ShapelyPolygon, ...], tuple(getattr(merged, "geoms", (merged,)))
-        )
-        if any(len(part.exterior.coords) < 4 for part in parts):
+        parts = tuple(_polygon_parts(merged))
+        if not parts or any(len(vertices) < 3 for vertices, _ in parts):
             continue
         first = next(iter(group))
         source = structures[first]
@@ -61,13 +60,8 @@ def _unify_polygons(structures: tuple) -> tuple:
         for index in group:
             result[index] = []
         result[first] = [
-            Polygon(
-                vertices=part.exterior.coords[:-1],
-                interiors=[ring.coords[:-1] for ring in part.interiors],
-                material=source.material,
-                **attributes,
-            )
-            for part in parts
+            Polygon(vertices, source.material, interiors=holes, **attributes)
+            for vertices, holes in parts
         ]
     return tuple(chain.from_iterable(result))
 
@@ -156,31 +150,20 @@ class Design:
         if not isinstance(material, MaterialProtocol):
             raise TypeError("Design background must satisfy MaterialProtocol.")
 
-        width = 4 * µm if width is default else float(cast(float, width))
-        height = 4 * µm if height is default else float(cast(float, height))
-        depth = 0.0 if depth is default else float(cast(float, depth))
-        if not np.isfinite(width) or width <= 0:
-            raise ValueError("Design width must be finite and positive.")
-        if not np.isfinite(height) or height <= 0:
-            raise ValueError("Design height must be finite and positive.")
-        if not np.isfinite(depth) or depth < 0:
-            raise ValueError("Design depth must be finite and non-negative.")
-
-        normalized_structures = tuple(structures)
-        for structure in normalized_structures:
-            self._validate_structure(structure)
-
-        object.__setattr__(self, "width", width)
-        object.__setattr__(self, "height", height)
-        object.__setattr__(self, "depth", depth)
+        for name, value in (("width", width), ("height", height), ("depth", depth)):
+            if value is default:
+                value = 0.0 if name == "depth" else 4 * µm
+            extent = _positive(f"Design {name}", value, allow_zero=name == "depth")
+            object.__setattr__(self, name, extent)
+        structures = tuple(structures)
+        for item in structures:
+            self._validate_structure(item)
         object.__setattr__(self, "background", material)
-        object.__setattr__(self, "structures", normalized_structures)
+        object.__setattr__(self, "structures", structures)
         object.__setattr__(self, "_centered_coordinates", centered)
 
     @staticmethod
     def _validate_structure(structure):
-        from beamz.design.structures import Structure
-
         if not isinstance(structure, Structure):
             raise TypeError(
                 "Design only accepts immutable geometry specs; pass sources and "

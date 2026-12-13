@@ -1,7 +1,6 @@
 """Accumulate linear DFT contributions locally; reduce at the scan boundary."""
 
 from functools import partial
-from typing import cast
 
 import jax
 import jax.numpy as jnp
@@ -34,8 +33,7 @@ def scan_local_dft(state, program, *, assemble=False):
     """
 
     def distribute(value):
-        owned = jnp.where(jax.lax.axis_index(MESH_AXIS) == 0, value, 0)
-        return cast(jax.Array, owned)[None, :]
+        return jnp.where(jax.lax.axis_index(MESH_AXIS) == 0, value[None, :], 0)
 
     convert = scan_local_map(program.sharding, distribute, assemble=assemble)
     return state._replace(
@@ -48,14 +46,14 @@ def accumulate_dft(program, mon, carry, fields, time, dt):
     from .observe import _accumulate_dft
 
     axis = program.sharding.layout.axis
-    spec = field_spec(axis)
+    carry_specs = (P(MESH_AXIS), P(MESH_AXIS), P())
     global_shapes = tuple(field.shape for field in fields)
 
     @partial(
         shard_map,
         mesh=program.sharding.mesh,
-        in_specs=(spec, P(MESH_AXIS), P(MESH_AXIS), P(), P(), P()),
-        out_specs=(P(MESH_AXIS), P(MESH_AXIS), P()),
+        in_specs=(field_spec(axis), *carry_specs, P(), P()),
+        out_specs=carry_specs,
     )
     def local(local_fields, re, im, weight, time, dt):
         re, im, weight = _accumulate_dft(

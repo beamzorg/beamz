@@ -1,6 +1,7 @@
 """Region-wise Yee material preparation for partitioned three-dimensional grids."""
 
 from collections.abc import Callable
+from math import prod
 from typing import Any
 
 import numpy as np
@@ -8,6 +9,12 @@ import numpy as np
 from beamz import lattice
 from beamz._region_array import TILE_BYTES, RegionArray, broadcast_base
 from beamz.const import EPS_0, MU_0
+
+_DTYPE = np.dtype(np.float32)
+
+
+def _fits_tile(shape):
+    return prod(shape) * _DTYPE.itemsize <= TILE_BYTES
 
 
 def sample_material(grid, component, shape):
@@ -21,7 +28,7 @@ def sample_material(grid, component, shape):
         bounds, indices = [], []
         for axis, key, n in zip("zyx", region, grid.shape, strict=True):
             if key.start == key.stop:
-                return np.empty(tuple(s.stop - s.start for s in region), np.float32)
+                return np.empty(lattice._YeeWindow(region).shape, np.float32)
             halo = int(component.startswith("E") and offsets[axis] == 0)
             start = min(n - 1, max(0, key.start - halo))
             bounds.append(slice(start, min(n, key.stop)))
@@ -36,13 +43,10 @@ def sample_material(grid, component, shape):
             1 if stride == 0 else n
             for n, stride in zip(shape, grid.strides, strict=True)
         )
-        if (
-            np.prod(base_shape, dtype=np.int64) * np.dtype(np.float32).itemsize
-            <= TILE_BYTES
-        ):
+        if _fits_tile(base_shape):
             values = read(tuple(slice(0, n) for n in base_shape))
             return np.broadcast_to(values, shape)
-    return RegionArray(tuple(shape), np.dtype(np.float32), read)
+    return RegionArray(shape, _DTYPE, read)
 
 
 def mapped_material(shape, function, *values):
@@ -54,18 +58,13 @@ def mapped_material(shape, function, *values):
     ):
         bases = tuple(broadcast_base(np.asarray(value)) for value in values)
         physical = np.broadcast_shapes(*(base.shape for base in bases))
-        if (
-            np.prod(physical, dtype=np.int64) * np.dtype(np.float32).itemsize
-            <= TILE_BYTES
-        ):
-            return np.broadcast_to(
-                np.asarray(function(*bases), dtype=np.float32), shape
-            )
-    return RegionArray(
-        tuple(shape),
-        np.dtype(np.float32),
-        lambda region: function(*(v if v.ndim == 0 else v[region] for v in values)),
-    )
+        if _fits_tile(physical):
+            return np.broadcast_to(np.asarray(function(*bases), np.float32), shape)
+
+    def read(region):
+        return function(*(value[region] if value.ndim else value for value in values))
+
+    return RegionArray(shape, _DTYPE, read)
 
 
 def build_region_materials(fields):

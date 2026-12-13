@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from dataclasses import fields, is_dataclass
+from dataclasses import fields
 from typing import Any
 
 import numpy as np
+
+from . import results
 
 FORMAT = "beamz.simulation.results/1"
 
@@ -23,8 +25,6 @@ def _classes():
     from beamz.devices.modes.specs import ModeSpec
     from beamz.devices.monitors.monitors import FieldMonitor, FluxMonitor, ModeMonitor
     from beamz.devices.sources import CANONICAL_SOURCE_TYPES, time
-
-    from . import results
 
     types = (
         RectilinearGrid,
@@ -51,18 +51,16 @@ def _classes():
 
 
 def save_results(result, path):
-    from .results import SimulationResults
-
-    if not isinstance(result, SimulationResults):
+    if not isinstance(result, results.SimulationResults):
         raise TypeError("Expected SimulationResults")
     registry = _classes()
-    arrays = {}
+    arrays, keys = {}, {}
 
     def encode(value: Any) -> Any:
         if isinstance(value, np.ndarray):
             if value.dtype.hasobject:
                 raise TypeError("Result archives cannot contain object arrays")
-            key = f"array_{len(arrays)}"
+            key = keys.setdefault(id(value), f"array_{len(arrays)}")
             arrays[key] = value
             return {"array": key}
         if isinstance(value, np.generic):
@@ -77,20 +75,23 @@ def save_results(result, path):
             return {"slice": [encode(v) for v in (value.start, value.stop, value.step)]}
         if isinstance(value, Mapping):
             return {"mapping": [[encode(k), encode(v)] for k, v in value.items()]}
-        if isinstance(value, (tuple, list)):
-            return {"tuple": [encode(v) for v in value]}
-        if isinstance(value, frozenset):
-            return {"frozenset": [encode(v) for v in value]}
-        if is_dataclass(value) and registry.get(type(value).__name__) is type(value):
-            return {
-                "class": type(value).__name__,
-                "fields": {
-                    f.name: encode(getattr(value, f.name))
-                    for f in fields(value)
-                    if f.init
-                },
-            }
-        raise TypeError(f"Unsupported result archive value: {type(value).__name__}")
+        if isinstance(value, (tuple, list, frozenset)):
+            tag = "frozenset" if isinstance(value, frozenset) else "tuple"
+            return {tag: list(map(encode, value))}
+        name = type(value).__name__
+        if registry.get(name) is not type(value):
+            raise TypeError(f"Unsupported result archive value: {name}")
+        members = {
+            item.name: getattr(value, item.name) for item in fields(value) if item.init
+        }
+        if isinstance(value, results.MonitorResults):
+            for key in ("dft_fields", "power_spectrum"):
+                if members["_raw_" + key] is members[key]:
+                    del members["_raw_" + key]
+        return {
+            "class": name,
+            "fields": {key: encode(item) for key, item in members.items()},
+        }
 
     manifest = {"format": FORMAT, "result": encode(result)}
     # Opening explicitly prevents numpy from silently appending another suffix.
@@ -101,8 +102,6 @@ def save_results(result, path):
 
 
 def load_results(path):
-    from .results import SimulationResults
-
     registry = _classes()
     with np.load(path, allow_pickle=False) as archive:
         manifest = json.loads(str(archive["manifest"]))
@@ -113,19 +112,19 @@ def load_results(path):
             if not isinstance(value, dict):
                 return value
             if "array" in value:
-                return np.array(archive[value["array"]], copy=True)
+                return archive[value["array"]]
             if "float" in value:
                 return float(value["float"])
             if "complex" in value:
-                return complex(*(decode(v) for v in value["complex"]))
+                return complex(*map(decode, value["complex"]))
             if "slice" in value:
-                return slice(*(decode(v) for v in value["slice"]))
+                return slice(*map(decode, value["slice"]))
             if "mapping" in value:
                 return {decode(k): decode(v) for k, v in value["mapping"]}
             if "tuple" in value:
-                return tuple(decode(v) for v in value["tuple"])
+                return tuple(map(decode, value["tuple"]))
             if "frozenset" in value:
-                return frozenset(decode(v) for v in value["frozenset"])
+                return frozenset(map(decode, value["frozenset"]))
             if "class" in value:
                 name = value["class"]
                 if name not in registry:
@@ -136,6 +135,6 @@ def load_results(path):
             raise ValueError("Invalid result archive record")
 
         result = decode(manifest["result"])
-    if not isinstance(result, SimulationResults):
+    if not isinstance(result, results.SimulationResults):
         raise ValueError("Archive does not contain SimulationResults")
     return result

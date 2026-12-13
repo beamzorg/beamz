@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from functools import partial
-from typing import cast
 
 import jax
 import jax.numpy as jnp
@@ -90,20 +89,16 @@ def _phase(state, ctx, coeffs, *, phase):
                 )
                 indices = positions - (origin if term.axis == axis else 0)
                 owned = (indices >= 0) & (indices < shape[term.axis])
-                reshape = [1, 1, 1]
-                reshape[term.axis] = lo + hi
                 selected = jnp.take(derivative, indices, axis=term.axis, mode="clip")
                 updated = term.b * memory + term.a * selected
-                next_memory = jnp.where(owned.reshape(reshape), updated, 0).astype(
-                    memory.dtype
-                )
+                masked = distributed.mask_axis(updated, owned, term.axis)
+                next_memory = masked.astype(memory.dtype)
                 correction = selected * (term.inv_kappa - 1) + next_memory
                 # Positive out-of-range indices are dropped; negative indices must
                 # never wrap around and modify the opposite physical boundary.
-                indices = cast(jax.Array, jnp.where(owned, indices, shape[term.axis]))
-                index: list[slice | jax.Array] = [slice(None)] * 3
-                index[term.axis] = indices
-                derivative = derivative.at[tuple(index)].add(correction, mode="drop")
+                indices = jnp.where(owned, indices, shape[term.axis])
+                index = (slice(None),) * term.axis + (indices,)
+                derivative = derivative.at[index].add(correction, mode="drop")
                 curl = curl + term.sign * derivative
                 next_memories.append(
                     distributed.pack_psi(original, next_memory, term, axis)

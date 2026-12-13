@@ -9,6 +9,7 @@ from beamz.analysis import mode_projection as _mp
 from beamz.analysis.data import analysis_inputs
 from beamz.analysis.modal_projection import colocation, geometry
 from beamz.analysis.modal_projection.diagnostics import (
+    _RECONSTRUCTION_DEFAULTS,
     _modal_projection_reconstruction_residual,
 )
 from beamz.devices._immutable import immutable_snapshot, readonly_array
@@ -39,13 +40,8 @@ class SParameterResult:
     diagnostics: Mapping[str, object]
 
     def __post_init__(self) -> None:
-        object.__setattr__(
-            self,
-            "s_matrix",
-            MappingProxyType(
-                {key: readonly_array(value) for key, value in self.s_matrix.items()}
-            ),
-        )
+        matrix = {key: readonly_array(value) for key, value in self.s_matrix.items()}
+        object.__setattr__(self, "s_matrix", MappingProxyType(matrix))
         object.__setattr__(self, "frequencies", readonly_array(self.frequencies))
         object.__setattr__(self, "diagnostics", immutable_snapshot(self.diagnostics))
 
@@ -91,24 +87,24 @@ def _port_name(port):
 
 
 def _normalize_ports(ports):
-    values = tuple(ports.values()) if isinstance(ports, Mapping) else tuple(ports)
-    if not values:
+    values = ports.values() if isinstance(ports, Mapping) else ports
+    by_name = {}
+    for port in values:
+        if not isinstance(port, Port):
+            raise TypeError(
+                f"ports must contain canonical Port objects; got {type(port).__name__}."
+            )
+        if port.name in by_name:
+            raise ValueError("Port names must be unique.")
+        by_name[port.name] = port
+    if not by_name:
         raise ValueError("ports must contain at least one Port.")
-    invalid = next((value for value in values if not isinstance(value, Port)), None)
-    if invalid is not None:
-        raise TypeError(
-            f"ports must contain canonical Port objects; got {type(invalid).__name__}."
-        )
-    if len({port.name for port in values}) != len(values):
-        raise ValueError("Port names must be unique.")
-    return {port.name: port for port in values}
+    return by_name
 
 
 def _normalize_output_port_names(output_ports, port_map):
     names = (
-        list(port_map)
-        if output_ports is None
-        else [_port_name(p) for p in output_ports]
+        list(port_map) if output_ports is None else list(map(_port_name, output_ports))
     )
     missing = [name for name in names if name not in port_map]
     if missing:
@@ -133,22 +129,20 @@ def _resample_complex_matrix(freq_src, values_src, freq_dst):
     """
     freq_src = np.atleast_1d(np.asarray(freq_src, dtype=float))
     src = np.asarray(values_src)
-    if src.ndim == 0 or (src.ndim == 1 and freq_src.size == 1):
+    if not src.ndim or (src.ndim == 1 and freq_src.size == 1):
         src = src.reshape(1, -1)
+    elif len(src) == freq_src.size:
+        src = src[:, None] if src.ndim == 1 else src.reshape(len(src), -1)
     elif src.ndim == 1:
-        if src.size != freq_src.size:
-            raise ValueError(
-                "Cannot infer DFT frequency axis for 1D component array: "
-                f"len(values)={src.size}, nfreq={freq_src.size}"
-            )
-        src = src[:, None]
+        raise ValueError(
+            "Cannot infer DFT frequency axis for 1D component array: "
+            f"len(values)={src.size}, nfreq={freq_src.size}"
+        )
     else:
-        if len(src) != freq_src.size:
-            raise ValueError(
-                "DFT component matrix must use frequency on axis 0: "
-                f"got shape={src.shape}, nfreq={freq_src.size}"
-            )
-        src = src.reshape(len(src), -1)
+        raise ValueError(
+            "DFT component matrix must use frequency on axis 0: "
+            f"got shape={src.shape}, nfreq={freq_src.size}"
+        )
 
     if src.shape[0] == len(freq_dst) and np.allclose(
         freq_src, freq_dst, rtol=1e-9, atol=0.0
@@ -160,20 +154,13 @@ def _resample_complex_matrix(freq_src, values_src, freq_dst):
     order = np.argsort(freq_src, kind="stable")
     ordered_freqs = freq_src[order]
     if ordered_freqs.size:
-        exact = np.clip(
-            np.searchsorted(ordered_freqs, freq_dst, side="right") - 1,
-            0,
-            ordered_freqs.size - 1,
-        )
+        exact = ordered_freqs.searchsorted(freq_dst, side="right") - 1
         if np.array_equal(ordered_freqs[exact], freq_dst):
             return np.asarray(src[order[exact]], dtype=np.complex128)
     ordered_values = np.asarray(src[order], dtype=np.complex128)
-    out = np.empty((len(freq_dst), src.shape[1]), dtype=np.complex128)
-    for col in range(src.shape[1]):
-        out[:, col] = np.interp(
-            freq_dst, ordered_freqs, ordered_values[:, col], left=0.0, right=0.0
-        )
-    return out
+    return colocation._interpolate_columns(
+        ordered_values, ordered_freqs, freq_dst, fill=0.0
+    )
 
 
 def _sample_monitor_component_dft(data, monitor, component, frequencies):
@@ -182,8 +169,82 @@ def _sample_monitor_component_dft(data, monitor, component, frequencies):
         raise ValueError(f"Monitor '{monitor.name}' has no configured DFT frequencies.")
     freq_dst = np.atleast_1d(np.asarray(frequencies, dtype=float))
     sampled = _resample_complex_matrix(freq_src, data.field(component), freq_dst)
-    phase = geometry._monitor_projection_phase(component, freq_dst, data.dt)
-    return freq_dst, sampled * phase[:, None]
+    if str(component).startswith("H"):
+        phase = geometry._monitor_projection_phase(component, freq_dst, data.dt)
+        sampled = sampled * phase[:, None]
+    return freq_dst, sampled
+
+
+def _projection_group(data, ports, frequency, cache):
+    """Resolve one ordered port basis on its monitor's physical sample plane."""
+    monitor = data.monitor_geometry
+    return [
+        _mp._build_port_projection(data, port, monitor, frequency, cache)
+        for port in ports
+    ]
+
+
+def _projection_frame(projection, frequency, sample):
+    """Apply the spatial correction after time alignment, in basis row order."""
+    return {
+        name: geometry._apply_modal_projection_spatial_phase(
+            name, sample(name), frequency, projection
+        )
+        for name in geometry._projection_components(projection)
+    }
+
+
+_WAVE_DEFAULTS = {
+    "a_plus": 0j,
+    "a_minus": 0j,
+    "condition_number": 0.0,
+    "mode_neff": np.nan,
+    "projected_signed_power": np.nan,
+    **{"projection_" + key: value for key, value in _RECONSTRUCTION_DEFAULTS.items()},
+}
+
+
+def _projection_samples(data, projection, frequencies, cache):
+    """Colocate the entire sweep once on the monitor's fixed spatial support."""
+    names = geometry._projection_components(projection)
+    monitor = data.monitor_geometry
+    samples = {
+        name: _sample_monitor_component_dft(data, monitor, name, frequencies)[1]
+        for name in names
+        if name not in cache
+    }
+    if samples and data.is_3d:
+        samples = colocation._colocate_field_components_to_projection_3d(
+            data, monitor, samples, projection
+        )
+    cache.update(samples)
+    return {name: cache[name] for name in names}
+
+
+def _project_waves(raw, projections, is_3d):
+    first = projections[0]
+    if not is_3d:
+        vector = np.concatenate(tuple(raw.values()))
+        weights = np.asarray(first.get("projection_weights", 1.0), dtype=float)
+        coeff = first["pinv"] @ (weights * vector)
+        return [coeff], {
+            "projection_residual": _modal_projection_reconstruction_residual(
+                vector, first, coeff
+            ),
+            "condition_number": float(first.get("condition_number", np.nan)),
+        }
+    pairs, _, condition, diagnostics = _mp._project_modal_coefficients_3d_group(
+        raw, projections
+    )
+    conditions = [
+        condition,
+        *(float(proj.get("condition_number", np.nan)) for proj in projections),
+    ]
+    return pairs, {
+        "condition_number": max(filter(np.isfinite, conditions), default=np.nan),
+        "projected_signed_power": diagnostics.get("projected_signed_power", np.nan),
+        **{"projection_" + key: diagnostics[key] for key in _RECONSTRUCTION_DEFAULTS},
+    }
 
 
 def _extract_port_waves_dft(
@@ -215,19 +276,12 @@ def _extract_port_waves_dft(
             f"Unsupported mode_strategy '{mode_strategy}'. "
             "Use 'per_frequency' or 'single'."
         )
-    single_freq = float(np.median(freqs))
+    per_frequency = strategy == "per_frequency"
+    single_freq = None if per_frequency else float(np.median(freqs))
 
     # Each coupled basis is solved once. Scatter its modal pairs directly to
     # their destination arrays so group size does not multiply the DFT cache.
-    groups = {}
-    waves = {}
-    diagnostics = (
-        "projection_residual_e",
-        "projection_residual_h",
-        "projection_residual_balanced",
-        "projected_signed_power",
-    )
-    scales = ("projection_e_scale", "projection_h_scale")
+    groups, waves = {}, {}
     for spec in port_map.values():
         data = inputs.get(spec.monitor_name)
         if data is None or data.monitor_geometry is None:
@@ -243,79 +297,33 @@ def _extract_port_waves_dft(
         )
         groups.setdefault(key, []).append(spec)
         waves[spec.name] = {
-            "a_plus": np.zeros(freqs.size, dtype=np.complex128),
-            "a_minus": np.zeros(freqs.size, dtype=np.complex128),
-            "condition_number": np.zeros(freqs.size),
-            "mode_neff": np.full(freqs.size, np.nan),
-            "projection_residual": np.full(freqs.size, np.nan),
-            **{name: np.full(freqs.size, np.nan) for name in diagnostics},
-            **{name: np.full(freqs.size, np.nan + 0j) for name in scales},
+            name: np.full(freqs.size, default)
+            for name, default in _WAVE_DEFAULTS.items()
         }
 
-    dft_cache = {}
-    projection_cache = {}
+    dft_cache, projection_cache = {}, {}
     for group in groups.values():
-        group.sort(key=lambda port: (int(port.mode_index), port.name))
+        group.sort(key=lambda port: (port.mode_index, port.name))
         data = inputs[group[0].monitor_name]
-        monitor = data.monitor_geometry
-        assert monitor is not None
-        sampled = dft_cache.setdefault(group[0].monitor_name, {})
+        spectra = dft_cache.setdefault(group[0].monitor_name, {})
+        sampled = {}
         for idx, frequency in enumerate(freqs):
-            per_frequency = strategy == "per_frequency"
-            f_mode = float(frequency) if per_frequency else single_freq
             cache = {} if context.is_3d and per_frequency else projection_cache
-            projections = [
-                _mp._build_port_projection(data, p, monitor, f_mode, cache)
-                for p in group
-            ]
+            mode_freq = float(frequency) if single_freq is None else single_freq
+            projections = _projection_group(data, group, mode_freq, cache)
             first = projections[0]
-            names = first.get(
-                "components", (first["e_component"], first["h_component"])
+            if not sampled:
+                sampled = _projection_samples(data, first, freqs, spectra)
+            raw = _projection_frame(
+                first, frequency, lambda name, rows=sampled, idx=idx: rows[name][idx]
             )
-            raw = {}
-            for c in names:
-                if c not in sampled:
-                    _, sampled[c] = _sample_monitor_component_dft(
-                        data, monitor, c, freqs
-                    )
-                raw[c] = geometry._apply_modal_projection_spatial_phase(
-                    c, sampled[c][idx], frequency, first
-                )
-            if context.is_3d:
-                fields = colocation._colocate_field_components_to_projection_3d(
-                    data, monitor, raw, first
-                )
-                pairs, residual, condition, diag = (
-                    _mp._project_modal_coefficients_3d_group(fields, projections)
-                )
-                conditions = [
-                    float(condition),
-                    *(float(p.get("condition_number", np.nan)) for p in projections),
-                ]
-                condition = max(
-                    (v for v in conditions if np.isfinite(v)), default=np.nan
-                )
-            else:
-                vector = np.concatenate([raw[c] for c in names])
-                weights = np.asarray(first.get("projection_weights", 1.0), dtype=float)
-                coeff = first["pinv"] @ (weights * vector)
-                residual = _modal_projection_reconstruction_residual(
-                    vector, first, coeff
-                )
-                condition = float(first.get("condition_number", np.nan))
-                pairs = [coeff]
-                diag = {}
-
+            pairs, diagnostics = _project_waves(raw, projections, context.is_3d)
             for spec, proj, coeff in zip(group, projections, pairs, strict=True):
                 values = waves[spec.name]
                 values["a_plus"][idx], values["a_minus"][idx] = coeff[:2]
-                values["projection_residual"][idx] = residual
-                values["condition_number"][idx] = condition
                 values["mode_neff"][idx] = float(proj.get("mode_neff", np.nan))
-                for name in (*diagnostics, *scales):
-                    diagnostic = name.removeprefix("projection_")
-                    if diagnostic in diag:
-                        values[name][idx] = diag[diagnostic]
+                for name, value in diagnostics.items():
+                    values[name][idx] = value
     if return_power:
         for values in waves.values():
             for side in ("plus", "minus"):

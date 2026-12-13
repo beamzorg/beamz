@@ -3,17 +3,20 @@
 #include <algorithm>
 
 #include "halo/packets.h"
+#include "kernels.h"
 #include "sharded_schedule.h"
-#include "sharded_uniform.h"
-#include "yee_primitives.cuh"
 
 namespace {
 namespace local = beamz::cuda::sharded;
+using namespace beamz::cuda::dispatch;
 
-__global__ void UpdateSharded(BeamzLaunch launch) {
+__global__ void UpdateSharded(const __grid_constant__ BeamzLaunch launch) {
+  __shared__ local::ShardPhase<false, false> view;
+  if (!threadIdx.x) view = local::PrepareGeneral(launch);
+  __syncthreads();
   const int64_t first = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-  local::UpdateThread(launch, first, stride);
+  local::UpdateThread(view, launch.phase, first, stride);
 }
 
 __device__ __forceinline__ bool Contains(const local::UniformBounds& r) {
@@ -34,9 +37,9 @@ __device__ __forceinline__ void UpdateTile(const local::UniformPhase<Simple>& vi
   const int p[3] = {int(blockIdx.z * blockDim.z + threadIdx.z),
                     int(blockIdx.y * blockDim.y + threadIdx.y),
                     int(blockIdx.x * blockDim.x + threadIdx.x)};
-  if (Contains(view.bulk))
+  if (Contains(view.domain.bulk))
     UpdateThree<Phase, Rank, false, false>(view, p);
-  else if (Contains(view.inner))
+  else if (Contains(view.domain.inner))
     UpdateThree<Phase, Rank, false, true>(view, p);
   else
     UpdateThree<Phase, Rank, true, true>(view, p);
@@ -65,12 +68,9 @@ void EnqueueUniform(cudaStream_t stream, const BeamzLaunch& l, const int* geomet
     return;
   }
   const auto view = local::PrepareUniform<Simple>(l, geometry);
-  if (view.axis == 0)
-    UpdatePrepared<Phase, 0><<<blocks, threads, 0, stream>>>(view);
-  else if (view.axis == 1)
-    UpdatePrepared<Phase, 1><<<blocks, threads, 0, stream>>>(view);
-  else
-    UpdatePrepared<Phase, 2><<<blocks, threads, 0, stream>>>(view);
+  WithIndex(view.axis, [&](auto axis) {
+    UpdatePrepared<Phase, decltype(axis)::value><<<blocks, threads, 0, stream>>>(view);
+  });
 }
 
 __global__ void PackFace(BeamzBuffer field, BeamzBuffer face, int axis, int plane) {
@@ -80,7 +80,7 @@ __global__ void PackFace(BeamzBuffer field, BeamzBuffer face, int axis, int plan
     const int row = int(i) / int(face.dims[2]);
     int p[3] = {row / int(face.dims[1]), row % int(face.dims[1]), int(i) % int(face.dims[2])};
     p[axis] = plane;
-    static_cast<float*>(face.data)[i] = local::Read(field, local::FieldOffset(field, p));
+    static_cast<float*>(face.data)[i] = static_cast<const float*>(field.data)[local::FieldOffset(field, p)];
   }
 }
 }
@@ -99,13 +99,9 @@ bool BeamzValidateNativeShard(const BeamzLaunch& launch) { return local::Validat
 int BeamzEnqueueNativeShard(void* raw_stream, const BeamzLaunch& launch, const int* g) {
   auto stream = reinterpret_cast<cudaStream_t>(raw_stream);
   if (local::UniformSupported(launch)) {
-    int extent[3] = {};
-    for (int c = 0; c < 3; ++c)
-      for (int d = 0; d < 3; ++d) extent[d] = max(extent[d], int(launch.outputs[c].dims[d]));
-    if (extent[0] == 0 || extent[1] == 0 || extent[2] == 0) return cudaSuccess;
     const dim3 threads(32, 4, 2);
-    const dim3 blocks((extent[2] + 31) / 32, (extent[1] + 3) / 4,
-                      (extent[0] + threads.z - 1) / threads.z);
+    const dim3 blocks = Geometry(launch.outputs).Blocks(32, 4, 2);
+    if (!blocks.x || !blocks.y || !blocks.z) return cudaSuccess;
     if (blocks.y <= 65535 && blocks.z <= 65535) {
       bool simple = !g || !g[2];
       if (g) {
@@ -120,14 +116,12 @@ int BeamzEnqueueNativeShard(void* raw_stream, const BeamzLaunch& launch, const i
                          scale.element_type == kBeamzF32)
                       : (scale.element_type == kBeamzS32 && decay.element_type == kBeamzF32);
       }
-      if (simple && launch.phase == 0)
-        EnqueueUniform<0, true>(stream, launch, g, blocks, threads);
-      else if (simple)
-        EnqueueUniform<1, true>(stream, launch, g, blocks, threads);
-      else if (launch.phase == 0)
-        EnqueueUniform<0, false>(stream, launch, g, blocks, threads);
-      else
-        EnqueueUniform<1, false>(stream, launch, g, blocks, threads);
+      WithFlag(launch.phase != 0, [&](auto electric) {
+        WithFlag(simple, [&](auto scalar) {
+          EnqueueUniform<decltype(electric)::value, decltype(scalar)::value>(
+              stream, launch, g, blocks, threads);
+        });
+      });
       return static_cast<int>(cudaPeekAtLastError());
     }
   }

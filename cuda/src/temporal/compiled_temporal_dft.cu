@@ -46,135 +46,84 @@ struct EightNeighbors {
  }
 };
 
-template<bool Ragged,bool Eight=false>
-__global__ void TemporalDftPacked(const __grid_constant__ DftFields fields,
- const __grid_constant__ BeamzDftGroupLaunch monitors,const uint64_t*locations,
- int macro,int depth,int raw_step_offset){
- const int offset=blockIdx.x*blockDim.x+threadIdx.x;
- if(offset>=monitors.dft_re.dims[0])return;
- const auto*counts=static_cast<const int32_t*>(monitors.counts.data);
- int monitor=0,nf=0,np=0;
- BeamzDftStorage storage{};
- for(;monitor<monitors.monitor_count;++monitor){nf=counts[5*monitor];np=counts[5*monitor+1];
-  storage=BeamzDftStorageFor(monitors,monitor,nf,np);
-  if(nf>0&&np>0&&offset>=storage.offset&&offset<storage.offset+storage.count)break;}
- if(monitor==monitors.monitor_count)return;
- const int vo=storage.offset;
- const int max_nf=monitors.frequencies.dims[1],max_np=BeamzDftPointCapacity(monitors.indices),interval=max(1,counts[5*monitor+2]),wo=counts[5*monitor+4];
- if(nf>max_nf||np>max_np||vo<0||wo<0||vo+storage.count>monitors.dft_re.dims[0]||vo+storage.count>monitors.dft_im.dims[0]||
-  static_cast<int64_t>(wo)+nf>monitors.dft_weight.dims[0]||offset>=monitors.dft_im.dims[0])return;
- const int slot=(offset-vo)/(nf*np),frequency=((offset-vo)/np)%nf,point=(offset-vo)%np;
- const int component=BeamzDftComponent(monitors,monitor,slot,storage.compact);
- if(component<0)return;
- const bool weight_owner=slot==0&&point==0;
- float re=static_cast<const float*>(monitors.dft_re.data)[offset],im=static_cast<const float*>(monitors.dft_im.data)[offset];
- float weight=weight_owner?static_cast<const float*>(monitors.dft_weight.data)[wo+frequency]:0.f;
- const bool active=BeamzDftSlot(monitors,monitor,component,storage.compact)>=0;
- const int neighbors=BeamzDftNeighbors(monitors.indices),base=BeamzDftGatherBase(monitors.indices,monitor,component,point);
- const int index_base=fields.index_offsets?fields.index_offsets[monitor]+(component*np+point)*neighbors:base;
- EightNeighbors cache;if constexpr(Eight)if(active)cache.Load(fields,monitors,index_base,base);
- const int phase_stride=monitors.monitor_count*max_nf;
- const int mode=static_cast<const int32_t*>(monitors.codes.data)[2*monitor+1];
- const float length=static_cast<const float*>(monitors.windows.data)[3*monitor+2];
- for(int version=0;version<depth;++version){
-  const int po=version*phase_stride+monitor*max_nf+frequency;
-  const float window=static_cast<const float*>(monitors.phase_window.data)[po];
-  if(window==0.f)continue;
-  if(weight_owner)weight+=window;
-  if(!active)continue;
-  float sample=0.f;
-  if constexpr(Eight)sample=cache.Sample(fields,raw_step_offset+version);else for(int neighbor=0;neighbor<neighbors;++neighbor){
-   const int index=static_cast<const int32_t*>(monitors.indices.data)[index_base+neighbor];
-   if(index>=0&&index<fields.key_count){
-    size_t address=0;
-    if constexpr(Ragged){const uint64_t row=__ldg(locations+index);
-     address=unsigned(row)+((size_t(macro)&unsigned((row>>40)&15))*depth+version)*unsigned((row>>32)&255);
-    }else address=size_t(raw_step_offset+version)*fields.key_count+index;
-    sample+=fields.values[address]*static_cast<const float*>(monitors.weights.data)[base+neighbor];
-   }
+template<bool Ragged, bool Eight>
+__device__ __forceinline__ float GatherTemporal(const DftFields& fields,
+    const BeamzDftGroupLaunch& monitors, const EightNeighbors& cache,
+    const uint64_t* locations, int macro, int depth, int raw_step_offset, int version,
+    int neighbors, int index_base, int base) {
+  if constexpr (Eight) {
+    return cache.Sample(fields, raw_step_offset + version);
+  } else {
+    float sample = 0.f;
+    for (int neighbor = 0; neighbor < neighbors; ++neighbor) {
+      const int index = static_cast<const int32_t*>(monitors.indices.data)[index_base + neighbor];
+      if (index < 0 || index >= fields.key_count) continue;
+      size_t address;
+      if constexpr (Ragged) {
+        const uint64_t row = __ldg(locations + index);
+        address = unsigned(row) + ((size_t(macro) & unsigned((row >> 40) & 15)) * depth + version)
+                                 * unsigned((row >> 32) & 255);
+      } else {
+        address = size_t(raw_step_offset + version) * fields.key_count + index;
+      }
+      sample += fields.values[address] * static_cast<const float*>(monitors.weights.data)[base + neighbor];
+    }
+    return sample;
   }
-  float scale=window;
-  if(mode==1){if(!isfinite(length)||length<=0.f)continue;
-   scale*=fields.dt*static_cast<float>(interval)*299792458.0f/length/sqrtf(6.2831853071795864769f);}
-  re+=scale*sample*static_cast<const float*>(monitors.phase_cos.data)[po];
-  im+=scale*sample*static_cast<const float*>(monitors.phase_sin.data)[po];
- }
- if(weight_owner)static_cast<float*>(monitors.dft_weight.data)[wo+frequency]=weight;
- static_cast<float*>(monitors.dft_re.data)[offset]=re;static_cast<float*>(monitors.dft_im.data)[offset]=im;
 }
 
-template<bool Ragged,int Batch,bool Eight=false>
-__global__ void TemporalDftFrequencyReuse(const __grid_constant__ DftFields fields,
- const __grid_constant__ BeamzDftGroupLaunch monitors,const uint64_t*locations,
- int macro,int depth,int raw_step_offset){
- // Flatten only the point/frequency blocks each monitor actually owns.
- // A wide field monitor and a many-frequency port can share one launch.
- uint64_t tile=blockIdx.x+uint64_t(blockIdx.z)*gridDim.x;
- const int component=blockIdx.y;
- const auto*counts=static_cast<const int32_t*>(monitors.counts.data);
- static_assert(Batch==kDftFrequencyBatch);
- int monitor=0;
- beamz::cuda::temporal::DftWork work{};
- for(;monitor<monitors.monitor_count;++monitor){
-  work=beamz::cuda::temporal::DftWorkFor(counts[5*monitor],counts[5*monitor+1]);
-  if(tile<work.blocks)break;
-  tile-=work.blocks;
- }
- if(monitor==monitors.monitor_count)return;
- const int point=int(tile%work.point_blocks)*kDftPointsPerBlock+threadIdx.x;
- const int first_frequency=int(tile/work.point_blocks)*Batch;
- const int nf=counts[5*monitor],np=counts[5*monitor+1],interval=max(1,counts[5*monitor+2]),wo=counts[5*monitor+4];
- const auto storage=BeamzDftStorageFor(monitors,monitor,nf,np);
- const int vo=storage.offset;
- const int max_nf=monitors.frequencies.dims[1],max_np=BeamzDftPointCapacity(monitors.indices);
- if(nf<1||nf>max_nf||np<1||np>max_np||point>=np||first_frequency>=nf||vo<0||wo<0||
-  vo+storage.count>monitors.dft_re.dims[0]||vo+storage.count>monitors.dft_im.dims[0]||static_cast<int64_t>(wo)+nf>monitors.dft_weight.dims[0])return;
- const int phase_stride=monitors.monitor_count*max_nf;
- // Weight ownership is independent of the component mask. Preserve each
- // frequency's original rounded accumulator rather than adding a window sum.
- if(component==0&&point==0){
-  #pragma unroll
-  for(int k=0;k<Batch;++k){const int frequency=first_frequency+k;if(frequency<nf){
-   float weight=static_cast<const float*>(monitors.dft_weight.data)[wo+frequency];
-   for(int version=0;version<depth;++version){const float window=static_cast<const float*>(monitors.phase_window.data)[version*phase_stride+monitor*max_nf+frequency];if(window!=0.f)weight+=window;}
-   static_cast<float*>(monitors.dft_weight.data)[wo+frequency]=weight;
-  }}
- }
- const int slot=BeamzDftSlot(monitors,monitor,component,storage.compact);
- if(slot<0)return;
- const int neighbors=BeamzDftNeighbors(monitors.indices),base=BeamzDftGatherBase(monitors.indices,monitor,component,point);
- const int index_base=fields.index_offsets?fields.index_offsets[monitor]+(component*np+point)*neighbors:base;
- EightNeighbors cache;if constexpr(Eight)cache.Load(fields,monitors,index_base,base);
- const int mode=static_cast<const int32_t*>(monitors.codes.data)[2*monitor+1];
- const float length=static_cast<const float*>(monitors.windows.data)[3*monitor+2];
- if(mode==1&&(!isfinite(length)||length<=0.f))return;
- float re[Batch],im[Batch];
- #pragma unroll
- for(int k=0;k<Batch;++k){const int frequency=first_frequency+k;
-  if(frequency<nf){const int offset=vo+(slot*nf+frequency)*np+point;re[k]=static_cast<const float*>(monitors.dft_re.data)[offset];im[k]=static_cast<const float*>(monitors.dft_im.data)[offset];}}
- for(int version=0;version<depth;++version){
-  const int po=version*phase_stride+monitor*max_nf+first_frequency;
-  const float window=static_cast<const float*>(monitors.phase_window.data)[po];if(window==0.f)continue;
-  float sample=0.f;
-  if constexpr(Eight)sample=cache.Sample(fields,raw_step_offset+version);else for(int neighbor=0;neighbor<neighbors;++neighbor){
-   const int index=static_cast<const int32_t*>(monitors.indices.data)[index_base+neighbor];
-   if(index>=0&&index<fields.key_count){
-    size_t address=0;if constexpr(Ragged){const uint64_t row=__ldg(locations+index);
-     address=unsigned(row)+((size_t(macro)&unsigned((row>>40)&15))*depth+version)*unsigned((row>>32)&255);
-    }else address=size_t(raw_step_offset+version)*fields.key_count+index;
-    sample+=fields.values[address]*static_cast<const float*>(monitors.weights.data)[base+neighbor];
-   }
+template<bool Ragged, int Batch, bool Eight>
+__global__ void TemporalDft(const __grid_constant__ DftFields fields,
+    const __grid_constant__ BeamzDftGroupLaunch monitors,const uint64_t* locations,
+    int macro,int depth,int raw_step_offset){
+ using namespace beamz::cuda::dispatch;
+ DftRow row;
+ int monitor,component,point,first,offset,slot;
+ bool owns_weight,active;
+ if constexpr (Batch==1) {
+  offset=blockIdx.x*blockDim.x+threadIdx.x;
+  if(!row.FindPacked(monitors,offset,monitor,slot,first,point))return;
+  component=BeamzDftComponent(monitors,monitor,slot,row.storage.compact);
+  if(component<0)return;
+  owns_weight=slot==0&&point==0;
+  active=BeamzDftSlot(monitors,monitor,component,row.storage.compact)>=0;
+ } else {
+  // Flatten only the point/frequency blocks each monitor actually owns.
+  // A wide field monitor and a many-frequency port can share one launch.
+  static_assert(Batch==kDftFrequencyBatch);
+  uint64_t tile=blockIdx.x+uint64_t(blockIdx.z)*gridDim.x;
+  const auto*counts=static_cast<const int32_t*>(monitors.counts.data);
+  beamz::cuda::temporal::DftWork work{};
+  for(monitor=0;monitor<monitors.monitor_count;++monitor){
+   work=beamz::cuda::temporal::DftWorkFor(counts[5*monitor],counts[5*monitor+1]);
+   if(tile<work.blocks)break;
+   tile-=work.blocks;
   }
-  float scale=window;if(mode==1)scale*=fields.dt*static_cast<float>(interval)*299792458.0f/length/sqrtf(6.2831853071795864769f);
-  #pragma unroll
-  for(int k=0;k<Batch;++k)if(first_frequency+k<nf){
-   re[k]+=scale*sample*static_cast<const float*>(monitors.phase_cos.data)[po+k];
-   im[k]+=scale*sample*static_cast<const float*>(monitors.phase_sin.data)[po+k];
-  }
+  if(monitor==monitors.monitor_count)return;
+  point=int(tile%work.point_blocks)*kDftPointsPerBlock+threadIdx.x;
+  first=int(tile/work.point_blocks)*Batch;
+  row=DftRow(monitors,monitor);
+  if(!row.Valid(monitors)||point>=row.points||first>=row.frequencies)return;
+  component=blockIdx.y;
+  owns_weight=component==0&&point==0;
+  slot=BeamzDftSlot(monitors,monitor,component,row.storage.compact);
+  active=slot>=0;
+  if(!active&&!owns_weight)return;
+  offset=active?row.storage.offset+(slot*row.frequencies+first)*row.points+point:-1;
  }
- #pragma unroll
- for(int k=0;k<Batch;++k){const int frequency=first_frequency+k;
-  if(frequency<nf){const int offset=vo+(slot*nf+frequency)*np+point;static_cast<float*>(monitors.dft_re.data)[offset]=re[k];static_cast<float*>(monitors.dft_im.data)[offset]=im[k];}}
+ const int neighbors=BeamzDftNeighbors(monitors.indices);
+ const int base=BeamzDftGatherBase(monitors.indices,monitor,component,point);
+ const int index_base=fields.index_offsets?fields.index_offsets[monitor]+(component*row.points+point)*neighbors:base;
+ EightNeighbors cache;
+ if constexpr (Eight) {
+  if(active)cache.Load(fields,monitors,index_base,base);
+ }
+ auto sample=[&](int version,float& dt){
+  dt=fields.dt;
+  return GatherTemporal<Ragged,Eight>(fields,monitors,cache,locations,macro,depth,
+                                      raw_step_offset,version,neighbors,index_base,base);
+ };
+ AccumulateDftWindow<Batch>(monitors,row,monitor,first,offset,owns_weight,active,depth,sample);
 }
 
 }
@@ -187,20 +136,26 @@ cudaError_t BeamzEnqueueTemporalDft(cudaStream_t stream,const BeamzLaunch&h,cons
  const auto status = BeamzEnqueueDftPhases(stream, fields.dt, monitors, offset, depth);
  if(status!=cudaSuccess)return status;
  const int blocks=(monitors.dft_re.dims[0]+127)/128;
- if(blocks){
-  if(monitors.frequencies.dims[1]>=kDftFrequencyBatch){
-   if(!frequency_tiles)return cudaSuccess;
-   const unsigned x=frequency_tiles>INT32_MAX?unsigned(INT32_MAX):unsigned(frequency_tiles);
-   const uint64_t z=1+(frequency_tiles-1)/x;
-   if(z>65535)return cudaErrorInvalidConfiguration;
-   const dim3 reuse(x,6,unsigned(z));
-   if(locations)TemporalDftFrequencyReuse<true,kDftFrequencyBatch><<<reuse,kDftPointsPerBlock,0,stream>>>(fields,monitors,locations,raw_step_offset/depth,depth,raw_step_offset);
-   else if(BeamzDftNeighbors(monitors.indices)==8)TemporalDftFrequencyReuse<false,kDftFrequencyBatch,true><<<reuse,kDftPointsPerBlock,0,stream>>>(fields,monitors,nullptr,0,depth,raw_step_offset);
-   else TemporalDftFrequencyReuse<false,kDftFrequencyBatch><<<reuse,kDftPointsPerBlock,0,stream>>>(fields,monitors,nullptr,0,depth,raw_step_offset);
-  }else
-  if(locations)TemporalDftPacked<true><<<blocks,128,0,stream>>>(fields,monitors,locations,raw_step_offset/depth,depth,raw_step_offset);
-  else if(BeamzDftNeighbors(monitors.indices)==8)TemporalDftPacked<false,true><<<blocks,128,0,stream>>>(fields,monitors,nullptr,0,depth,raw_step_offset);
-  else TemporalDftPacked<false><<<blocks,128,0,stream>>>(fields,monitors,nullptr,0,depth,raw_step_offset);
+ if(!blocks)return cudaPeekAtLastError();
+ const bool reuse=monitors.frequencies.dims[1]>=kDftFrequencyBatch;
+ dim3 grid(blocks);
+ if(reuse){
+  if(!frequency_tiles)return cudaSuccess;
+  const unsigned width=frequency_tiles>INT32_MAX?unsigned(INT32_MAX):unsigned(frequency_tiles);
+  const uint64_t planes=1+(frequency_tiles-1)/width;
+  if(planes>65535)return cudaErrorInvalidConfiguration;
+  grid=dim3(width,6,unsigned(planes));
  }
+ beamz::cuda::dispatch::WithFlag(reuse,[&](auto batched){
+  auto launch=[&](auto ragged,auto eight){
+   constexpr int batch=decltype(batched)::value?kDftFrequencyBatch:1;
+   constexpr int threads=decltype(batched)::value?kDftPointsPerBlock:128;
+   TemporalDft<decltype(ragged)::value,batch,decltype(eight)::value><<<grid,threads,0,stream>>>(
+       fields,monitors,locations,locations?raw_step_offset/depth:0,depth,raw_step_offset);
+  };
+  if(locations)launch(std::true_type{},std::false_type{});
+  else beamz::cuda::dispatch::WithFlag(BeamzDftNeighbors(monitors.indices)==8,
+      [&](auto eight){launch(std::false_type{},eight);});
+ });
  return cudaPeekAtLastError();
 }

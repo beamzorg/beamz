@@ -7,21 +7,75 @@ import numpy as np
 
 from beamz.lattice import component_axis_offsets_3d, plane_axes_3d
 
+from .fields import solver_axes
 from .result import Result
 
+TENSOR_ENTRIES = ("xx", "yy", "zz", "xy", "xz", "yz")
 
-def _axis_edges(spec: Any, axis: str) -> np.ndarray:
+
+def tensor_pairs(axes):
+    """Map each local symmetric tensor entry to its Cartesian component."""
+    rotation = str.maketrans("xyz", "".join(axes))
+    return {pair: "".join(sorted(pair.translate(rotation))) for pair in TENSOR_ENTRIES}
+
+
+def solver_materials(normal, axes, epsilon, mu, *, spec=None):
+    """Sample diagonal media on native sites and rotate both tensor indices.
+
+    Input planes follow ``axes``. The solver always expects Cartesian tangents
+    first, normal last. Coupled media use cell tensors, not staggered diagonals.
+    """
+    tangents = solver_axes(normal)
+    transpose = tuple(axes.index(axis) for axis in tangents)
+    coupled = spec is not None and (
+        spec.offdiagonal_permittivity or spec.offdiagonal_permeability
+    )
+    scalar = epsilon["xx"] if spec is None or coupled else spec.scalar_permittivity
+    vacuum = None if spec is None or coupled else np.ones_like(scalar)
+    samples = {}
+    if spec is not None and not coupled:
+        samples = {**spec.component_permittivity, **spec.component_permeability}
+    tensors = {}
+    for local, physical in tensor_pairs((*tangents, normal)).items():
+        diagonal = local[0] == local[1]
+        if not diagonal and not coupled:
+            continue
+        for prefix, family, material, default in (
+            ("eps_", "E", epsilon, scalar),
+            ("mu_", "H", mu, vacuum),
+        ):
+            value = material.get(physical, default if diagonal else None)
+            if value is not None:
+                component = family + physical[0]
+                if spec is None:
+                    value = np.asarray(value, dtype=complex)
+                    if value.shape != scalar.shape:
+                        raise ValueError(
+                            f"tensor material component has shape {value.shape}, expected {scalar.shape}"
+                        )
+                    value = cell_material_samples(
+                        value if value.ndim == 2 else value[:, None], component, axes
+                    )
+                elif not coupled:
+                    value = plane_material_samples(spec, component, samples, value)
+                value = np.asarray(value, dtype=complex).transpose(transpose)
+            tensors[prefix + local] = tensors[prefix + local[::-1]] = value
+    return tensors
+
+
+def _axis_edges(spec: Any, axis: str, *, unit=1.0) -> np.ndarray:
     if spec.grid is not None:
-        return np.asarray(spec.grid.axis_edges(axis), dtype=float)
+        edges = np.asarray(spec.grid.axis_edges(axis), dtype=float)
+        return edges if unit == 1.0 else edges / unit
     count = spec.grid_shape["zyx".index(axis)]
-    return np.arange(count + 1, dtype=float) * spec.resolution
+    return np.arange(count + 1, dtype=float) * (spec.resolution / unit)
 
 
 def native_coordinates(component, axes, edges):
     """Native solves omit the final boundary node on node-aligned axes."""
     offsets = component_axis_offsets_3d(component)
     return tuple(
-        0.5 * (edge[:-1] + edge[1:]) if offsets[axis] == 0.5 else edge[:-1]
+        _center_nodes(edge, 0) if offsets[axis] else edge[:-1]
         for axis, edge in zip(axes, edges, strict=True)
     )
 
@@ -32,27 +86,43 @@ def _center_nodes(values: np.ndarray, dimension: int) -> np.ndarray:
     return np.moveaxis(0.5 * (nodes[:-1] + nodes[1:]), 0, dimension)
 
 
+def dual_widths(widths):
+    """Integrate nodal fields with half a cell at each aperture boundary."""
+    return _center_nodes(np.pad(widths, 1), 0)
+
+
+def _center_component(values, name, axes, *, pec_dims=None):
+    """Center complete launch profiles or native profiles missing high PEC nodes."""
+    offsets = component_axis_offsets_3d(name)
+    for dimension, axis in enumerate(axes):
+        if offsets[axis]:
+            continue
+        if pec_dims is not None:
+            dimension = pec_dims.index(axis)
+            padding = [(0, 0)] * values.ndim
+            padding[dimension] = (0, 1)
+            values = np.pad(values, padding)
+        values = _center_nodes(values, dimension)
+    return values
+
+
 def collocate_result(result, axes, edges):
     """Interpolate native Yee fields onto common transverse cell centres.
 
     Missing high nodes have the homogeneous PEC value zero. All node-aligned
     components are either tangential E or normal H at that boundary.
     """
+    coordinates = {
+        axis: _center_nodes(edge, 0) for axis, edge in zip(axes, edges, strict=True)
+    }
     fields = {}
     for name, data in result.field_components.items():
         if data.attrs.get("grid_sampling") == "cell_centres":
             fields[name] = data
             continue
-        values = np.asarray(data.values)
-        coordinates = {}
-        offsets = component_axis_offsets_3d(name)
-        for axis, edge in zip(axes, edges, strict=True):
-            dimension = data.dims.index(axis)
-            if offsets[axis] == 0:
-                padding = [(0, 0)] * values.ndim
-                padding[dimension] = (0, 1)
-                values = _center_nodes(np.pad(values, padding), dimension)
-            coordinates[axis] = 0.5 * (edge[:-1] + edge[1:])
+        values = _center_component(
+            np.asarray(data.values), name, axes, pec_dims=data.dims
+        )
         fields[name] = data.copy(data=values).assign_coords(coordinates)
         fields[name].attrs = {**data.attrs, "grid_sampling": "cell_centres"}
     return replace(result, field_components=fields)
@@ -90,12 +160,8 @@ def cell_material_samples(values, component, axes):
     offsets = component_axis_offsets_3d(component)
     for dimension, axis in enumerate(axes):
         if offsets[axis] == 0:
-            previous = np.take(
-                plane,
-                np.maximum(np.arange(plane.shape[dimension]) - 1, 0),
-                axis=dimension,
-            )
-            plane = 0.5 * (previous + plane)
+            previous = np.maximum(np.arange(plane.shape[dimension]) - 1, 0)
+            plane = 0.5 * (np.take(plane, previous, axis=dimension) + plane)
     return plane
 
 
@@ -104,22 +170,15 @@ def launch_samples(field, component, spec):
     offsets = component_axis_offsets_3d(component)
     values = np.asarray(field, dtype=complex if np.iscomplexobj(field) else float)
     for dimension, axis in enumerate(spec.transverse_axes):
-        edge = _axis_edges(spec, axis)
-        source = 0.5 * (edge[:-1] + edge[1:])
-        target = edge[:-1] if offsets[axis] == 0 else source[:-1]
+        cells = np.moveaxis(values, dimension, 0)
         # At coincident cell centres only the last site falls outside the support.
-        if (
-            offsets[axis]
-            and values.shape[dimension] == source.size
-            and np.all(source[1:] > source[:-1])
-        ):
-            values = values[(slice(None),) * dimension + (slice(None, -1),)]
-            continue
-        values = np.apply_along_axis(
-            lambda row, target=target, source=source: np.interp(
-                target, source, row, left=0.0, right=0.0
-            ),
-            dimension,
-            values,
-        )
+        if offsets[axis]:
+            sampled = cells[:-1]
+        else:
+            edges = _axis_edges(spec, axis)
+            centers = _center_nodes(edges, 0)
+            slopes = np.diff(cells, axis=0) / np.diff(centers)[:, None]
+            sampled = np.zeros_like(cells)
+            sampled[1:] = cells[:-1] + slopes * (edges[1:-1] - centers[:-1])[:, None]
+        values = np.moveaxis(sampled, 0, dimension)
     return values

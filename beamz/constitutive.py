@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import jax.numpy as jnp
 import numpy as np
 
 from beamz.const import EPS_0
-from beamz.lattice import component_axis_offsets_3d
+from beamz.lattice import _TENSOR, _axis_index, component_axis_offsets_3d
+
+_PAIR = {(0, 1): 0, (0, 2): 1, (1, 2): 2}
+_as_material = partial(jnp.asarray, dtype=jnp.float32)
 
 
 def inverse_permittivity_components(values, xp=np):
@@ -14,6 +19,11 @@ def inverse_permittivity_components(values, xp=np):
 
     ``xp`` selects the array module; pass ``jax.numpy`` to trace the inverse.
     """
+    return _inverse_at(values, None, xp)
+
+
+def _inverse_at(values, support, xp=np):
+    """Form only the cofactors used on this support, or all six for a full inverse."""
     packed = xp.asarray(values)
     if packed.shape[0] != 6:
         raise ValueError("Full electric constitutive support requires six components")
@@ -21,25 +31,30 @@ def inverse_permittivity_components(values, xp=np):
     determinant = (
         xx * yy * zz + 2.0 * xy * xz * yz - xx * yz * yz - yy * xz * xz - zz * xy * xy
     )
-    cofactors = (
-        yy * zz - yz * yz,
-        xx * zz - xz * xz,
-        xx * yy - xy * xy,
-        xz * yz - xy * zz,
-        xy * yz - xz * yy,
-        xy * xz - xx * yz,
-    )
+    minors = ((yy, zz, yz), (xx, zz, xz), (xx, yy, xy))
+    if support not in (None, "Node", "Cell"):
+        left, right, cross = minors[_axis_index(support)]
+        return xp.asarray((left * right - cross * cross) / determinant)
+    cofactors = (xz * yz - xy * zz, xy * yz - xz * yy, xy * xz - xx * yz)
+    if support is None:
+        diagonal = tuple(left * right - cross * cross for left, right, cross in minors)
+        cofactors = diagonal + cofactors
     return xp.stack(cofactors, axis=-1) / determinant[..., None]
+
+
+def _lossless_coefficients(tensors, family, shared):
+    def inverse(component):
+        values = tensors[_TENSOR[component]]
+        if family == "H":
+            values = expand_packed(values)
+        return _inverse_at(values, component)
+
+    return tuple(inverse(family + axis) for axis in "xyz"), inverse(shared)
 
 
 def electric_tensor_coefficients(tensors):
     """Return E-site inverse diagonals and shared-node inverse cross terms."""
-    diagonal = tuple(
-        inverse_permittivity_components(tensors["eps_" + axis])[..., index]
-        for index, axis in enumerate("xyz")
-    )
-    cross = inverse_permittivity_components(tensors["eps_node"])[..., 3:]
-    return diagonal, cross
+    return _lossless_coefficients(tensors, "E", "Node")
 
 
 def magnetic_tensor_coefficients(tensors):
@@ -49,14 +64,7 @@ def magnetic_tensor_coefficients(tensors):
     ``mu_hy``, ``mu_hz``) and at cell centers (``mu_cell``), the shared support
     of magnetic cross coupling, mirroring :func:`electric_tensor_coefficients`.
     """
-    diagonal = tuple(
-        inverse_permittivity_components(expand_packed(tensors["mu_h" + axis]))[
-            ..., index
-        ]
-        for index, axis in enumerate("xyz")
-    )
-    cross = inverse_permittivity_components(expand_packed(tensors["mu_cell"]))[..., 3:]
-    return diagonal, cross
+    return _lossless_coefficients(tensors, "H", "Cell")
 
 
 def expand_packed(values) -> np.ndarray:
@@ -65,8 +73,9 @@ def expand_packed(values) -> np.ndarray:
     values = np.asarray(values, dtype=np.float64)
     if values.shape[0] == 6:
         return values
-    diagonal = np.broadcast_to(values, (3, *values.shape[1:]))
-    return np.concatenate((diagonal, np.zeros((3, *values.shape[1:]))), axis=0)
+    packed = np.zeros((6, *values.shape[1:]))
+    packed[:3] = values
+    return packed
 
 
 def lossy_tensor_inverse(support, shared_tensor, losses, shared):
@@ -82,30 +91,20 @@ def lossy_tensor_inverse(support, shared_tensor, losses, shared):
     ``({component: inverse diagonal}, inverse cross terms (..., 3))``.
     """
 
-    def lossy(tensor, target):
+    def inverse(tensor, target):
+        if not losses:
+            return _inverse_at(expand_packed(tensor), target)
         out = expand_packed(tensor).copy()
-        shape = out.shape[1:]
         for component, loss in losses.items():
             loss = np.asarray(loss, dtype=np.float64)
             if loss.ndim:
-                loss = np.asarray(
-                    collocate_yee_component(
-                        jnp.asarray(loss), component, target, shape
-                    ),
-                    np.float64,
-                )
-            index = "xyz".index(component[-1].lower())
-            out[index] = out[index] + loss
-        return out
+                moved = collocate_yee_component(loss, component, target, out.shape[1:])
+                loss = np.asarray(moved, np.float64)
+            out[_axis_index(component)] += loss
+        return _inverse_at(out, target)
 
-    diagonal = {
-        component: inverse_permittivity_components(lossy(tensor, component))[
-            ..., "xyz".index(component[-1].lower())
-        ]
-        for component, tensor in support.items()
-    }
-    cross = inverse_permittivity_components(lossy(shared_tensor, shared))[..., 3:]
-    return diagonal, cross
+    diagonal = {name: inverse(tensor, name) for name, tensor in support.items()}
+    return diagonal, inverse(shared_tensor, shared)
 
 
 def fit_array_to_shape(arr, target_shape, *, pad_value=0.0):
@@ -126,12 +125,10 @@ def _fit_shape(values, shape: tuple, xp, fill):
     if values.shape == shape:
         return values
     cropped = values[tuple(slice(0, n) for n in shape)]
+    if cropped.shape == shape:
+        return cropped
     pads = tuple((0, n - size) for size, n in zip(cropped.shape, shape, strict=True))
-    return (
-        xp.pad(cropped, pads, constant_values=fill)
-        if any(high for _, high in pads)
-        else cropped
-    )
+    return xp.pad(cropped, pads, constant_values=fill)
 
 
 def periodic_seams(periodic_axes, periodic_phases, ndim: int) -> tuple:
@@ -257,14 +254,12 @@ def apply_tensor_dense(
     ``shared`` support (``"Node"`` for E, ``"Cell"`` for H), reached and left
     with the reciprocal averaging of :func:`collocate_yee_component`.
     """
+    collocate = partial(collocate_yee_component, cell_widths=cell_widths, seams=seams)
     shared_shape = offdiagonal.shape[:-1]
     centered = tuple(
-        collocate_yee_component(
-            value, source, shared, shared_shape, cell_widths=cell_widths, seams=seams
-        )
+        collocate(value, source, shared, shared_shape)
         for value, source in zip(values, components, strict=True)
     )
-    cross_component = {(0, 1): 0, (0, 2): 1, (1, 2): 2}
     out = []
     for row, (value, diagonal, target) in enumerate(
         zip(values, diagonals, components, strict=True)
@@ -274,13 +269,7 @@ def apply_tensor_dense(
             if row == column:
                 continue
             pair = (min(row, column), max(row, column))
-            coupled = coupled + collocate_yee_component(
-                offdiagonal[..., cross_component[pair]] * shared_value,
-                shared,
-                target,
-                value.shape,
-                cell_widths=cell_widths,
-                seams=seams,
-            )
+            cross = offdiagonal[..., _PAIR[pair]] * shared_value
+            coupled = coupled + collocate(cross, shared, target, value.shape)
         out.append(coupled)
     return tuple(out)

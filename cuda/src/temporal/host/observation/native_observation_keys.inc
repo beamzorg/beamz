@@ -1,3 +1,4 @@
+#include <bitset>
 #include <cstring>
 // Moving sparse observation needs host keys to compile rows and classify tiles,
 // but the CUDA consumer reads only row descriptors, raw values and remapped DFT
@@ -64,7 +65,7 @@ inline BeamzNativeDeepPlan BeamzBuildNativeMovingKeyPlan(const BeamzBuffer*field
   if(bitmap){
    for(size_t word=0;word<words;++word)
     for(uint64_t bits=present[word];bits;bits&=bits-1)
-     plan.keys.push_back(plan.field_base[field]+first+int64_t(word*64)+__builtin_ctzll(bits));
+     plan.keys.push_back(plan.field_base[field]+first+int64_t(word*64)+std::bitset<64>((bits & (~bits+1))-1).count());
   }else{
    const auto start=plan.keys.begin()+begin;
    std::sort(start,plan.keys.end());

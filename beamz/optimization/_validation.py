@@ -5,6 +5,16 @@ from numbers import Integral
 import numpy as np
 
 
+def _readonly_array(value, dtype=None):
+    array = np.array(value, dtype=dtype, copy=True)
+    array.setflags(write=False)
+    return array
+
+
+def _density_shape(shape, count):
+    return shape if count == 2 else (count - 1, *shape)
+
+
 def step_count(value, name="step", *, minimum=0):
     if isinstance(value, bool) or not isinstance(value, Integral) or value < minimum:
         bound = "positive" if minimum == 1 else "nonnegative"
@@ -24,16 +34,16 @@ def check_density(values, shape, name="Density"):
 
 def fixed_density_masks(solid, void, shape):
     """Copy optional, disjoint boolean constraints on physical density cells."""
-    masks = []
-    for name, value in (("fixed_solid", solid), ("fixed_void", void)):
+
+    def checked(value, name):
         if value is None:
-            masks.append(None)
-            continue
-        mask = np.array(value, copy=True)
+            return None
+        mask = _readonly_array(value)
         if mask.shape != shape or mask.dtype != np.bool_:
             raise ValueError(f"{name} must be a boolean array with shape {shape}.")
-        mask.setflags(write=False)
-        masks.append(mask)
-    if all(m is not None for m in masks) and np.any(masks[0] & masks[1]):
+        return mask
+
+    solid, void = checked(solid, "fixed_solid"), checked(void, "fixed_void")
+    if solid is not None and void is not None and np.any(solid & void):
         raise ValueError("fixed_solid and fixed_void must not overlap.")
-    return tuple(masks)
+    return solid, void

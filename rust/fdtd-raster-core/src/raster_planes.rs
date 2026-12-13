@@ -72,71 +72,62 @@ pub(super) fn schedule(
 
 #[derive(Default)]
 pub(super) struct Bank {
-    physical: Vec<Vec<f32>>,
-    hashes: HashMap<blake3::Hash, Vec<usize>>,
+    physical: HashMap<Box<[u32]>, usize>,
     layers: Vec<Vec<usize>>,
 }
 
 impl Bank {
     pub(super) fn add(&mut self, tensor: TensorArray) {
-        let [components, _, ny, nx] = tensor.shape;
-        let mut layer = Vec::with_capacity(components);
-        for values in tensor.values.chunks(nx * ny) {
-            let first = values[0].to_bits();
-            let values = if values.iter().all(|v| v.to_bits() == first) {
-                &values[..1]
+        let [_, _, ny, nx] = tensor.shape;
+        let mut layer = Vec::new();
+        for plane in tensor.values.chunks(nx * ny) {
+            let bits: &[u32] = bytemuck::cast_slice(plane);
+            let key = if bits.iter().all(|&value| value == bits[0]) {
+                &bits[..1]
             } else {
-                values
+                bits
             };
-            let hash = blake3::hash(bytemuck::cast_slice(values));
-            let candidates = self.hashes.entry(hash).or_default();
-            let id = candidates
-                .iter()
-                .copied()
-                .find(|&i| {
-                    bytemuck::cast_slice::<_, u8>(&self.physical[i])
-                        == bytemuck::cast_slice::<_, u8>(values)
-                })
-                .unwrap_or_else(|| {
-                    let next = self.physical.len();
-                    self.physical.push(values.to_vec());
-                    candidates.push(next);
-                    next
-                });
+            let id = self.physical.get(key).copied().unwrap_or_else(|| {
+                let next = self.physical.len();
+                self.physical.insert(key.into(), next);
+                next
+            });
             layer.push(id);
         }
         self.layers.push(layer);
     }
 
     pub(super) fn finish(self, spatial: [usize; 3], indices: &[usize]) -> TensorArray {
-        let [z, y, x] = spatial;
-        let c = self.layers.iter().map(Vec::len).max().unwrap();
-        let shape = [c, z, y, x];
-        if self.physical.len() == 1 && self.physical[0].len() == 1 {
-            return TensorArray {
-                shape,
-                values: self.physical.into_iter().next().unwrap(),
-                plane_ids: vec![],
-            };
+        let [nz, ny, nx] = spatial;
+        let components = self.layers.iter().map(Vec::len).max().unwrap();
+        if self.physical.len() == 1 {
+            let plane = self.physical.keys().next().unwrap();
+            if let [single] = &**plane {
+                let value = f32::from_bits(*single);
+                return TensorArray::dense([nx, ny, nz], components, vec![value]);
+            }
         }
-        let mut plane_ids = Vec::with_capacity(c * z);
-        for component in 0..c {
+        let mut plane_ids = Vec::with_capacity(components * nz);
+        for component in 0..components {
             for &layer in indices {
                 let row = &self.layers[layer];
                 // The compact-plane path is restricted to diagonal constitutive tensors.
                 plane_ids.push(row[component.min(row.len() - 1)]);
             }
         }
-        let mut values = Vec::with_capacity(self.physical.len() * x * y);
-        for plane in self.physical {
-            if plane.len() == 1 {
-                values.resize(values.len() + x * y, plane[0]);
+        let size = nx * ny;
+        let count = self.physical.len();
+        let mut values = vec![0.0; count * size];
+        for (bits, index) in self.physical {
+            let plane = &mut values[index * size..(index + 1) * size];
+            if let [single] = &*bits {
+                plane.fill(f32::from_bits(*single));
             } else {
-                values.extend(plane);
+                plane.copy_from_slice(bytemuck::cast_slice(&bits));
             }
         }
         TensorArray {
-            shape,
+            shape: [components, nz, ny, nx],
             values,
             plane_ids,
         }

@@ -5,8 +5,9 @@ from typing import Any
 import numpy as np
 
 from beamz.devices.monitors.compiler import vector_dft_only
+from beamz.simulation import _cuda_abi as abi
 
-from ._contracts import _FIELDS
+from ._contracts import _FIELDS, _YEE
 
 
 class _Unsupported(ValueError):
@@ -38,3 +39,43 @@ def _validate(program: Any = "", ctx: Any = "", *, native_effects: bool = False)
         raise _Unsupported("Native compiler currently requires canonical physical storage")
     if not native_effects and any(rest for _,rest in ctx.source_batches.values()):
         raise _Unsupported("Native compiler requires batched slab/volume sources")
+
+
+def _effect_restriction(module, packet, effects, chunk, depth):
+    """Return the highest-priority reason a captured session needs ordinary execution."""
+    tensor, scatters, recorders = effects
+    if recorders:
+        if not getattr(module, "compiled_temporal_recorders", False):
+            return "installed CUDA component requires ordinary execution for field recorders"
+        if chunk < depth:
+            return f"field recorder staging cannot fit a {depth}-step temporal block"
+    if tensor and not getattr(module, "compiled_temporal_tensor", False):
+        return "off-diagonal electric tensors require ordinary execution"
+    if not getattr(module, "compiled_temporal_sources", False):
+        if scatters:
+            return "irregular sources require ordinary execution"
+        slots = packet._layout.source_slots(abi.SOURCE_GROUP_COEFFICIENTS_INPUT)
+        mask = int(packet.attributes["coincident_source_group_mask"])
+        if any(packet.arguments[slot].shape[0] > 1 and not mask & (1 << index) for index, slot in enumerate(slots)):
+            return "noncoincident sources require ordinary execution"
+    if not getattr(module, "compiled_temporal_boundary_widths", False):
+        if packet.attributes["boundary_code"] != 12 << 8:
+            return "temporal execution requires symmetric CPML12 without PEC"
+        if any(min(packet._buffer(name).shape) <= 24 for name in _FIELDS):
+            return "temporal execution requires a positive interior beyond CPML12"
+    return ""
+
+
+def _packet_restriction(inputs, layout, module, reason):
+    pre_e = layout.source_slots(abi.SOURCE_GROUP_COEFFICIENTS_INPUT)[:3]
+    if not getattr(module, "compiled_temporal_sources", False) and any(inputs[slot].shape[0] for slot in pre_e):
+        return "pre-electric sources require ordinary execution"
+    if layout is _YEE and not getattr(module, "compiled_temporal_boundary_widths", False):
+        return "temporal execution requires CPML12"
+    if reason or getattr(module, "compiled_temporal_diagonal_materials", False):
+        return reason
+    if any(value.shape for value in inputs[abi.FIELD_COUNT:2 * abi.FIELD_COUNT]):
+        return "spatial magnetic coefficients require ordinary execution"
+    if any(inputs[layout.inputs[f"e_source_{axis}"]].dtype != np.int32 for axis in "xyz"):
+        return "dense electric coefficients require ordinary execution"
+    return ""

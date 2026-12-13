@@ -21,15 +21,23 @@ import numpy as np
 
 from beamz.analysis import SParameterResult, s_parameters
 from beamz.const import LIGHT_SPEED, µm
-from beamz.design.gds import ImportedComponent, _render_import, import_component
+from beamz.design.gds import (
+    ImportedComponent,
+    _render_import,
+    _view_bounds,
+    import_component,
+)
 from beamz.design.grid_spec import GridSpec
 from beamz.design.materials import Material
+from beamz.design.structures import _positive
 from beamz.devices.boundaries import PML
 from beamz.devices.modes import ModeSpec
 from beamz.devices.ports import Port
 from beamz.simulation import AutoTermination, Simulation, SimulationResults
 
 Layer = tuple[int, int]
+_EXTRUSION = ("n_core", "n_clad", "core_thickness", "clad_below", "clad_above")
+_PADDING = ("xy_padding", "z_padding", "port_overlap")
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,22 +80,10 @@ class Settings:
             raise ValueError("wavelengths must be strictly increasing.")
         if int(self.wavelength_points) < 1:
             raise ValueError("wavelength_points must be at least one.")
-        for name in (
-            "n_core",
-            "n_clad",
-            "core_thickness",
-            "clad_below",
-            "clad_above",
-            "pml_thickness",
-            "run_time",
-        ):
-            value = float(getattr(self, name))
-            if not np.isfinite(value) or value <= 0:
-                raise ValueError(f"{name} must be finite and positive.")
-        for name in ("xy_padding", "z_padding", "port_overlap"):
-            value = float(getattr(self, name))
-            if not np.isfinite(value) or value < 0:
-                raise ValueError(f"{name} must be finite and non-negative.")
+        for name in (*_EXTRUSION, "pml_thickness", "run_time"):
+            _positive(name, getattr(self, name))
+        for name in _PADDING:
+            _positive(name, getattr(self, name), allow_zero=True)
         if self.grid_spec is not None and not isinstance(self.grid_spec, GridSpec):
             raise TypeError("grid_spec must be a GridSpec or None.")
         if not isinstance(self.mode_spec, ModeSpec):
@@ -354,8 +350,7 @@ class ComponentSimulationResults:
             raise TypeError("setup must be a PreparedComponent.")
         if not isinstance(self.sparameters, SParameterResult):
             raise TypeError("sparameters must be an SParameterResult.")
-        object.__setattr__(self, "provenance", MappingProxyType(dict(self.provenance)))
-        for name in ("native_results", "source_columns"):
+        for name in ("native_results", "source_columns", "provenance"):
             object.__setattr__(self, name, MappingProxyType(dict(getattr(self, name))))
 
     def plot_sparameters(self, *, ax: Any = None, db: bool = True):
@@ -437,18 +432,11 @@ def prepare(
     resolved = Settings() if settings is None else settings
     if not isinstance(resolved, Settings):
         raise TypeError("settings must be beamz.design.gdsfactory.Settings or None.")
-    if bounds is not None and (resolved.xy_padding or resolved.z_padding):
-        raise ValueError(
-            "Choose bounds or padding, not both; use zero padding with explicit bounds."
-        )
+    view = {name: getattr(resolved, name) for name in _PADDING}
+    view["extend_ports"] = True
     if isinstance(component, ImportedComponent):
-        if (
-            layer_stack is not None
-            or material_map is not None
-            or component_settings is not None
-            or fill_levels
-            or port_levels
-        ):
+        sources = (layer_stack, material_map, component_settings)
+        if any(value is not None for value in sources) or fill_levels or port_levels:
             raise ValueError(
                 "ImportedComponent already resolves geometry; do not pass import options to prepare."
             )
@@ -456,25 +444,17 @@ def prepare(
     else:
         # Simple core/cladding extrusion can include the port extensions on
         # first import. Process stacks also check port bounds before padding.
-        simple = layer_stack is None
         imported = import_component(
             component,
             layer=resolved.layer,
-            n_core=resolved.n_core,
-            n_clad=resolved.n_clad,
-            core_thickness=resolved.core_thickness,
-            clad_below=resolved.clad_below,
-            clad_above=resolved.clad_above,
             settings=component_settings,
             layer_stack=layer_stack,
             material_map=material_map,
             bounds=bounds,
             fill_levels=fill_levels,
             port_levels=port_levels,
-            extend_ports=simple,
-            xy_padding=resolved.xy_padding if simple else 0.0,
-            z_padding=resolved.z_padding if simple else 0.0,
-            port_overlap=resolved.port_overlap if simple else 0.0,
+            **{name: getattr(resolved, name) for name in _EXTRUSION},
+            **(view if layer_stack is None else {}),
         )
     if isinstance(component, ImportedComponent) or layer_stack is not None:
         source = imported._source
@@ -484,10 +464,13 @@ def prepare(
             )
         imported = _render_import(
             source.render,
-            xy_padding=resolved.xy_padding,
-            z_padding=resolved.z_padding,
-            overlap=resolved.port_overlap,
-            bounds=source.bounds if bounds is None else bounds,
+            imported.component_name,
+            bounds=_view_bounds(
+                source.bounds if bounds is None else bounds,
+                resolved.xy_padding,
+                resolved.z_padding,
+            ),
+            **view,
         )
     if not imported.ports:
         raise ValueError("GDSFactory component has no optical ports to simulate.")

@@ -6,10 +6,7 @@ template <int X, int Y> struct MstepRegisterTile {
   static constexpr int wx = X + 4, wy = Y + 4;
   static constexpr int threads = 256;
   static constexpr int slots = (wx * wy + threads - 1) / threads;
-  static constexpr int h1_area = (X + 3) * (Y + 3);
-  static constexpr int e1_area = (X + 2) * (Y + 2);
-  static constexpr int h2_area = (X + 1) * (Y + 1);
-  static constexpr int stage_floats = 3 * (h1_area + e1_area + h2_area);
+  static constexpr int stage_floats = PairStage<X, Y, 3>::offset / 2;
   static constexpr int shared_bytes =
       (stage_floats + 6 * wx * wy) * sizeof(float);
 };
@@ -17,12 +14,9 @@ template <int X, int Y> struct MstepRegisterTile {
 template <int X, int Y, int K>
 __device__ __forceinline__ float &MstepRegisterShared(float *shared, int c,
                                                       int qy, int qx) {
-  using Tile = MstepRegisterTile<X, Y>;
+  using Stage = PairStage<X, Y, K>;
   constexpr int low = (K + 1) / 2;
-  constexpr int sx = X + 3 - K, sy = Y + 3 - K;
-  constexpr int base = K == 0 ? 0 :
-      (K == 1 ? 3 * Tile::h1_area : 3 * (Tile::h1_area + Tile::e1_area));
-  return shared[base + (c * sy + qy - low) * sx + qx - low];
+  return shared[Stage::offset / 2 + (c * Stage::sy + qy - low) * Stage::sx + qx - low];
 }
 
 template <int X, int Y>
@@ -41,12 +35,7 @@ void MstepRegisterColumnCore(
     int segment) {
   using Tile = MstepRegisterTile<X, Y>;
   constexpr int Slots = Tile::slots;
-  const int ox = blockIdx.x * X, oy = blockIdx.y * Y;
-  const int shift = ((oy % 16) / 8) * 2 + (ox % 32) / 16;
-  const int mask = masks[(oy / 16) * ntx + ox / 32] >> shift;
-  if (!mask) return;
-  const int zb = bounds[0] + blockIdx.z * segment;
-  const int zt = segment ? min(bounds[1], zb + segment) : bounds[1];
+  const auto [ox, oy, mask, zb, zt] = MstepColumn<X, Y>(masks, bounds, ntx, segment);
   if (zb >= zt) return;
 
   int qx[Slots], qy[Slots];
@@ -67,9 +56,8 @@ void MstepRegisterColumnCore(
     const int x = min(max(ox - 2 + qx[slot], 0), v.min_x - 1);
     const int y = min(max(oy - 2 + qy[slot], 0), v.min_y - 1);
     const int ix = qx[slot] - 2, iy = qy[slot] - 2;
-    const int quadrant = (iy >= 8 ? 2 : 0) + (ix >= 16 ? 1 : 0);
     owned[slot] = ix >= 0 && ix < X && iy >= 0 && iy < Y &&
-                  (mask & (1 << quadrant));
+                  (mask & (1 << MstepQuadrant(iy, ix)));
 #pragma unroll
     for (int c = 0; c < 3; ++c) {
       h_offset[c][slot] = MstepCoreOffset(v.input[c], zb - 2, y, x);

@@ -1,6 +1,7 @@
 // Exact rank encoding of sorted raw observation keys. Within a field and one
 // physical row, observed X positions in a16-cell block have consecutive raw IDs.
 // One64-bit record holds the first raw ID and16presence bits; empty rows are0.
+#include <bitset>
 struct BeamzNativeRowObservation {
  std::vector<int32_t>coarse;
  std::vector<uint64_t>leaf;
@@ -15,7 +16,7 @@ inline int BeamzMovingRawOffset(const BeamzNativeRowObservation& rows,
  if(encoded<0||!(encoded&(1u<<component)))return -1;
  const uint64_t row=rows.leaf[size_t(unsigned(encoded)>>6)*48+component*8+(y&7)];
  const unsigned mask=unsigned(row&65535),bit=1u<<(x&15);
- return mask&bit?int((row>>16)+unsigned(__builtin_popcount(mask&(bit-1)))):-1;
+ return mask&bit?int((row>>16)+std::bitset<16>(mask&(bit-1)).count()):-1;
 }
 template<bool Materialize=true>
 inline BeamzNativeRowObservation BeamzBuildNativeMovingRowObservation(
@@ -75,7 +76,7 @@ inline BeamzNativeRowObservation BeamzBuildNativeMovingRowObservation(
    uint64_t& row=plan.leaf[size_t(unsigned(encoded)>>6)*48+component*8+(y&7)];
    const unsigned mask=unsigned(row&65535u),bits=((1u<<run)-1)<<(x&15);
    if(mask){
-    if((mask&bits)||raw!=(row>>16)+unsigned(__builtin_popcount(mask)))throw std::logic_error("observation row rank is not contiguous");
+    if((mask&bits)||raw!=(row>>16)+std::bitset<16>(mask).count())throw std::logic_error("observation row rank is not contiguous");
    }else row=uint64_t(raw)<<16;
    row|=bits;
   }else{

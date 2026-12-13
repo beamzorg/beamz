@@ -1,3 +1,4 @@
+use std::array::from_fn;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -8,10 +9,11 @@ mod planes;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::geometry::{InterfaceAssessment, cross};
+use crate::geometry::{InterfaceAssessment, cross, dot3, normalize};
 use crate::grid::SupportSpec;
 use crate::ownership::ResolvedExtrusions;
-use crate::{Aabb, Grid, Material, Result, Scene, SymmetricTensor};
+use crate::spatial::{Lattice, xyz};
+use crate::{Aabb, Grid, Material, Result, Scene, SymmetricTensor, Vec3};
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -170,12 +172,16 @@ struct RasterDomain<'a> {
 }
 
 struct ObjectIndex {
-    domain: Aabb,
-    dimensions: [usize; 3],
+    lattice: Lattice,
     bins: Vec<Vec<usize>>,
     object_bounds: Vec<Aabb>,
     resolved: Option<ResolvedExtrusions>,
     local_resolutions: LocalResolutions,
+}
+
+struct CandidateSet {
+    indices: Vec<usize>,
+    resolved: Option<ResolvedExtrusions>,
 }
 
 /// Exact ownership of the supports whose candidates are all extrusions, when
@@ -184,20 +190,40 @@ struct ObjectIndex {
 /// set, and a scene has far fewer distinct candidate sets than supports, so
 /// each set is resolved once per rasterization and shared across threads.
 #[derive(Default)]
-struct LocalResolutions(RwLock<HashMap<Vec<usize>, Option<Arc<ResolvedExtrusions>>>>);
+struct LocalResolutions {
+    preserve: bool,
+    cache: RwLock<HashMap<Vec<usize>, Arc<CandidateSet>>>,
+}
 
 impl LocalResolutions {
-    fn get_or_build(
-        &self,
-        scene: &Scene,
-        candidates: &[usize],
-        preserve: bool,
-    ) -> Option<Arc<ResolvedExtrusions>> {
-        if let Some(found) = self.0.read().unwrap().get(candidates) {
+    fn get_or_build(&self, scene: &Scene, candidates: &[usize]) -> Arc<CandidateSet> {
+        if let Some(found) = self.cache.read().unwrap().get(candidates) {
             return found.clone();
         }
-        let built = resolve_candidates(scene, candidates, preserve).map(Arc::new);
-        self.0
+        // Identical geometry is entirely owned by the highest (priority, ID),
+        // including curved/mesh primitives on the adaptive path.
+        let mut indices = candidates.to_vec();
+        indices.retain(|&index| {
+            let object = &scene.objects[index];
+            !candidates.iter().any(|&other| {
+                let other = &scene.objects[other];
+                (other.priority, other.id) > (object.priority, object.id)
+                    && other.geometry == object.geometry
+            })
+        });
+        // An unrelated curved object elsewhere in the scene must not disable
+        // exact ownership in supports containing only supported extrusions.
+        let resolved = if indices.len() > 1 {
+            let objects = indices.iter().map(|&index| &scene.objects[index]);
+            ResolvedExtrusions::resolve(scene, objects, self.preserve)
+        } else {
+            None
+        };
+        if let Some(local) = &resolved {
+            indices = (0..local.scene.objects.len()).collect();
+        }
+        let built = Arc::new(CandidateSet { indices, resolved });
+        self.cache
             .write()
             .unwrap()
             .entry(candidates.to_vec())
@@ -206,116 +232,76 @@ impl LocalResolutions {
     }
 }
 
-fn resolve_candidates(
-    scene: &Scene,
-    candidates: &[usize],
-    preserve: bool,
-) -> Option<ResolvedExtrusions> {
-    let local = Scene {
-        materials: scene.materials.clone(),
-        background_material: scene.background_material,
-        objects: candidates
-            .iter()
-            .map(|&i| scene.objects[i].clone())
-            .collect(),
-    };
-    ResolvedExtrusions::build_with_identity(&local, preserve)
-}
-
 impl ObjectIndex {
-    fn for_scene(scene: &Scene, grid: &Grid, options: &IntegrationOptions) -> Self {
-        let resolved =
-            ResolvedExtrusions::build_with_identity(scene, !options.staircase_materials.is_empty());
-        let mut index = Self::build(resolved.as_ref().map_or(scene, |v| &v.scene), grid);
+    fn for_scene(scene: &Scene, grid: &Grid, preserve: bool) -> Self {
+        let resolved = ResolvedExtrusions::build_with_identity(scene, preserve);
+        let mut index = Self::build(resolved.as_ref().map_or(scene, |value| &value.scene), grid);
+        index.local_resolutions.preserve = preserve;
         index.resolved = resolved;
         index
     }
 
+    fn domain<'a>(
+        &'a self,
+        scene: &'a Scene,
+        grid: &'a Grid,
+        options: &'a IntegrationOptions,
+    ) -> RasterDomain<'a> {
+        RasterDomain {
+            scene: self.resolved.as_ref().map_or(scene, |value| &value.scene),
+            index: self,
+            grid,
+            options,
+        }
+    }
+
     fn build(scene: &Scene, grid: &Grid) -> Self {
-        let [nx, ny, nz] = grid.shape();
-        let dimensions = [
-            nx.div_ceil(8).clamp(1, 64),
-            ny.div_ceil(8).clamp(1, 64),
-            nz.div_ceil(8).clamp(1, 64),
-        ];
-        let domain_values = grid.domain();
+        let shape = grid.shape().map(|count| count.div_ceil(8).clamp(1, 64));
+        let ranges = grid.domain();
         let domain = Aabb {
-            min: [
-                domain_values[0][0],
-                domain_values[1][0],
-                domain_values[2][0],
-            ],
-            max: [
-                domain_values[0][1],
-                domain_values[1][1],
-                domain_values[2][1],
-            ],
+            min: ranges.map(|range| range[0]),
+            max: ranges.map(|range| range[1]),
         };
-        let mut result = Self {
-            domain,
-            resolved: None,
-            local_resolutions: LocalResolutions::default(),
-            dimensions,
-            bins: vec![Vec::new(); dimensions.iter().product()],
-            object_bounds: scene
-                .objects
-                .iter()
-                .map(|object| object.geometry.bounds())
-                .collect(),
-        };
-        for object_index in 0..result.object_bounds.len() {
-            if let Some(bounds) = result.object_bounds[object_index].intersection(&domain) {
-                let ranges = result.bin_ranges(&bounds);
-                for z in ranges[2].0..=ranges[2].1 {
-                    for y in ranges[1].0..=ranges[1].1 {
-                        for x in ranges[0].0..=ranges[0].1 {
-                            let flat = result.flat(x, y, z);
-                            result.bins[flat].push(object_index);
-                        }
-                    }
+        let lattice = Lattice { domain, shape };
+        let mut bins = vec![Vec::new(); shape.iter().product()];
+        let object_bounds: Vec<_> = scene
+            .objects
+            .iter()
+            .map(|object| object.geometry.bounds())
+            .collect();
+        for (index, bounds) in object_bounds.iter().enumerate() {
+            if let Some(clipped) = bounds.intersection(&domain) {
+                for bin in lattice.bins(&clipped) {
+                    bins[bin].push(index);
                 }
             }
         }
-        for bin in &mut result.bins {
-            bin.sort_unstable();
-            bin.dedup();
+        Self {
+            lattice,
+            bins,
+            object_bounds,
+            resolved: None,
+            local_resolutions: LocalResolutions::default(),
         }
-        result
     }
 
     fn query(&self, bounds: &Aabb) -> Vec<usize> {
-        let Some(bounds) = bounds.intersection(&self.domain) else {
+        let Some(clipped) = bounds.intersection(&self.lattice.domain) else {
             return Vec::new();
         };
-        let ranges = self.bin_ranges(&bounds);
         let mut result = Vec::new();
-        for z in ranges[2].0..=ranges[2].1 {
-            for y in ranges[1].0..=ranges[1].1 {
-                for x in ranges[0].0..=ranges[0].1 {
-                    result.extend_from_slice(&self.bins[self.flat(x, y, z)]);
-                }
-            }
+        for bin in self.lattice.bins(&clipped) {
+            result.extend_from_slice(&self.bins[bin]);
         }
         result.sort_unstable();
         result.dedup();
         result
     }
 
-    fn bin_ranges(&self, bounds: &Aabb) -> [(usize, usize); 3] {
-        std::array::from_fn(|axis| {
-            let extent = self.domain.max[axis] - self.domain.min[axis];
-            let count = self.dimensions[axis];
-            let coordinate = |value: f64| {
-                (((value - self.domain.min[axis]) / extent) * count as f64)
-                    .floor()
-                    .clamp(0.0, (count - 1) as f64) as usize
-            };
-            (coordinate(bounds.min[axis]), coordinate(bounds.max[axis]))
-        })
-    }
-
-    fn flat(&self, x: usize, y: usize, z: usize) -> usize {
-        x + self.dimensions[0] * (y + self.dimensions[1] * z)
+    fn intersecting(&self, bounds: &Aabb) -> Vec<usize> {
+        let mut result = self.query(bounds);
+        result.retain(|&index| self.object_bounds[index].intersects(bounds));
+        result
     }
 }
 
@@ -325,8 +311,6 @@ struct Sample<T> {
     meta: SampleMeta,
 }
 type CellSample = Sample<Material>;
-// Both volume averages and projected Yee samples use this order.
-type ScalarSample = Sample<[f32; 3]>;
 
 #[derive(Clone, Copy)]
 enum Property {
@@ -406,44 +390,44 @@ fn rasterize_impl(
     start: Instant,
     validation_seconds: f64,
 ) -> Result<RasterResult> {
-    if matches!(
-        options.output_components,
-        OutputComponents::TwoDimensionalTm | OutputComponents::TwoDimensionalTe
-    ) && grid.shape()[2] != 1
-    {
+    if options.output_components != OutputComponents::All && grid.shape()[2] != 1 {
         return Err(crate::RasterError::InvalidGrid(
             "two-dimensional output requires exactly one z cell".into(),
         ));
     }
     let index_start = Instant::now();
     let original_scene = scene;
-    let index = ObjectIndex::for_scene(scene, grid, options);
-    let scene = index.resolved.as_ref().map_or(scene, |value| &value.scene);
+    let index = ObjectIndex::for_scene(scene, grid, !options.staircase_materials.is_empty());
+    let domain = index.domain(scene, grid, options);
+    let scene = domain.scene;
     let indexing_seconds = index_start.elapsed().as_secs_f64();
     let integration_start = Instant::now();
     let mut diagnostics = DiagnosticSummary::default();
     use Property::{Conductivity, Epsilon, Mu};
-    let components = [Epsilon, Mu, Conductivity]
-        .map(|property| material_component_count(scene, |material| property.tensor(material)));
-    if options.smoothing == SmoothingMode::FarjadpourDiagonal && components.contains(&6) {
+    let tensors = scene
+        .materials
+        .iter()
+        .flat_map(|material| [material.epsilon_r, material.mu_r, material.conductivity]);
+    let scalar_volume = options.smoothing == SmoothingMode::Volume
+        && tensors
+            .clone()
+            .all(|tensor| tensor == SymmetricTensor::isotropic(tensor.0[0]));
+    if options.smoothing == SmoothingMode::FarjadpourDiagonal
+        && tensors
+            .into_iter()
+            .any(|tensor| tensor.0[3..].iter().any(|&value| value != 0.0))
+    {
         return Err(crate::RasterError::InvalidMaterial(
             "farjadpour_diagonal cannot preserve intrinsic off-diagonal material coefficients; \
              use farjadpour_full or volume smoothing"
                 .into(),
         ));
     }
-    let scalar_volume = options.smoothing == SmoothingMode::Volume && components == [1; 3];
     let constant_unit_mu = !scene.materials.is_empty()
         && scene
             .materials
             .iter()
             .all(|material| material.mu_r == SymmetricTensor::isotropic(1.0));
-    let domain = RasterDomain {
-        scene,
-        index: &index,
-        grid,
-        options,
-    };
     let [[ex, sx], [ey, sy], [ez, sz]] = SupportSpec::ELECTRIC.map(|support| {
         domain.tensors(
             support,
@@ -592,23 +576,6 @@ fn tensor_from_samples(
     }
 }
 
-fn material_component_count(
-    scene: &Scene,
-    property: impl Fn(&Material) -> SymmetricTensor,
-) -> usize {
-    let mut components = 1;
-    for material in &scene.materials {
-        let tensor = property(material).0;
-        if tensor[3..].iter().any(|value| *value != 0.0) {
-            return 6;
-        }
-        if tensor[0] != tensor[1] || tensor[0] != tensor[2] {
-            components = 3;
-        }
-    }
-    components
-}
-
 /// Sparse laminar mixtures on electric supports, using the same geometry
 /// integration and ambiguity classification as the static Farjadpour path.
 pub struct InterfaceSamples {
@@ -624,50 +591,24 @@ pub fn interface_samples(
     options: &IntegrationOptions,
 ) -> Vec<InterfaceSamples> {
     // Geometry ownership must distinguish media with identical static epsilon
-    // but different dispersion. Prevent static-material coalescing by assigning
-    // unique scalar labels before the geometry-only integration.
-    let mut labelled = scene.clone();
-    for (id, material) in labelled.materials.iter_mut().enumerate() {
-        material.epsilon_r = SymmetricTensor::isotropic((id + 1) as f64);
-    }
-    let scene = &labelled;
-    let index = ObjectIndex::for_scene(scene, grid, options);
-    let scene = index.resolved.as_ref().map_or(scene, |v| &v.scene);
+    // but different dispersion, including locally resolved extrusion sets.
+    let index = ObjectIndex::for_scene(scene, grid, true);
+    let domain = index.domain(scene, grid, options);
     let mut output = Vec::new();
-    for (axis, (name, component)) in [
-        ("Ex", SupportSpec::EX),
-        ("Ey", SupportSpec::EY),
-        ("Ez", SupportSpec::EZ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (axis, component) in SupportSpec::ELECTRIC.into_iter().enumerate() {
         if !options.includes(component) {
             continue;
         }
-        let domain = RasterDomain {
-            scene,
-            index: &index,
-            grid,
-            options,
-        };
         let (_, samples) = raster_support(domain, component, |volume, candidates, point| {
-            let m = integrate_support_mixture(domain, volume, candidates, point);
-            match (m.uniform_owner, m.interface, m.fractions) {
-                (None, InterfaceClass::Laminar(n), Some(f)) => {
-                    let length2: f64 = n.iter().map(|x| x * x).sum();
-                    let weight = n[axis] * n[axis] / length2;
-                    if weight > 1e-12 {
-                        Some((f, weight))
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            }
+            let mixture = integrate_support_mixture(domain, volume, candidates, point);
+            let InterfaceClass::Laminar(normal) = mixture.interface else {
+                return None;
+            };
+            let weight = normal[axis] * normal[axis] / dot3(normal, normal);
+            (weight > 1e-12).then_some((mixture.fractions?, weight))
         });
         let mut result = InterfaceSamples {
-            component: name,
+            component: ["Ex", "Ey", "Ez"][axis],
             indices: Vec::new(),
             fractions: Vec::new(),
             normal_squared: Vec::new(),
@@ -694,25 +635,48 @@ impl RasterDomain<'_> {
         properties: [Property; N],
     ) -> [TensorArray; N] {
         if !self.options.includes(component) {
-            return std::array::from_fn(|_| omitted_tensor(component, self.grid));
+            return from_fn(|_| omitted_tensor(component, self.grid));
         }
-        let layer = RasterLayer {
-            domain: self,
-            component,
-            properties,
-        };
-        if scalar_volume {
-            return layer.collect(
-                diagnostics,
-                None,
-                &mut false,
-                1,
-                |b, c, p| integrate_scalar(self, b, c, p),
-                scalar_tensor,
-            );
-        }
-        let [nx, ny, nz] = component.logical_shape(self.grid);
         let options = self.options;
+        let diagonal = options.smoothing == SmoothingMode::FarjadpourDiagonal;
+        let axis = if scalar_volume {
+            Some(0)
+        } else if diagonal && options.project_yee_diagonal {
+            SupportSpec::ELECTRIC
+                .into_iter()
+                .zip(SupportSpec::MAGNETIC)
+                .position(|(electric, magnetic)| component == electric || component == magnetic)
+        } else {
+            None
+        };
+        let sample = |volume: &Aabb, candidates: &[usize], point| {
+            let Sample { values, meta } = integrate_material(self, volume, candidates, point);
+            let values = properties.map(|kind| kind.tensor(&values));
+            Sample { values, meta }
+        };
+        let render = |diagnostics: &mut DiagnosticSummary, layer| {
+            // Both volume averages and projected Yee samples use the selected diagonal.
+            if let Some(axis) = axis {
+                let project = |volume: &Aabb, candidates: &[usize], point| {
+                    let Sample { values, meta } = sample(volume, candidates, point);
+                    let values = values.map(|tensor| tensor.diagonal(axis) as f32);
+                    Sample { values, meta }
+                };
+                return self.collect(diagnostics, component, layer, 1, project, |value| {
+                    SymmetricTensor::isotropic(value.into())
+                });
+            }
+            let width = if diagonal { 3 } else { 6 };
+            self.collect(
+                diagnostics,
+                component,
+                layer,
+                width,
+                sample,
+                std::convert::identity,
+            )
+        };
+        let [nx, ny, nz] = component.logical_shape(self.grid);
         let schedule = (options.compact_planes
             && options.project_yee_diagonal
             && options.smoothing == SmoothingMode::FarjadpourDiagonal
@@ -722,189 +686,119 @@ impl RasterDomain<'_> {
         if let Some((layers, ids, counts)) = schedule {
             let mut banks = properties.map(|_| planes::Bank::default());
             let mut summary = DiagnosticSummary::default();
-            let mut discarded_bits = false;
             for (representative, times) in layers.into_iter().zip(counts) {
                 let mut layer_diagnostics = DiagnosticSummary::default();
-                let tensors = layer.material(
-                    &mut layer_diagnostics,
-                    Some(representative),
-                    &mut discarded_bits,
-                );
-                if discarded_bits {
-                    break;
-                }
+                // A globally promoted tensor can expose bits locally below the
+                // isotropy tolerance. Evaluate the original pass in that case.
+                let Some(tensors) = render(&mut layer_diagnostics, Some(representative)) else {
+                    return render(diagnostics, None).unwrap();
+                };
                 planes::accumulate(&mut summary, &layer_diagnostics, times);
                 for (bank, tensor) in banks.iter_mut().zip(tensors) {
                     bank.add(tensor);
                 }
             }
-            // A globally promoted tensor can expose bits locally below the
-            // isotropy tolerance. Evaluate the original pass in that case.
-            if !discarded_bits {
-                planes::accumulate(diagnostics, &summary, 1);
-                return banks.map(|bank| bank.finish([nz, ny, nx], &ids));
-            }
+            planes::accumulate(diagnostics, &summary, 1);
+            return banks.map(|bank| bank.finish([nz, ny, nx], &ids));
         }
-        layer.material(diagnostics, None, &mut false)
-    }
-}
-
-fn scalar_tensor(property: Property, values: &[f32; 3]) -> SymmetricTensor {
-    SymmetricTensor::isotropic(values[property as usize].into())
-}
-
-struct RasterLayer<'a, const N: usize> {
-    domain: RasterDomain<'a>,
-    component: SupportSpec,
-    properties: [Property; N],
-}
-
-impl<const N: usize> RasterLayer<'_, N> {
-    fn material(
-        &self,
-        diagnostics: &mut DiagnosticSummary,
-        z: Option<usize>,
-        discarded_bits: &mut bool,
-    ) -> [TensorArray; N] {
-        let domain = self.domain;
-        let diagonal = domain.options.smoothing == SmoothingMode::FarjadpourDiagonal;
-        let sample = |b: &Aabb, c: &[usize], p| integrate_material(domain, b, c, p);
-        let axis = match self.component {
-            SupportSpec::EX | SupportSpec::HX => Some(0),
-            SupportSpec::EY | SupportSpec::HY => Some(1),
-            SupportSpec::EZ | SupportSpec::HZ => Some(2),
-            _ => None,
-        };
-        if let Some(axis) = axis.filter(|_| diagonal && domain.options.project_yee_diagonal) {
-            let project = |b: &Aabb, c: &[usize], p| {
-                let Sample { values: m, meta } = sample(b, c, p);
-                let values = [m.epsilon_r, m.mu_r, m.conductivity].map(|t| t.0[axis] as f32);
-                ScalarSample { values, meta }
-            };
-            return self.collect(diagnostics, z, discarded_bits, 1, project, scalar_tensor);
-        }
-        self.collect(
-            diagnostics,
-            z,
-            discarded_bits,
-            if diagonal { 3 } else { 6 },
-            sample,
-            Property::tensor,
-        )
+        render(diagnostics, None).unwrap()
     }
 
     // Promotion replays deferred exceptions only if a later batch needs more planes.
     // The sample type stays compact for scalar volumes and projected Yee sites.
-    fn collect<T: Send + Copy>(
-        &self,
+    fn collect<T: Send + Copy, const N: usize>(
+        self,
         diagnostics: &mut DiagnosticSummary,
-        z: Option<usize>,
-        discarded_bits: &mut bool,
-        maximum_components: usize,
-        sample: impl Fn(&Aabb, &[usize], [f64; 3]) -> Sample<T> + Sync,
-        tensor: impl Fn(Property, &T) -> SymmetricTensor,
-    ) -> [TensorArray; N] {
-        let Self {
-            domain,
-            component,
-            properties,
-        } = *self;
-        let options = domain.options;
-        let mut logical = component.logical_shape(domain.grid);
+        component: SupportSpec,
+        layer: Option<usize>,
+        width: usize,
+        sample: impl Fn(&Aabb, &[usize], Vec3) -> Sample<[T; N]> + Sync,
+        tensor: impl Fn(T) -> SymmetricTensor,
+    ) -> Option<[TensorArray; N]> {
+        let mut logical = component.logical_shape(self.grid);
         let plane_size = logical[0] * logical[1];
-        let offset = z.unwrap_or(0) * plane_size;
-        if z.is_some() {
+        let offset = layer.unwrap_or(0) * plane_size;
+        if layer.is_some() {
             logical[2] = 1;
         }
         let length: usize = logical.iter().product();
-        let initial = if options.broadcast_uniform { 0 } else { length };
-        let mut fields = properties.map(|_| vec![0.0; initial]);
-        let mut deferred = properties.map(|_| vec![Vec::<(usize, f32)>::new(); maximum_components]);
+        let initial = if self.options.broadcast_uniform {
+            0
+        } else {
+            length
+        };
+        let mut fields: [_; N] = from_fn(|_| vec![0.0; initial]);
+        let mut deferred: [_; N] = from_fn(|_| vec![Vec::<(usize, f32)>::new(); width]);
         for begin in (0..length).step_by(65536) {
             let end = (begin + 65536).min(length);
-            let (_, samples) =
-                raster_support_range(domain, component, &sample, begin + offset, end + offset);
+            let samples =
+                raster_support_range(self, component, &sample, begin + offset, end + offset);
             let repeated = end - begin - samples.len();
             record_diagnostics(diagnostics, &samples, end - begin);
-            for ((values, missing), kind) in fields.iter_mut().zip(&mut deferred).zip(properties) {
-                let property = |s: &Sample<T>| tensor(kind, &s.values);
+            for (field, (values, missing)) in fields.iter_mut().zip(&mut deferred).enumerate() {
+                let property = |sample: &Sample<[T; N]>| tensor(sample.values[field]);
                 // Defer allocating a volume while this property remains spatially constant.
                 // Compare discarded components too: a later heterogeneous batch may promote
                 // this compact tensor to three or six planes, including signed zero bits.
                 if values.len() < length {
-                    let first = *values
-                        .first()
-                        .unwrap_or(&(property(&samples[0]).0[0] as f32));
-                    if samples.iter().all(|sample| {
-                        let t = property(sample).0;
-                        (t[0] as f32).to_bits() == first.to_bits()
-                            && (maximum_components == 1
-                                || (t[0].to_bits() == t[1].to_bits()
-                                    && t[0].to_bits() == t[2].to_bits()
-                                    && t[3..maximum_components].iter().all(|v| v.to_bits() == 0)))
+                    if values.is_empty() {
+                        values.push(property(&samples[0]).0[0] as f32);
+                    }
+                    let first = values[0];
+                    if samples.iter().map(property).all(|packed| {
+                        let raw = packed.0;
+                        let uniform = SymmetricTensor::isotropic(raw[0]);
+                        (raw[0] as f32).to_bits() == first.to_bits()
+                            && raw[1..width]
+                                .iter()
+                                .zip(&uniform.0[1..width])
+                                .all(|(actual, default)| actual.to_bits() == default.to_bits())
                     }) {
-                        if values.is_empty() {
-                            values.push(first);
-                        }
                         continue;
                     }
                     values.resize(length, first);
                 }
                 let previous = values.len() / length;
-                let components = if previous == maximum_components {
-                    previous
-                } else {
-                    previous.max(compact_component_count(
-                        &samples,
-                        property,
-                        maximum_components,
-                    ))
-                };
-                values.resize(components * length, 0.0);
-                for (axis, exceptions) in missing
-                    .iter_mut()
-                    .enumerate()
-                    .take(components)
-                    .skip(previous)
-                {
-                    let offset = axis * length;
-                    if axis < 3 {
-                        values.copy_within(..begin, offset);
-                    }
-                    for (i, value) in exceptions.drain(..) {
-                        values[offset + i] = value;
-                    }
+                let mut components = previous;
+                if previous < width {
+                    components = previous.max(compact_component_count(&samples, property, width));
+                    values.resize(components * length, 0.0);
                 }
-                // Keep actual rounded values for already-promoted components, even
-                // when this batch alone would pass the compact/isotropic tolerance.
-                for (axis, plane) in values.chunks_exact_mut(length).enumerate() {
-                    if repeated > 0 {
-                        plane[begin..end].fill(property(&samples[0]).0[axis] as f32);
-                    } else {
-                        for (value, sample) in plane[begin..end].iter_mut().zip(&samples) {
-                            *value = property(sample).0[axis] as f32;
+                for (axis, exceptions) in missing.iter_mut().enumerate() {
+                    let base = axis * length;
+                    if (previous..components).contains(&axis) {
+                        if axis < 3 {
+                            values.copy_within(..begin, base);
+                        }
+                        for (index, value) in exceptions.drain(..) {
+                            values[base + index] = value;
                         }
                     }
-                }
-                // Preserve exceptional discarded bits for a possible later promotion.
-                // Usually these lists are empty, including signed-zero-free isotropy.
-                for (c, exceptions) in missing.iter_mut().enumerate().skip(components) {
-                    for (i, sample) in samples.iter().enumerate() {
-                        let tensor = property(sample).0;
-                        let value = tensor[c] as f32;
-                        let default = if c < 3 { tensor[0] as f32 } else { 0.0 };
-                        if value.to_bits() != default.to_bits() {
-                            exceptions
-                                .extend((begin + i..=begin + i + repeated).map(|j| (j, value)));
+                    // Keep actual rounded values for already-promoted components, even
+                    // when this batch alone would pass the compact/isotropic tolerance.
+                    // Preserve exceptional discarded bits for a possible later promotion.
+                    // Usually these lists are empty, including signed-zero-free isotropy.
+                    for (offset, packed) in samples.iter().map(property).enumerate() {
+                        let index = begin + offset;
+                        let value = packed.0[axis] as f32;
+                        if axis < components {
+                            values[base + index..=base + index + repeated].fill(value);
+                        } else {
+                            let default = if axis < 3 { packed.0[0] as f32 } else { 0.0 };
+                            if value.to_bits() != default.to_bits() {
+                                exceptions
+                                    .extend((index..=index + repeated).map(|site| (site, value)));
+                            }
                         }
                     }
                 }
             }
         }
-        if z.is_some() {
-            *discarded_bits |= deferred.iter().flatten().any(|entries| !entries.is_empty());
-        }
-        fields.map(|values| TensorArray::dense(logical, (values.len() / length).max(1), values))
+        let lost_bits =
+            layer.is_some() && deferred.iter().flatten().any(|entries| !entries.is_empty());
+        (!lost_bits).then(|| {
+            fields.map(|values| TensorArray::dense(logical, (values.len() / length).max(1), values))
+        })
     }
 }
 
@@ -913,165 +807,108 @@ fn raster_support<T: Send + Clone>(
     component: SupportSpec,
     integrate: impl Fn(&Aabb, &[usize], [f64; 3]) -> T + Sync,
 ) -> ([usize; 3], Vec<T>) {
-    let length = component.logical_shape(domain.grid).iter().product();
-    let (shape, mut samples) = raster_support_range(domain, component, integrate, 0, length);
+    let [nx, ny, nz] = component.logical_shape(domain.grid);
+    let length = nx * ny * nz;
+    let mut samples = raster_support_range(domain, component, integrate, 0, length);
     if samples.len() < length {
         samples.resize(length, samples[0].clone());
     }
-    (shape, samples)
+    ([nz, ny, nx], samples)
 }
 
 fn raster_support_range<T: Send + Clone>(
     domain: RasterDomain<'_>,
     support: SupportSpec,
-    integrate: impl Fn(&Aabb, &[usize], [f64; 3]) -> T + Sync,
+    integrate: impl Fn(&Aabb, &[usize], Vec3) -> T + Sync,
     begin: usize,
     end: usize,
-) -> ([usize; 3], Vec<T>) {
+) -> Vec<T> {
     let RasterDomain {
         index,
         grid,
         options,
         ..
     } = domain;
-    let logical_shape = support.logical_shape(grid);
-    let shape_zyx = [logical_shape[2], logical_shape[1], logical_shape[0]];
-    let periodic = options.periodic_axes.iter().any(|&axis| axis);
-    if !periodic && begin < end {
-        let [nx, ny, _] = logical_shape;
-        let xyz = |flat: usize| [flat % nx, flat / nx % ny, flat / (nx * ny)];
-        let first = xyz(begin);
-        let last = xyz(end - 1);
-        let mut lo = first;
-        let mut hi = last;
-        // When a flat interval crosses a row or a plane, the enclosing box
-        // spans the entire faster axis.
-        if first[1..] != last[1..] {
-            lo[0] = 0;
-            hi[0] = nx - 1;
+    let shape = support.logical_shape(grid);
+    let periodic = options.periodic_axes;
+    let volume = |site| support.periodic_volume(grid, site, periodic);
+    let point = |site| support.periodic_point(grid, site, periodic);
+    // When a flat interval crosses a row or a plane, the enclosing box
+    // spans the entire faster axis.
+    let extent = |mut low: [usize; 3], mut high: [usize; 3]| {
+        for axis in 0..2 {
+            if low[axis + 1..] != high[axis + 1..] {
+                low[axis] = 0;
+                high[axis] = shape[axis] - 1;
+            }
         }
-        if first[2] != last[2] {
-            lo[1] = 0;
-            hi[1] = ny - 1;
+        Aabb {
+            min: volume(low).min,
+            max: volume(high).max,
         }
-        let extent = Aabb {
-            min: support.periodic_volume(grid, lo, options.periodic_axes).min,
-            max: support.periodic_volume(grid, hi, options.periodic_axes).max,
-        };
-        if !index
-            .query(&extent)
-            .into_iter()
-            .any(|i| index.object_bounds[i].intersects(&extent))
-        {
-            let volume = support.periodic_volume(grid, first, options.periodic_axes);
-            let point = support.periodic_point(grid, first, options.periodic_axes);
-            return (shape_zyx, vec![integrate(&volume, &[], point)]);
-        }
+    };
+    let wrapped = periodic.contains(&true);
+    let first = xyz(begin, shape);
+    if !wrapped
+        && index
+            .intersecting(&extent(first, xyz(end - 1, shape)))
+            .is_empty()
+    {
+        return vec![integrate(&volume(first), &[], point(first))];
     }
     // A wrapped high-face dual volume is expressed across the opposite seam.
     // Single-sample spans keep the search valid there as well.
-    let span = if periodic { 1 } else { 64 };
-    let samples = (begin..end)
+    let span = if wrapped { 1 } else { 64 };
+    (begin..end)
         .into_par_iter()
         .with_min_len(64)
         .map_init(
             || (usize::MAX, Vec::new(), Vec::new(), false, [None::<T>, None]),
             |(previous, possible, candidates, uniform, cache), flat| {
-                let x = flat % logical_shape[0];
-                let row = flat / logical_shape[0];
-                let y = row % logical_shape[1];
-                let z = row / logical_shape[1];
-                let offset = x % span;
-                let first = flat - offset;
-                if *previous != first {
-                    let lo = x - offset;
-                    let hi = (lo + span).min(logical_shape[0]) - 1;
-                    let extent = Aabb {
-                        min: support
-                            .periodic_volume(grid, [lo, y, z], options.periodic_axes)
-                            .min,
-                        max: support
-                            .periodic_volume(grid, [hi, y, z], options.periodic_axes)
-                            .max,
-                    };
-                    *possible = index.query(&extent);
-                    possible.retain(|&i| index.object_bounds[i].intersects(&extent));
+                let site @ [column, row, layer] = xyz(flat, shape);
+                let offset = column % span;
+                if *previous != flat - offset {
+                    *previous = flat - offset;
+                    let start = column - offset;
+                    let last = (start + span).min(shape[0]) - 1;
+                    let region = extent([start, row, layer], [last, row, layer]);
+                    *possible = index.intersecting(&region);
                     // Every Yee support sees identical ownership and diagnostics when the
                     // entire span misses every surface and retains the same candidates.
-                    *uniform = !periodic
+                    *uniform = !wrapped
                         && (possible.is_empty()
-                            || index.resolved.as_ref().is_some_and(|r| {
-                                possible.iter().all(|&i| {
-                                    let bounds = index.object_bounds[i];
-                                    (0..3).all(|a| {
-                                        bounds.min[a] <= extent.min[a]
-                                            && extent.max[a] <= bounds.max[a]
-                                    }) && !r.scene.objects[i]
-                                        .geometry
-                                        .surface_may_intersect(&extent)
+                            || index.resolved.as_ref().is_some_and(|resolved| {
+                                possible.iter().all(|&id| {
+                                    index.object_bounds[id].encloses(&region)
+                                        && !resolved.scene.objects[id]
+                                            .geometry
+                                            .surface_may_intersect(&region)
                                 })
                             }));
+                    // Keep the background across spans. Occupied spans can have a
+                    // different material even when each one is homogeneous.
                     cache[1] = None;
-                    *previous = first;
                 }
-                // Keep the background across spans. Occupied spans can have a
-                // different material even when each one is homogeneous.
                 let cached = &mut cache[usize::from(!possible.is_empty())];
                 if let Some(value) = cached.as_ref() {
                     return value.clone();
                 }
-                let volume = support.periodic_volume(grid, [x, y, z], options.periodic_axes);
+                let bounds = volume(site);
                 candidates.clear();
                 candidates.extend(
                     possible
                         .iter()
                         .copied()
-                        .filter(|&i| index.object_bounds[i].intersects(&volume)),
+                        .filter(|&id| index.object_bounds[id].intersects(&bounds)),
                 );
-                let sample = integrate(
-                    &volume,
-                    candidates,
-                    support.periodic_point(grid, [x, y, z], options.periodic_axes),
-                );
+                let sample = integrate(&bounds, candidates, point(site));
                 if *uniform {
                     *cached = Some(sample.clone());
                 }
                 sample
             },
         )
-        .collect();
-    (shape_zyx, samples)
-}
-
-fn integrate_scalar(
-    domain: RasterDomain<'_>,
-    volume: &Aabb,
-    candidates: &[usize],
-    point: [f64; 3],
-) -> ScalarSample {
-    let scene = domain.scene;
-    let mixture = integrate_support_mixture(domain, volume, candidates, point);
-    let values = if let Some(owner) = mixture.uniform_owner {
-        let material = scene.materials[owner];
-        [
-            material.epsilon_r.0[0],
-            material.mu_r.0[0],
-            material.conductivity.0[0],
-        ]
-    } else {
-        let mut values = [0.0; 3];
-        for (material, fraction) in scene
-            .materials
-            .iter()
-            .zip(mixture.fractions.as_ref().unwrap())
-        {
-            values[0] += material.epsilon_r.0[0] * fraction;
-            values[1] += material.mu_r.0[0] * fraction;
-            values[2] += material.conductivity.0[0] * fraction;
-        }
-        values
-    };
-    mixture.sample(values.map(|value| value as f32), false, None)
+        .collect()
 }
 
 fn integrate_material(
@@ -1092,21 +929,15 @@ fn integrate_material(
             mixture.interface,
         )
     };
-    mixture.sample(material, smoothed, fallback)
-}
-
-impl Mixture {
-    fn sample<T>(&self, values: T, smoothed: bool, fallback: Option<FallbackReason>) -> Sample<T> {
-        Sample {
-            values,
-            meta: SampleMeta {
-                error: self.error as f32,
-                path: self.path,
-                candidate_tests: self.candidate_tests,
-                smoothed,
-                fallback,
-            },
-        }
+    CellSample {
+        values: material,
+        meta: SampleMeta {
+            error: mixture.error as f32,
+            path: mixture.path,
+            candidate_tests: mixture.candidate_tests,
+            smoothed,
+            fallback,
+        },
     }
 }
 
@@ -1146,55 +977,52 @@ fn integrate_support_mixture(
         grid,
         options,
     } = domain;
-    let edges = [&grid.x_edges, &grid.y_edges, &grid.z_edges];
-    let crosses =
-        (0..3).any(|axis| options.periodic_axes[axis] && volume.min[axis] < edges[axis][0]);
-    if !crosses {
-        let mixture = integrate_mixture(
+    let edges = grid.axes();
+    let integrate = |piece: &Aabb, objects: &[usize]| {
+        integrate_mixture(
             scene,
-            volume,
-            candidates,
+            piece,
+            objects,
             options,
             index.resolved.as_ref(),
             Some(&index.local_resolutions),
+        )
+    };
+    let seams = (0..3)
+        .rev()
+        .filter(|&axis| options.periodic_axes[axis] && volume.min[axis] < edges[axis][0]);
+    let pieces = 1usize << seams.clone().count();
+    if pieces == 1 {
+        return staircase_mixture(
+            scene,
+            candidates,
+            point,
+            options,
+            integrate(volume, candidates),
         );
-        return staircase_mixture(scene, candidates, point, options, mixture);
-    }
-    let mut pieces = vec![(*volume, [0.0; 3])];
-    for (axis, e) in edges.iter().enumerate() {
-        if !options.periodic_axes[axis] || volume.min[axis] >= e[0] {
-            continue;
-        }
-        let mut split = Vec::new();
-        for (mut piece, shift) in pieces {
-            let mut wrapped = piece;
-            let mut wrapped_shift = shift;
-            wrapped_shift[axis] += e[e.len() - 1] - e[0];
-            wrapped.min[axis] += e[e.len() - 1] - e[0];
-            wrapped.max[axis] = e[e.len() - 1];
-            piece.min[axis] = e[0];
-            split.extend([(wrapped, wrapped_shift), (piece, shift)]);
-        }
-        pieces = split;
     }
     let mut fractions = vec![0.0; scene.materials.len()];
     let mut error = 0.0;
     let mut candidate_tests = 0;
-    let mut normal: Option<[f64; 3]> = None;
+    let mut normal = None;
     let mut ambiguous = None;
-    let mut adaptive = false;
-    for (piece, shift) in &pieces {
-        let mut candidates = index.query(piece);
-        candidates
-            .retain(|&candidate| scene.objects[candidate].geometry.bounds().intersects(piece));
-        let mixture = integrate_mixture(
-            scene,
-            piece,
-            &candidates,
-            options,
-            index.resolved.as_ref(),
-            Some(&index.local_resolutions),
-        );
+    let mut path = SamplePath::Exact;
+    for mask in 0..pieces {
+        let mut piece = *volume;
+        let mut shift = [0.0; 3];
+        for (bit, axis) in seams.clone().enumerate() {
+            let axis_edges = edges[axis];
+            if mask & (1 << bit) == 0 {
+                let upper = *axis_edges.last().unwrap();
+                shift[axis] = upper - axis_edges[0];
+                piece.min[axis] += shift[axis];
+                piece.max[axis] = upper;
+            } else {
+                piece.min[axis] = axis_edges[0];
+            }
+        }
+        let candidates = index.intersecting(&piece);
+        let mixture = integrate(&piece, &candidates);
         let weight = piece.volume() / volume.volume();
         if let Some(owner) = mixture.uniform_owner {
             fractions[owner] += weight;
@@ -1205,7 +1033,9 @@ fn integrate_support_mixture(
         }
         error += weight * mixture.error;
         candidate_tests += mixture.candidate_tests;
-        adaptive |= matches!(mixture.path, SamplePath::Adaptive);
+        if matches!(mixture.path, SamplePath::Adaptive) {
+            path = SamplePath::Adaptive;
+        }
         // Curvature gates and representative normals must use the complete
         // support, not a narrower half whose artificial cut looks flatter.
         let assessment = if candidates.len() == 1
@@ -1216,24 +1046,19 @@ fn integrate_support_mixture(
             && matches!(mixture.interface, InterfaceClass::Laminar(_))
         {
             let whole = Aabb {
-                min: std::array::from_fn(|axis| volume.min[axis] + shift[axis]),
-                max: std::array::from_fn(|axis| volume.max[axis] + shift[axis]),
+                min: from_fn(|axis| volume.min[axis] + shift[axis]),
+                max: from_fn(|axis| volume.max[axis] + shift[axis]),
             };
-            classify_interface(scene, &whole, &candidates, options, mixture.error)
+            classify_interface(scene, &whole, &candidates, options, mixture.error, None)
         } else {
             mixture.interface
         };
         match assessment {
-            InterfaceClass::Laminar(n) => {
-                let length = n.iter().map(|x| x * x).sum::<f64>().sqrt();
-                let n = n.map(|v| v / length);
-                if let Some(previous) = normal {
-                    let dot: f64 = previous.iter().zip(n).map(|(a, b)| a * b).sum();
-                    if dot.abs() < options.minimum_normal_alignment {
-                        ambiguous = Some(FallbackReason::MultipleOrientations);
-                    }
-                } else {
-                    normal = Some(n);
+            InterfaceClass::Laminar(direction) => {
+                let direction = normalize(direction);
+                let first = *normal.get_or_insert(direction);
+                if dot3(first, direction).abs() < options.minimum_normal_alignment {
+                    ambiguous = Some(FallbackReason::MultipleOrientations);
                 }
             }
             InterfaceClass::Ambiguous(reason) => ambiguous = Some(reason),
@@ -1244,33 +1069,28 @@ fn integrate_support_mixture(
     for fraction in &mut fractions {
         *fraction /= total;
     }
-    let interface = if options.smoothing == SmoothingMode::Volume {
-        InterfaceClass::None
-    } else if let Some(reason) = ambiguous {
-        InterfaceClass::Ambiguous(reason)
-    } else if let Some(n) = normal {
-        InterfaceClass::Laminar(n)
-    } else {
-        InterfaceClass::Ambiguous(FallbackReason::MissingSurfaceEvidence)
+    let interface = match (options.smoothing, ambiguous, normal) {
+        (SmoothingMode::Volume, ..) => InterfaceClass::None,
+        (_, None, Some(direction)) => InterfaceClass::Laminar(direction),
+        _ => InterfaceClass::Ambiguous(ambiguous.unwrap_or(FallbackReason::MissingSurfaceEvidence)),
     };
     let mixture = Mixture {
         fractions: Some(fractions),
         interface,
         error,
-        path: if adaptive {
-            SamplePath::Adaptive
-        } else {
-            SamplePath::Exact
-        },
+        path,
         candidate_tests,
         uniform_owner: None,
     };
+    if options.staircase_materials.is_empty() {
+        return mixture;
+    }
     // The seam point is canonicalized to the low face in every duplicate.
     // Query a finite interior neighborhood so boxes ending at the high face
     // cannot donate their exterior ownership to this point.
     let local = Aabb {
         min: point,
-        max: std::array::from_fn(|axis| point[axis] + (edges[axis][1] - edges[axis][0]) * 1e-6),
+        max: from_fn(|axis| point[axis] + (edges[axis][1] - edges[axis][0]) * 1e-6),
     };
     staircase_mixture(scene, &index.query(&local), point, options, mixture)
 }
@@ -1314,58 +1134,21 @@ fn integrate_mixture(
     resolved: Option<&ResolvedExtrusions>,
     local_resolutions: Option<&LocalResolutions>,
 ) -> Mixture {
-    let candidate_tests = candidates.len() as u64;
+    let local = (resolved.is_none() && candidates.len() > 1).then(|| match local_resolutions {
+        Some(cache) => cache.get_or_build(scene, candidates),
+        None => LocalResolutions {
+            preserve: !options.staircase_materials.is_empty(),
+            ..LocalResolutions::default()
+        }
+        .get_or_build(scene, candidates),
+    });
+    let candidates = local.as_ref().map_or(candidates, |set| &set.indices);
+    let resolved = resolved.or_else(|| local.as_ref()?.resolved.as_ref());
+    let scene = resolved.map_or(scene, |ownership| &ownership.scene);
     if candidates.is_empty() {
-        return uniform_mixture(
-            scene.background_material,
-            SamplePath::Background,
-            candidate_tests,
-        );
+        return uniform_mixture(scene.background_material, SamplePath::Background, 0);
     }
-    if resolved.is_none() && candidates.len() > 1 {
-        // Identical geometry is entirely owned by the highest (priority, ID),
-        // including curved/mesh primitives on the adaptive path.
-        let distinct: Vec<usize> = candidates
-            .iter()
-            .copied()
-            .filter(|&index| {
-                let object = &scene.objects[index];
-                !candidates.iter().any(|&other| {
-                    let other = &scene.objects[other];
-                    (other.priority, other.id) > (object.priority, object.id)
-                        && other.geometry == object.geometry
-                })
-            })
-            .collect();
-        if distinct.len() != candidates.len() {
-            return integrate_mixture(scene, volume, &distinct, options, None, local_resolutions);
-        }
-        // An unrelated curved object elsewhere in the scene must not disable
-        // exact ownership in supports containing only supported extrusions.
-        if candidates.iter().all(|&index| {
-            matches!(
-                scene.objects[index].geometry,
-                crate::Geometry::Box { .. } | crate::Geometry::ExtrudedPolygon(_)
-            )
-        }) {
-            let preserve = !options.staircase_materials.is_empty();
-            let local = match local_resolutions {
-                Some(cache) => cache.get_or_build(scene, candidates, preserve),
-                None => resolve_candidates(scene, candidates, preserve).map(Arc::new),
-            };
-            if let Some(local) = local {
-                let indices: Vec<usize> = (0..local.scene.objects.len()).collect();
-                return integrate_mixture(
-                    &local.scene,
-                    volume,
-                    &indices,
-                    options,
-                    Some(&local),
-                    None,
-                );
-            }
-        }
-    }
+    let candidate_tests = candidates.len() as u64;
     let surfaces = candidates
         .iter()
         .any(|index| scene.objects[*index].geometry.surface_may_intersect(volume));
@@ -1373,12 +1156,16 @@ fn integrate_mixture(
         let owner = scene.owner_among(candidates.iter().copied(), volume.center());
         return uniform_mixture(owner, SamplePath::Uniform, candidate_tests);
     }
-    if let Some(resolved) = resolved {
+    let total = volume.volume();
+    let direct = || {
+        if resolved.is_none() && candidates.len() != 1 {
+            return None;
+        }
         let mut fractions = vec![0.0; scene.materials.len()];
         for &index in candidates {
             let object = &scene.objects[index];
-            let overlap = object.geometry.exact_overlap_volume(volume).unwrap();
-            fractions[object.material_id] += (overlap / volume.volume()).clamp(0.0, 1.0);
+            let overlap = object.geometry.exact_overlap_volume(volume)?;
+            fractions[object.material_id] += (overlap / total).clamp(0.0, 1.0);
         }
         let occupied: f64 = fractions.iter().sum();
         // Boolean clipping has floating-point roundoff; keep a normalized
@@ -1390,38 +1177,9 @@ fn integrate_mixture(
         } else {
             fractions[scene.background_material] += 1.0 - occupied;
         }
-        let interface = if options.smoothing == SmoothingMode::Volume {
-            InterfaceClass::None
-        } else {
-            interface_class(resolved.interface(
-                volume,
-                candidates,
-                options.minimum_normal_alignment,
-            ))
-        };
-        return Mixture {
-            fractions: Some(fractions),
-            interface,
-            error: 0.0,
-            path: SamplePath::Exact,
-            candidate_tests,
-            uniform_owner: None,
-        };
-    }
-    let total = volume.volume();
-    let single = if let [index] = candidates {
-        let object = &scene.objects[*index];
-        object.geometry.exact_overlap_volume(volume).map(|overlap| {
-            let fraction = (overlap / total).clamp(0.0, 1.0);
-            let mut fractions = vec![0.0; scene.materials.len()];
-            fractions[scene.background_material] = 1.0 - fraction;
-            fractions[object.material_id] += fraction;
-            (fractions, 0)
-        })
-    } else {
-        None
+        Some((fractions, 0))
     };
-    let exact = single.or_else(|| crate::laminar::integrate(scene, volume, candidates));
+    let exact = direct().or_else(|| crate::laminar::integrate(scene, volume, candidates));
     let (fractions, path, error, candidate_tests) = if let Some((fractions, tests)) = exact {
         (fractions, SamplePath::Exact, 0.0, candidate_tests + tests)
     } else {
@@ -1446,7 +1204,7 @@ fn integrate_mixture(
     };
     Mixture {
         fractions: Some(fractions),
-        interface: classify_interface(scene, volume, candidates, options, error),
+        interface: classify_interface(scene, volume, candidates, options, error, resolved),
         error,
         path,
         candidate_tests,
@@ -1460,9 +1218,17 @@ fn classify_interface(
     candidates: &[usize],
     options: &IntegrationOptions,
     unresolved_fraction: f64,
+    resolved: Option<&ResolvedExtrusions>,
 ) -> InterfaceClass {
     if options.smoothing == SmoothingMode::Volume {
         return InterfaceClass::None;
+    }
+    if let Some(extrusions) = resolved {
+        return interface_class(extrusions.interface(
+            volume,
+            candidates,
+            options.minimum_normal_alignment,
+        ));
     }
     // The coarse/fine fraction disagreement is an a-posteriori estimate, not a
     // strict mathematical bound. Only reject smoothing when it says most of
@@ -1577,7 +1343,7 @@ impl AdaptiveIntegral<'_> {
                     let x = i % 3;
                     let y = i / 3 % 3;
                     let z = if count == 9 { (x + y) % 3 } else { i / 9 };
-                    let point = std::array::from_fn(|a| {
+                    let point = from_fn(|a| {
                         let width = volume.max[a] - volume.min[a];
                         volume.min[a] + ([x, y, z][a] as f64 + 0.5) * width / 3.0
                     });
@@ -1627,58 +1393,36 @@ fn effective_material(
     smoothing: SmoothingMode,
     interface: InterfaceClass,
 ) -> (Material, bool, Option<FallbackReason>) {
-    let occupied = fractions
-        .iter()
-        .filter(|fraction| **fraction > 32.0 * f64::EPSILON)
-        .count();
-    let normal = match interface {
-        InterfaceClass::Laminar(normal) => Some(normal),
-        InterfaceClass::None | InterfaceClass::Ambiguous(_) => None,
+    let mixed = smoothing != SmoothingMode::Volume
+        && fractions
+            .iter()
+            .filter(|&&fraction| fraction > 32.0 * f64::EPSILON)
+            .nth(1)
+            .is_some();
+    let (normal, fallback) = match (mixed, interface) {
+        (false, _) => (None, None),
+        (true, InterfaceClass::Laminar(normal)) => (Some(normal), None),
+        (true, InterfaceClass::Ambiguous(reason)) => (None, Some(reason)),
+        (true, InterfaceClass::None) => (None, Some(FallbackReason::MissingSurfaceEvidence)),
     };
-    let can_smooth = smoothing != SmoothingMode::Volume && occupied > 1 && normal.is_some();
-    let epsilon_r = if can_smooth {
-        farjadpour_average(scene, fractions, normal.unwrap(), |material| {
-            material.epsilon_r
-        })
-    } else {
-        volume_average(scene, fractions, |material| material.epsilon_r)
+    let average = |property: Property| {
+        if let Some(direction) = normal.filter(|_| !matches!(property, Property::Conductivity)) {
+            return farjadpour_average(scene, fractions, direction, |material| {
+                property.tensor(material)
+            });
+        }
+        let mut result = SymmetricTensor([0.0; 6]);
+        for (material, &fraction) in scene.materials.iter().zip(fractions) {
+            result.scaled_add(property.tensor(material), fraction);
+        }
+        result
     };
-    let mu_r = if can_smooth {
-        farjadpour_average(scene, fractions, normal.unwrap(), |material| material.mu_r)
-    } else {
-        volume_average(scene, fractions, |material| material.mu_r)
+    let material = Material {
+        epsilon_r: average(Property::Epsilon),
+        mu_r: average(Property::Mu),
+        conductivity: average(Property::Conductivity),
     };
-    let conductivity = volume_average(scene, fractions, |material| material.conductivity);
-    (
-        Material {
-            epsilon_r,
-            mu_r,
-            conductivity,
-        },
-        can_smooth,
-        if smoothing == SmoothingMode::Volume || occupied <= 1 || can_smooth {
-            None
-        } else {
-            Some(match interface {
-                InterfaceClass::Ambiguous(reason) => reason,
-                InterfaceClass::None | InterfaceClass::Laminar(_) => {
-                    FallbackReason::MissingSurfaceEvidence
-                }
-            })
-        },
-    )
-}
-
-fn volume_average(
-    scene: &Scene,
-    fractions: &[f64],
-    property: impl Fn(&Material) -> SymmetricTensor,
-) -> SymmetricTensor {
-    let mut result = SymmetricTensor([0.0; 6]);
-    for (material, fraction) in scene.materials.iter().zip(fractions) {
-        result.scaled_add(property(material), *fraction);
-    }
-    result
+    (material, normal.is_some(), fallback)
 }
 
 fn farjadpour_average(
@@ -1704,7 +1448,7 @@ fn farjadpour_average(
         if *fraction == 0.0 {
             continue;
         }
-        let local = rotate_to_local(property(material).matrix(), basis);
+        let local = rotate(property(material).matrix(), basis);
         let tau = tau_transform(local);
         for row in 0..3 {
             for col in 0..3 {
@@ -1713,49 +1457,36 @@ fn farjadpour_average(
         }
     }
     let local = inverse_tau_transform(averaged_tau);
-    SymmetricTensor::from_matrix(rotate_to_global(local, basis))
+    SymmetricTensor::from_matrix(rotate(local, transpose(basis)))
 }
 
-fn interface_basis(normal: [f64; 3]) -> [[f64; 3]; 3] {
-    let length = normal.iter().map(|value| value * value).sum::<f64>().sqrt();
-    let n = normal.map(|value| value / length);
-    let reference = if n[0].abs() <= n[1].abs() && n[0].abs() <= n[2].abs() {
-        [1.0, 0.0, 0.0]
-    } else if n[1].abs() <= n[2].abs() {
-        [0.0, 1.0, 0.0]
-    } else {
-        [0.0, 0.0, 1.0]
-    };
-    let tangent = normalize(cross(reference, n));
-    let second = cross(n, tangent);
-    [n, tangent, second]
+type Matrix = [Vec3; 3];
+
+fn interface_basis(normal: Vec3) -> Matrix {
+    let normal = normalize(normal);
+    let axis = (0..3)
+        .min_by(|&left, &right| normal[left].abs().total_cmp(&normal[right].abs()))
+        .unwrap();
+    let mut reference = [0.0; 3];
+    reference[axis] = 1.0;
+    let tangent = normalize(cross(reference, normal));
+    [normal, tangent, cross(normal, tangent)]
 }
 
-fn normalize(value: [f64; 3]) -> [f64; 3] {
-    let length = value.iter().map(|entry| entry * entry).sum::<f64>().sqrt();
-    value.map(|entry| entry / length)
-}
-
-fn rotate_to_local(value: [[f64; 3]; 3], basis: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+fn rotate(value: Matrix, basis: Matrix) -> Matrix {
     // Basis vectors are rows, so local = B * global * B^T.
     multiply(multiply(basis, value), transpose(basis))
 }
 
-fn rotate_to_global(value: [[f64; 3]; 3], basis: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
-    multiply(multiply(transpose(basis), value), basis)
+fn transpose(value: Matrix) -> Matrix {
+    from_fn(|row| from_fn(|col| value[col][row]))
 }
 
-fn transpose(value: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
-    std::array::from_fn(|row| std::array::from_fn(|col| value[col][row]))
+fn multiply(lhs: Matrix, rhs: Matrix) -> Matrix {
+    from_fn(|row| from_fn(|col| (0..3).map(|inner| lhs[row][inner] * rhs[inner][col]).sum()))
 }
 
-fn multiply(lhs: [[f64; 3]; 3], rhs: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
-    std::array::from_fn(|row| {
-        std::array::from_fn(|col| (0..3).map(|inner| lhs[row][inner] * rhs[inner][col]).sum())
-    })
-}
-
-fn tau_transform(epsilon: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+fn tau_transform(epsilon: Matrix) -> Matrix {
     let pivot = epsilon[0][0];
     let mut tau = [[0.0; 3]; 3];
     tau[0][0] = -1.0 / pivot;
@@ -1771,20 +1502,13 @@ fn tau_transform(epsilon: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     tau
 }
 
-fn inverse_tau_transform(tau: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
-    let pivot = tau[0][0];
-    let mut epsilon = [[0.0; 3]; 3];
-    epsilon[0][0] = -1.0 / pivot;
-    for tangent in 1..3 {
-        epsilon[0][tangent] = -tau[0][tangent] / pivot;
-        epsilon[tangent][0] = -tau[tangent][0] / pivot;
+fn inverse_tau_transform(tau: Matrix) -> Matrix {
+    let mut inverse = tau_transform(tau);
+    for tangent in [1, 2] {
+        inverse[0][tangent] = -inverse[0][tangent];
+        inverse[tangent][0] = -inverse[tangent][0];
     }
-    for row in 1..3 {
-        for col in 1..3 {
-            epsilon[row][col] = tau[row][col] - tau[row][0] * tau[0][col] / pivot;
-        }
-    }
-    epsilon
+    inverse
 }
 
 #[cfg(test)]

@@ -38,6 +38,7 @@ import warnings
 from dataclasses import dataclass
 from dataclasses import fields as dataclass_fields
 from functools import cache
+from itertools import combinations
 from operator import add, sub
 from typing import Any
 
@@ -45,19 +46,23 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from beamz._region_array import active_bounds
+from beamz import _region_array, lattice
+from beamz._region_array import TILE_BYTES, active_bounds, any_nonzero, tiles
 from beamz.const import EPS_0, MU_0
 from beamz.constitutive import (
+    _PAIR,
+    _as_material,
     _support_offsets,
     collocate_yee_component,
     expand_packed,
     lossy_tensor_inverse,
 )
-from beamz.design.material_views import port_cells
+from beamz.design import anisotropic as media_types
+from beamz.design.material_views import _media_in, _port_window, foldable
+from beamz.design.material_views import port_cells as port_cells
 from beamz.lattice import _ACTIVE_2D, _FIELD_COMPONENTS, _TENSOR, _axis_index
 
 _HALO = 2
-_PAIR = {(0, 1): 0, (0, 2): 1, (1, 2): 2}
 _SHARED = {"E": "Node", "H": "Cell"}
 _LOSS = {"E": ("sig_", EPS_0), "H": ("sigma_m_h", MU_0)}
 _PACKED_IDENTITY = np.array([1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
@@ -89,18 +94,28 @@ class YeeBox:
     def _tensor_sites(self):
         return (*self._sites, (self.shared, self.shared_slices, self.shared_shape))
 
+    @property
+    def _axes(self):
+        return tuple(map(_axis_index, self.components))
+
+    def _pole_shapes(self, coefficients):
+        count = np.shape(coefficients)[0]
+        return tuple((count, *shape) for shape in self.shapes for _ in range(2))
+
+    def _conductivity(self, grid, component, part, shape):
+        prefix, _ = _LOSS[self.family]
+        return _crop_or_fill(getattr(grid, prefix + component[-1], 0.0), part, shape)
+
+    def _project_material(self, value, source, target, shape):
+        if source == target:
+            return value
+        seams = _material_seams(self)
+        return _collocate(value, source, target, shape, self.widths, seams)
+
     def _material_at(self, value, source: str, target: str, shape: tuple) -> np.ndarray:
         """Remap real coefficients without applying a Bloch phase."""
-        if source != target:
-            value = _collocate(
-                jnp.asarray(value),
-                source,
-                target,
-                shape,
-                self.widths,
-                _material_seams(self),
-            )
-        return np.asarray(value, dtype=np.float64)
+        result = self._project_material(value, source, target, shape)
+        return np.asarray(result, dtype=np.float64)
 
 
 def _material_seams(box: YeeBox) -> tuple:
@@ -155,8 +170,7 @@ class TensorPolarizationRegion:
     @property
     def state_shapes(self) -> tuple[tuple[int, ...], ...]:
         """Flat state layout: (current, previous) per component."""
-        poles = int(np.shape(self.c1)[0])
-        return tuple((poles, *shape) for shape in self.box.shapes for _ in range(2))
+        return self.box._pole_shapes(self.c1)
 
     def advance(self, fields, flat, extra=None):
         """Advance from the previous box fields; return (site delta p, new state).
@@ -169,8 +183,7 @@ class TensorPolarizationRegion:
         if extra is not None:
             driven = tuple(d + e for d, e in zip(driven, extra, strict=True))
         new_flat, delta = [], []
-        for k, drive in enumerate(driven):
-            current, previous = flat[2 * k], flat[2 * k + 1]
+        for drive, current, previous in zip(driven, flat[::2], flat[1::2], strict=True):
             new = self.c1 * current + self.c2 * previous + drive.astype(current.dtype)
             new_flat += [new, current]
             delta.append(jnp.sum(new - current, axis=0))
@@ -208,8 +221,7 @@ class GyrotropicRegion:
         All coefficients are dimensionless: the state is p and dt p', so no
         factor of dt or dt^2 meets a 1/s^2 strength inside the float32 update.
         """
-        poles = int(np.shape(self.rotation)[0])
-        return tuple((poles, *shape) for shape in self.box.shapes for _ in range(2))
+        return self.box._pole_shapes(self.rotation)
 
     def _precession(self, currents):
         spatial = (None,) * len(self.box.shared_shape)
@@ -221,20 +233,20 @@ class GyrotropicRegion:
         return [w * v for w, v in zip(self.weights, mixing, strict=True)]
 
     def advance(self, fields, flat):
-        count = len(self.box.components)
-        p = [flat[2 * k] for k in range(count)]
-        j = [flat[2 * k + 1] for k in range(count)]
-        spatial = (None,) * len(self.box.shared_shape)
-        strength = self.strength[(slice(None), *spatial)]
-        resonance = self.resonance_squared[(slice(None), *spatial)]
-        half = self.damping[(slice(None), *spatial)]
-        rotate = self._precession(j)
+        polarization, previous = flat[::2], flat[1::2]
+        spatial = (slice(None),) + (None,) * len(self.box.shared_shape)
+        strength = self.strength[spatial]
+        resonance = self.resonance_squared[spatial]
+        half = self.damping[spatial]
+        rotate = self._precession(previous)
         rhs = [
-            (1 - half) * j[k]
-            + strength * w * f.astype(j[k].dtype)
-            - resonance * p[k]
-            + 0.5 * rotate[k]
-            for k, (w, f) in enumerate(zip(self.weights, fields, strict=True))
+            (1 - half) * old
+            + strength * weight * field.astype(old.dtype)
+            - resonance * value
+            + 0.5 * spin
+            for old, weight, field, value, spin in zip(
+                previous, self.weights, fields, polarization, rotate, strict=True
+            )
         ]
         current = [r / (1 + half) for r in rhs]
         for _ in range(self.iterations):
@@ -242,12 +254,10 @@ class GyrotropicRegion:
             current = [
                 (r + 0.5 * g) / (1 + half) for r, g in zip(rhs, rotate, strict=True)
             ]
-        new_flat, delta = [], []
-        for k in range(count):
-            p_new = p[k] + current[k]
-            new_flat += [p_new, current[k]]
-            delta.append(jnp.sum(current[k], axis=0))
-        return tuple(delta), tuple(new_flat)
+        new_flat = []
+        for value, change in zip(polarization, current, strict=True):
+            new_flat.extend((value + change, change))
+        return tuple(jnp.sum(change, axis=0) for change in current), tuple(new_flat)
 
 
 @dataclass(frozen=True)
@@ -261,6 +271,10 @@ class AnisotropicPlan:
     def regions(self) -> tuple[TensorPolarizationRegion, ...]:
         return (*self.electric_regions, *self.magnetic_regions)
 
+    @property
+    def state_shapes(self) -> tuple:
+        return tuple(shape for region in self.regions for shape in region.state_shapes)
+
 
 # ---------------------------------------------------------------------------
 # Discrete operators
@@ -269,7 +283,7 @@ class AnisotropicPlan:
 def _collocate(value, source, target, shape, widths, seams=()):
     """Collocate one spatial support, mapping over any leading pole axis."""
 
-    if value.ndim > len(shape):
+    if jnp.ndim(value) > len(shape):
         return jax.vmap(lambda v: _collocate(v, source, target, shape, widths, seams))(
             value
         )
@@ -303,7 +317,7 @@ def apply_tensor_operator(values, diagonal, offdiagonal, box: YeeBox, skew=None)
     out = [d * v for d, v in zip(diagonal, values, strict=True)]
     if (offdiagonal is None and skew is None) or len(box.components) < 2:
         return tuple(out)
-    axes = tuple(_axis_index(c) for c in box.components)
+    axes = box._axes
 
     def entry(row, col):
         pair = _PAIR[(min(axes[row], axes[col]), max(axes[row], axes[col]))]
@@ -374,27 +388,29 @@ def _use_native(native: bool, box: YeeBox, state) -> bool:
     return supports(box, state.ex.dtype)
 
 
+def _advance_poles(region, fields, flat, state, native):
+    native = native and isinstance(region, TensorPolarizationRegion)
+    if _use_native(native, region.box, state):
+        from beamz.simulation.cuda.tensor_media import advance_poles
+
+        return True, *advance_poles(region, fields, flat)
+    return False, *region.advance(fields, flat)
+
+
 def _apply_regions(regions, old_fields, state, flat, native=False):
     """Advance each region and subtract eps_inf^-1 (or mu_inf^-1) of its delta."""
-    new_flat, index = [], 0
+    new_flat = []
     for region, fields in zip(regions, old_fields, strict=True):
-        count = len(region.state_shapes)
-        part = flat[index : index + count]
-        index += count
+        start = len(new_flat)
+        part = flat[start : start + len(region.state_shapes)]
         if getattr(region, "edot_diagonal", None):
             from beamz.simulation.ccpr import apply_ccpr_region
 
             state, advanced = apply_ccpr_region(region, fields, part, state, native)
         else:
-            device = isinstance(region, TensorPolarizationRegion) and _use_native(
-                native, region.box, state
+            device, delta, advanced = _advance_poles(
+                region, fields, part, state, native
             )
-            if device:
-                from beamz.simulation.cuda import tensor_media
-
-                delta, advanced = tensor_media.advance_poles(region, fields, part)
-            else:
-                delta, advanced = region.advance(fields, part)
             state = _apply_inverse(state, region, delta, None, device)
         new_flat.extend(advanced)
     return state, tuple(new_flat)
@@ -504,19 +520,14 @@ def update_electric(old, state, plan: AnisotropicPlan, tail, native=False):
         return state, tail
     if not isinstance(old, BoxFields):
         old = snapshot_electric(old, plan)
-    split = _state_count(plan.electric_regions)
     state, electric = _apply_regions(
-        plan.electric_regions, old.regions, state, tail[:split], native
+        plan.electric_regions, old.regions, state, tail, native
     )
-    return state, electric + tuple(tail[split:])
+    return state, electric + tuple(tail[len(electric) :])
 
 
 def initial_states(plan: AnisotropicPlan, dtype) -> tuple:
-    return tuple(
-        jnp.zeros(shape, dtype=dtype)
-        for region in plan.regions
-        for shape in region.state_shapes
-    )
+    return tuple(jnp.zeros(shape, dtype=dtype) for shape in plan.state_shapes)
 
 
 # ---------------------------------------------------------------------------
@@ -549,15 +560,11 @@ def _make_box(family: str, active: np.ndarray, grid, periodic) -> YeeBox:
 
     widths = None
     if grid.material_grid.metric_kind != "isotropic_uniform":
-        widths = tuple(
-            jnp.asarray(
-                np.asarray(grid.geometry.cell_widths(axis))[cells[axes.index(axis)]],
-                dtype=jnp.float32,
-            )
-            if axis in axes
-            else None
-            for axis in "xyz"
-        )
+        local = {
+            axis: _as_material(np.asarray(grid.geometry.cell_widths(axis))[part])
+            for axis, part in zip(axes, cells, strict=True)
+        }
+        widths = tuple(map(local.get, "xyz"))
     return _yee_box(family, components, cells, widths, tuple(seams))
 
 
@@ -565,26 +572,15 @@ def _yee_box(
     family: str, components: tuple, cells: tuple, widths, seams: tuple
 ) -> YeeBox:
     """Derive all field sites from whole cells, including their outer nodes."""
-    axes = "zyx"[-len(cells) :]
-
-    def site(component: str) -> tuple:
-        offsets = _support_offsets(component)
-        return tuple(
-            slice(s.start, s.stop + (offsets[a] == 0))
-            for a, s in zip(axes, cells, strict=True)
-        )
-
-    def shape(part: tuple) -> tuple[int, ...]:
-        return tuple(s.stop - s.start for s in part)
-
-    slices = tuple(map(site, components))
-    shared = site(_SHARED[family])
+    window = lattice._YeeWindow(cells)
+    slices = tuple(map(window.component, components))
+    shared = window.nodes if _SHARED[family] == "Node" else cells
     return YeeBox(
         family,
         components,
         slices,
-        tuple(map(shape, slices)),
-        shape(shared),
+        tuple(lattice._YeeWindow(part).shape for part in slices),
+        lattice._YeeWindow(shared).shape,
         shared,
         cells,
         widths,
@@ -595,74 +591,72 @@ def _yee_box(
 def _support_to_cells(values: np.ndarray, component: str, cell_shape) -> np.ndarray:
     """Map nonzero entries of a Yee support onto the cells sharing it."""
 
-    axes = ("z", "y", "x")[-len(cell_shape) :]
+    axes = "zyx"[-len(cell_shape) :]
     offsets = _support_offsets(component)
     mask = np.asarray(values, dtype=bool)
     for index, axis in enumerate(axes):
         if offsets[axis] == 0.0:  # node-aligned: one more site than cells
-            leading = (slice(None),) * index
-            mask = mask[(*leading, slice(0, -1))] | mask[(*leading, slice(1, None))]
+            planes = np.moveaxis(mask, index, 0)
+            mask = np.moveaxis(planes[:-1] | planes[1:], 0, index)
     return mask
 
 
 def electric_losses(grid, components, dt) -> dict:
     """Semi-implicit electric loss ``sigma dt / (2 eps0)`` at each E support."""
-    return {
-        c: dt
-        * np.asarray(getattr(grid, "sig_" + c[-1].lower()), dtype=np.float64)
-        / (2.0 * EPS_0)
-        for c in components
-    }
+    return _losses(grid, components, dt, "E")
+
+
+def magnetic_losses(grid, components, dt) -> dict:
+    """Semi-implicit magnetic (sponge) loss ``sigma_m dt / (2 mu0)`` at H supports."""
+    return _losses(grid, components, dt, "H")
+
+
+def _losses(grid, components, dt, family):
+    prefix, vacuum = _LOSS[family]
+    losses = {}
+    for component in components:
+        name = prefix + component[-1].lower()
+        sigma = getattr(grid, name) if family == "E" else getattr(grid, name, 0.0)
+        losses[component] = dt * np.asarray(sigma, np.float64) / (2.0 * vacuum)
+    return losses
 
 
 def _crop_or_fill(value, part, shape) -> np.ndarray:
     """Crop a support array to a box component, or fill it with a scalar."""
     if np.ndim(value) == 0:
-        return np.full(shape, float(value))
+        return np.broadcast_to(float(value), shape)
     return np.asarray(value[part], dtype=np.float64)
 
 
 def _crop_inverse(diagonal, cross, box: YeeBox) -> InverseOperator:
-    cropped = tuple(
-        jnp.asarray(diagonal[c][s], dtype=jnp.float32) for c, s, _ in box._sites
-    )
-    cross = cross[box.shared_slices]
-    if len(box.components) < 2 or not np.any(np.abs(cross) > 1e-12):
-        return InverseOperator(cropped, None)
-    return InverseOperator(cropped, jnp.asarray(cross, dtype=jnp.float32))
+    cropped = tuple(_as_material(diagonal[name][part]) for name, part, _ in box._sites)
+    shared = _cross_array(cross[box.shared_slices]) if len(cropped) > 1 else None
+    return InverseOperator(cropped, shared)
 
 
-def magnetic_losses(grid, components, dt) -> dict:
-    """Semi-implicit magnetic (sponge) loss ``sigma_m dt / (2 mu0)`` at H supports."""
-    return {
-        c: dt
-        * np.asarray(getattr(grid, "sigma_m_h" + c[-1].lower(), 0.0), dtype=np.float64)
-        / (2.0 * MU_0)
-        for c in components
-    }
+def _cross_array(values, floor=1e-12):
+    return _as_material(values) if np.any(np.abs(values) > floor) else None
 
 
 def _tensor_inverse(grid, components: tuple, dt: float, tensors, *, lossy: bool = True):
     """Use one support convention for propagation, polarization and static media."""
     family = components[0][0]
     shared = _SHARED[family]
-    loss = electric_losses if family == "E" else magnetic_losses
     return lossy_tensor_inverse(
         {c: tensors[_TENSOR[c]] for c in components},
         tensors[_TENSOR[shared]],
-        loss(grid, components, dt) if lossy else {},
+        _losses(grid, components, dt, family) if lossy else {},
         shared,
     )
 
 
 def _diagonal_inverse(grid, box, dt):
-    loss_prefix, vacuum = _LOSS[box.family]
-    scale = dt / (2.0 * vacuum)
+    scale = dt / (2.0 * _LOSS[box.family][1])
     diagonal = []
     for component, part, shape in box._sites:
         base = _crop_or_fill(getattr(grid, _TENSOR[component]), part, shape)
-        loss = _crop_or_fill(getattr(grid, loss_prefix + component[-1]), part, shape)
-        diagonal.append(jnp.asarray(1.0 / (base + scale * loss), dtype=jnp.float32))
+        loss = box._conductivity(grid, component, part, shape)
+        diagonal.append(_as_material(1.0 / (base + scale * loss)))
     return InverseOperator(tuple(diagonal), None)
 
 
@@ -695,16 +689,15 @@ def _static_extras(medium, family: str, dt):
     conductivity; the box adds the antisymmetric tensor part, the off-diagonal
     electric conductivity, and the whole magnetic conductivity.
     """
-    from beamz.design.anisotropic import skew_matrix, skew_values
-
     if family == "E":
-        tensor = skew_matrix(skew_values(medium.permittivity_matrix))
+        tensor = medium.permittivity_matrix
         sigma = medium.conductivity_matrix
-        loss = (sigma - np.diag(np.diag(sigma))) * dt / (2.0 * EPS_0)
+        sigma = sigma - np.diag(sigma.diagonal())
     else:
-        tensor = skew_matrix(skew_values(medium.permeability_matrix))
-        loss = medium.magnetic_conductivity_matrix * dt / (2.0 * MU_0)
-    return tensor, loss
+        tensor = medium.permeability_matrix
+        sigma = medium.magnetic_conductivity_matrix
+    skew = media_types.skew_matrix(media_types.skew_values(tensor))
+    return skew, sigma * dt / (2.0 * _LOSS[family][1])
 
 
 def coupled_operators(grid, box: YeeBox, dt, media):
@@ -722,32 +715,27 @@ def coupled_operators(grid, box: YeeBox, dt, media):
     from beamz.design.materials import _MATRIX_INDEX
 
     materials = grid.material_grid
-    components = box.components
-    count = len(components)
-    index = [_axis_index(c) for c in components]
+    index = box._axes
+    count = len(index)
     supports = box._tensor_sites if count > 1 else box._sites
     move = box._material_at
     electric = box.family == "E"
-    full = (
-        materials.uses_full_permittivity
-        if electric
-        else bool(materials.magnetic_tensors)
-    )
     packed = materials.yee_tensors if electric else materials.magnetic_tensors
-    loss_prefix, vacuum = _LOSS[box.family]
-    scale = dt / (2.0 * vacuum)
+    full = materials.uses_full_permittivity if electric else bool(packed)
+    scale = dt / (2.0 * _LOSS[box.family][1])
     # Restrict each medium to the active axes once for every target support.
     submatrix = np.ix_(index, index)
     slots = _MATRIX_INDEX[submatrix]
     extras = []
     for medium, fraction in media:
         extra, loss = _static_extras(medium, box.family, dt)
-        cropped = np.asarray(fraction, dtype=np.float64)[box.cell_slices]
+        cropped = np.asarray(fraction[box.cell_slices], dtype=np.float64)
         extras.append((cropped, extra[submatrix], loss[submatrix]))
-    inverses, losses = {}, {}
-    for support, part, shape in supports:
+    inverses, losses = [], []
+    damped = False
+    for row, (support, part, shape) in enumerate(supports):
         if full:
-            values = expand_packed(packed[_TENSOR[support]])[(slice(None), *part)]
+            values = expand_packed(packed[_TENSOR[support]][(slice(None), *part)])
             tensor = np.moveaxis(values[slots], (0, 1), (-2, -1))
         else:
             tensor = np.zeros((*shape, count, count))
@@ -758,59 +746,49 @@ def coupled_operators(grid, box: YeeBox, dt, media):
                 tensor[..., k, k] = move(value, c, support, shape)
             elif not full:
                 tensor[..., k, k] = 1.0
-            sigma = _crop_or_fill(getattr(grid, loss_prefix + c[-1], 0.0), cut, extent)
+            sigma = box._conductivity(grid, c, cut, extent)
             if np.any(sigma):
                 loss[..., k, k] = scale * move(sigma, c, support, shape)
         for fraction, extra_tensor, extra_loss in extras:
             weight = move(fraction, "Cell", support, shape)[..., None, None]
             tensor += weight * extra_tensor
             loss += weight * extra_loss
-        inverses[support] = np.linalg.inv(tensor + loss)
-        losses[support] = loss
+        damped = damped or np.any(loss)
+        inverse = np.linalg.inv(tensor + loss)
+        if row < count:
+            inverse = inverse[..., row, row].copy()
+            loss = loss[..., row, row].copy()
+        inverses.append(inverse)
+        losses.append(loss)
 
     def operator(matrices) -> InverseOperator:
-        diagonal = tuple(
-            jnp.asarray(matrices[c][..., k, k], dtype=jnp.float32)
-            for k, c in enumerate(components)
-        )
+        diagonal = tuple(map(_as_material, matrices[:count]))
         if count < 2:
             return InverseOperator(diagonal, None)
-        shared = matrices[box.shared]
+        shared = matrices[count]
         symmetric = np.zeros((*box.shared_shape, 3))
         skew = np.zeros((*box.shared_shape, 3))
-        for row in range(count):
-            for col in range(row + 1, count):
-                pair = _PAIR[(index[row], index[col])]
-                upper, lower = shared[..., row, col], shared[..., col, row]
-                symmetric[..., pair] = 0.5 * (upper + lower)
-                skew[..., pair] = 0.5 * (upper - lower)
+        for row, col in combinations(range(count), 2):
+            pair = _PAIR[(index[row], index[col])]
+            upper, lower = shared[..., row, col], shared[..., col, row]
+            symmetric[..., pair] = 0.5 * (upper + lower)
+            skew[..., pair] = 0.5 * (upper - lower)
         # Drop cross terms that are roundoff relative to the diagonal.
         floor = 1e-12 * max(float(np.abs(d).max(initial=0.0)) for d in diagonal)
 
-        def cross(values):
-            if not np.any(np.abs(values) > floor):
-                return None
-            return jnp.asarray(values, dtype=jnp.float32)
+        return InverseOperator(
+            diagonal, _cross_array(symmetric, floor), _cross_array(skew, floor)
+        )
 
-        return InverseOperator(diagonal, cross(symmetric), cross(skew))
-
-    damping = (
-        operator(losses) if any(np.any(m != 0.0) for m in losses.values()) else None
-    )
-    return operator(inverses), damping
+    return operator(inverses), operator(losses) if damped else None
 
 
 def static_electric_box(grid, periodic_axes=frozenset()) -> YeeBox | None:
     """The E box of the full static-tensor update, or None without such media."""
     media = static_media(grid, "E")
-    if not media:
-        return None
-    active = _static_cells(grid, media)
-    return (
-        _make_box("E", active, grid, _seam_phases(grid, periodic_axes))
-        if np.any(active)
-        else None
-    )
+    if media and np.any(active := _static_cells(grid, media)):
+        return _make_box("E", active, grid, _seam_phases(grid, periodic_axes))
+    return None
 
 
 def _static_cells(grid, media: list) -> np.ndarray:
@@ -845,7 +823,7 @@ def vacuum_coefficient_grid(grid, periodic_axes=frozenset()):
                 changes["eps_e" + axis] = array
     tensors = materials.yee_tensors
     if materials.uses_full_permittivity:
-        node = expand_packed(tensors["eps_node"])[(slice(None), *box.shared_slices)]
+        node = expand_packed(tensors["eps_node"][(slice(None), *box.shared_slices)])
         # Only non-periodic faces need a diagonal halo around this box.
         axes = "zyx"[-len(box.shared_shape) :]
         seams = dict(box.seams)
@@ -870,12 +848,28 @@ def vacuum_coefficient_grid(grid, periodic_axes=frozenset()):
 
 def _cropped_losses(losses, box: YeeBox):
     """Per-component box arrays of a loss mapping, or None when lossless."""
-    if not any(np.any(np.asarray(loss) != 0.0) for loss in losses.values()):
+    if not any(map(any_nonzero, losses.values())):
         return None
     return tuple(
-        jnp.asarray(_crop_or_fill(losses[c], s, shape), dtype=jnp.float32)
-        for c, s, shape in box._sites
+        _as_material(_crop_or_fill(losses[name], part, shape))
+        for name, part, shape in box._sites
     )
+
+
+def _packed_tiles(tensor):
+    """Read compact supports in tiles sized for their expanded 3x3 matrices."""
+    for part in tiles(tensor.shape[1:], np.float64, TILE_BYTES // 9):
+        yield part, expand_packed(tensor[(slice(None), *part)])
+
+
+def _minimum_eigenvalue(tensor):
+    if tensor.shape[0] in (1, 3):
+        return np.float64(min(map(np.min, _region_array._material_tiles(tensor))))
+    matrices = (
+        media_types.packed_to_matrix(np.moveaxis(block, 0, -1))
+        for _, block in _packed_tiles(tensor)
+    )
+    return min(np.linalg.eigvalsh(matrix).min() for matrix in matrices)
 
 
 def _include_permeability(active: np.ndarray, grid, dt: float) -> None:
@@ -886,32 +880,19 @@ def _include_permeability(active: np.ndarray, grid, dt: float) -> None:
     for component in (*_active_components("H", grid), "Cell"):
         name = _TENSOR[component]
         if name in tensors:
-            differs = np.any(
-                np.abs(expand_packed(tensors[name]) - identity) > 1e-10, axis=0
-            )
+            differs = np.empty(tensors[name].shape[1:], dtype=bool)
+            for part, block in _packed_tiles(tensors[name]):
+                differs[part] = np.any(np.abs(block - identity) > 1e-10, axis=0)
             active |= _support_to_cells(differs, component, active.shape)
 
 
 def _check_static_tensor_stability(grid, dt):
     """Bound the wave speed using the smallest constitutive eigenvalues."""
-    from beamz.design.anisotropic import packed_to_matrix
-
-    def minimum_eigenvalue(tensors):
-        return min(
-            float(
-                np.linalg.eigvalsh(
-                    packed_to_matrix(np.moveaxis(expand_packed(tensor), 0, -1))
-                ).min()
-            )
-            for tensor in tensors
-        )
-
     materials = grid.material_grid
-    eps_min = minimum_eigenvalue(
-        (materials.tensors["epsilon"], *materials.yee_tensors.values())
-    )
-    mu_min = minimum_eigenvalue(materials.magnetic_tensors.values())
-    axes = ("x", "y", "z") if len(materials.shape) == 3 else ("x", "y")
+    electric = (materials.tensors["epsilon"], *materials.yee_tensors.values())
+    eps_min = min(map(_minimum_eigenvalue, electric))
+    mu_min = min(map(_minimum_eigenvalue, materials.magnetic_tensors.values()))
+    axes = tuple("xyz"[: len(materials.shape)])
     limit = grid.geometry.cfl_time_step(np.sqrt(eps_min * mu_min), active_axes=axes)
     if dt > limit * (1 + 1e-6):
         raise ValueError(
@@ -944,38 +925,30 @@ def max_stable_timestep(medium, family, spacings, polarization=None) -> float:
 
 
 def _compile_gyrotropic_region(poles, fraction, box, dt, inverse):
-    from beamz.design.anisotropic import _cross_matrix
-
-    components = box.components
-    if fraction.ndim == 2 and any(
-        abs(p.gyration[0]) > 0 or abs(p.gyration[1]) > 0 for p in poles
-    ):
+    if fraction.ndim == 2 and any(any(pole.gyration[:2]) for pole in poles):
         raise ValueError(
             "2D simulations support gyration along z only (in-plane fields "
             "precess about the out-of-plane axis)."
         )
-    cropped = jnp.asarray(fraction[box.cell_slices], dtype=jnp.float32)
+    cropped = _as_material(fraction[box.cell_slices])
     weights = _site_fractions(cropped, "Cell", box)
-    index = [_axis_index(c) for c in components]
-    rotation = np.stack(
-        [_cross_matrix(p.gyration)[np.ix_(index, index)] for p in poles]
-    )
+    axes = np.ix_(box._axes, box._axes)
+    rotation = np.stack([media_types._cross_matrix(p.gyration)[axes] for p in poles])
     contraction = 0.5 * dt * max(float(np.linalg.norm(p.gyration)) for p in poles)
     if contraction >= 0.5:
         raise ValueError(
             f"Gyration is too fast for dt={dt:.3e} s: |gyration| dt / 2 = "
             f"{contraction:.3f} must stay below 0.5. Reduce the timestep."
         )
-    if contraction == 0.0:
-        iterations = 0
-    else:
-        iterations = int(np.clip(np.ceil(-9 / np.log10(contraction)), 1, 12))
+    iterations = (
+        int(np.clip(np.ceil(-9 / np.log10(contraction)), 1, 12)) if contraction else 0
+    )
     return GyrotropicRegion(
         box,
-        jnp.asarray(rotation * dt, dtype=jnp.float32),
-        jnp.asarray([p.strength * dt**2 for p in poles], dtype=jnp.float32),
-        jnp.asarray([(p.resonance * dt) ** 2 for p in poles], dtype=jnp.float32),
-        jnp.asarray([0.5 * p.damping * dt for p in poles], dtype=jnp.float32),
+        _as_material(rotation * dt),
+        _as_material([pole.strength * dt**2 for pole in poles]),
+        _as_material([(pole.resonance * dt) ** 2 for pole in poles]),
+        _as_material([0.5 * pole.damping * dt for pole in poles]),
         weights,
         iterations,
         inverse,
@@ -983,10 +956,9 @@ def _compile_gyrotropic_region(poles, fraction, box, dt, inverse):
 
 
 def _site_fractions(fraction, support: str, box: YeeBox) -> tuple:
-    seams = _material_seams(box)
     return tuple(
-        _collocate(fraction, support, c, shape, box.widths, seams)
-        for c, _, shape in box._sites
+        box._project_material(fraction, support, component, shape)
+        for component, _, shape in box._sites
     )
 
 
@@ -998,24 +970,9 @@ def _pole_fractions(fraction, drive, box: YeeBox) -> tuple:
     # tilted medium with cross coupling but no diagonal, an indefinite operator
     # that diverges for Drude (hyperbolic) poles.
     coupled = len(box.components) > 1 and np.any(drive[:, 3:])
-    shared = (
-        fraction
-        if box.family == "H"
-        else _collocate(
-            fraction,
-            "Cell",
-            box.shared,
-            box.shared_shape,
-            box.widths,
-            _material_seams(box),
-        )
-    )
-    sites = (
-        _site_fractions(shared, box.shared, box)
-        if coupled
-        else _site_fractions(fraction, "Cell", box)
-    )
-    return sites, shared, coupled
+    shared = box._project_material(fraction, "Cell", box.shared, box.shared_shape)
+    values, support = (shared, box.shared) if coupled else (fraction, "Cell")
+    return _site_fractions(values, support, box), shared, coupled
 
 
 def tensor_pole_weights(fraction, drive, box: YeeBox):
@@ -1025,12 +982,16 @@ def tensor_pole_weights(fraction, drive, box: YeeBox):
     NumPy; traced values are fine), ``drive`` the folded strengths (poles, 6).
     Returns ``(diagonal per component, cross terms or None)``.
     """
-    sites, shared, coupled = _pole_fractions(fraction, drive, box)
+    return _weighted_poles(drive, box, _pole_fractions(fraction, drive, box))
+
+
+def _weighted_poles(drive, box, projections):
+    sites, shared, coupled = projections
     shape = (-1,) + (1,) * len(box.shared_shape)
-    strengths = jnp.asarray(drive, dtype=jnp.float32)
+    strengths = _as_material(drive)
     diagonal = tuple(
-        strengths[:, _axis_index(c)].reshape(shape) * site[None]
-        for c, site in zip(box.components, sites, strict=True)
+        strengths[:, axis].reshape(shape) * site[None]
+        for axis, site in zip(box._axes, sites, strict=True)
     )
     cross = (
         strengths[:, 3:].reshape((*shape, 3)) * shared[None, ..., None]
@@ -1040,13 +1001,17 @@ def tensor_pole_weights(fraction, drive, box: YeeBox):
     return diagonal, cross
 
 
-def _compile_tensor_region(poles, fraction, box, dt, inverse, *, dtype=jnp.float32):
-    weights = np.stack([np.asarray(p.weight) for p in poles])  # (poles, 6)
-    if fraction.ndim == 2 and np.any(weights[:, 4:] != 0.0):
+def _check_pole_axes(weights, box):
+    if len(box.shared_shape) == 2 and np.any(weights[:, 4:] != 0.0):
         raise ValueError(
             "2D simulations require tensor poles without xz or yz coupling; "
             "use a 3D simulation for out-of-plane coupling."
         )
+
+
+def _compile_tensor_region(poles, fraction, box, dt, inverse, *, dtype=jnp.float32):
+    weights = np.asarray([pole.weight for pole in poles])
+    _check_pole_axes(weights, box)
     c1, c2, c3 = _pole_coefficients(poles, dt)
     # Fold dt^2/(1 + gamma dt / 2) into the strengths in float64: separately
     # they are ~1e-31 and ~1e31, and reverse-mode cotangents multiplied by the
@@ -1054,13 +1019,12 @@ def _compile_tensor_region(poles, fraction, box, dt, inverse, *, dtype=jnp.float
     drive = weights * c3[:, None]
     reshape = (-1,) + (1,) * fraction.ndim
     cropped = jnp.asarray(fraction[box.cell_slices], dtype=dtype)
-    diagonal, offdiagonal = tensor_pole_weights(cropped, drive, box)
+    strengths = tensor_pole_weights(cropped, drive, box)
     return TensorPolarizationRegion(
         box,
-        jnp.asarray(c1.reshape(reshape), dtype=jnp.float32),
-        jnp.asarray(c2.reshape(reshape), dtype=jnp.float32),
-        diagonal,
-        offdiagonal,
+        _as_material(c1.reshape(reshape)),
+        _as_material(c2.reshape(reshape)),
+        *strengths,
         inverse,
     )
 
@@ -1068,8 +1032,7 @@ def _compile_tensor_region(poles, fraction, box, dt, inverse, *, dtype=jnp.float
 def _warn_on_absorber_overlap(grid) -> None:
     if not getattr(grid, "has_cpml", False):
         return  # loss-based sponges absorb backward waves too
-    pml_data = getattr(grid, "pml_data", None) or {}
-    mask = pml_data.get("mask")
+    mask = (getattr(grid, "pml_data", None) or {}).get("mask")
     if mask is None:
         return
     mask = np.asarray(mask, dtype=bool)
@@ -1129,6 +1092,16 @@ def compile_anisotropic(
     return AnisotropicPlan(magnetic, e_regions, h_regions, electric)
 
 
+def _pole_groups(materials, family):
+    for medium, fraction in materials.tensor_dispersion:
+        poles = medium.electric_poles if family == "E" else medium.magnetic_poles
+        if poles:
+            gyro = media_types.GyrotropicPole
+            tensor = [pole for pole in poles if not isinstance(pole, gyro)]
+            gyrotropic = [pole for pole in poles if isinstance(pole, gyro)]
+            yield medium, fraction, tensor, gyrotropic
+
+
 def _compile_family(
     family: str, grid, dt: float, periodic: dict, full: bool, supplied=None
 ) -> tuple:
@@ -1144,37 +1117,29 @@ def _compile_family(
             return supplied
         return _tensor_inverse(grid, _active_components(family, grid), dt, tensors)
 
-    def inverse_for_box(box: YeeBox) -> InverseOperator:
+    def operators(box: YeeBox):
         if media:
-            return coupled_operators(grid, box, dt, media)[0]
+            return coupled_operators(grid, box, dt, media)
         if full:
             diagonal, cross = full_inverse()
-            return _crop_inverse(diagonal, cross, box)
-        return _diagonal_inverse(grid, box, dt)
+            return _crop_inverse(diagonal, cross, box), None
+        return _diagonal_inverse(grid, box, dt), None
 
-    from beamz.design.anisotropic import GyrotropicPole
-    from beamz.simulation import pole_stability
+    from beamz.simulation import ccpr, pole_stability
 
     compiled = []
-    for medium, fraction in materials.tensor_dispersion:
-        poles = medium.electric_poles if family == "E" else medium.magnetic_poles
-        if not poles:
-            continue
+    for medium, fraction, tensor, gyrotropic in _pole_groups(materials, family):
         fraction = np.asarray(fraction, dtype=np.float64)
         active = fraction > 1e-7
         if not np.any(active):
             continue
         pole_stability.check_stability(medium, family, dt, grid)
-        tensor = [p for p in poles if not isinstance(p, GyrotropicPole)]
-        gyrotropic = [p for p in poles if isinstance(p, GyrotropicPole)]
         box = _make_box(family, active, grid, periodic)
-        inverse = inverse_for_box(box)
+        inverse, _ = operators(box)
         if tensor:
             region = _compile_tensor_region(tensor, fraction, box, dt, inverse)
-            if any(getattr(p, "has_edot", False) for p in tensor):
-                from beamz.simulation.ccpr import compile_ccpr_region
-
-                region = compile_ccpr_region(
+            if ccpr.has_edot(tensor):
+                region = ccpr.compile_ccpr_region(
                     region, tensor, fraction, grid, dt, periodic
                 )
             compiled.append(region)
@@ -1199,11 +1164,7 @@ def _compile_family(
         if electric
         else _cropped_losses(magnetic_losses(grid, box.components, dt), box)
     )
-    inverse, damping = (
-        coupled_operators(grid, box, dt, media)
-        if media
-        else (inverse_for_box(box), None)
-    )
+    inverse, damping = operators(box)
     return StaticTensorPlan(box, inverse, loss, damping), regions
 
 
@@ -1242,42 +1203,42 @@ def validate_mode_ports(material_grid, sources, monitors) -> None:
     if not sources and not monitors:
         return
 
-    from beamz.design.material_views import foldable
-
     # Only 2D TM line ports see in-plane (xy) magnetic coupling.
     tm_2d = len(material_grid.shape) == 2 and material_grid.polarization == "tm"
-    in_plane_coupling = np.zeros(material_grid.shape, dtype=bool)
-    if material_grid.magnetic_tensors and tm_2d:
-        cell = expand_packed(material_grid.magnetic_tensors["mu_cell"])
-        in_plane_coupling = np.abs(cell[3]) > 1e-10
-    unfoldable = np.zeros(material_grid.shape, dtype=bool)
-    static = np.zeros(material_grid.shape, dtype=bool)
-    for medium, fraction in material_grid.tensor_dispersion:
-        if medium.requires_static_correction:
-            static |= np.asarray(fraction) > 1e-7
+    static, gyrotropic, coupled = 1, 2, 3
+    cell = material_grid.magnetic_tensors.get("mu_cell") if tm_2d else None
+    cross = cell[3] if cell is not None and cell.shape[0] == 6 else None
+
+    def priority(medium):
         if not foldable(medium):
-            unfoldable |= np.asarray(fraction) > 1e-7
-        elif tm_2d and any(
-            p.weight[3] != 0
-            or (getattr(p, "edot", None) is not None and p.edot[3] != 0)
-            for p in medium.magnetic_poles
+            return gyrotropic
+        if tm_2d and any(
+            pole.weight[3] or (pole.edot and pole.edot[3])
+            for pole in medium.magnetic_poles
         ):
-            in_plane_coupling |= np.asarray(fraction) > 1e-7
+            return coupled
+        return static if medium.requires_static_correction else 0
+
     for kind, ports in (("ModeSource", sources), ("ModeMonitor", monitors)):
         for port in ports:
-            cells = port_cells(material_grid, port.center, port.size, port=port)
-            if np.any(cells & in_plane_coupling):
+            cells = _port_window(material_grid, port.center, port.size, port=port)
+            media = _media_in(material_grid, cells)
+            conflict = max((priority(medium) for medium, _ in media), default=0)
+            if conflict == coupled or (
+                cross is not None
+                and np.any(np.abs(np.asarray(cross[cells], float)) > 1e-10)
+            ):
                 raise ValueError(
                     f"2D TM {kind} planes cannot yet overlap off-diagonal (xy) "
                     "permeability; use a diagonal permeability tensor at the "
                     "port or a 3D simulation."
                 )
-            if np.any(cells & unfoldable):
+            if conflict == gyrotropic:
                 raise ValueError(
                     f"{kind} planes cannot yet overlap gyrotropic media; "
                     "place the port outside them."
                 )
-            if np.any(cells & static):
+            if conflict == static:
                 raise ValueError(
                     f"{kind} planes cannot yet overlap media with non-symmetric "
                     "tensors, off-diagonal conductivity or magnetic "
@@ -1293,40 +1254,19 @@ def validate_mode_ports(material_grid, sources, monitors) -> None:
 
 
 def _flatten_box(box: YeeBox):
-    parts = (*box.slices, box.shared_slices, box.cell_slices)
-    bounds = tuple(tuple((s.start, s.stop, s.step) for s in part) for part in parts)
-    meta = box.family, box.components, box.shapes, box.shared_shape, box.seams, bounds
-    return (box.widths,), meta
+    bounds = tuple((part.start, part.stop, part.step) for part in box.cell_slices)
+    return (box.widths,), (box.family, box.components, bounds, box.seams)
 
 
 def _unflatten_box(meta: tuple, children: tuple) -> YeeBox:
-    family, components, shapes, shared_shape, seams, bounds = meta
-    *sites, shared, cells = (tuple(slice(*b) for b in part) for part in bounds)
-    return YeeBox(
-        family,
-        components,
-        tuple(sites),
-        shapes,
-        shared_shape,
-        shared,
-        cells,
-        children[0],
-        seams,
-    )
+    family, components, bounds, seams = meta
+    cells = tuple(slice(*part) for part in bounds)
+    return _yee_box(family, components, cells, children[0], seams)
 
 
 def _register_fields(cls: type, meta: tuple[str, ...] = ()) -> None:
     data = tuple(f.name for f in dataclass_fields(cls) if f.name not in meta)
-
-    def flatten(value):
-        return tuple(getattr(value, f) for f in data), tuple(
-            getattr(value, f) for f in meta
-        )
-
-    def unflatten(aux, children):
-        return cls(**dict(zip(data + meta, tuple(children) + aux, strict=True)))
-
-    jax.tree_util.register_pytree_node(cls, flatten, unflatten)
+    jax.tree_util.register_dataclass(cls, data_fields=data, meta_fields=meta)
 
 
 jax.tree_util.register_pytree_node(YeeBox, _flatten_box, _unflatten_box)

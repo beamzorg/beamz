@@ -10,7 +10,7 @@ struct PairCpmlPhase {
 
 PairCpmlPhase MakePairCpmlPhase(const BeamzLaunch &launch) {
   PairCpmlPhase p{};
-  p.field = MakeFusedYeePhase(launch);
+  p.field = FusedYeePhase(launch);
   p.thickness = launch.uniform_cpml_thickness;
   p.metallic_edges = launch.metallic_edges;
   for (int t = 0; t < 6; ++t) {
@@ -84,111 +84,41 @@ __device__ __forceinline__ float PairCpmlDerivative(
       sign, derivative, p.profiles[3 * Term + 2][packed], next);
 }
 
-template <bool Packed, int X, int Y, int Z, int Mask, int Steps, int K = 0>
-__device__ __forceinline__ void CpmlPairStages(
-    float *shared, const PairCpmlPhase &h, const PairCpmlPhase &e,
-    const PairFieldOutputs &final, const FusedHSources &hs,
-    const FusedHSources &es, const BeamzBuffer &publication,
-    const bool *active_sources, int ox, int oy, int oz, int wave, int end_x, int end_y, int end_z) {
-  using Here = PairStage<X+2*(Steps-2),Y+2*(Steps-2),K>;
-  constexpr int phase = K % 2, shift = phase == 1 ? 1 : 0;
-  constexpr int sign = phase == 0 ? 1 : -1;
-  const auto &p = phase == 0 ? h : e;
-  const auto &f = p.field;
-  const auto &sources = phase == 0 ? hs : es;
-  const int z = oz + wave - Steps - K / 2;
-  if (wave >= K) {
-    for (int i = threadIdx.x; i < Here::sx * Here::sy; i += blockDim.x) {
-      const int ix = i % Here::sx, iy = i / Here::sx;
-      const int x = ox - Steps + (K + 1) / 2 + ix;
-      const int y = oy - Steps + (K + 1) / 2 + iy;
-      const bool owned = x >= ox && y >= oy && z >= oz && x < end_x &&
-                         y < end_y && z < end_z;
-#pragma unroll
-      for (int c = 0; c < 3; ++c) {
-        float next = 0.f;
-        const auto &out = f.outputs[c];
-        if (BufferContains(out, z, y, x)) {
-          float old;
-          if constexpr (K < 2)
-            old = Read3D(f.inputs[c], z, y, x);
-          else
-            old = PairStage<X, Y, K - 2>::At(shared, c, z, iy + 1, ix + 1);
-          auto other = [&](int component, int dz, int dy, int dx) {
-            if constexpr (K == 0)
-              return Read3D(h.field.inputs[3 + component], z + dz, y + dy, x + dx);
-            else
-              return PairStage<X+2*(Steps-2),Y+2*(Steps-2),K-1>::At(
-                  shared, component, z + dz, iy + shift + dy, ix + shift + dx);
-          };
-          auto diff = [&](int component, int axis) {
-            const int coord = axis == 0 ? z : axis == 1 ? y : x;
-            const int extent = f.inputs[3 + component].dims[axis];
-            if constexpr (phase == 1) {
-              if (coord == 0)
-                return p.metallic_edges & (1 << (2 * axis))
-                           ? beamz::cuda::yee::ScaleYeeDifference(other(component, 0, 0, 0), f.inv_resolution) : 0.f;
-              if (coord == extent)
-                return p.metallic_edges & (1 << (2 * axis + 1))
-                           ? beamz::cuda::yee::ScaleYeeDifference(
-                                 -other(component, axis == 0 ? -1 : 0,
-                                        axis == 1 ? -1 : 0, axis == 2 ? -1 : 0),
-                                 f.inv_resolution) : 0.f;
-            }
-            const float center = other(component, 0, 0, 0);
-            const float adjacent = other(component, axis == 0 ? sign : 0,
-                                          axis == 1 ? sign : 0, axis == 2 ? sign : 0);
-            return beamz::cuda::yee::ScaleYeeDifference(
-                phase == 0 ? adjacent - center : center - adjacent,
-                f.inv_resolution);
-          };
-          constexpr int sa[] = {2, 0, 1}, sb[] = {1, 2, 0};
-          constexpr int aa[] = {1, 0, 2}, ab[] = {0, 2, 1};
-          const float da = diff(sa[c], aa[c]), db = diff(sb[c], ab[c]);
-          float curl;
-          // Unrolled c gives constant term IDs without device-side metadata.
-          if (c == 0)
-            curl = PairCpmlDerivative<X,Y,K,0,Mask,Steps>(da,shared,p,c,z,y,x,iy,ix,owned) +
-                   PairCpmlDerivative<X,Y,K,1,Mask,Steps>(db,shared,p,c,z,y,x,iy,ix,owned);
-          else if (c == 1)
-            curl = PairCpmlDerivative<X,Y,K,2,Mask,Steps>(da,shared,p,c,z,y,x,iy,ix,owned) +
-                   PairCpmlDerivative<X,Y,K,3,Mask,Steps>(db,shared,p,c,z,y,x,iy,ix,owned);
-          else
-            curl = PairCpmlDerivative<X,Y,K,4,Mask,Steps>(da,shared,p,c,z,y,x,iy,ix,owned) +
-                   PairCpmlDerivative<X,Y,K,5,Mask,Steps>(db,shared,p,c,z,y,x,iy,ix,owned);
-          const int logical = (z * static_cast<int>(out.dims[1]) + y) *
-                                  static_cast<int>(out.dims[2]) + x;
-          const float decay = phase == 1 && Packed ? 1.f : Read(f.inputs[6+c],z,y,x);
-          const float coefficient = phase == 1 && Packed
-              ? beamz::cuda::yee::PackedMaterialSource(f.inputs[6+c],f.inputs[9+c],logical)
-              : Read(f.inputs[9+c],z,y,x);
-          next = beamz::cuda::yee::AdvanceYeeField(phase,old,decay,coefficient,curl);
-          if (p.metallic_edges && beamz::cuda::yee::PecConstrained(out,phase,c,p.metallic_edges,z,y,x))
-            next = 0.f;
-          if (active_sources[phase*3+c])
-            next = c == 0 ? AddFusedHSource<0>(next,sources,z,y,x,K/2)
-                 : c == 1 ? AddFusedHSource<1>(next,sources,z,y,x,K/2)
-                          : AddFusedHSource<2>(next,sources,z,y,x,K/2);
-          if (owned) {
-            if constexpr (K >= 2*(Steps-1)) {
-              const auto &dest = final.fields[phase*3+c];
-              static_cast<float *>(dest.data)[BeamzOffset3D<false>(dest,z,y,x)] = next;
-            } else if (publication.data &&
-                       static_cast<const int *>(publication.data)[
-                           BeamzOffset3D<false>(publication,z,y/8,x/16)]) {
-              static_cast<float *>(out.data)[BeamzOffset3D<false>(out,z,y,x)] = next;
-            }
-          }
-        }
-        if constexpr (K < 2*Steps-1) Here::At(shared,c,z,iy,ix) = next;
-      }
-    }
+template <int Mask>
+struct PairBoundary : PairSources {
+  static constexpr bool column = false, boundary = true;
+  const PairCpmlPhase& magnetic_phase;
+  const PairCpmlPhase& electric_phase;
+
+  __device__ bool Publish(int z, int y, int x) const { return Observed(z, y, x); }
+
+  __device__ bool Constrained(int phase, int component, int z, int y, int x) const {
+    const auto& launch = phase ? electric_phase : magnetic_phase;
+    return launch.metallic_edges && yee::PecConstrained(
+        launch.field.outputs[component], phase, component, launch.metallic_edges, z, y, x);
   }
-  __syncthreads();
-  if constexpr (K < 2*Steps-1)
-    CpmlPairStages<Packed,X,Y,Z,Mask,Steps,K+1>(shared,h,e,final,hs,es,publication,
-                                     active_sources,ox,oy,oz,wave,end_x,end_y,end_z);
-}
+
+  template <int X, int Y, int K, int Steps, int Component, class ReadField>
+  __device__ __forceinline__ float Curl(float* shared, ReadField read,
+      int z, int y, int x, int iy, int ix, bool owned) const {
+    constexpr int phase = K % 2;
+    const auto& launch = phase ? electric_phase : magnetic_phase;
+    auto difference = [&](yee::CurlTerm term) {
+      const int axis = term.derivative_axis;
+      const int coordinate = axis == 0 ? z : axis == 1 ? y : x;
+      const int size = int(launch.field.inputs[3 + term.source_component].dims[axis]);
+      return yee::Difference<phase, true>(term, read, launch.field.inv_resolution,
+                                           coordinate, size, launch.metallic_edges);
+    };
+    // Unrolled c gives constant term IDs without device-side metadata.
+    const float first = difference(yee::FirstCurlTerm(Component));
+    const float second = difference(yee::SecondCurlTerm(Component));
+    return PairCpmlDerivative<X, Y, K, 2 * Component, Mask, Steps>(
+               first, shared, launch, Component, z, y, x, iy, ix, owned) +
+           PairCpmlDerivative<X, Y, K, 2 * Component + 1, Mask, Steps>(
+               second, shared, launch, Component, z, y, x, iy, ix, owned);
+  }
+};
 
 // The oriented y-face tile needs three resident 384-thread blocks on SM86.
 // Bound registers so its 32-KiB shared stages, rather than registers, set residency.
@@ -205,44 +135,32 @@ void TemporalCpmlPair(
     const __grid_constant__ FusedHSources es,
     const __grid_constant__ BeamzBuffer publication, PairCpmlGrid grid) {
   extern __shared__ float shared[];
-  auto tile_coordinate = [&](int axis, int local, int size) {
-    const int low_count=(grid.high[axis]+size-1)/size;
-    if (Mask & (1 << axis))
-      return local < low_count ? local * size
-          : grid.boundary[axis] + (local-low_count)*size;
-    return grid.high[axis] + local * size;
+  auto range = [&](int axis, int local, int size, int& origin, int& end) {
+    const int low_count = (grid.high[axis] + size - 1) / size;
+    if (Mask & (1 << axis)) {
+      origin = local < low_count ? local * size : grid.boundary[axis] + (local - low_count) * size;
+      end = min(origin + size, local < low_count ? grid.high[axis] : grid.extent[axis]);
+    } else {
+      origin = grid.high[axis] + local * size;
+      end = min(origin + size, grid.boundary[axis]);
+    }
   };
-  auto tile_end = [&](int axis, int local, int origin, int size) {
-    const int low_count=(grid.high[axis]+size-1)/size;
-    if (Mask & (1 << axis))
-      return min(origin+size,local<low_count?grid.high[axis]:grid.extent[axis]);
-    return min(origin+size,grid.boundary[axis]);
-  };
-  const int ox=tile_coordinate(2,blockIdx.x,X);
-  const int oy=tile_coordinate(1,blockIdx.y,Y);
-  const int oz=tile_coordinate(0,blockIdx.z,Z);
-  const int end_x=tile_end(2,blockIdx.x,ox,X);
-  const int end_y=tile_end(1,blockIdx.y,oy,Y);
-  const int end_z=tile_end(0,blockIdx.z,oz,Z);
-  __shared__ bool active_sources[6];
-  if (threadIdx.x < 6) {
-    const int c=threadIdx.x;
-    const auto &g=c<3?hs.groups[c]:es.groups[c-3];
-    const auto *starts=static_cast<const int *>(g.starts.data);
-    bool active=false;
-    for(int s=0;s<g.coefficients.dims[0];++s)
-      active |= starts[3*s]<oz+Z+2 && starts[3*s]+g.coefficients.dims[1]>oz-2 &&
-                starts[3*s+1]<oy+Y+2 && starts[3*s+1]+g.coefficients.dims[2]>oy-2 &&
-                starts[3*s+2]<ox+X+2 && starts[3*s+2]+g.coefficients.dims[3]>ox-2;
-    active_sources[c]=active;
-  }
-  __syncthreads();
-  for(int wave=0;wave<end_z-oz+2*Steps-1;++wave) {
-    if constexpr (Mask == 0 && Steps == 2)
-      PairStages<Packed,X,Y,Z,0,false>(shared,h.field,e.field,final,hs,es,publication,
-          active_sources,ox,oy,oz,wave,h.thickness,grid.field_high[0]-h.thickness,grid.field_high[1]-h.thickness,grid.field_high[2]-h.thickness);
-    else
-      CpmlPairStages<Packed,X,Y,Z,Mask,Steps>(shared,h,e,final,hs,es,publication,
-                                      active_sources,ox,oy,oz,wave,end_x,end_y,end_z);
+  PairRegion region;
+  range(2, blockIdx.x, X, region.ox, region.end_x);
+  range(1, blockIdx.y, Y, region.oy, region.end_y);
+  range(0, blockIdx.z, Z, region.oz, region.end_z);
+  __shared__ bool active[6];
+  const auto sources = StageSources(hs, es, publication, active,
+                                    region.ox, region.oy, region.oz, X, Y, Z);
+  using Stages = std::make_integer_sequence<int, 2 * Steps>;
+  for (int wave = 0; wave < region.end_z - region.oz + 2 * Steps - 1; ++wave) {
+    if constexpr (Mask == 0 && Steps == 2) {
+      const PairInterior<false> core{sources, h.thickness, grid.field_high[0] - h.thickness,
+                                    grid.field_high[1] - h.thickness, grid.field_high[2] - h.thickness};
+      PairStages<Packed, X, Y>(Stages{}, shared, h.field, e.field, final, region, core, wave);
+    } else {
+      const PairBoundary<Mask> boundary{sources, h, e};
+      PairStages<Packed, X, Y>(Stages{}, shared, h.field, e.field, final, region, boundary, wave);
+    }
   }
 }

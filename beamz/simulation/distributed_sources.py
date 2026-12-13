@@ -6,7 +6,7 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
-from beamz.simulation.distributed import MESH_AXIS, field_spec, shard_map
+from beamz.simulation.distributed import MESH_AXIS, field_spec, mask_axis, shard_map
 
 
 def _clamped_starts(value, group):
@@ -51,14 +51,12 @@ def sources_are_interior(state, batches, plan):
             continue
         shape = plan.layout.logical_shapes[component]
         value = getattr(state, component.lower())
-        for start in _clamped_starts(value, group):
-            if any(
-                first < 1 or first + width > size - 1
-                for first, width, size in zip(
-                    start, group.max_sizes, shape, strict=True
-                )
-            ):
-                return False
+        if any(
+            first < 1 or first + width > size - 1
+            for start in _clamped_starts(value, group)
+            for first, width, size in zip(start, group.max_sizes, shape, strict=True)
+        ):
+            return False
     return True
 
 
@@ -73,19 +71,13 @@ def apply_batched_slabs(value, abs_step, group, plan):
         safe_step = jnp.clip(step, 0, waveforms.shape[1] - 1)
         origin = jax.lax.axis_index(MESH_AXIS) * extent
         width = min(group.max_sizes[axis], extent)
-        broadcast = [1] * local.ndim
-        broadcast[axis] = width
         for source, start in enumerate(starts):
             local_start = jnp.clip(start[axis] - origin, 0, extent - width)
             positions = origin + local_start + jnp.arange(width) - start[axis]
             valid = (positions >= 0) & (positions < group.max_sizes[axis])
             patch = jnp.take(coefficients[source], positions, axis=axis, mode="clip")
-            addition = jnp.asarray(
-                jnp.where(
-                    valid.reshape(broadcast), patch * waveforms[source, safe_step], 0
-                ),
-                dtype=local.dtype,
-            )
+            scaled = patch * waveforms[source, safe_step]
+            addition = jnp.asarray(mask_axis(scaled, valid, axis), dtype=local.dtype)
             target = tuple(
                 jnp.asarray(local_start if d == axis else i, dtype=jnp.int32)
                 for d, i in enumerate(start)

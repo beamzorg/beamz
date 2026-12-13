@@ -120,6 +120,10 @@ inline bool MakeMstepCompactEdge(const BeamzLaunch&p,MstepCompactEdgeView*v,int*
 }
 
 namespace beamz::cuda::trace_native {
+__device__ __forceinline__ float BlockCoefficient(const float* table,const uint32_t* codes,int linear){
+ const int header=__ldg(reinterpret_cast<const int32_t*>(codes)+(linear>>5));
+ return __ldg(table+(header<0?~header:header+(linear&31)));
+}
 template<int Material,bool UniformMetric> struct KernelFacts {
  static constexpr int material=Material;
  static constexpr bool uniform_metric=UniformMetric;
@@ -250,10 +254,7 @@ struct CompiledCell {
   if constexpr(Layout::material==3)return __ldg(v.source[c]+linear);
   bool blocked=Layout::material==2;
   if constexpr(General)blocked=p.material_layout==2;
-  if(blocked){
-   const int h=__ldg(reinterpret_cast<const int32_t*>(v.codes[c])+(linear>>5));
-   return __ldg(v.tables[c]+(h<0?~h:h+(linear&31)));
-  }
+  if(blocked)return BlockCoefficient(v.tables[c],v.codes[c],linear);
   return beamz::cuda::yee::PackedMaterialSource(v.tables[c],v.table_sizes[c],v.codes[c],linear);
  }
  __device__ __forceinline__ float Difference(int phase,int source,int axis,int z,int y,int x,float center,float adjacent)const{

@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from functools import partial
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 
 from beamz.constitutive import collocate_yee_component
 from beamz.lattice import component_shapes
+from beamz.simulation import distributed_differentiation as placement
 from beamz.simulation.kernels import precompute_e_update_coefficients
 from beamz.simulation.model import CompiledProgram
 
@@ -45,32 +49,42 @@ def topology_yee_permittivity(program, permittivity, mask):
     preserves reflection symmetry and positive material bounds; JAX applies its
     exact transpose when returning gradients to design cells.
     """
-    from beamz.simulation.distributed_differentiation import sample_material
-
-    layout = program.sharding.layout
     selected = jnp.asarray(mask, dtype=jnp.asarray(permittivity).dtype)
     weighted = selected * permittivity
 
-    def sample(values, component: str):
-        if layout.enabled:
-            return sample_material(program, values, component)
-        return _cell_centers_to_yee(values, component, program.config.polarization_2d)
+    if program.sharding.layout.enabled:
+        sample = partial(placement.sample_material, program)
+    else:
+        sample = partial(
+            _cell_centers_to_yee, polarization=program.config.polarization_2d
+        )
 
-    values = []
-    for axis, fixed in zip("xyz", _fixed_electric(program), strict=True):
-        component = "E" + axis
+    def blend(component, fixed):
         fraction = sample(selected, component)
-        values.append(sample(weighted, component) + (1.0 - fraction) * fixed)
-    return tuple(values)
+        return sample(weighted, component) + (1.0 - fraction) * fixed
+
+    return tuple(map(blend, ("Ex", "Ey", "Ez"), _fixed_electric(program)))
 
 
 def topology_coefficients(program, permittivity, mask):
     """Bind scalar design permittivity to an existing execution plan."""
     values = topology_yee_permittivity(program, permittivity, mask)
+    if program.sharding.layout.enabled:
+        return placement.lossless_coefficients(program, values)
     components = zip(("Ex", "Ey", "Ez"), values, strict=True)
     return _bind_permittivity(
         program, components, lossless=program.config.backend != "jax"
     )
+
+
+def _electric_pair(grid, axis, sigma, epsilon, dt, *, lossless):
+    shape = grid.component_shapes["E" + axis]
+    region = getattr(grid, "region_" + axis)
+    decay, source = precompute_e_update_coefficients(shape, sigma, epsilon, dt, region)
+    # With fixed zero conductivity the decay is identically one.
+    # Express that independence explicitly so AD does not retain
+    # old E fields to form a coefficient VJP that is later zeroed.
+    return (jnp.float32(1.0) if lossless else decay), source
 
 
 def _bind_permittivity(program, components, *, lossless: bool = False):
@@ -83,38 +97,33 @@ def _bind_permittivity(program, components, *, lossless: bool = False):
             updates["e_permittivity_" + axis] = eps
             if not lossless:
                 continue
-        decay, source = precompute_e_update_coefficients(
-            grid.component_shapes[component],
-            getattr(grid, "sig_" + axis),
-            eps,
-            cfg.dt,
-            getattr(grid, "region_" + axis),
+        sigma = getattr(grid, "sig_" + axis)
+        updates["e_decay_" + axis], updates["e_source_" + axis] = _electric_pair(
+            grid, axis, sigma, eps, cfg.dt, lossless=lossless
         )
-        updates["e_decay_" + axis] = jnp.float32(1.0) if lossless else decay
-        updates["e_source_" + axis] = source
     return program.coefficients._replace(**updates)
 
 
 def topology_material_grid(program, permittivity, mask):
     """Detach the same material mapping for an independent ordinary simulation."""
-    from dataclasses import replace
-
     original = program.grid.material_grid
     yee = dict(original.yee_materials)
     shapes = program.sharding.layout.logical_shapes
     values = topology_yee_permittivity(program, permittivity, mask)
     for axis, value in zip("xyz", values, strict=True):
-        crop = tuple(slice(0, n) for n in shapes["E" + axis])
-        yee["eps_" + axis] = np.asarray(value)[crop]
+        yee["eps_" + axis] = _logical_array(value, shapes["E" + axis])
     # Cell tensors are metadata for the old geometry. This route is scalar only;
     # keep all electric metadata consistent with the new design cells.
     return replace(
         original,
-        permittivity=np.asarray(permittivity)[
-            tuple(slice(0, n) for n in original.shape)
-        ],
+        permittivity=_logical_array(permittivity, original.shape),
         yee_materials=yee,
         smoothing="farjadpour_diagonal",
         tensors={},
         yee_tensors={},
     )
+
+
+def _logical_array(value, shape):
+    """Strip high-side padding after transferring a design or gradient to the host."""
+    return np.asarray(value)[tuple(slice(0, size) for size in shape)]

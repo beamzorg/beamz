@@ -22,7 +22,7 @@ using trace_native::InitialField;
 using trace_native::FinalField;
 using trace_native::KernelFacts;
 using trace_native::Source;
-constexpr int BZ=7,BY=15,BX=31,CZ=8,CY=16,CX=32,Threads=512;
+constexpr int BZ=7,BY=15,BX=31,CZ=8,CY=16,CX=32;
 constexpr int PAD=CZ*CY*CX,SurfacePoints=beamz::cuda::moving::kTrailSurfacePoints;
 constexpr int LowXPoints=BZ*BY;
 constexpr size_t SharedBytes=3ULL*PAD*sizeof(float)+16*sizeof(size_t)+3*sizeof(int)+6ULL*LowXPoints*sizeof(float);
@@ -52,15 +52,13 @@ struct Parameters {
 __device__ __forceinline__ int PhysicalTileID(const Parameters&p,int encoded){return encoded%(p.nz*p.ny*p.nx);}
 __device__ __forceinline__ int MacroIndex(const Parameters&p,int encoded){return encoded/(p.nz*p.ny*p.nx);}
 
-__device__ __forceinline__ int WrapZ(int z){return z&(CZ-1);}
 __device__ __forceinline__ int Slot(int z,int y,int x){
- z=WrapZ(z);y&=15;x&=31;
+ z&=CZ-1;y&=15;x&=31;
 #if BEAMZ_NATIVE_ASYMMETRIC_SWIZZLE
  x^=y|((z&1)<<4);
 #endif
  return (z*CY+y)*CX+x;
 }
-__device__ __forceinline__ float& At(float*shared,int field,int z,int y,int x){return shared[(2*(field/3)+(field%3)/2)*PAD+Slot(z,y,x)];}
 __host__ __device__ __forceinline__ int Surface(int z,int y,int x){
  if(z==BZ-1)return y*CX+x;
  if(y==BY-1)return BY*CX+z*CX+x;
@@ -68,8 +66,31 @@ __host__ __device__ __forceinline__ int Surface(int z,int y,int x){
  return -1;
 }
 __device__ __forceinline__ const MstepCompactField& MacroFinalField(const Parameters&p,int field,int bank){return (bank&1)?InitialField(p,field):FinalField(p,field);}
-template<int Axes=-1>__device__ __forceinline__ float Initial(const Parameters&p,int field,int z,int y,int x,int bank=0){
- const auto&f=(bank&1)?FinalField(p,field):InitialField(p,field);return Contains<Axes>(f,z,y,x)?__ldcg(f.data+z*f.plane+y*f.row+x):0.f;
+struct Three {float v[3];};
+struct FieldPacket {Three magnetic,electric;};
+template<int Axes=-1,bool Safe=false>__device__ __forceinline__ float Initial(const Parameters&p,int field,int z,int y,int x,int bank=0){
+ const auto&f=(bank&1)?FinalField(p,field):InitialField(p,field);
+ return Safe||Contains<Axes>(f,z,y,x)?__ldcg(f.data+z*f.plane+y*f.row+x):0.f;
+}
+template<int Axes,bool Safe=false>
+__device__ __forceinline__ FieldPacket LoadPacket(const Parameters&p,int z,int y,int x,int bank=0){
+ FieldPacket packet;
+ #pragma unroll
+ for(int component=0;component<3;++component){
+  packet.magnetic.v[component]=Initial<Axes,Safe>(p,component,z,y,x,bank);
+  packet.electric.v[component]=Initial<Axes,Safe>(p,component+3,z,y,x,bank);
+ }
+ return packet;
+}
+template<int Axes,bool Safe=false>
+__device__ __forceinline__ void StorePacket(const Parameters&p,int z,int y,int x,int bank,const Three& magnetic,const Three& electric){
+ #pragma unroll
+ for(int component=0;component<3;++component){
+  const auto&hf=MacroFinalField(p,component,bank);
+  const auto&ef=MacroFinalField(p,component+3,bank);
+  if(Safe||Contains<Axes>(hf,z,y,x))hf.data[z*hf.plane+y*hf.row+x]=magnetic.v[component];
+  if(Safe||Contains<Axes>(ef,z,y,x))ef.data[z*ef.plane+y*ef.row+x]=electric.v[component];
+ }
 }
 __device__ __forceinline__ void Observe(const Parameters&p,int field,int version,int z,int y,int x,float value){
  const auto&o=p.observation;if(!o.values)return;
@@ -108,10 +129,10 @@ __device__ __noinline__ void RecordVolume(const Parameters&p,int field,int offse
  }
 }
 
-template<int Axes=-1>__device__ __forceinline__ void StageIndependentCpmlProfiles(const Parameters&p,float*profiles){
- if(threadIdx.x<512)for(int i=threadIdx.x;i<864;i+=512){
+template<int Threads>__device__ __forceinline__ void StageIndependentCpmlProfiles(const Parameters&p,float*profiles,int axes){
+ if(threadIdx.x<Threads)for(int i=threadIdx.x;i<864;i+=Threads){
   const int profile=i/24,packed=i%24,slot=profile/3,kind=profile%3;
-  if constexpr(Axes>0)if(!(Axes&(1<<beamz::cuda::yee::CpmlAxis(slot%6))))continue;
+  if(!(axes&(1<<beamz::cuda::yee::CpmlAxis(slot%6))))continue;
   const auto&psi=p.phase[slot/6].psi[slot%6];
   const float*input=kind==0?psi.a:kind==1?psi.b:psi.inv;
   profiles[i]=__ldg(input+packed);
@@ -137,9 +158,7 @@ __device__ __noinline__ float ApplySparse(const beamz::cuda::moving::Scatter* so
   while(low<high){const int mid=low+(high-low)/2;if(source.indices[mid]<index)low=mid+1;else high=mid;}
   if(low==source.count||source.indices[low]!=index)continue;
   const float amp=source.waveform[min(time,source.samples-1)];
-  const int begin=source.ends?(low?source.ends[low-1]:0):low;
-  const int end=source.ends?source.ends[low]:low+1;
-  for(int j=begin;j<end;++j)value=__fadd_rn(value,__fmul_rn(source.coefficients[j],amp));
+  value=dispatch::ScatterContributions(value,low,amp,source.ends,source.coefficients);
  }
  return value;
 }
@@ -232,6 +251,12 @@ __device__ __forceinline__ float AdvanceCell(Env& env,Read read,int version,int 
  };
  return beamz::cuda::trace_native::AdvanceNativeCell<Phase,Component,CheckSupport,Env::UnitDecay>(env,with_pre,version,z,y,x);
 }
+template<int Phase,bool Support,class Env,class Read>
+__device__ __forceinline__ Three AdvanceThree(Env&env,Read read,int version,int z,int y,int x){
+ return {{AdvanceCell<Phase,0,Support>(env,read,version,z,y,x),
+          AdvanceCell<Phase,1,Support>(env,read,version,z,y,x),
+          AdvanceCell<Phase,2,Support>(env,read,version,z,y,x)}};
+}
 // Canonical staggering was proved by Prepare before this kernel can run.
 // Bounds are rectangular; imports outside every support never touch trails.
 template<int Axes=-1>__device__ __forceinline__ unsigned NativeSupportMask(const Parameters&p,int z,int y,int x){
@@ -278,8 +303,7 @@ __device__ __forceinline__ void StageTrailBases(const Parameters&p,size_t*bases,
  }
  bases[8+bits]=edge;
 }
-struct FieldPacket {float hx,hy,hz,ex,ey,ez;};
-template<bool Fast,bool ReuseTerminal=true,int Axes=-1>
+template<bool Fast,int Axes=-1>
 __device__ __forceinline__ FieldPacket ImportPacket(const Parameters&p,const size_t*bases,int version,
  int oz,int oy,int ox,int dz,int dy,int dx){
  unsigned mask=63;
@@ -293,7 +317,7 @@ __device__ __forceinline__ FieldPacket ImportPacket(const Parameters&p,const siz
   atomicOr(p.bad,2);const float bad=__int_as_float(0x7fffffff);
   return {mask&1?bad:0.f,mask&2?bad:0.f,mask&4?bad:0.f,mask&8?bad:0.f,mask&16?bad:0.f,mask&32?bad:0.f};
  }
- if constexpr(ReuseTerminal){if(version==p.depth)mask&=7u;}
+ if(version==p.depth)mask&=7u;
  const float*point=p.trails+PointBase(bases,neighbor,dz?dz-1:BZ-1,dy?dy-1:BY-1,dx?dx-1:BX-1,surface)+static_cast<size_t>(version-1)*6*SurfacePoints;
  return {mask&1?__ldcg(point+0*SurfacePoints):0.f,mask&2?__ldcg(point+1*SurfacePoints):0.f,
          mask&4?__ldcg(point+2*SurfacePoints):0.f,mask&8?__ldcg(point+3*SurfacePoints):0.f,
@@ -301,39 +325,142 @@ __device__ __forceinline__ FieldPacket ImportPacket(const Parameters&p,const siz
 }
 __global__ void BeginEpoch(uint32_t*epoch,int32_t*bad){if(!threadIdx.x){if(*epoch==0xffffffffu){atomicOr(bad,4);return;}++*epoch;}}
 
-template<bool Safe,int T,bool ReuseTerminal=true,int Axes=-1>
+template<bool Safe,int T,bool Paired,int Axes>
 __device__ __forceinline__ void StageRegisterLow(const Parameters&p,float*stage,const size_t*bases,int n,int oz,int oy,int ox){
  for(int i=threadIdx.x;i<LowXPoints;i+=T){const int dz=1+i/BY,dy=1+i%BY;
-  const auto v=ImportPacket<Safe,ReuseTerminal,Axes>(p,bases,n,oz,oy,ox,dz,dy,0);
-  stage[i]=v.hx;stage[LowXPoints+i]=v.hy;stage[2*LowXPoints+i]=v.hz;
-  stage[3*LowXPoints+i]=v.ex;stage[4*LowXPoints+i]=v.ey;stage[5*LowXPoints+i]=v.ez;
+  const auto packet=ImportPacket<Safe,Axes>(p,bases,n,oz,oy,ox,dz,dy,0);
+  #pragma unroll
+  for(int component=0;component<3;++component){
+   stage[component*LowXPoints+i]=packet.magnetic.v[component];
+   if constexpr(!Paired)stage[(component+3)*LowXPoints+i]=packet.electric.v[component];
+  }
  }
 }
-template<int T,int Slots>
-__device__ __forceinline__ void RetireRegisterLow(const float*stage,float(&h)[3][Slots],float(&e)[3][Slots],int n,int sy,int sx){
- const int hz=(-n-1)&7,hy=(-n-1)&15,hx=(-n-1)&31,dy=(sy-hy)&15;
- if(sx==hx&&sy!=hy){
+template<int Axes>
+__device__ __forceinline__ void PublishCell(const Parameters&p,const size_t*bases,int macro,int version,
+    int dz,int dy,int dx,int z,int y,int x,const Three& magnetic,const Three& electric){
+ const int surface=Surface(dz-1,dy-1,dx-1);
+ if(surface>=0){
+  const size_t dest=PointBase(bases,0,dz-1,dy-1,dx-1,surface);
   #pragma unroll
-  for(int j=0;j<Slots;++j){const int zslot=threadIdx.x/512+j*(T/512);if(zslot!=hz){const int dz=(zslot-hz)&7,key=(dz-1)*BY+dy-1;
-   #pragma unroll
-   for(int c=0;c<3;++c){h[c][j]=stage[c*LowXPoints+key];e[c][j]=stage[(c+3)*LowXPoints+key];}
-  }}
+  for(int component=0;component<3;++component){
+   p.trails[dest+((version-1)*6+component)*SurfacePoints]=magnetic.v[component];
+   if(version<p.depth)p.trails[dest+((version-1)*6+component+3)*SurfacePoints]=electric.v[component];
+  }
+ }
+ if(version==p.depth)StorePacket<Axes>(p,z,y,x,macro,magnetic,electric);
+}
+
+template<int Phase,bool Paired,int ZStep,class Env,int Slots>
+__device__ __forceinline__ void AdvanceRegisters(Env&env,const float*frame,Three(&own)[Slots],
+    const Three(&other)[Slots],int version,int low,int oz,int oy,int ox,int zbase,int sy,int sx){
+ const int hz=low&7,hy=low&15,hx=low&31;
+ const int y=oy+low+((sy-hy)&15),x=ox+low+((sx-hx)&31);
+ #pragma unroll
+ for(int lane=0;lane<Slots;++lane){
+  const int zs=zbase+lane*ZStep,z=oz+low+((zs-hz)&7);
+  const float ey_x=Paired?frame[2*PAD+Slot(zs,sy,sx+1)]:0.f;
+  if(zs==hz||sy==hy||sx==hx)continue;
+  const auto read=[&] __device__(int field,int,int dz,int dy,int dx){
+   if(field/3==Phase)return own[lane].v[field-3*Phase];
+   if constexpr(Paired){
+    if(field==4&&dx)return ey_x;
+    const int plane=field==3?0:field==4?2:1;
+    return frame[plane*PAD+Slot(zs+dz,sy+dy,sx+dx)];
+   }else{
+    const int component=field-3*(1-Phase);
+    if(!dz&&!dy&&!dx)return other[lane].v[component];
+    return frame[component*PAD+Slot(zs+dz,sy+dy,sx+dx)];
+   }
+  };
+  own[lane]=AdvanceThree<Phase,true>(env,read,version,z,y,x);
  }
 }
 
-template<class Layout,bool Fast,bool IsotropicH,int Policy,bool UniformE,int ActiveAxes=-1,bool CachedProfiles=false>
+template<int Slots,int ZStep>
+__device__ __forceinline__ void PublishFrame(float*frame,const Three(&values)[Slots],int zbase,int sy,int sx){
+ #pragma unroll
+ for(int lane=0;lane<Slots;++lane){
+  const int slot=Slot(zbase+lane*ZStep,sy,sx);
+  #pragma unroll
+  for(int component=0;component<3;++component)frame[component*PAD+slot]=values[lane].v[component];
+ }
+}
+
+// Private source-only storage schedule; source-bound to the proven shared-Ey body.
+// Two-plane publication groups; use after the reviewed base SourcePendingBody helpers.
+template<class Env,int Slots>
+__device__ __forceinline__ void AdvancePlanePairs(Env&env,const Parameters&p,float*frame,const float*snapshots,
+    const size_t*bases,const Three(&magnetic)[Slots],int macro,int version,int oz,int low,
+    int hz,int hy,int hx,int zbase,int sy,int sx,int y,int x,int dy,int dx){
+ float pending_ex[2],pending_ez[2];
+ const auto retire=[&] __device__(int start){
+  #pragma unroll
+  for(int plane=0;plane<2;++plane){
+   const int slot=Slot(zbase+start+plane,sy,sx);
+   frame[slot]=pending_ex[plane];frame[PAD+slot]=pending_ez[plane];
+  }
+ };
+ #pragma unroll
+ for(int start=0;start<Slots;start+=2){
+  float ex[2],ez[2];
+  #pragma unroll
+  for(int plane=0;plane<2;++plane){
+   const int lane=start+plane,slot=Slot(zbase+lane,sy,sx);
+   ex[plane]=frame[slot];ez[plane]=frame[PAD+slot];
+   frame[slot]=magnetic[lane].v[0];frame[PAD+slot]=magnetic[lane].v[2];
+  }
+  __syncthreads(); // Ppair publishes BOTH planes and retires ALL previous-pair XY readers.
+  if(start)retire(start-2);
+  #pragma unroll
+  for(int plane=0;plane<2;++plane){
+   const int lane=start+plane,zs=zbase+lane;
+   const float hy_x=__shfl_sync(0xffffffffu,magnetic[lane].v[1],(sx+31)&31);
+   if(zs!=hz&&sy!=hy&&sx!=hx){
+    const int dz=(zs-hz)&7,z=oz+low+dz;
+    float& ey=frame[2*PAD+Slot(zs,sy,sx)];
+    const auto read=[&] __device__(int field,int,int ddz,int ddy,int ddx){
+     if(field>=3)return field==3?ex[plane]:field==4?ey:ez[plane];
+     if(!ddz&&!ddy&&!ddx)return magnetic[lane].v[field];
+     if(ddz)return lane?magnetic[lane-1].v[field]:snapshots[field*1024+(threadIdx.x^512)];
+     if(field==1)return hy_x;
+     return frame[(field==0?0:1)*PAD+Slot(zs,sy+ddy,sx+ddx)];
+    };
+    const auto values=AdvanceThree<1,true>(env,read,version,z,y,x);
+    ex[plane]=values.v[0];ey=values.v[1];ez[plane]=values.v[2];
+    PublishCell<-1>(p,bases,macro,version,dz,dy,dx,z,y,x,magnetic[lane],values);
+   }
+   pending_ex[plane]=ex[plane];pending_ez[plane]=ez[plane];
+  }
+ }
+ __syncthreads(); // RLpair retires BOTH final planes' H XY readers.
+ retire(Slots-2);
+}
+
+constexpr size_t SourcePendingSharedBytes=(3ULL*PAD+2048)*sizeof(float)+16*sizeof(size_t)+3*sizeof(int)+3ULL*LowXPoints*sizeof(float);
+static_assert(SourcePendingSharedBytes==58744,"Shared paired-plane source schedule");
+
+template<class Layout,bool IsotropicH,int Policy,bool Paired,bool StagedSources,bool General,int ActiveAxes,bool UniformE>
 __device__ __forceinline__ void UniformBody(const Parameters&p,const int32_t*tiles){
- constexpr int T=(Fast||((Policy==1||Policy==2)&&IsotropicH&&UniformE))?1024:512,Slots=PAD/T,ZStep=T/512;
+ constexpr bool Fast=Policy==0,CachedProfiles=!Paired&&Policy==1;
+ constexpr int T=1024;
+ constexpr int Slots=PAD/T,ZStep=Paired?1:T/512,Axes=Paired?-1:ActiveAxes;
  constexpr bool SupportSafe=Fast||(Policy>=2&&Policy<=4);
- static_assert(!CachedProfiles||(!Fast&&IsotropicH&&Policy==1&&UniformE),"Profile staging only certified NoIO1024");
- extern __shared__ float frame[];size_t*bases=reinterpret_cast<size_t*>(frame+3*PAD);
+ static_assert(!CachedProfiles||(!Paired&&!Fast&&IsotropicH&&Policy==1&&UniformE),"Profile staging only certified NoIO1024");
+ static_assert(!Paired||(CZ==8&&CY==16&&CX==32&&T==1024&&Slots==4),"Paired source mapping only");
+ extern __shared__ float frame[];
+ float*snapshots=frame+3*PAD;
+ size_t*bases=reinterpret_cast<size_t*>(snapshots+(Paired?2048:0));
  volatile int*phase_step=reinterpret_cast<volatile int*>(bases+16);
  volatile int*window=phase_step+1;
- float*low_stage=frame+3*PAD+16*sizeof(size_t)/sizeof(float)+3;
+ float*low_stage=reinterpret_cast<float*>(bases+16)+3;
  float*profiles=CachedProfiles?frame+SharedBytes/sizeof(float):nullptr;
- if constexpr(CachedProfiles)StageIndependentCpmlProfiles<ActiveAxes>(p,profiles);
+ if constexpr(CachedProfiles)StageIndependentCpmlProfiles<512>(p,profiles,ActiveAxes);
  const int encoded=tiles[blockIdx.x],macro_index=MacroIndex(p,encoded),tile=PhysicalTileID(p,encoded),bz=tile/(p.nx*p.ny),by=(tile/p.nx)%p.ny,bx=tile%p.nx;
  const int oz=bz*BZ,oy=by*BY,ox=bx*BX,rank=bz+by+bx+macro_index*p.macro_level_stride;
+ if constexpr(StagedSources){
+  if(p.flags[tile]&beamz::cuda::moving::kMayHaveSources)StageSourceWaves(p,macro_index*p.depth,frame+SourcePendingSharedBytes/sizeof(float));
+ }
  const uint64_t epoch=uint64_t(*p.epoch)<<32;
  if(!threadIdx.x){const int owner=(rank&3)*p.frontier+p.slots[encoded];p.owner_tags[owner]=epoch|uint32_t(encoded);}
  __syncthreads();
@@ -348,389 +475,127 @@ __device__ __forceinline__ void UniformBody(const Parameters&p,const int32_t*til
   if(window[0]>window[1])return;
  }
  StageTrailBases(p,bases,encoded,bz,by,bx,macro_index,rank,epoch);
- const int sx=threadIdx.x&31,sy=(threadIdx.x/32)&15,zbase=threadIdx.x/512;
- float h[3][Slots],e[3][Slots];
+ const int sx=threadIdx.x&31,sy=(threadIdx.x/32)&15,zbase=(threadIdx.x/512)*(Paired?Slots:1);
+ Three magnetic[Slots],electric[Slots];
+ const auto stage_electric=[&] __device__(int lane,const Three& values){
+  if constexpr(Paired){
+   const int slot=Slot(zbase+lane*ZStep,sy,sx);
+   frame[slot]=values.v[0];frame[PAD+slot]=values.v[2];frame[2*PAD+slot]=values.v[1];
+  }else electric[lane]=values;
+ };
  // A late start must see the neighbor base table before reading trails.
  if constexpr(!Fast)__syncthreads();
- if constexpr(Fast){
- #pragma unroll
- for(int j=0;j<Slots;++j){const int zs=zbase+j*ZStep,z=oz+(zs==7?-1:zs),y=oy+(sy==15?-1:sy),x=ox+(sx==31?-1:sx);
-  #pragma unroll
-  for(int c=0;c<3;++c){h[c][j]=Initial<ActiveAxes>(p,c,z,y,x,macro_index);e[c][j]=Initial<ActiveAxes>(p,c+3,z,y,x,macro_index);frame[c*PAD+Slot(zs,sy,sx)]=e[c][j];}
- }
- __syncthreads();
- }else{
-  const int first=window[0],prev=first-1;
-  #pragma unroll
-  for(int j=0;j<Slots;++j){const int zs=zbase+j*ZStep;
-   FieldPacket v{};
-   if(first==1){const int z=oz+(zs==7?-1:zs),y=oy+(sy==15?-1:sy),x=ox+(sx==31?-1:sx);
-    v={Initial<ActiveAxes>(p,0,z,y,x,macro_index),Initial<ActiveAxes>(p,1,z,y,x,macro_index),Initial<ActiveAxes>(p,2,z,y,x,macro_index),Initial<ActiveAxes>(p,3,z,y,x,macro_index),Initial<ActiveAxes>(p,4,z,y,x,macro_index),Initial<ActiveAxes>(p,5,z,y,x,macro_index)};
-   }else{
-    const int hz=(-prev-1)&7,hy=(-prev-1)&15,hx=(-prev-1)&31;
-    // Previous owned volume is wholly invalid; only the low ghost union may live.
-    if(zs==hz||sy==hy||sx==hx)v=ImportPacket<false,true,ActiveAxes>(p,bases,prev,oz,oy,ox,(zs-hz)&7,(sy-hy)&15,(sx-hx)&31);
-   }
-   h[0][j]=v.hx;h[1][j]=v.hy;h[2][j]=v.hz;
-   e[0][j]=v.ex;e[1][j]=v.ey;e[2][j]=v.ez;
-   frame[Slot(zs,sy,sx)]=v.ex;frame[PAD+Slot(zs,sy,sx)]=v.ey;frame[2*PAD+Slot(zs,sy,sx)]=v.ez;
-  }
-
-  __syncthreads();
- }
- const uint8_t flags=Policy==0?0:Policy==2?1:Policy==3?16:Policy==4?17:p.flags[tile];
- Environment<Layout,Fast,IsotropicH,Policy,UniformE,ActiveAxes,CachedProfiles>env{p,flags,profiles};env.step_offset=macro_index*p.depth;env.raw_step_offset=(macro_index%p.raw_slots)*p.depth;
- #pragma unroll 1
- for(int n=(Fast?1:window[0]);n<=(Fast?p.depth:window[1]);++n){
-  {int step;asm volatile("mov.b32 %0,%1;":"=r"(step):"r"(n));const int hz=(-step-1)&7,hy=(-step-1)&15,hx=(-step-1)&31,low=-step-1;
-   const int dy=(sy-hy)&15,dx=(sx-hx)&31,y=oy+low+dy,x=ox+low+dx;
-   #pragma unroll
-   for(int j=0;j<Slots;++j){const int zs=zbase+j*ZStep,z=oz+low+((zs-hz)&7);
-    if(zs!=hz&&sy!=hy&&sx!=hx){
-     const auto read=[&] __device__(int field,int,int dz,int ddy,int ddx){
-      if(field<3)return h[field][j];const int c=field-3;
-      if(!dz&&!ddy&&!ddx)return e[c][j];return frame[c*PAD+Slot(zs+dz,sy+ddy,sx+ddx)];
-     };
-     #pragma unroll
-     for(int c=0;c<3;++c){float value=0.f;if(env.Valid(c,z,y,x)){
-      if(c==0)value=AdvanceCell<0,0,false>(env,read,n,z,y,x);
-      else if(c==1)value=AdvanceCell<0,1,false>(env,read,n,z,y,x);
-      else value=AdvanceCell<0,2,false>(env,read,n,z,y,x);
-     }h[c][j]=value;}
-    }
-   }
-  }
-  const int hz=(-n-1)&7,hy=(-n-1)&15,hx=(-n-1)&31,low=-n-1;
-  const int dy=(sy-hy)&15,dx=(sx-hx)&31;
-  #pragma unroll
-  for(int j=0;j<Slots;++j){const int zs=zbase+j*ZStep;if(zs==hz||sy==hy){const int dz=(zs-hz)&7;
-   const auto v=ImportPacket<SupportSafe,true,ActiveAxes>(p,bases,n,oz,oy,ox,dz,dy,dx);
-   h[0][j]=v.hx;h[1][j]=v.hy;h[2][j]=v.hz;e[0][j]=v.ex;e[1][j]=v.ey;e[2][j]=v.ez;
-  }}
-  StageRegisterLow<SupportSafe,T,true,ActiveAxes>(p,low_stage,bases,n,oz,oy,ox);
-  __syncthreads(); // B1 retires all old-E frame readers and publishes low imports.
-  RetireRegisterLow<T,Slots>(low_stage,h,e,n,sy,sx);
-  #pragma unroll
-  for(int j=0;j<Slots;++j){const int zs=zbase+j*ZStep;
-   #pragma unroll
-   for(int c=0;c<3;++c)frame[c*PAD+Slot(zs,sy,sx)]=h[c][j];
-  }
-  __syncthreads(); // B2 publishes all current H values.
-  {int step;asm volatile("mov.b32 %0,%1;":"=r"(step):"r"(n));const int ehz=(-step-1)&7,ehy=(-step-1)&15,ehx=(-step-1)&31,elow=-step-1;
-   const int y=oy+elow+((sy-ehy)&15),x=ox+elow+((sx-ehx)&31);
-   #pragma unroll
-   for(int j=0;j<Slots;++j){const int zs=zbase+j*ZStep,z=oz+elow+((zs-ehz)&7);
-    if(zs!=ehz&&sy!=ehy&&sx!=ehx){
-     const auto read=[&] __device__(int field,int,int dz,int ddy,int ddx){
-      if(field>=3)return e[field-3][j];if(!dz&&!ddy&&!ddx)return h[field][j];return frame[field*PAD+Slot(zs+dz,sy+ddy,sx+ddx)];
-     };
-     #pragma unroll
-     for(int c=0;c<3;++c){float value=0.f;if(env.Valid(c+3,z,y,x)){
-      if(c==0)value=AdvanceCell<1,0,false>(env,read,n,z,y,x);
-      else if(c==1)value=AdvanceCell<1,1,false>(env,read,n,z,y,x);
-      else value=AdvanceCell<1,2,false>(env,read,n,z,y,x);
-     }e[c][j]=value;}
-    }
-   }
-  }
-  if(n<(Fast?p.depth:window[1])){
-  __syncthreads(); // B3 retires current-H frame readers before E overwrite.
-  #pragma unroll
-  for(int j=0;j<Slots;++j){const int zs=zbase+j*ZStep;
-   #pragma unroll
-   for(int c=0;c<3;++c)frame[c*PAD+Slot(zs,sy,sx)]=e[c][j];
-  }
-
-  __syncthreads(); // B4 publishes E and the next phase counter.
-  }
-  const int y=oy+low+dy,x=ox+low+dx;
-  #pragma unroll
-  for(int j=0;j<Slots;++j){const int zs=zbase+j*ZStep;if(zs!=hz&&sy!=hy&&sx!=hx){const int dz=(zs-hz)&7,z=oz+low+dz,surface=Surface(dz-1,dy-1,dx-1);
-   if(surface>=0){const size_t dest=PointBase(bases,0,dz-1,dy-1,dx-1,surface);
-    #pragma unroll
-    for(int c=0;c<3;++c){
-    p.trails[dest+((n-1)*6+c)*SurfacePoints]=h[c][j];if(n<p.depth)p.trails[dest+((n-1)*6+c+3)*SurfacePoints]=e[c][j];}
-   }
-   if(n==p.depth){
-    #pragma unroll
-    for(int c=0;c<3;++c){
-    const auto&hf=MacroFinalField(p,c,macro_index);const auto&ef=MacroFinalField(p,c+3,macro_index);
-     if(Contains<ActiveAxes>(hf,z,y,x))hf.data[z*hf.plane+y*hf.row+x]=h[c][j];
-     if(Contains<ActiveAxes>(ef,z,y,x))ef.data[z*ef.plane+y*ef.row+x]=e[c][j];
-    }
-   }
-  }}
- }
-
-}
-
-
-template<class Layout,bool Fast,bool IsotropicH,int Policy=(Fast?0:5)>
-__global__ __launch_bounds__((Fast?1024:512),1) void Asymmetric(
- const __grid_constant__ Parameters p,const int32_t*tiles){
- if constexpr(Policy==1&&IsotropicH){
-  // Host compact range contains only noncertified NoIO IDs.
-  UniformBody<Layout,false,true,1,false>(p,tiles);
- }else if constexpr(Policy==2&&IsotropicH){
-  // Noncertified observer subrange; canonical spatial E lookup remains.
-  UniformBody<Layout,false,true,2,false>(p,tiles);
- }else if constexpr(Fast||(Policy==1&&IsotropicH)){
-  // CTA-uniform immutable flag; barriers remain converged in either complete body.
-  if(p.flags[PhysicalTileID(p,tiles[blockIdx.x])]&64)UniformBody<Layout,Fast,IsotropicH,Policy,true>(p,tiles);
-  else UniformBody<Layout,Fast,IsotropicH,Policy,false>(p,tiles);
- }else UniformBody<Layout,Fast,IsotropicH,Policy,false>(p,tiles);
-}
-
-template<class Layout=KernelFacts<1,true>>
-__global__ __launch_bounds__(1024,1) void AsymmetricNoIOUniform1024(
- const __grid_constant__ Parameters p,const int32_t*tiles){
- // Original full certified NoIO grid; selector uniform before any barrier.
- switch(p.flags[PhysicalTileID(p,tiles[blockIdx.x])]&14){
-  case 2:UniformBody<Layout,false,true,1,true,1,true>(p,tiles);return;
-  case 4:UniformBody<Layout,false,true,1,true,2,true>(p,tiles);return;
-  case 8:UniformBody<Layout,false,true,1,true,4,true>(p,tiles);return;
-  default:UniformBody<Layout,false,true,1,true,-1,true>(p,tiles);return;
- }
-}
-
-template<class Layout=KernelFacts<1,true>>
-__global__ __launch_bounds__(1024,1) void AsymmetricObserverUniform1024(
- const __grid_constant__ Parameters p,const int32_t*tiles){
- UniformBody<Layout,false,true,2,true>(p,tiles);
-}
-
-// Private source-only storage schedule; source-bound to the proven shared-Ey body.
-template<bool Safe,int T>
-__device__ __forceinline__ void StageSourcePendingH(const Parameters&p,float*stage,const size_t*bases,int n,int oz,int oy,int ox){
- for(int i=threadIdx.x;i<LowXPoints;i+=T){const int dz=1+i/BY,dy=1+i%BY;
-  const auto v=ImportPacket<Safe>(p,bases,n,oz,oy,ox,dz,dy,0);
-  stage[i]=v.hx;stage[LowXPoints+i]=v.hy;stage[2*LowXPoints+i]=v.hz;
- }
-}
-// Two-plane publication groups; use after the reviewed base SourcePendingBody helpers.
-template<class Layout,bool Fast,bool IsotropicH,int Policy,bool UniformE,int ActiveAxes=-1,bool CachedProfiles=false,bool StagedSources=false,bool General=false>
-__device__ __forceinline__ void SourcePendingPairedBody(const Parameters&p,const int32_t*tiles){
- constexpr int T=1024;
- constexpr int XY=CY*CX,ZGroups=T>XY?T/XY:1,YGroups=XY>T?XY/T:1;
- constexpr int LocalZ=CZ/ZGroups,Slots=LocalZ*YGroups;
- static_assert(CZ==8&&CY==16&&CX==32&&T==1024&&LocalZ==4&&YGroups==1,"Paired source mapping only");
- constexpr bool SupportSafe=Fast||(Policy>=2&&Policy<=4);
- extern __shared__ float frame[];
- float*ey_shared=frame+2*PAD;
- float*snapshots=frame+3*PAD;
- size_t*bases=reinterpret_cast<size_t*>(snapshots+2048);
- volatile int*phase_step=reinterpret_cast<volatile int*>(bases+16);
- volatile int*window=phase_step+1;
- float*low_stage=reinterpret_cast<float*>(bases+16)+3;
- float*profiles=CachedProfiles?low_stage+3*LowXPoints:nullptr;
- if constexpr(CachedProfiles)StageIndependentCpmlProfiles(p,profiles);
- const int encoded=tiles[blockIdx.x],macro_index=MacroIndex(p,encoded),tile=PhysicalTileID(p,encoded),bz=tile/(p.nx*p.ny),by=(tile/p.nx)%p.ny,bx=tile%p.nx;
- const int oz=bz*BZ,oy=by*BY,ox=bx*BX,rank=bz+by+bx+macro_index*p.macro_level_stride;
- if constexpr(StagedSources)if(p.flags[tile]&beamz::cuda::moving::kMayHaveSources)StageSourceWaves(p,macro_index*p.depth,frame+58744/sizeof(float));
- const uint64_t epoch=uint64_t(*p.epoch)<<32;
- if(!threadIdx.x){const int owner=(rank&3)*p.frontier+p.slots[encoded];p.owner_tags[owner]=epoch|uint32_t(encoded);}
- __syncthreads();
- if constexpr(!Fast){
-  if(!threadIdx.x){const int mz=p.phase[0].own[0].z+1,my=p.phase[0].own[0].y+1,mx=p.phase[0].own[1].x+1;
-   window[0]=max(1,max(oz-mz+1,max(oy-my+1,ox-mx+1)));
-   window[1]=min(p.depth,min(oz+BZ-1,min(oy+BY-1,ox+BX-1)));
-  }
-  __syncthreads();if(window[0]>window[1])return;
- }
- StageTrailBases(p,bases,encoded,bz,by,bx,macro_index,rank,epoch);
- const int sx=threadIdx.x&31,sy=(threadIdx.x/32)&(CY-1),zbase=(threadIdx.x/XY)*LocalZ;
- float h[3][Slots],pending_ex0[YGroups],pending_ez0[YGroups],pending_ex1[YGroups],pending_ez1[YGroups];
- const auto get_ey=[&] __device__(int zs,int y,int x,int){return ey_shared[Slot(zs,y,x)];};
- const auto set_ey=[&] __device__(int zs,int y,int,float value){ey_shared[Slot(zs,y,sx)]=value;};
- __syncthreads();
  const int first=Fast?1:window[0],prev=first-1;
  #pragma unroll
- for(int gy=0;gy<YGroups;++gy){const int ys=sy+gy*(T/CX);
-  #pragma unroll
-  for(int j=0;j<LocalZ;++j){const int zs=zbase+j,si=gy*LocalZ+j;FieldPacket v{};
-   if(first==1){const int z=oz+(zs==CZ-1?-1:zs),y=oy+(ys==CY-1?-1:ys),x=ox+(sx==31?-1:sx);
-    v={Initial(p,0,z,y,x,macro_index),Initial(p,1,z,y,x,macro_index),Initial(p,2,z,y,x,macro_index),Initial(p,3,z,y,x,macro_index),Initial(p,4,z,y,x,macro_index),Initial(p,5,z,y,x,macro_index)};
-   }else{const int hz=(-prev-1)&(CZ-1),hy=(-prev-1)&(CY-1),hx=(-prev-1)&31;
-    if(zs==hz||ys==hy||sx==hx)v=ImportPacket<false>(p,bases,prev,oz,oy,ox,(zs-hz)&(CZ-1),(ys-hy)&(CY-1),(sx-hx)&31);
-   }
-   h[0][si]=v.hx;h[1][si]=v.hy;h[2][si]=v.hz;set_ey(zs,ys,si,v.ey);
-   frame[Slot(zs,ys,sx)]=v.ex;frame[PAD+Slot(zs,ys,sx)]=v.ez;
+ for(int lane=0;lane<Slots;++lane){
+  const int zs=zbase+lane*ZStep;
+  FieldPacket packet{};
+  if(first==1){
+   const int z=oz+(zs==7?-1:zs),y=oy+(sy==15?-1:sy),x=ox+(sx==31?-1:sx);
+   packet=LoadPacket<Axes>(p,z,y,x,macro_index);
+  }else{
+   const int hz=(-prev-1)&7,hy=(-prev-1)&15,hx=(-prev-1)&31;
+   // Previous owned volume is wholly invalid; only the low ghost union may live.
+   if(zs==hz||sy==hy||sx==hx)packet=ImportPacket<false,Axes>(p,bases,prev,oz,oy,ox,(zs-hz)&7,(sy-hy)&15,(sx-hx)&31);
   }
+  magnetic[lane]=packet.magnetic;
+  stage_electric(lane,packet.electric);
  }
- if(!threadIdx.x)*phase_step=first;__syncthreads();
+ if constexpr(Paired){
+  if(!threadIdx.x)*phase_step=first;
+ }else{
+  PublishFrame<Slots,ZStep>(frame,electric,zbase,sy,sx);
+ }
+ __syncthreads();
  const uint8_t flags=Policy==0?0:Policy==2?1:Policy==3?16:Policy==4?17:p.flags[tile];
- Environment<Layout,Fast,IsotropicH,Policy,UniformE,ActiveAxes,CachedProfiles,StagedSources,General>env{p,flags,profiles};env.source_waves=frame+58744/sizeof(float);env.step_offset=macro_index*p.depth;env.raw_step_offset=(macro_index%p.raw_slots)*p.depth;
+ Environment<Layout,Fast,IsotropicH,Policy,UniformE,ActiveAxes,CachedProfiles,StagedSources,General>env{p,flags,profiles};
+ if constexpr(StagedSources)env.source_waves=frame+SourcePendingSharedBytes/sizeof(float);
+ env.step_offset=macro_index*p.depth;env.raw_step_offset=(macro_index%p.raw_slots)*p.depth;
  #pragma unroll 1
- for(int n=(Fast?1:window[0]);n<=(Fast?p.depth:window[1]);++n){
-  {const int step=*phase_step,hz=(-step-1)&(CZ-1),hy=(-step-1)&(CY-1),hx=(-step-1)&31,low=-step-1;
-   #pragma unroll
-   for(int gy=0;gy<YGroups;++gy){const int ys=sy+gy*(T/CX),y=oy+low+((ys-hy)&(CY-1)),x=ox+low+((sx-hx)&31);
-    #pragma unroll
-    for(int j=0;j<LocalZ;++j){const int zs=zbase+j,si=gy*LocalZ+j,z=oz+low+((zs-hz)&(CZ-1));
-     const float ey_x=get_ey(zs,ys,sx+1,si);
-     if(zs!=hz&&ys!=hy&&sx!=hx){
-      const auto read=[&] __device__(int field,int,int dz,int ddy,int ddx){
-       if(field<3)return h[field][si];
-       if(field==4){if(ddx)return ey_x;if(dz)return get_ey((zs+1)&(CZ-1),ys,sx,si+1);return get_ey(zs,ys,sx,si);}
-       return frame[(field==3?0:1)*PAD+Slot(zs+dz,ys+ddy,sx+ddx)];
-      };
-      #pragma unroll
-      for(int c=0;c<3;++c){float value=0.f;if(env.Valid(c,z,y,x)){
-       if(c==0)value=AdvanceCell<0,0,false>(env,read,n,z,y,x);
-       else if(c==1)value=AdvanceCell<0,1,false>(env,read,n,z,y,x);
-       else value=AdvanceCell<0,2,false>(env,read,n,z,y,x);
-      }h[c][si]=value;}
-     }
-    }
-   }
-  }
-  const int hz=(-n-1)&(CZ-1),hy=(-n-1)&(CY-1),hx=(-n-1)&31,low=-n-1;
+ for(int version=first;version<=(Fast?p.depth:window[1]);++version){
+  int step;
+  if constexpr(Paired){step=*phase_step;}
+  else{asm volatile("mov.b32 %0,%1;":"=r"(step):"r"(version));}
+  AdvanceRegisters<0,Paired,ZStep>(env,frame,magnetic,electric,version,-step-1,oz,oy,ox,zbase,sy,sx);
+  const int low=-version-1,hz=low&7,hy=low&15,hx=low&31;
+  const int dy=(sy-hy)&15,dx=(sx-hx)&31,y=oy+low+dy,x=ox+low+dx;
   #pragma unroll
-  for(int gy=0;gy<YGroups;++gy){const int ys=sy+gy*(T/CX),dy=(ys-hy)&(CY-1),dx=(sx-hx)&31;
-   #pragma unroll
-   for(int j=0;j<LocalZ;++j){const int zs=zbase+j,si=gy*LocalZ+j;if(zs==hz||ys==hy){
-    const auto v=ImportPacket<SupportSafe>(p,bases,n,oz,oy,ox,(zs-hz)&(CZ-1),dy,dx);h[0][si]=v.hx;h[1][si]=v.hy;h[2][si]=v.hz;
-   }}
+  for(int lane=0;lane<Slots;++lane){
+   const int zs=zbase+lane*ZStep;
+   if(zs!=hz&&sy!=hy)continue;
+   const auto packet=ImportPacket<SupportSafe,Axes>(p,bases,version,oz,oy,ox,(zs-hz)&7,dy,dx);
+   magnetic[lane]=packet.magnetic;
+   if constexpr(!Paired)electric[lane]=packet.electric;
   }
-  StageSourcePendingH<SupportSafe,T>(p,low_stage,bases,n,oz,oy,ox);
-  __syncthreads(); // R0: retire all old E readers; publish low-X H imports.
+  StageRegisterLow<SupportSafe,T,Paired,Axes>(p,low_stage,bases,version,oz,oy,ox);
+  __syncthreads(); // B1/R0 retires all old-E frame readers and publishes low-X H imports.
   #pragma unroll
-  for(int gy=0;gy<YGroups;++gy){const int ys=sy+gy*(T/CX),dy=(ys-hy)&(CY-1),dx=(sx-hx)&31;
-   #pragma unroll
-   for(int j=0;j<LocalZ;++j){const int zs=zbase+j,si=gy*LocalZ+j,dz=(zs-hz)&(CZ-1);
-    if(sx==hx&&ys!=hy&&zs!=hz){const int key=(dz-1)*BY+dy-1;h[0][si]=low_stage[key];h[1][si]=low_stage[LowXPoints+key];h[2][si]=low_stage[2*LowXPoints+key];}
-    if(zs==hz||ys==hy||sx==hx){const auto v=ImportPacket<SupportSafe>(p,bases,n,oz,oy,ox,dz,dy,dx);frame[Slot(zs,ys,sx)]=v.ex;frame[PAD+Slot(zs,ys,sx)]=v.ez;set_ey(zs,ys,si,v.ey);}
-    if constexpr(ZGroups==2)if(j==LocalZ-1){const int key=(zbase/LocalZ)*XY+ys*CX+sx;snapshots[key]=h[0][si];snapshots[1024+key]=h[1][si];}
+  for(int lane=0;lane<Slots;++lane){
+   const int zs=zbase+lane*ZStep,dz=(zs-hz)&7;
+   if(sx==hx&&sy!=hy&&zs!=hz){
+    const int key=(dz-1)*BY+dy-1;
+    #pragma unroll
+    for(int component=0;component<3;++component){
+     magnetic[lane].v[component]=low_stage[component*LowXPoints+key];
+     if constexpr(!Paired)electric[lane].v[component]=low_stage[(component+3)*LowXPoints+key];
+    }
+   }
+   if constexpr(Paired){
+    if(zs==hz||sy==hy||sx==hx)stage_electric(lane,ImportPacket<SupportSafe>(p,bases,version,oz,oy,ox,dz,dy,dx).electric);
+    if(lane==Slots-1){snapshots[threadIdx.x]=magnetic[lane].v[0];snapshots[1024+threadIdx.x]=magnetic[lane].v[1];}
    }
   }
-  #pragma unroll
-  for(int pair=0;pair<LocalZ/2;++pair){const int j0=2*pair,j1=j0+1;
-   float ex0[YGroups],ez0[YGroups],ex1[YGroups],ez1[YGroups];
-   #pragma unroll
-   for(int gy=0;gy<YGroups;++gy){const int ys=sy+gy*(T/CX),s0=gy*LocalZ+j0,s1=s0+1;
-    ex0[gy]=frame[Slot(zbase+j0,ys,sx)];ez0[gy]=frame[PAD+Slot(zbase+j0,ys,sx)];
-    ex1[gy]=frame[Slot(zbase+j1,ys,sx)];ez1[gy]=frame[PAD+Slot(zbase+j1,ys,sx)];
-    frame[Slot(zbase+j0,ys,sx)]=h[0][s0];frame[PAD+Slot(zbase+j0,ys,sx)]=h[2][s0];
-    frame[Slot(zbase+j1,ys,sx)]=h[0][s1];frame[PAD+Slot(zbase+j1,ys,sx)]=h[2][s1];
-   }
-   __syncthreads(); // Ppair publishes BOTH planes and retires ALL previous-pair XY readers.
-   if(pair){
-    #pragma unroll
-    for(int gy=0;gy<YGroups;++gy){const int ys=sy+gy*(T/CX);
-     frame[Slot(zbase+j0-2,ys,sx)]=pending_ex0[gy];frame[PAD+Slot(zbase+j0-2,ys,sx)]=pending_ez0[gy];
-     frame[Slot(zbase+j0-1,ys,sx)]=pending_ex1[gy];frame[PAD+Slot(zbase+j0-1,ys,sx)]=pending_ez1[gy];
-    }
-   }
-   {const int j=j0,zs=zbase+j;
-   #pragma unroll
-   for(int gy=0;gy<YGroups;++gy){const int ys=sy+gy*(T/CX),si=gy*LocalZ+j,snapshot_key=((zbase/LocalZ)^1)*XY+ys*CX+sx;
-    const float hy_x=__shfl_sync(0xffffffffu,h[1][si],(sx+31)&31);
-    const int dz=(zs-hz)&(CZ-1),dy=(ys-hy)&(CY-1),dx=(sx-hx)&31,z=oz+low+dz,y=oy+low+dy,x=ox+low+dx;
-    if(zs!=hz&&ys!=hy&&sx!=hx){
-     const auto read=[&] __device__(int field,int,int ddz,int ddy,int ddx){
-      if(field>=3)return field==3?ex0[gy]:field==4?get_ey(zs,ys,sx,si):ez0[gy];
-      if(!ddz&&!ddy&&!ddx)return h[field][si];
-      if(ddz){if(j)return h[field][si-1];if constexpr(ZGroups==2)return snapshots[field*1024+snapshot_key];else return h[field][si+LocalZ-1];}
-      if(field==1)return hy_x;
-      return frame[(field==0?0:1)*PAD+Slot(zs,ys+ddy,sx+ddx)];
-     };
-     ex0[gy]=env.Valid(3,z,y,x)?AdvanceCell<1,0,false>(env,read,n,z,y,x):0.f;
-     const float new_ey=env.Valid(4,z,y,x)?AdvanceCell<1,1,false>(env,read,n,z,y,x):0.f;set_ey(zs,ys,si,new_ey);
-     ez0[gy]=env.Valid(5,z,y,x)?AdvanceCell<1,2,false>(env,read,n,z,y,x):0.f;
-    }
-
-    if(zs!=hz&&ys!=hy&&sx!=hx){const int surface=Surface(dz-1,dy-1,dx-1);
-     if(surface>=0){const size_t dest=PointBase(bases,0,dz-1,dy-1,dx-1,surface);
-    #pragma unroll
-    for(int c=0;c<3;++c){const float ev=c==0?ex0[gy]:c==1?get_ey(zs,ys,sx,si):ez0[gy];
-      p.trails[dest+((n-1)*6+c)*SurfacePoints]=h[c][si];if(n<p.depth)p.trails[dest+((n-1)*6+c+3)*SurfacePoints]=ev;}
-   }
-   if(n==p.depth){
-    #pragma unroll
-    for(int c=0;c<3;++c){const float ev=c==0?ex0[gy]:c==1?get_ey(zs,ys,sx,si):ez0[gy];
-      const auto&hf=MacroFinalField(p,c,macro_index);const auto&ef=MacroFinalField(p,c+3,macro_index);if(Contains(hf,z,y,x))hf.data[z*hf.plane+y*hf.row+x]=h[c][si];if(Contains(ef,z,y,x))ef.data[z*ef.plane+y*ef.row+x]=ev;}
-   }
-    }
-   }
-   }
-   {const int j=j1,zs=zbase+j;
-   #pragma unroll
-   for(int gy=0;gy<YGroups;++gy){const int ys=sy+gy*(T/CX),si=gy*LocalZ+j,snapshot_key=((zbase/LocalZ)^1)*XY+ys*CX+sx;
-    const float hy_x=__shfl_sync(0xffffffffu,h[1][si],(sx+31)&31);
-    const int dz=(zs-hz)&(CZ-1),dy=(ys-hy)&(CY-1),dx=(sx-hx)&31,z=oz+low+dz,y=oy+low+dy,x=ox+low+dx;
-    if(zs!=hz&&ys!=hy&&sx!=hx){
-     const auto read=[&] __device__(int field,int,int ddz,int ddy,int ddx){
-      if(field>=3)return field==3?ex1[gy]:field==4?get_ey(zs,ys,sx,si):ez1[gy];
-      if(!ddz&&!ddy&&!ddx)return h[field][si];
-      if(ddz){if(j)return h[field][si-1];if constexpr(ZGroups==2)return snapshots[field*1024+snapshot_key];else return h[field][si+LocalZ-1];}
-      if(field==1)return hy_x;
-      return frame[(field==0?0:1)*PAD+Slot(zs,ys+ddy,sx+ddx)];
-     };
-     ex1[gy]=env.Valid(3,z,y,x)?AdvanceCell<1,0,false>(env,read,n,z,y,x):0.f;
-     const float new_ey=env.Valid(4,z,y,x)?AdvanceCell<1,1,false>(env,read,n,z,y,x):0.f;set_ey(zs,ys,si,new_ey);
-     ez1[gy]=env.Valid(5,z,y,x)?AdvanceCell<1,2,false>(env,read,n,z,y,x):0.f;
-    }
-
-    if(zs!=hz&&ys!=hy&&sx!=hx){const int surface=Surface(dz-1,dy-1,dx-1);
-     if(surface>=0){const size_t dest=PointBase(bases,0,dz-1,dy-1,dx-1,surface);
-    #pragma unroll
-    for(int c=0;c<3;++c){const float ev=c==0?ex1[gy]:c==1?get_ey(zs,ys,sx,si):ez1[gy];
-      p.trails[dest+((n-1)*6+c)*SurfacePoints]=h[c][si];if(n<p.depth)p.trails[dest+((n-1)*6+c+3)*SurfacePoints]=ev;}
-   }
-   if(n==p.depth){
-    #pragma unroll
-    for(int c=0;c<3;++c){const float ev=c==0?ex1[gy]:c==1?get_ey(zs,ys,sx,si):ez1[gy];
-      const auto&hf=MacroFinalField(p,c,macro_index);const auto&ef=MacroFinalField(p,c+3,macro_index);if(Contains(hf,z,y,x))hf.data[z*hf.plane+y*hf.row+x]=h[c][si];if(Contains(ef,z,y,x))ef.data[z*ef.plane+y*ef.row+x]=ev;}
-   }
-    }
-   }
+  if constexpr(Paired){
+   AdvancePlanePairs(env,p,frame,snapshots,bases,magnetic,macro_index,version,oz,low,hz,hy,hx,zbase,sy,sx,y,x,dy,dx);
+   if(!threadIdx.x)*phase_step=version+1;
+   __syncthreads(); // RE: publish all current E and retire scratch readers for next H.
+  }else{
+   PublishFrame<Slots,ZStep>(frame,magnetic,zbase,sy,sx);
+   __syncthreads(); // B2 publishes all current H values.
+   asm volatile("mov.b32 %0,%1;":"=r"(step):"r"(version));
+   AdvanceRegisters<1,false,ZStep>(env,frame,electric,magnetic,version,-step-1,oz,oy,ox,zbase,sy,sx);
+   if(version<(Fast?p.depth:window[1])){
+    __syncthreads(); // B3 retires current-H frame readers before E overwrite.
+    PublishFrame<Slots,ZStep>(frame,electric,zbase,sy,sx);
+    __syncthreads(); // B4 publishes E and the next phase counter.
    }
    #pragma unroll
-   for(int gy=0;gy<YGroups;++gy){pending_ex0[gy]=ex0[gy];pending_ez0[gy]=ez0[gy];pending_ex1[gy]=ex1[gy];pending_ez1[gy]=ez1[gy];}
+   for(int lane=0;lane<Slots;++lane){
+    const int zs=zbase+lane*ZStep,dz=(zs-hz)&7;
+    if(zs==hz||sy==hy||sx==hx)continue;
+    PublishCell<Axes>(p,bases,macro_index,version,dz,dy,dx,oz+low+dz,y,x,magnetic[lane],electric[lane]);
+   }
   }
-  __syncthreads(); // RLpair retires BOTH final planes' H XY readers.
-  #pragma unroll
-  for(int gy=0;gy<YGroups;++gy){const int ys=sy+gy*(T/CX);
-   frame[Slot(zbase+LocalZ-2,ys,sx)]=pending_ex0[gy];frame[PAD+Slot(zbase+LocalZ-2,ys,sx)]=pending_ez0[gy];
-   frame[Slot(zbase+LocalZ-1,ys,sx)]=pending_ex1[gy];frame[PAD+Slot(zbase+LocalZ-1,ys,sx)]=pending_ez1[gy];
-  }
-  if(!threadIdx.x)*phase_step=n+1;
-  __syncthreads(); // RE: publish all current E and retire scratch readers for next H.
  }
-
 }
 
-
-constexpr size_t SourcePendingSharedBytes=(3ULL*PAD+2048)*sizeof(float)+16*sizeof(size_t)+3*sizeof(int)+3ULL*LowXPoints*sizeof(float);
-static_assert(SourcePendingSharedBytes==58744,"Shared paired-plane source schedule");
-template<class Layout,bool IsotropicH,int Policy,int Axes=-1,bool StagedSources=false,bool General=false>
+template<class Layout,bool IsotropicH,int Policy,bool Paired,bool StagedSources,bool General,int Axes>
 __device__ __forceinline__ void TemporalEffectBody(const Parameters&p,const int32_t*ids){
- if(p.flags[PhysicalTileID(p,ids[blockIdx.x])]&64)
-  SourcePendingPairedBody<Layout,false,IsotropicH,Policy,true,Axes,false,StagedSources,General>(p,ids);
- else SourcePendingPairedBody<Layout,false,IsotropicH,Policy,false,Axes,false,StagedSources,General>(p,ids);
+ constexpr bool certified=!Paired&&Policy!=0;
+ static_assert(!certified||(IsotropicH&&(Policy==1||Policy==2)));
+ if constexpr(!certified)if(!(p.flags[PhysicalTileID(p,ids[blockIdx.x])]&64))
+  return UniformBody<Layout,IsotropicH,Policy,Paired,StagedSources,General,Axes,false>(p,ids);
+ UniformBody<Layout,IsotropicH,Policy,Paired,StagedSources,General,Axes,true>(p,ids);
 }
-template<class Layout,bool IsotropicH,int Policy,bool StagedSources=false,bool General=false>
+template<class Layout,bool IsotropicH,int Policy,bool Paired,bool StagedSources,bool General>
 __global__ __launch_bounds__(1024,1) void TemporalEffects(
  const __grid_constant__ Parameters p,const int32_t*ids){
- static_assert(Policy>=1&&Policy<=5,"Shared boundary/observer/source effect classes");
- if constexpr(Policy==5&&!General){
-  // A trajectory's exact CPML axis effects are already proved by the planner.
-  // Specialize the common single-axis case without separating launch cohorts.
+ if constexpr((Policy==5&&!General)||(!Paired&&Policy==1)){
   switch(p.flags[PhysicalTileID(p,ids[blockIdx.x])]&14){
-   case 2:TemporalEffectBody<Layout,IsotropicH,Policy,1,StagedSources>(p,ids);return;
-   case 4:TemporalEffectBody<Layout,IsotropicH,Policy,2,StagedSources>(p,ids);return;
-   case 8:TemporalEffectBody<Layout,IsotropicH,Policy,4,StagedSources>(p,ids);return;
-   default:TemporalEffectBody<Layout,IsotropicH,Policy,-1,StagedSources>(p,ids);return;
+   case 2:TemporalEffectBody<Layout,IsotropicH,Policy,Paired,StagedSources,General,1>(p,ids);return;
+   case 4:TemporalEffectBody<Layout,IsotropicH,Policy,Paired,StagedSources,General,2>(p,ids);return;
+   case 8:TemporalEffectBody<Layout,IsotropicH,Policy,Paired,StagedSources,General,4>(p,ids);return;
   }
- }else TemporalEffectBody<Layout,IsotropicH,Policy,-1,StagedSources,General>(p,ids);
+ }
+ TemporalEffectBody<Layout,IsotropicH,Policy,Paired,StagedSources,General,-1>(p,ids);
 }
 
 inline bool Prepare(const BeamzProgramLaunch&program,const BeamzBuffer*final,
- const BeamzNativeMovingWorkspace&w,int macro,Parameters*out,int*layout){
+ const BeamzNativeMovingWorkspace&w,int macro,Parameters*out){
  using namespace beamz::cuda::moving;
  const bool tensor=program.e_ab.tensor!=nullptr;
  const std::array<int,3> sizes=tensor?kTensorOwned:std::array<int,3>{BZ,BY,BX};
- if(!final||!out||!layout||macro<0||!program.source_groups||program.source_group_count!=9||
+ if(!final||!out||macro<0||!program.source_groups||program.source_group_count!=9||
     program.h_ab.tensor||w.epochs!=4||!std::equal(sizes.begin(),sizes.end(),w.owned)||(tensor&&w.depth!=4)||
     !ValidDepth(w.depth)||w.max_frontier<1||w.rank_count<1||w.tile_count<1||
     !w.rank_offsets_host||!w.bulk_counts_host||!w.tile_flags_device||!w.bad||(!w.rolling&&(!w.tile_ids_device||!w.slots_device||!w.trails||!w.owner_tags||!w.epoch)))return false;
@@ -740,8 +605,8 @@ inline bool Prepare(const BeamzProgramLaunch&program,const BeamzBuffer*final,
  *out={};int h_layout=0;out->raw_slots=w.raw_slots;
  const bool dense_e=e.inputs[9].element_type==kBeamzF32;
  if(!MakeMstepCompactEdge(h,&out->phase[0],&h_layout,false,w.cpml_widths.data())||
-    !MakeMstepCompactEdge(e,&out->phase[1],layout,dense_e,w.cpml_widths.data()+6))return false;
- out->material_layout=*layout;out->depth=w.depth;
+    !MakeMstepCompactEdge(e,&out->phase[1],&out->material_layout,dense_e,w.cpml_widths.data()+6))return false;
+ out->depth=w.depth;
  out->isotropic_h=w.data_flags&kLosslessIsotropicH;
  if(dense_e&&(w.data_flags&kLosslessIsotropicH))return false;
  if(h.uniform_cpml_thickness!=12||e.uniform_cpml_thickness!=12||h.metallic_edges||e.metallic_edges)
@@ -775,7 +640,6 @@ inline bool Prepare(const BeamzProgramLaunch&program,const BeamzBuffer*final,
  const size_t owners=beamz::cuda::moving::TrailOwners(w.max_frontier,tensor);
  const size_t rows=(tensor?9:6)*w.depth-3, surface=tensor?kTensorTrailPoints:SurfacePoints;
  if(!w.rolling&&(owners>std::numeric_limits<size_t>::max()/rows/surface||w.trail_floats<owners*rows*surface))return false;
- for(int field=0;field<6;++field)if(!MakeSource(program.source_groups[3+field],&out->sources[field]))return false;
  out->current_step=static_cast<const int32_t*>(program.source_groups[0].current_step.data);
  out->scatters=w.scatters;
  std::copy(w.scatter_offsets.begin(),w.scatter_offsets.end(),out->scatter_offsets);
@@ -785,23 +649,25 @@ inline bool Prepare(const BeamzProgramLaunch&program,const BeamzBuffer*final,
   if(!MakeSource(program.source_groups[c],&out->pre_e[c]))return false;
   if(out->pre_e[c].count||w.scatter_offsets[c]!=w.scatter_offsets[c+1])out->pre_e_mask|=1u<<c;
  }
- int64_t wave_count=0;bool needs_general=out->pre_e_mask||out->scatters;
+ const size_t wave_limit=(65536-SourcePendingSharedBytes)/(w.depth*sizeof(float));
+ size_t wave_count=0;bool needs_general=out->pre_e_mask||out->scatters;
+ uint32_t actual_source_presence=0;
  for(int field=0;field<6;++field){
-  const auto& source=out->sources[field];
-  out->source_wave_offsets[field]=wave_count<=(65536-58744)/(w.depth*sizeof(float))?int(wave_count):0;
+  auto& source=out->sources[field];
+  if(!MakeSource(program.source_groups[3+field],&source))return false;
+  if(source.count)actual_source_presence|=1u<<field;
+  out->source_wave_offsets[field]=wave_count<=wave_limit?int(wave_count):0;
   wave_count+=source.count;needs_general|=source.count>1&&!source.coincident;
  }
- out->source_wave_count=!needs_general&&wave_count<=(65536-58744)/(w.depth*sizeof(float))?int(wave_count):-1;
+ out->source_wave_count=!needs_general&&wave_count<=wave_limit?int(wave_count):-1;
  if(needs_general)out->general_effects|=GeneralSource;
  if(out->volumes)out->general_effects|=VolumeOutput;
 
- uint32_t actual_source_presence=0;for(int field=0;field<6;++field)if(out->sources[field].count>0)actual_source_presence|=1u<<field;
  if(actual_source_presence!=w.source_presence_mask)return false;
  if(w.observation.key_count<0||(w.observation.key_count&&!w.observation.values))return false;
 #if !BEAMZ_CUDA_NATIVE_SPARSE_OBSERVATION
  if(w.observation.key_count&&(!w.observation.keys||!w.observation.publication_words))return false;
-#endif
-#if BEAMZ_CUDA_NATIVE_SPARSE_OBSERVATION
+#else
  if(w.observation.key_count){
   if(!w.observation_tiles||!w.observation_leaf)return false;
   const int full[]={w.observation.mask_nz,(w.observation.mask_ny+7)/8,(w.observation.mask_nx+15)/16};
@@ -813,66 +679,32 @@ inline bool Prepare(const BeamzProgramLaunch&program,const BeamzBuffer*final,
  out->observation=w.observation;out->slots=w.slots_device;out->face_lines=w.slots_device?w.slots_device+w.tile_count:nullptr;out->flags=w.tile_flags_device;out->trails=w.trails;out->owner_tags=w.owner_tags;out->epoch=w.epoch;out->bad=w.bad;
  out->nz=w.counts[0];out->ny=w.counts[1];out->nx=w.counts[2];out->frontier=w.max_frontier;out->macro_step=macro;out->macro_level_stride=w.slab_macro_stride;out->h_source=w.h_source[0];std::copy(w.common_e,w.common_e+3,out->common_e);return true;
 }
-template<class Layout,bool Fast,bool IsotropicH,int Policy=(Fast?0:5)>
+template<class Layout,bool IsotropicH,int Policy,bool Paired,bool StagedSources=false,bool General=false>
 inline cudaError_t Launch(cudaStream_t stream,const Parameters&p,const int32_t*ids,int count){
  if(!count)return cudaSuccess;
- const auto kernel=Asymmetric<Layout,Fast,IsotropicH,Policy>;
- auto status=cudaFuncSetAttribute(kernel,cudaFuncAttributeMaxDynamicSharedMemorySize,SharedBytes);if(status!=cudaSuccess)return status;
- Asymmetric<Layout,Fast,IsotropicH,Policy><<<count,(Fast?1024:512),SharedBytes,stream>>>(p,ids);
- status=cudaGetLastError();if(status!=cudaSuccess)return status;
- return cudaSuccess;
-}
-template<class Layout,bool IsotropicH,int Policy>
-inline cudaError_t LaunchSources(cudaStream_t stream,const Parameters&p,const int32_t*ids,int count);
-template<class Layout,bool IsotropicH>
-inline cudaError_t LaunchNoIO(cudaStream_t stream,const Parameters&p,const int32_t*ids,int count,int uniform_count){
- if(uniform_count<0||uniform_count>count)return cudaErrorInvalidValue;
- if constexpr(IsotropicH){
-  // Existing policy branch/join; both subranges are disjoint rank-local IDs.
-  auto status=LaunchSources<Layout,IsotropicH,1>(stream,p,ids+uniform_count,count-uniform_count);
-  if(status!=cudaSuccess||!uniform_count)return status;
-  const auto kernel=AsymmetricNoIOUniform1024<Layout>;
-  status=cudaFuncSetAttribute(kernel,cudaFuncAttributeMaxDynamicSharedMemorySize,ProfileCachedSharedBytes);if(status!=cudaSuccess)return status;
-  AsymmetricNoIOUniform1024<Layout><<<uniform_count,1024,ProfileCachedSharedBytes,stream>>>(p,ids);
-  return cudaGetLastError();
- }else{
-  if(uniform_count)return cudaErrorInvalidValue;
-  return LaunchSources<Layout,IsotropicH,1>(stream,p,ids,count);
- }
-}
-template<class Layout,bool IsotropicH>
-inline cudaError_t LaunchObservers(cudaStream_t stream,const Parameters&p,const int32_t*ids,int count,int uniform_count){
- if(uniform_count<0||uniform_count>count)return cudaErrorInvalidValue;
- if constexpr(IsotropicH){
-  auto status=LaunchSources<Layout,IsotropicH,2>(stream,p,ids+uniform_count,count-uniform_count);
-  if(status!=cudaSuccess||!uniform_count)return status;
-  const auto kernel=AsymmetricObserverUniform1024<Layout>;
-  status=cudaFuncSetAttribute(kernel,cudaFuncAttributeMaxDynamicSharedMemorySize,SharedBytes);if(status!=cudaSuccess)return status;
-  AsymmetricObserverUniform1024<Layout><<<uniform_count,1024,SharedBytes,stream>>>(p,ids);
-  return cudaGetLastError();
- }else{
-  if(uniform_count)return cudaErrorInvalidValue;
-  return LaunchSources<Layout,IsotropicH,2>(stream,p,ids,count);
- }
-}
-template<class Layout,bool IsotropicH,int Policy,bool StagedSources,bool General=false>
-inline cudaError_t LaunchSourceWaves(cudaStream_t stream,const Parameters&p,const int32_t*ids,int count){
- if(!count)return cudaSuccess;
- const auto kernel=TemporalEffects<Layout,IsotropicH,Policy,StagedSources,General>;
- auto status=cudaFuncSetAttribute(kernel,cudaFuncAttributeMaxDynamicSharedMemorySize,(SourcePendingSharedBytes+(StagedSources?size_t(p.source_wave_count)*p.depth*sizeof(float):0)));
+ const size_t bytes=Paired?SourcePendingSharedBytes+(StagedSources?size_t(p.source_wave_count)*p.depth*sizeof(float):0):
+                    Policy==1?ProfileCachedSharedBytes:SharedBytes;
+ const auto kernel=TemporalEffects<Layout,IsotropicH,Policy,Paired,StagedSources,General>;
+ const auto status=cudaFuncSetAttribute(kernel,cudaFuncAttributeMaxDynamicSharedMemorySize,bytes);
  if(status!=cudaSuccess)return status;
- TemporalEffects<Layout,IsotropicH,Policy,StagedSources,General><<<count,1024,(SourcePendingSharedBytes+(StagedSources?size_t(p.source_wave_count)*p.depth*sizeof(float):0)),stream>>>(p,ids);
+ TemporalEffects<Layout,IsotropicH,Policy,Paired,StagedSources,General><<<count,1024,bytes,stream>>>(p,ids);
  return cudaGetLastError();
 }
 template<class Layout,bool IsotropicH,int Policy>
-inline cudaError_t LaunchSources(cudaStream_t stream,const Parameters&p,const int32_t*ids,int count){
- if constexpr(Policy>=3){if(p.source_wave_count>0)return LaunchSourceWaves<Layout,IsotropicH,Policy,true>(stream,p,ids,count);}
- return LaunchSourceWaves<Layout,IsotropicH,Policy,false>(stream,p,ids,count);
+inline cudaError_t LaunchRange(cudaStream_t stream,const Parameters&p,const int32_t*ids,int count,int uniform_count=0){
+ if constexpr(Policy==1||Policy==2){
+  if(uniform_count<0||uniform_count>count||(!IsotropicH&&uniform_count))return cudaErrorInvalidValue;
+  const auto status=Launch<Layout,IsotropicH,Policy,true>(stream,p,ids+uniform_count,count-uniform_count);
+  if constexpr(IsotropicH)if(status==cudaSuccess)return Launch<Layout,true,Policy,false>(stream,p,ids,uniform_count);
+  return status;
+ }else{
+  if constexpr(Policy>=3)if(p.source_wave_count>0)return Launch<Layout,IsotropicH,Policy,true,true>(stream,p,ids,count);
+  return Launch<Layout,IsotropicH,Policy,Policy!=0>(stream,p,ids,count);
+ }
 }
 template<int Policy=5>
 inline cudaError_t LaunchGeneral(cudaStream_t stream,const Parameters&p,const int32_t*ids,int count){
- // The planner proves whether this rank range can omit sources and observation.
- return LaunchSourceWaves<KernelFacts<0,false>,false,Policy,false,true>(stream,p,ids,count);
+ return Launch<KernelFacts<0,false>,false,Policy,true,false,true>(stream,p,ids,count);
 }
 template<class Layout,bool IsotropicH>
 inline cudaError_t LaunchRanks(cudaStream_t stream,const Parameters&p,const BeamzNativeMovingWorkspace&w){
@@ -893,12 +725,12 @@ inline cudaError_t LaunchRanks(cudaStream_t stream,const Parameters&p,const Beam
     status=policy==1?LaunchGeneral<1>(branch,p,w.tile_ids_device+start,count):
                      LaunchGeneral<>(branch,p,w.tile_ids_device+start,count);
    }else switch(policy){
-    case 0:status=Launch<Layout,true,IsotropicH,0>(branch,p,w.tile_ids_device+start,count);break;
-    case 1:status=LaunchNoIO<Layout,IsotropicH>(branch,p,w.tile_ids_device+start,count,w.uniform_noio_counts_host[rank]);break;
-    case 2:status=LaunchObservers<Layout,IsotropicH>(branch,p,w.tile_ids_device+start,count,w.uniform_observer_counts_host[rank]);break;
-    case 3:status=LaunchSources<Layout,IsotropicH,3>(branch,p,w.tile_ids_device+start,count);break;
-    case 4:status=LaunchSources<Layout,IsotropicH,4>(branch,p,w.tile_ids_device+start,count);break;
-    case 5:status=LaunchSources<Layout,IsotropicH,5>(branch,p,w.tile_ids_device+start,count);break;
+    case 0:status=LaunchRange<Layout,IsotropicH,0>(branch,p,w.tile_ids_device+start,count);break;
+    case 1:status=LaunchRange<Layout,IsotropicH,1>(branch,p,w.tile_ids_device+start,count,w.uniform_noio_counts_host[rank]);break;
+    case 2:status=LaunchRange<Layout,IsotropicH,2>(branch,p,w.tile_ids_device+start,count,w.uniform_observer_counts_host[rank]);break;
+    case 3:status=LaunchRange<Layout,IsotropicH,3>(branch,p,w.tile_ids_device+start,count);break;
+    case 4:status=LaunchRange<Layout,IsotropicH,4>(branch,p,w.tile_ids_device+start,count);break;
+    case 5:status=LaunchRange<Layout,IsotropicH,5>(branch,p,w.tile_ids_device+start,count);break;
    }
    if(status!=cudaSuccess)return status;
 #if BEAMZ_CUDA_NATIVE_MOVING_PARALLEL_POLICIES
@@ -916,9 +748,9 @@ inline cudaError_t LaunchRanks(cudaStream_t stream,const Parameters&p,const Beam
 #else
  for(int rank=0;rank<w.rank_count;++rank){const int start=w.rank_offsets_host[rank],count=w.rank_offsets_host[rank+1]-start,bulk=w.bulk_counts_host[rank];
   const int classic_bulk=(p.general_effects&DenseMaterial)?0:bulk;
-  auto status=Launch<Layout,true,IsotropicH>(stream,p,w.tile_ids_device+start,classic_bulk);if(status!=cudaSuccess)return status;
+  auto status=LaunchRange<Layout,IsotropicH,0>(stream,p,w.tile_ids_device+start,classic_bulk);if(status!=cudaSuccess)return status;
   if(p.general_effects)status=LaunchGeneral<>(stream,p,w.tile_ids_device+start+classic_bulk,count-classic_bulk);
-  else status=LaunchSources<Layout,IsotropicH,5>(stream,p,w.tile_ids_device+start+bulk,count-bulk);
+  else status=LaunchRange<Layout,IsotropicH,5>(stream,p,w.tile_ids_device+start+bulk,count-bulk);
   if(status!=cudaSuccess)return status;
  }
  return cudaSuccess;
@@ -936,6 +768,12 @@ inline cudaError_t DispatchMetric(cudaStream_t stream,const Parameters&p,const B
  return DispatchClass<KernelFacts<Material,false>>(stream,p,w);
 }
 #include "temporal/stencils/tensor_wavefront.cuh"
+inline cudaError_t DispatchRanks(cudaStream_t stream,const Parameters&p,const BeamzNativeMovingWorkspace&w,
+                                 const BeamzLaunch& electric,bool begin_epoch){
+ if(begin_epoch){BeginEpoch<<<1,1,0,stream>>>(w.epoch,w.bad);auto status=cudaGetLastError();if(status!=cudaSuccess)return status;}
+ if(electric.tensor)return LaunchTensorRanks(stream,p,w,electric);
+ return p.material_layout==1?DispatchMetric<1>(stream,p,w):DispatchMetric<2>(stream,p,w);
+}
 } // namespace beamz::cuda::moving_native
 
 #include "rolling.cuh"
@@ -943,10 +781,10 @@ inline cudaError_t DispatchMetric(cudaStream_t stream,const Parameters&p,const B
 int BeamzPrepareNativeRolling(void*opaque,const BeamzProgramLaunch&program,
  const BeamzBuffer*final,const BeamzNativeMovingWorkspace&w){
  using namespace beamz::cuda;
- moving_native::Parameters p;int layout=0;
- if(!w.rolling||!w.rolling_masks||!moving_native::Prepare(program,final,w,0,&p,&layout)||
+ moving_native::Parameters p;
+ if(!w.rolling||!w.rolling_masks||!moving_native::Prepare(program,final,w,0,&p)||
     program.e_ab.tensor||p.general_effects&(moving_native::WideBoundary|moving_native::DenseMaterial)||
-    layout!=2||!p.isotropic_h||p.phase[0].metric_kind||p.phase[1].metric_kind||
+    p.material_layout!=2||!p.isotropic_h||p.phase[0].metric_kind||p.phase[1].metric_kind||
     w.depth%8)return cudaErrorNotSupported;
  for(const auto& band:w.rolling->bands){
   const auto status=rolling::Prepare(static_cast<cudaStream_t>(opaque),p,band,w.rolling_masks);
@@ -959,7 +797,7 @@ int BeamzEnqueueNativeAsymmetric(void*opaque_stream,const BeamzProgramLaunch&pro
  const BeamzBuffer*final_fields,int macro_step,const BeamzNativeMovingWorkspace&w){
  using namespace beamz::cuda::moving_native;
  const auto validation=BeamzValidateNativeProgram(program);if(validation)return validation;
- Parameters p;int layout=0;if(!Prepare(program,final_fields,w,macro_step,&p,&layout))return cudaErrorInvalidValue;
+ Parameters p;if(!Prepare(program,final_fields,w,macro_step,&p))return cudaErrorInvalidValue;
 #if BEAMZ_CUDA_NATIVE_MOVING_POLICIES
  if(!w.uniform_noio_counts_host||!w.uniform_observer_counts_host)return cudaErrorInvalidValue;
 #endif
@@ -993,31 +831,23 @@ int BeamzEnqueueNativeAsymmetric(void*opaque_stream,const BeamzProgramLaunch&pro
   }
   return cudaSuccess;
  }
- BeginEpoch<<<1,1,0,stream>>>(w.epoch,w.bad);auto status=cudaGetLastError();if(status!=cudaSuccess)return status;
- if(program.e_ab.tensor)return LaunchTensorRanks(stream,p,w,program.e_ab);
- return layout==1?DispatchMetric<1>(stream,p,w):DispatchMetric<2>(stream,p,w);
+ return DispatchRanks(stream,p,w,program.e_ab,true);
 }
 
 int BeamzEnqueueNativeMacroSlab(void*opaque_stream,const BeamzProgramLaunch&program,
  const BeamzBuffer*final_fields,int macro_step,const BeamzNativeMovingWorkspace&base,int level_begin,int level_end,bool begin_epoch){
  using namespace beamz::cuda::moving_native;
  const auto validation=BeamzValidateNativeProgram(program);if(validation)return validation;
- Parameters p;int layout=0;if(!Prepare(program,final_fields,base,macro_step,&p,&layout))return cudaErrorInvalidValue;
+ Parameters p;if(!Prepare(program,final_fields,base,macro_step,&p))return cudaErrorInvalidValue;
  if(!base.slab_tile_ids_device||!base.slab_policy_offsets_host||!base.slab_noio_counts_host||!base.slab_observer_counts_host||base.slab_level_count<1)return cudaErrorInvalidValue;
  BeamzNativeMovingWorkspace slab=base;
  slab.tile_ids_device=base.slab_tile_ids_device;slab.policy_offsets_host=base.slab_policy_offsets_host;
  slab.uniform_noio_counts_host=base.slab_noio_counts_host;slab.uniform_observer_counts_host=base.slab_observer_counts_host;
  if(level_begin<0||level_end<=level_begin||level_end>base.slab_level_count)return cudaErrorInvalidValue;
  slab.policy_offsets_host+=size_t(level_begin)*7;slab.uniform_noio_counts_host+=level_begin;slab.uniform_observer_counts_host+=level_begin;
- slab.rank_count=level_end-level_begin;const auto&w=slab;
+ slab.rank_count=level_end-level_begin;
  if(!base.slab_slots_device||base.slab_max_frontier<1)return cudaErrorInvalidValue;
  p.slots=base.slab_slots_device;p.frontier=base.slab_max_frontier;
  p.face_lines=p.slots+size_t(base.tile_count)*(1+(base.slab_level_count-base.rank_count)/base.slab_macro_stride);
-#if BEAMZ_CUDA_NATIVE_MOVING_POLICIES
- if(!w.uniform_noio_counts_host||!w.uniform_observer_counts_host)return cudaErrorInvalidValue;
-#endif
- const auto stream=static_cast<cudaStream_t>(opaque_stream);
- if(begin_epoch){BeginEpoch<<<1,1,0,stream>>>(w.epoch,w.bad);auto status=cudaGetLastError();if(status!=cudaSuccess)return status;}
- if(program.e_ab.tensor)return LaunchTensorRanks(stream,p,w,program.e_ab);
- return layout==1?DispatchMetric<1>(stream,p,w):DispatchMetric<2>(stream,p,w);
+ return DispatchRanks(static_cast<cudaStream_t>(opaque_stream),p,slab,program.e_ab,begin_epoch);
 }

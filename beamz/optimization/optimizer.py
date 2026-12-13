@@ -4,6 +4,7 @@ import inspect
 import time
 import types
 from dataclasses import dataclass
+from functools import partial
 from typing import cast
 
 import jax
@@ -28,6 +29,12 @@ from .schedules import OptimizationSchedule
 from .topology import _readonly_array as _frozen
 
 
+def _bounded_update(optimizer, params, state, gradient):
+    updates, state = optimizer.update(-gradient, state, params)
+    updated = jnp.clip(params + cast(jax.Array, updates), 0, 1)
+    return updated, state, jnp.max(jnp.abs(updated - params))
+
+
 def _optimize(
     result,
     stop,
@@ -48,51 +55,49 @@ def _optimize(
     if stop < result.completed_steps:
         raise ValueError("steps must be at least the number of completed steps.")
     initial_steps = result.completed_steps
-    params = jnp.asarray(result.final_params) if update is None else result.final_params
+    store_gradient = update is None
+    params = jnp.asarray(result.final_params) if store_gradient else result.final_params
+    advance = partial(_bounded_update, optimizer) if update is None else update
     state = result.optimizer_state
-    for index in range(result.completed_steps, stop):
+    for index in range(initial_steps, stop):
         start = time.perf_counter()
         current = settings(index)
-        (score, (post, penalty)), gradient = evaluate(params, current)
-        if (
-            not np.isfinite([float(score), float(post), float(penalty)]).all()
-            or not np.isfinite(gradient).all()
-        ):
-            raise FloatingPointError("Nonfinite objective, penalty, or gradient.")
-        if update is None:
-            updates, state = optimizer.update(-gradient, state, params)
-            updated = jnp.clip(params + cast(jax.Array, updates), 0, 1)
-            max_update = float(jnp.max(jnp.abs(updated - params)))
+        value, gradient = evaluate(params, **current)
+        if isinstance(value, tuple):
+            score, (post, penalty) = value
         else:
-            updated, state, max_update = update(params, state, gradient)
-        after = None if evaluate_after is None else evaluate_after(updated, current)
+            score, post, penalty = value, value, 0.0
+        score, post, penalty = map(float, (score, post, penalty))
+        finite = np.isfinite([score, post, penalty]).all()
+        if not finite or not np.isfinite(gradient).all():
+            raise FloatingPointError("Nonfinite objective, penalty, or gradient.")
+        params, state, change = advance(params, state, gradient)
+        after = None if evaluate_after is None else evaluate_after(params, **current)
         record = OptimizationStep(
             index + 1,
             cast(float | None, current.get("beta")),
-            float(score) * score_sign,
+            score * score_sign,
             after,
             float(np.linalg.norm(gradient)),
-            max_update,
+            float(change),
             time.perf_counter() - start,
-            float(post),
-            float(penalty),
+            post,
+            penalty,
         )
-        params = updated
         result = result._append(
             params,
             state,
             record,
             snapshots=snapshots,
-            gradient=gradient if update is None else None,
+            gradient=gradient if store_gradient else None,
         )
         if checkpoint is not None and (
-            result.completed_steps % checkpoint_every == 0
-            or result.completed_steps == stop
+            record.step % checkpoint_every == 0 or record.step == stop
         ):
             result.save(checkpoint)
         if callback is not None:
             callback(result)
-    if checkpoint is not None and result.completed_steps == initial_steps:
+    if checkpoint is not None and stop == initial_steps:
         result.save(checkpoint)
     return result
 
@@ -109,31 +114,23 @@ def _function_token(function, seen=None, *, legacy_defaults=False):
     def token(value):
         if isinstance(value, types.ModuleType):
             return ("module", value.__name__)
-        if isinstance(value, types.FunctionType):
-            return (
-                _function_token(value, seen, legacy_defaults=legacy_defaults)
-                if value.__module__ == function.__module__
-                else cache_token(value, legacy_defaults=legacy_defaults)
-            )
+        if inspect.isfunction(value) and value.__module__ == function.__module__:
+            return _function_token(value, seen, legacy_defaults=legacy_defaults)
         if isinstance(value, types.CodeType):
             return (
                 value.co_code.hex(),
-                tuple(token(v) for v in value.co_consts),
+                tuple(map(token, value.co_consts)),
                 value.co_names,
             )
         return cache_token(value, legacy_defaults=legacy_defaults)
 
     closure = inspect.getclosurevars(function)
+    captured = {**closure.globals, **closure.nonlocals}
     return (
         token(function.__code__),
         token(function.__defaults__),
         token(function.__kwdefaults__),
-        tuple(
-            sorted(
-                (name, token(value))
-                for name, value in {**closure.globals, **closure.nonlocals}.items()
-            )
-        ),
+        tuple(sorted((name, token(value)) for name, value in captured.items())),
     )
 
 
@@ -153,12 +150,13 @@ class AdamOptimizer(Specification):
     schedule: OptimizationSchedule | None = None
 
     def __post_init__(self):
-        if self.schedule is not None:
-            if not isinstance(self.schedule, OptimizationSchedule):
+        schedule = self.schedule
+        if schedule is not None:
+            if not isinstance(schedule, OptimizationSchedule):
                 raise TypeError("schedule must be an OptimizationSchedule.")
-            if self.schedule.beta is not None and not any(
-                isinstance(t, FilterProject)
-                for t in self.design.design_region.transformations
+            if (
+                schedule.beta is not None
+                and not self.design.design_region._has_transform(FilterProject)
             ):
                 raise ValueError(
                     "A beta schedule requires a FilterProject transformation."
@@ -173,18 +171,16 @@ class AdamOptimizer(Specification):
     def _fingerprint(self, post_process_fn, *, legacy_defaults=False):
         if not callable(post_process_fn):
             raise TypeError("Supply a callable post_process_fn.")
-        function = self.objective_id or (
-            cache_token(post_process_fn, legacy_defaults=legacy_defaults)
-            if isinstance(post_process_fn, ModalObjective)
-            else _function_token(post_process_fn, legacy_defaults=legacy_defaults)
+        token = partial(cache_token, legacy_defaults=legacy_defaults)
+        function_token = partial(_function_token, legacy_defaults=legacy_defaults)
+        identify = (
+            token if isinstance(post_process_fn, ModalObjective) else function_token
         )
         # Also track captured configuration in user-defined transformations and
         # penalties; a function's qualified name alone does not identify it.
         region = self.design.design_region
         pipeline = tuple(
-            _function_token(fn, legacy_defaults=legacy_defaults)
-            if isinstance(fn, types.FunctionType)
-            else cache_token(fn, legacy_defaults=legacy_defaults)
+            function_token(fn) if inspect.isfunction(fn) else token(fn)
             for fn in region.transformations + region.penalties
         )
         return _checkpoint_fingerprint(
@@ -193,7 +189,7 @@ class AdamOptimizer(Specification):
                 self.design,
                 self.learning_rate,
                 self.maximize,
-                function,
+                self.objective_id or identify(post_process_fn),
                 pipeline,
                 self.schedule,
                 region.penalty_input,
@@ -240,16 +236,13 @@ class AdamOptimizer(Specification):
                 raise ValueError(
                     "Result belongs to a different design, objective, or optimizer."
                 )
-        evaluate = jax.value_and_grad(
-            lambda params, settings: self.design._evaluate(
-                params, objective, self.maximize, **settings
-            ),
-            has_aux=True,
+        evaluate = partial(
+            self.design._evaluate, post_process_fn=objective, maximize=self.maximize
         )
         return _optimize(
             result,
             steps,
-            evaluate=evaluate,
+            evaluate=jax.value_and_grad(evaluate, has_aux=True),
             optimizer=optimizer,
             settings=lambda i: {} if self.schedule is None else self.schedule.values(i),
             snapshots=self.store_full_results,

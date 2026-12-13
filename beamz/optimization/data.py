@@ -13,7 +13,7 @@ import numpy as np
 
 from beamz.devices.monitors import ModeMonitor
 
-from .objectives import ModePower
+from .objectives import ModePower, _coordinate_indices
 
 
 @dataclass(frozen=True)
@@ -38,18 +38,7 @@ class ModeAmplitudes:
             axis = dims.index(name)
             coordinates = np.asarray(coords[name])
             scalar = np.ndim(requested) == 0
-            indices = []
-            for value in np.atleast_1d(requested):
-                matches = np.flatnonzero(
-                    np.isclose(coordinates, value, rtol=1e-10, atol=0)
-                    if name == "f"
-                    else coordinates == value
-                )
-                if len(matches) != 1:
-                    raise KeyError(
-                        f"Coordinate {name}={value!r} is not recorded exactly once."
-                    )
-                indices.append(int(matches[0]))
+            indices = _coordinate_indices(name, coordinates, np.atleast_1d(requested))
             values = jnp.take(
                 values, indices[0] if scalar else jnp.asarray(indices), axis=axis
             )
@@ -83,13 +72,13 @@ def bind_modal_data(results, program, names, cache=None):
         coords = MappingProxyType(
             dict(direction=directions, f=frequencies, mode_index=modes)
         )
-        functions = []
-        for direction in directions:
-            for index in modes:
-                term = ModePower(name, mode_index=index, direction=direction)
-                functions.append(
-                    term._bind_amplitude(results, program, frequencies, cache)
-                )
+        functions = [
+            ModePower(name, index, direction)._bind_amplitude(
+                results, program, frequencies, cache
+            )
+            for direction in directions
+            for index in modes
+        ]
         plans.append((name, functions, coords))
 
     def data(state):

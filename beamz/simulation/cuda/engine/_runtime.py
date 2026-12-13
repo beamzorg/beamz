@@ -8,7 +8,6 @@ import time
 import weakref
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import replace
-from math import prod
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
 
@@ -18,7 +17,7 @@ from beamz.devices.monitors.compiler import pack_monitor_layout
 from beamz.simulation import _cuda_abi as abi
 from beamz.simulation import backend as backends
 
-from ._capabilities import _Unsupported
+from ._capabilities import _effect_restriction, _Unsupported
 from ._contracts import (
     _DFT,
     _FIELDS,
@@ -26,8 +25,17 @@ from ._contracts import (
     _graph_leaves,
     _StateContract,
 )
-from ._plan import _choose, _Plan
-from ._prepare import _capture, _compile, _diagnostic_inputs, _initial_state, _spectral
+from ._plan import _choose, _effective_budget, _Plan
+from ._prepare import (
+    _CHUNK_STEPS,
+    _capture,
+    _compile,
+    _diagnostic_inputs,
+    _history_view,
+    _initial_state,
+    _recorder_channels,
+    _spectral,
+)
 
 if TYPE_CHECKING:
     from beamz.simulation.cuda.runtime.native_sharding import _ShardStepper
@@ -35,6 +43,32 @@ if TYPE_CHECKING:
 _SESSIONS: weakref.WeakKeyDictionary[Any, _Session | _ShardStepper] = weakref.WeakKeyDictionary()
 _LOCK = threading.RLock()
 _DEVICE_LOCKS: dict[str, Any] = {}
+
+
+def _clock_updates(clocks):
+    return dict(t=np.asarray(clocks["time"], np.float32), current_step=np.asarray(clocks["current_step"], np.int32))
+
+
+def _continuation(simulation, program, state, step, *, sharded=False):
+    """Restore compatible buffers and rebase off-grid observation clocks."""
+    import jax
+
+    from beamz.simulation.execute import runtime_inputs
+
+    time_value = np.float32(state.t)
+    if not np.isfinite(time_value):
+        kind = "Native sharded" if sharded else "Native"
+        raise _Unsupported(f"{kind} continuation requires a finite state time")
+    origin = np.float32(simulation.time[0])
+    dt = np.float32(program.config.dt if sharded else simulation.dt)
+    grid_time = origin + dt * np.float32(step)
+    precision = np.finfo(np.float32)
+    tolerance = np.spacing(abs(time_value)) if sharded else precision.eps * max(abs(grid_time), precision.tiny)
+    on_grid = bool(abs(time_value - grid_time) <= tolerance)
+    with jax.default_device(jax.devices("cpu")[0]):
+        restored = runtime_inputs(program, state, monitor_steps=simulation.num_steps - step)
+    return restored, float(origin if on_grid else time_value), on_grid
+
 
 def _summarize_diagnostics(diagnostics, domain_measure):
     from beamz.const import EPS_0, MU_0
@@ -115,8 +149,6 @@ def _run_native(
     from beamz.simulation import execute
     from beamz.simulation.results import SimulationRun
 
-    initial_step = 0 if segment is None else segment.initial_step
-    state = None
     if termination is not None:
         result = execute.run_until_terminated(
             simulation, termination, backend="cuda", sharding=None, _native=stepper,
@@ -125,31 +157,27 @@ def _run_native(
         )
     else:
         steps = simulation.num_steps if segment is None else segment.steps
-        state, elapsed = execute._run_chunks(
-            stepper, execute._chunk_lengths(steps, progress, progress_callback, alignment=alignment),
-            initial_step=initial_step, progress=progress, snapshot=collect is None,
-            progress_callback=progress_callback, wall_start=wall_start,
+        lengths = execute._chunk_lengths(steps, progress, progress_callback, alignment=alignment)
+        result = execute._run_schedule(
+            simulation, stepper, lengths, contract=segment, checkpoint=segment is not None,
+            collect=collect, state_only=state_only, progress=progress, performance=performance,
+            progress_callback=progress_callback, wall_start=wall_start, store_full_materials=store_full_materials,
         )
-        if collect is not None:
-            state = collect()
         if state_only:
-            return state
-        result = execute._run_results(
-            simulation, stepper.program, state, steps=steps, completed_steps=stepper._completed,
-            runtime_s=elapsed if performance else None, store_full_materials=store_full_materials,
-            **stepper._recording_result_options(checkpoint=segment is not None),
-        )
+            return result
     plan = report()
-    plan.update(initial_step=initial_step, final_step=stepper._completed,
+    plan.update(initial_step=0 if segment is None else segment.initial_step, final_step=stepper._completed,
                 state_ownership=segment.ownership if segment is not None else "private")
-    object.__setattr__(result, "_cuda_plan", MappingProxyType(plan))
-    if segment is None:
-        return result
-    assert state is not None
-    return SimulationRun(results=result, state=state)
+    results = result.results if isinstance(result, SimulationRun) else result
+    object.__setattr__(results, "_cuda_plan", MappingProxyType(plan))
+    return result
 
 
 class _Session:
+    _shared_recordings = False
+    _recorder_specs: tuple = ()
+    _chunk_steps = _CHUNK_STEPS
+
     def __init__(self, simulation: Any = "", module: Any = "", *, requested: str = "auto", cuda: backends._CudaOptions | None = None, diagnostics: bool = False, compact_monitors: bool = False) -> None:
         import jax
 
@@ -172,8 +200,8 @@ class _Session:
             self.device_uuid = str(device["uuid"])
             self.device_uuids = (self.device_uuid,)
             self.key = (requested, cuda, self.device_uuid)
-            effective_budget = min(cuda.budget or int(device["total_memory_bytes"]*.9), int(device["free_memory_bytes"]))
-            prepared_steps = min(execute._chunk_lengths(simulation.num_steps)[0], 256)
+            effective_budget = _effective_budget(device, cuda.budget)
+            prepared_steps = min(execute._chunk_lengths(simulation.num_steps)[0], _CHUNK_STEPS)
             if cuda.budget and not getattr(module,"compiled_coefficient_staging_bytes",0):
                 raise _Unsupported("Installed component lacks bounded native coefficient preparation")
             self.program = _compile(simulation, module, steps=prepared_steps, memory_budget=effective_budget, cuda=cuda)
@@ -181,37 +209,17 @@ class _Session:
                 self.program = self._pack_monitor_components(self.program)
                 self._compact_monitors = any(m.dft_packed_components is not None for m in self.program.monitors)
             self.initial = _initial_state(simulation, self.program)
-            temporal_recorders = getattr(module, "compiled_temporal_recorders", False)
-            temporal_tensors = getattr(module, "compiled_temporal_tensor", False)
-            depth = 4 if temporal_tensors and self.program.coefficients.e_inverse_offdiagonal.size else 16
-            self.packet, (tensor, scatters, recorders), effects_bytes, self._chunk_steps = _capture(
+            depth = 4 if getattr(module, "compiled_temporal_tensor", False) and self.program.coefficients.e_inverse_offdiagonal.size else 16
+            force_chunk = requested == "temporal" and getattr(module, "compiled_temporal_recorders", False)
+            self.packet, effects, effects_bytes, self._chunk_steps = _capture(
                 module, self.program, self.initial, prepared_steps,
-                minimum_recorder_chunk=depth if requested == "temporal" and temporal_recorders else 1,
+                minimum_recorder_chunk=depth if force_chunk else 1,
             )
+            tensor, scatters, recorders = effects
             self._recorder_specs = tuple(m for m in self.program.monitors if m.recorder_index >= 0)
             self._recording_prefix = ()
-            self._shared_recordings = False
-            layout = self.packet._layout
             device = module.device_info()
-            temporal_reason = ""
-            if not getattr(module, "compiled_temporal_boundary_widths", False):
-                if self.packet.attributes["boundary_code"] != (12 << 8):
-                    temporal_reason = "temporal execution requires symmetric CPML12 without PEC"
-                elif min(min(self.packet._buffer(name).shape) for name in _FIELDS) <= 24:
-                    temporal_reason = "temporal execution requires a positive interior beyond CPML12"
-            groups = tuple(self.packet.arguments[i].shape[0] for i in layout.source_slots(abi.SOURCE_GROUP_COEFFICIENTS_INPUT))
-            coincident = int(self.packet.attributes["coincident_source_group_mask"])
-            temporal_sources = getattr(module, "compiled_temporal_sources", False)
-            if not temporal_sources and any(count>1 and not (coincident>>i)&1 for i,count in enumerate(groups)):
-                temporal_reason = "noncoincident sources require ordinary execution"
-            if tensor and not temporal_tensors:
-                temporal_reason = "off-diagonal electric tensors require ordinary execution"
-            elif scatters and not temporal_sources:
-                temporal_reason = "irregular sources require ordinary execution"
-            if recorders and not temporal_recorders:
-                temporal_reason = "installed CUDA component requires ordinary execution for field recorders"
-            elif recorders and self._chunk_steps < depth:
-                temporal_reason = f"field recorder staging cannot fit a {depth}-step temporal block"
+            temporal_reason = _effect_restriction(module, self.packet, effects, self._chunk_steps, depth)
             if diagnostics and tensor and not getattr(module, "compiled_tensor_diagnostics", False):
                 raise _Unsupported("Installed CUDA component lacks native tensor energy diagnostics")
             diagnostic_inputs = _diagnostic_inputs(self.program) if diagnostics else None
@@ -223,11 +231,6 @@ class _Session:
                 recorder_staging_bytes=effects_bytes if recorders and not (tensor or scatters) else 0,
                 scatters=scatters, recorders=recorders, tensor=bool(tensor), attributes=self.packet.attributes,
             )
-            if self.plan.direct_volume_recording:
-                recorders = ()
-                effects_bytes = 0
-            elif self.plan.boundary_gather_bytes:
-                effects_bytes = self.plan.boundary_gather_bytes
             if self.plan.ordinary_general and not getattr(module,"compiled_general_ordinary",False):
                 raise _Unsupported("Installed component lacks general native ordinary execution: " + self.plan.reason)
             if self.plan.payload_bytes + self.plan.reserve_bytes > int(device["free_memory_bytes"]):
@@ -235,12 +238,13 @@ class _Session:
             self.initial = self.initial._replace(**self.packet._state_inputs())
             gc.collect()
             native_attributes = dict(self.packet.attributes)
-            if self.plan.schedule == "temporal" and getattr(module, "compiled_rolling_tiles", False):
+            temporal = self.plan.schedule == "temporal"
+            if temporal and getattr(module, "compiled_rolling_tiles", False):
                 native_attributes.update(moving_macros=self.plan.macro_slab_count, rolling_band=self.plan.rolling_band)
             self.native = module.NativeSession(self.packet.arguments, native_attributes, preserve_inputs=False,
-                kind="mstep" if self.plan.schedule=="temporal" else "generated", initialize_scratch=False)
+                kind="mstep" if temporal else "generated", initialize_scratch=False)
             try:
-                if tensor or scatters or recorders:
+                if any(effects) and not self.plan.direct_volume_recording:
                     tensor_inputs = tuple(
                         module.ZeroBuffer(a.shape, "float32") if i >= 5
                         else np.ascontiguousarray(a) if a.ndim else np.asarray(a)
@@ -248,7 +252,7 @@ class _Session:
                     )
                     acquisition = {"at_boundaries": True} if self.plan.boundary_gather_bytes else {}
                     allocated = self.native.configure_effects(tensor_inputs, scatters, recorders, self._chunk_steps, **acquisition)
-                    if allocated != effects_bytes:
+                    if allocated != (self.plan.boundary_gather_bytes or effects_bytes):
                         raise RuntimeError("Native CUDA effect allocations differ from the admitted plan")
                 if diagnostic_inputs is not None:
                     self._domain_measure = diagnostic_inputs[2]
@@ -290,37 +294,29 @@ class _Session:
                 if interval and step % interval == 0:
                     self._download_volume_frames(step)
         else:
-            chunk_steps = getattr(self, "_chunk_steps", 256)
-            complete, tail = divmod(steps, chunk_steps)
-            chunks = [chunk_steps] * complete + ([tail] if tail else [])
-            self.native.run_schedule(chunks)
+            complete, tail = divmod(steps, self._chunk_steps)
+            self.native.run_schedule([self._chunk_steps] * complete + ([tail] if tail else []))
         elapsed = time.perf_counter() - start
         self._completed += steps
-        if not snapshot:
-            return None, elapsed
-        return self._final_observations(), elapsed
+        return self._final_observations() if snapshot else None, elapsed
 
     def _download_volume_frames(self, step):
-        for spec in self._recorder_specs:
-            count, remainder = divmod(step, spec.record_interval)
+        for name, interval, sign, index, _, _ in _recorder_channels(self._recorder_specs):
+            count, remainder = divmod(step, interval)
             if remainder:
                 continue
-            for name, sign, index in zip(spec.canonical_components, spec.component_signs, spec.field_buffer_indices, strict=True):
-                component = _FIELDS.index(name.lower())
-                history = self.initial.recorded_fields[index]
-                frame = history[count - 1].reshape(self.packet.arguments[component].shape)
-                self.native.download_into(component, frame)
-                if sign < 0:
-                    np.negative(frame, out=frame)
+            frame = self.initial.recorded_fields[index][count - 1].reshape(self.packet._buffer(name).shape)
+            self.native.download_into(_FIELDS.index(name), frame)
+            if sign < 0:
+                np.negative(frame, out=frame)
 
     def _reset_recording_destination(self):
-        if not getattr(self, "_shared_recordings", False):
+        if not self._shared_recordings:
             return
         histories = tuple(np.empty_like(value) for value in self.initial.recorded_fields)
         if not self.plan.direct_volume_recording:
             self.native.rebind_recordings(tuple(
-                histories[i].reshape(histories[i].shape[0], prod(histories[i].shape[1:]))
-                for spec in self._recorder_specs for i in spec.field_buffer_indices
+                _history_view(histories[index]) for spec in self._recorder_specs for index in spec.field_buffer_indices
             ))
         self.initial = self.initial._replace(recorded_fields=histories)
         self._shared_recordings = False
@@ -328,17 +324,14 @@ class _Session:
     def _recording_result_options(self, *, checkpoint=False):
         if checkpoint:
             return {}
-        self._shared_recordings = bool(getattr(self, "_recorder_specs", ())) and hasattr(self.native, "rebind_recordings")
+        self._shared_recordings = bool(self._recorder_specs) and hasattr(self.native, "rebind_recordings")
         return {"owned_recordings": True} if self._shared_recordings else {}
 
     def _snapshot(self, clocks, *, template=None, fields=False, device_checkpoint=False):
         """Detach monitored values, and physical state only for public checkpoints."""
         layout = self.packet._layout
         names = tuple(layout.outputs) if fields else _DFT
-        detached = None
-        if device_checkpoint:
-            available = self.plan.memory_budget_bytes - self.plan.reserve_bytes - self.plan.payload_bytes
-            detached = self.native.download_device_state(max(0, available))
+        detached = self.native.download_device_state(self.plan._available) if device_checkpoint else None
         if detached is None:
             detached = []
             for name in names:
@@ -356,48 +349,30 @@ class _Session:
         values: dict[str, Any] = (
             layout.unpack_state(tuple(detached)) if fields else dict(zip(_DFT, detached, strict=True))
         )
-        if getattr(self, "_recorder_specs", ()):
+        if self._recorder_specs:
             values.update(_recording_state(
                 self._recorder_specs, self.initial.recorded_fields, clocks, self.program.config.dt,
                 self._recording_prefix, checkpoint_steps=self.initial.recorded_steps if fields else (),
             ))
-        return (self.initial if template is None else template)._replace(
-            **values,
-            t=np.asarray(clocks["time"], np.float32),
-            current_step=np.asarray(clocks["current_step"], np.int32),
-        )
+        return (self.initial if template is None else template)._replace(**values, **_clock_updates(clocks))
 
     def _restore_checkpoint(self, simulation, state, contract):
-        import jax
-
-        from beamz.simulation.execute import runtime_inputs
-
         step = contract.initial_step
-        time_value = np.float32(state.t)
-        t0 = np.float32(simulation.time[0])
-        grid_time = t0 + np.float32(simulation.dt) * np.float32(step)
-        tolerance = np.finfo(np.float32).eps * max(abs(grid_time), np.finfo(np.float32).tiny)
-        if not np.isfinite(time_value):
-            raise _Unsupported("Native continuation requires a finite state time")
-        self._on_grid = bool(abs(time_value - grid_time) <= tolerance)
-        observation_origin, observation_step = (t0, step) if self._on_grid else (time_value, 0)
-        # Reuse compatibility semantics for changed boundaries or monitor plans.
-        with jax.default_device(jax.devices("cpu")[0]):
-            restored = runtime_inputs(self.program, state, monitor_steps=simulation.num_steps - step)
-        for name, b in self.packet._state_inputs().items():
-            a = getattr(restored, name)
-            xa, xb = (a, b) if isinstance(a, tuple) else ((a,), (b,))
-            if len(xa) != len(xb) or any(
-                tuple(x.shape) != tuple(y.shape) or np.dtype(x.dtype) != np.dtype(y.dtype)
-                for x, y in zip(xa, xb, strict=True)
-            ):
+        restored, origin, self._on_grid = _continuation(simulation, self.program, state, step)
+
+        def signature(values):
+            buffers = values if isinstance(values, tuple) else (values,)
+            return tuple((tuple(buffer.shape), np.dtype(buffer.dtype)) for buffer in buffers)
+
+        for name, expected in self.packet._state_inputs().items():
+            if signature(getattr(restored, name)) != signature(expected):
                 raise _Unsupported(f"Explicit state {name} dtype or shape requires the CUDA interoperability binding")
         leaves = (*_graph_leaves(restored), *(getattr(restored, name) for name in _DFT))
         self._recording_prefix = _recording_prefix(
             self._recorder_specs, self.initial.recorded_fields, restored
         )
         self.native.restore_state(tuple(np.ascontiguousarray(value) for value in leaves),
-                                  float(observation_origin), step, observation_step)
+                                  origin, step, step if self._on_grid else 0)
         self._completed = step
         return restored
 
@@ -421,10 +396,9 @@ class _Session:
                 for slot in slots
             )
         outputs = self.packet._layout.outputs
-        remaining = self.plan.memory_budget_bytes - self.plan.reserve_bytes - self.plan.payload_bytes
         return self.native._configure_monitor_diagnostics(
             outputs["dft_vec_re"], outputs["dft_vec_im"], sorted(ranges),
-            min(256 << 20, max(0, remaining)),
+            min(256 << 20, self.plan._available),
         )
 
     def _monitor_check(self):
@@ -437,11 +411,7 @@ class _Session:
         return clocks
 
     def _clock_state(self):
-        clocks = self._clocks()
-        return self.initial._replace(
-            current_step=np.asarray(clocks["current_step"], np.int32),
-            t=np.asarray(clocks["time"], np.float32),
-        )
+        return self.initial._replace(**_clock_updates(self._clocks()))
 
     def _final_observations(self):
         return self._snapshot(self._clocks())
@@ -476,8 +446,7 @@ class _Session:
             template, resident = self._resume(simulation, state, segment)
 
         def report():
-            plan = self.plan._report()
-            plan.update(self._observation_report())
+            plan = {**self.plan._report(), **self._observation_report()}
             if segment is not None:
                 plan["reused_resident_checkpoint"] = resident
             if termination is not None:
@@ -586,6 +555,38 @@ def _clear(simulation: Any = "") -> None:
             _SESSIONS.clear()
 
 
+def _native_admission(simulation, backend, config):
+    if backend == "jax" or (backend == "auto" and os.getenv("JAX_PLATFORMS") == "cpu"):
+        return _Plan(binding="jax", reason="explicit CPU/JAX policy")
+    if not simulation.is_3d:
+        return _Plan(binding="ffi", reason="reduced-dimensional physics uses the CUDA interoperability binding")
+    if config and config.enabled and config.backend not in (None, "gpu", "cuda"):
+        return _Plan(binding="ffi", reason="non-CUDA sharding requested")
+    try:
+        module = backends._load_extension()
+    except (ImportError, OSError):
+        return _Plan(binding="ffi", reason="installed component has no coherent native runtime")
+    if not getattr(module, "coherent_backend_version", 0):
+        return _Plan(binding="ffi", reason="legacy component: preserve its registered CUDA interface")
+    try:
+        backends._require_cuda_abi(module)
+    except backends.CudaBackendUnavailable as error:
+        if backend == "auto":
+            return _Plan(binding="jax", reason=str(error))
+        raise
+    try:
+        cuda = backends._CudaOptions.from_env()
+    except ValueError:
+        if backend != "auto":
+            raise
+        # Defer to compile_program's physics selection. It reads the same
+        # options if it selects CUDA, and ignores them for JAX-only media.
+        return _Plan(binding="ffi", reason="defer CUDA options until backend selection")
+    if cuda.requires_ffi:
+        return _Plan(binding="ffi", reason="explicit legacy CUDA options")
+    return module, cuda
+
+
 def _dispatch(simulation: Any = "", *, backend="auto", schedule="auto", sharding=None,
               termination=None, wall_start=None, segment: _StateContract | None = None,
               state=None, state_only=False, progress=False, store_full_materials=False,
@@ -596,34 +597,10 @@ def _dispatch(simulation: Any = "", *, backend="auto", schedule="auto", sharding
     if termination is not None and not isinstance(termination, AutoTermination):
         raise TypeError("termination must be an AutoTermination instance or None.")
     config = normalize_sharding_config(sharding) if sharding is not None else None
-    if backend == "jax" or (backend == "auto" and os.getenv("JAX_PLATFORMS") == "cpu"):
-        return None, _Plan(binding="jax", reason="explicit CPU/JAX policy")
-    if not simulation.is_3d:
-        return None, _Plan(binding="ffi", reason="reduced-dimensional physics uses the CUDA interoperability binding")
-    if config and config.enabled and config.backend not in (None, "gpu", "cuda"):
-        return None, _Plan(binding="ffi", reason="non-CUDA sharding requested")
-    try:
-        module = backends._load_extension()
-    except (ImportError, OSError):
-        return None, _Plan(binding="ffi", reason="installed component has no coherent native runtime")
-    if not getattr(module, "coherent_backend_version", 0):
-        return None, _Plan(binding="ffi", reason="legacy component: preserve its registered CUDA interface")
-    try:
-        backends._require_cuda_abi(module)
-    except backends.CudaBackendUnavailable as error:
-        if backend == "auto":
-            return None, _Plan(binding="jax", reason=str(error))
-        raise
-    try:
-        cuda = backends._CudaOptions.from_env()
-    except ValueError:
-        if backend != "auto":
-            raise
-        # Defer to compile_program's physics selection. It reads the same
-        # options if it selects CUDA, and ignores them for JAX-only media.
-        return None, _Plan(binding="ffi", reason="defer CUDA options until backend selection")
-    if cuda.requires_ffi:
-        return None, _Plan(binding="ffi", reason="explicit legacy CUDA options")
+    admission = _native_admission(simulation, backend, config)
+    if isinstance(admission, _Plan):
+        return None, admission
+    module, cuda = admission
     requested = {"streamed": "ordinary", "mstep": "temporal", "auto": "auto"}[schedule]
     options: dict[str, Any] = dict(progress=progress, store_full_materials=store_full_materials, performance=performance,
                    progress_callback=progress_callback, wall_start=wall_start if wall_start is not None else time.perf_counter())

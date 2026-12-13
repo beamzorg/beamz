@@ -1,3 +1,5 @@
+use std::array::from_fn;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{Aabb, RasterError, Result};
@@ -33,44 +35,37 @@ impl SupportSpec {
 
     pub(crate) fn logical_shape(self, grid: &Grid) -> [usize; 3] {
         let cells = grid.shape();
-        std::array::from_fn(|axis| cells[axis] + usize::from(self.axes[axis] == Edge))
+        from_fn(|axis| cells[axis] + usize::from(self.axes[axis] == Edge))
     }
 
     /// Actual staggered sample location, not the midpoint of a clipped dual volume.
-    pub(crate) fn point(self, grid: &Grid, index: [usize; 3]) -> [f64; 3] {
-        let edges = [&grid.x_edges, &grid.y_edges, &grid.z_edges];
-        std::array::from_fn(|axis| match self.axes[axis] {
-            Center => 0.5 * (edges[axis][index[axis]] + edges[axis][index[axis] + 1]),
-            Edge => {
-                let value = edges[axis][index[axis]];
-                if index[axis] + 1 == edges[axis].len() {
-                    // The domain's final face owns its interior limit. Otherwise
-                    // a box clipped to the domain would acquire an exterior-air
-                    // sample and contaminate the joined periodic half supports.
-                    if value == 0.0 {
-                        -f64::from_bits(1)
-                    } else if value > 0.0 {
-                        f64::from_bits(value.to_bits() - 1)
-                    } else {
-                        f64::from_bits(value.to_bits() + 1)
-                    }
-                } else {
-                    value
-                }
+    pub(crate) fn periodic_point(
+        self,
+        grid: &Grid,
+        index: [usize; 3],
+        periodic: [bool; 3],
+    ) -> [f64; 3] {
+        let axes = grid.axes();
+        from_fn(|axis| {
+            let edges = axes[axis];
+            let position = index[axis];
+            let value = edges[position];
+            match self.axes[axis] {
+                Center => 0.5 * (value + edges[position + 1]),
+                Edge if position + 1 < edges.len() => value,
+                Edge if periodic[axis] => edges[0],
+                // The domain's final face owns its interior limit. Otherwise
+                // a box clipped to the domain would acquire an exterior-air
+                // sample and contaminate the joined periodic half supports.
+                Edge if value == 0.0 => -f64::from_bits(1),
+                Edge if value > 0.0 => f64::from_bits(value.to_bits() - 1),
+                Edge => f64::from_bits(value.to_bits() + 1),
             }
         })
     }
 
     pub(crate) fn volume(self, grid: &Grid, index: [usize; 3]) -> Aabb {
-        let edges = [&grid.x_edges, &grid.y_edges, &grid.z_edges];
-        let bounds: [[f64; 2]; 3] = std::array::from_fn(|axis| match self.axes[axis] {
-            Center => [edges[axis][index[axis]], edges[axis][index[axis] + 1]],
-            Edge => edge_dual_bounds(edges[axis], index[axis]),
-        });
-        Aabb {
-            min: [bounds[0][0], bounds[1][0], bounds[2][0]],
-            max: [bounds[0][1], bounds[1][1], bounds[2][1]],
-        }
+        self.periodic_volume(grid, index, [false; 3])
     }
 
     /// Complete dual volumes at periodic faces, expressed across the low seam.
@@ -80,52 +75,37 @@ impl SupportSpec {
         index: [usize; 3],
         periodic: [bool; 3],
     ) -> Aabb {
-        let mut volume = self.volume(grid, index);
-        let edges = [&grid.x_edges, &grid.y_edges, &grid.z_edges];
-        for axis in 0..3 {
-            let e = edges[axis];
-            let last = e.len() - 1;
-            if periodic[axis]
-                && self.axes[axis] == Edge
-                && (index[axis] == 0 || index[axis] == last)
-            {
-                volume.min[axis] = e[0] - 0.5 * (e[last] - e[last - 1]);
-                volume.max[axis] = e[0] + 0.5 * (e[1] - e[0]);
+        let axes = grid.axes();
+        let bounds: [[f64; 2]; 3] = from_fn(|axis| {
+            let edges = axes[axis];
+            let last = edges.len() - 1;
+            let position = index[axis];
+            let midpoint = |lower: usize| edges[lower] + 0.5 * (edges[lower + 1] - edges[lower]);
+            match self.axes[axis] {
+                Center => [edges[position], edges[position + 1]],
+                Edge if periodic[axis] && (position == 0 || position == last) => [
+                    edges[0] - 0.5 * (edges[last] - edges[last - 1]),
+                    midpoint(0),
+                ],
+                Edge => [
+                    if position == 0 {
+                        edges[0]
+                    } else {
+                        midpoint(position - 1)
+                    },
+                    if position == last {
+                        edges[last]
+                    } else {
+                        midpoint(position)
+                    },
+                ],
             }
+        });
+        Aabb {
+            min: bounds.map(|pair| pair[0]),
+            max: bounds.map(|pair| pair[1]),
         }
-        volume
     }
-
-    pub(crate) fn periodic_point(
-        self,
-        grid: &Grid,
-        index: [usize; 3],
-        periodic: [bool; 3],
-    ) -> [f64; 3] {
-        let mut point = self.point(grid, index);
-        let edges = [&grid.x_edges, &grid.y_edges, &grid.z_edges];
-        for axis in 0..3 {
-            if periodic[axis] && self.axes[axis] == Edge && index[axis] + 1 == edges[axis].len() {
-                point[axis] = edges[axis][0];
-            }
-        }
-        point
-    }
-}
-
-fn edge_dual_bounds(edges: &[f64], index: usize) -> [f64; 2] {
-    let cells = edges.len() - 1;
-    let lower = if index == 0 {
-        edges[0]
-    } else {
-        edges[index - 1] + 0.5 * (edges[index] - edges[index - 1])
-    };
-    let upper = if index == cells {
-        edges[cells]
-    } else {
-        edges[index] + 0.5 * (edges[index + 1] - edges[index])
-    };
-    [lower, upper]
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -163,7 +143,8 @@ impl UniformGrid {
                 .map(|i| lo + (hi - lo) * (i as f64) / (n as f64))
                 .collect();
         }
-        Grid::new(axes[0].clone(), axes[1].clone(), axes[2].clone())
+        let [x_edges, y_edges, z_edges] = axes;
+        Grid::new(x_edges, y_edges, z_edges)
     }
 }
 
@@ -185,12 +166,12 @@ impl Grid {
         Ok(())
     }
 
+    pub(crate) fn axes(&self) -> [&[f64]; 3] {
+        [&self.x_edges, &self.y_edges, &self.z_edges]
+    }
+
     pub fn shape(&self) -> [usize; 3] {
-        [
-            self.x_edges.len() - 1,
-            self.y_edges.len() - 1,
-            self.z_edges.len() - 1,
-        ]
+        self.axes().map(|edges| edges.len() - 1)
     }
 
     pub fn centers(edges: &[f64]) -> Vec<f64> {
@@ -201,11 +182,7 @@ impl Grid {
     }
 
     pub fn domain(&self) -> [[f64; 2]; 3] {
-        [
-            [self.x_edges[0], *self.x_edges.last().unwrap()],
-            [self.y_edges[0], *self.y_edges.last().unwrap()],
-            [self.z_edges[0], *self.z_edges.last().unwrap()],
-        ]
+        self.axes().map(|edges| [edges[0], *edges.last().unwrap()])
     }
 }
 

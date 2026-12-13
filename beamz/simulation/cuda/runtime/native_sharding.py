@@ -16,6 +16,8 @@ import numpy as np
 from beamz.devices.monitors.compiler import dft_sizes, pack_monitor_layout
 from beamz.simulation import _cuda_abi as abi
 from beamz.simulation.backend import CudaBackendUnavailable, _CudaOptions
+from beamz.simulation.cuda.engine import _prepare as host
+from beamz.simulation.cuda.engine import _runtime as runtime
 from beamz.simulation.cuda.engine._capabilities import _Unsupported, _validate
 from beamz.simulation.cuda.engine._contracts import (
     _CPML,
@@ -27,10 +29,13 @@ from beamz.simulation.cuda.engine._contracts import (
     _graph_updates,
 )
 from beamz.simulation.cuda.engine._plan import (
+    _RESERVE_BYTES,
     _admit_rolling,
+    _effective_budget,
     _resident_packet_bytes,
     _rolling_band,
 )
+from beamz.simulation.cuda.storage import _field_indices
 from beamz.simulation.model import CompiledProgram, SimulationState
 from beamz.simulation.sharding import _select_sharding_axis
 
@@ -170,21 +175,22 @@ class _Partition:
             else:
                 yield self.interval(slab.shape[self.axis], owned=owned)
 
-    def indices(
-        self, name: str = "", raw: Any = (), *, owned: bool = True
-    ) -> tuple[np.ndarray, np.ndarray]:
-        # Remap in 64 bits before narrowing to the local CUDA index type.
+    def indices(self, name, raw, *, owned=True):
         shape = self.logical[name]
         size = shape[self.axis]
-        local = self.interval(size)
-        span = self.interval(size, owned=True) if owned else local
-        stride = prod(shape[self.axis + 1 :])
-        outer, offset = np.divmod(np.asarray(raw, np.int64), size * stride)
-        keep = (outer >= 0) & (outer < prod(shape[: self.axis]))
-        keep &= (offset >= span.start * stride) & (offset < span.stop * stride)
-        return outer * (
-            (local.stop - local.start) * stride
-        ) + offset - local.start * stride, keep
+        return _field_indices(
+            np.asarray(raw, np.int64),
+            shape,
+            self.axis,
+            computed=self.interval(size),
+            owned=self.interval(size, owned=owned),
+        )
+
+    def gather(self, name, raw, weights):
+        flat = self.indices(name, raw)
+        keep = (flat >= 0) & (np.asarray(weights) != 0)
+        flat[~keep] = -1
+        return flat, np.where(keep, weights, 0), keep.any(axis=1)
 
 
 def _slab_rows(shape, axis, start, extent):
@@ -200,20 +206,23 @@ def _local_monitors(monitors, part: _Partition):
     for spec in monitors:
         indices, weights = [], []
         active = np.zeros(spec.dft_point_count, dtype=bool)
-        component_mask = np.asarray(spec.dft_component_mask) > 0
-        for index, (component, raw, weight) in enumerate(
-            zip(_FIELD_ORDER, spec.dft_flat_idx, spec.dft_weights, strict=True)
+        for component, raw, weight, enabled in zip(
+            _FIELD_ORDER,
+            spec.dft_flat_idx,
+            spec.dft_weights,
+            np.asarray(spec.dft_component_mask) > 0,
+            strict=True,
         ):
-            flat, local = part.indices(component, raw)
-            local &= (np.asarray(weight) != 0) & component_mask[index]
-            active |= np.any(local, axis=1)
-            flat = np.where(local, flat, -1)
+            flat, values, rows = part.gather(
+                component, raw, weight if enabled else np.float32(0)
+            )
+            active |= rows
             if np.any(flat > np.iinfo(np.int32).max):
                 raise _Unsupported(
                     "A local CUDA monitor index exceeds int32; increase the shard count"
                 )
             indices.append(flat.astype(np.int32))
-            weights.append(np.where(local, weight, np.float32(0)))
+            weights.append(values)
         points = np.flatnonzero(active)
         if not len(points):
             if part.begin:
@@ -221,7 +230,6 @@ def _local_monitors(monitors, part: _Partition):
             # The first rank carries the reference window clock even when it
             # owns no nonzero component samples from this monitor.
             points = np.zeros(1, dtype=np.int32)
-            # Preserve a valid clock-only gather, owned by this first rank.
             for flat in indices:
                 flat[0, 0] = 0
         local_specs.append(
@@ -240,8 +248,9 @@ def _local_scatters(sources, part: _Partition):
     packets = []
     for timing, component, indices, ends, coefficients, waveform in sources:
         name = _FIELDS[(0 if timing == 1 else 3) + component]
-        local, keep = part.indices(name, indices, owned=False)
-        if not np.any(keep):
+        local = part.indices(name, indices, owned=False)
+        keep = local >= 0
+        if not keep.any():
             continue
         local = local[keep]
         if np.max(local) > np.iinfo(np.int32).max:
@@ -259,8 +268,6 @@ def _local_scatters(sources, part: _Partition):
 
 
 def _local_recorders(monitors, state, part: _Partition, window):
-    from beamz.simulation.cuda.engine import _prepare as host
-
     plans, outputs = [], []
     for name, interval, sign, index, raw, weights in host._recorder_channels(monitors):
         if not np.size(raw):
@@ -276,19 +283,15 @@ def _local_recorders(monitors, state, part: _Partition, window):
             ]
             weights = np.ones(indices.shape, dtype=np.float32)
         else:
-            indices, owned = part.indices(name, raw)
-            weights = np.asarray(weights)
-            owned &= weights != 0
-            rows = np.flatnonzero(np.any(owned, axis=1))
+            indices, weights, active = part.gather(name, raw, weights)
+            rows = np.flatnonzero(active)
             if not rows.size:
                 continue
-            indices, keep = indices[rows], owned[rows]
+            indices, weights = indices[rows], weights[rows]
             # Zero-weight neighbors must still have a valid local index.
-            anchor = np.take_along_axis(
-                indices, np.argmax(keep, axis=1)[:, None], axis=1
-            )
-            indices = np.where(keep, indices, anchor)
-            weights = np.where(keep, weights[rows], 0)
+            first = np.argmax(indices >= 0, axis=1, keepdims=True)
+            anchor = np.take_along_axis(indices, first, axis=1)
+            indices = np.where(indices < 0, anchor, indices)
         count = state.recorded_fields[index].shape[0]
         history = np.zeros((count, rows.size), dtype=np.float32)
         plans.append(
@@ -453,7 +456,6 @@ def _local_packet(
 ):
     from beamz.simulation import execute
     from beamz.simulation.cuda import runtime as rt
-    from beamz.simulation.cuda.engine import _prepare as host
 
     cpml = program.boundary.cpml
     axis, lo, hi = part.axis, part.lo, part.hi
@@ -517,8 +519,7 @@ def _local_packet(
         recorders, outputs, staging = _local_recorders(
             program.monitors, initial, part, window
         )
-        payload += staging + sum(array.nbytes for array in tensor)
-        payload += sum(array.nbytes for source in scatters for array in source[2:])
+        payload += host._effect_bytes(tensor, scatters, staging)
         return packet, (tensor, scatters, recorders, outputs), payload
     surface_bytes = 0
     for name in _FIELDS:
@@ -599,27 +600,11 @@ class _ShardStepper:
         self.observation_step = 0
 
     def restore_checkpoint(self, simulation, state, contract):
-        from beamz.simulation.execute import runtime_inputs
-
-        self.prefix = runtime_inputs(
-            self.program,
-            state,
-            monitor_steps=simulation.num_steps - contract.initial_step,
-        )
         step = contract.initial_step
-        origin = np.float32(simulation.time[0])
-        spacing = np.float32(self.program.config.dt)
-        time = np.float32(state.t)
-        if not np.isfinite(time):
-            raise _Unsupported(
-                "Native sharded continuation requires a finite state time"
-            )
-        on_grid = np.abs(time - (origin + spacing * np.float32(step))) <= np.spacing(
-            abs(time)
+        self.prefix, origin, on_grid = runtime._continuation(
+            simulation, self.program, state, step, sharded=True
         )
-        if not on_grid:
-            origin = time
-            self.observation_step = step
+        self.observation_step = 0 if on_grid else step
         leaves = _graph_leaves(self.prefix)
         for shard in self.shards:
             sections = shard.part.banks(self.program.boundary.cpml)
@@ -633,7 +618,7 @@ class _ShardStepper:
             packet.extend(shard._dft_buffers())
             with _on_device(self.module, shard.device):
                 shard.owner.restore_state(
-                    packet, float(origin), step, step - self.observation_step
+                    packet, origin, step, step - self.observation_step
                 )
         self.prefix = self.prefix._replace(**_graph_updates(_fields(self.initial)))
         self._completed = step
@@ -693,7 +678,7 @@ class _ShardStepper:
             schedule="mstep" if self.temporal else "ordinary",
             payload_bytes=sum(self.payloads),
             shard_payload_bytes=self.payloads,
-            reserve_bytes=512 << 20,
+            reserve_bytes=_RESERVE_BYTES,
             shard_axis="zyx"[self.key.axis],
             shard_devices=tuple(dict.fromkeys(devices)),
             partition_devices=devices,
@@ -755,11 +740,6 @@ class _ShardStepper:
                 values += np.asarray(getattr(self.prefix, name))
         recordings = {}
         if include_recorders and self.initial.recorded_fields:
-            from beamz.simulation.cuda.engine._runtime import (
-                _recording_prefix,
-                _recording_state,
-            )
-
             specs = tuple(
                 spec for spec in self.program.monitors if spec.recorder_index >= 0
             )
@@ -767,31 +747,30 @@ class _ShardStepper:
                 np.zeros_like(history) for history in self.initial.recorded_fields
             )
             previous_steps = 0 if self.prefix is None else int(self.prefix.current_step)
-            prefix = _recording_prefix(specs, histories, self.prefix, validate=False)
+            prefix = runtime._recording_prefix(
+                specs, histories, self.prefix, validate=False
+            )
             for index, rows, history, interval in self.recordings:
                 count = self._completed // interval
                 start = previous_steps // interval
                 histories[index].reshape(history.shape[0], -1)[start:count, rows] += (
                     history[start:count]
                 )
-            recordings = _recording_state(
+            recordings = runtime._recording_state(
                 specs, histories, clocks, self.program.config.dt, prefix
             )
         return self.initial._replace(
             **dict(zip(_DFT, dft, strict=True)),
             **recordings,
-            current_step=np.asarray(self._completed, np.int32),
-            t=np.asarray(clocks["time"], np.float32),
+            **runtime._clock_updates(clocks),
         )
 
     def _field_diagnostics(self):
-        from beamz.simulation.cuda.engine._runtime import _summarize_diagnostics
-
         reports = []
         for shard in self.shards:
             with _on_device(self.module, shard.device):
                 reports.append(shard.owner.field_diagnostics())
-        return _summarize_diagnostics(
+        return runtime._summarize_diagnostics(
             {
                 "sums": np.sum([report["sums"] for report in reports], axis=0),
                 "max_fields": [report["max_fields"] for report in reports],
@@ -823,6 +802,123 @@ def _admit_peer_packets(devices, remaining, payloads, module):
     return tuple(links)
 
 
+class _ShardPlan:
+    """Resolve cell ownership, exchange halos and workspace requirements together."""
+
+    def __init__(self, module, key, logical, context, temporal, tensor):
+        from . import _uniform_cpml_thickness
+
+        self.module, self.key, self.tensor = module, key, tensor
+        axis, count = key.axis, len(key.devices)
+        length = (min if temporal else max)(shape[axis] for shape in logical.values())
+        self.edges = tuple(rank * length // count for rank in range(count + 1))
+        self.neighbor_storage = not temporal and getattr(
+            module, "compiled_shard_rows", False
+        )
+        self.peer_packets = axis == 0 and getattr(
+            module, "compiled_temporal_packet_links", False
+        )
+        self.staging = self.window = halo = 0
+        self.fixed = False
+        if temporal:
+            if tensor:
+                temporal = (8, 4, temporal[2])
+            self.window = temporal[0]
+            cpml = context.boundary.cpml
+            self.fixed = (
+                not tensor
+                and not key.checkpoint
+                and context.config.metric_kind == "isotropic_uniform"
+                and _uniform_cpml_thickness(context) == 12
+                and not cpml.metallic_edges
+                and length // count >= self.window + 12
+            )
+            exchange = self.window * (2 if tensor else 1)
+            halo = exchange + (_halo_guard(module) if self.fixed else 2)
+            if length // count < halo:
+                raise _Unsupported("Temporal shards require sufficient halo depth")
+            if axis:
+                shapes = [
+                    *logical.values(),
+                    *(
+                        term.slab.shape
+                        for term in (*cpml.h_terms, *cpml.e_terms)
+                        if term.axis != axis or not self.fixed
+                    ),
+                ]
+                self.staging = (
+                    2
+                    * (exchange + 1)
+                    * sum(_face_bytes(shape, axis) for shape in shapes)
+                )
+        self.temporal = temporal
+        self.parts = tuple(
+            _Partition(logical, axis, length, begin, end, halo)
+            for begin, end in pairwise(self.edges)
+        )
+
+    def workspace(self, packet, effects, part, info, steps, available, reference):
+        """Use the same packet for admission and native allocation."""
+        args, attrs = packet[:2]
+        settings = dict(recorders=effects[2], scatters=effects[1])
+        shape = tuple(map(min, zip(*(field.shape for field in args[:6]), strict=True)))
+        band = 0
+        if getattr(self.module, "compiled_shard_resource_cuts", False):
+            settings.update(
+                partition_cut=part.cut, boundary_code=attrs["boundary_code"]
+            )
+            if (
+                self.fixed
+                and not part.axis
+                and self.temporal[1] % 8 == 0
+                and getattr(self.module, "compiled_rolling_tiles", False)
+            ):
+                band = _rolling_band(shape, info, steps)
+
+        def price(choice, **options):
+            span, depth, slots = choice
+            return self.module.moving_resource_plan(
+                args,
+                depth=depth,
+                raw_slots=slots,
+                macro_slab_count=span // depth,
+                **settings,
+                **options,
+            )
+
+        if not part.axis and not self.peer_packets:
+            attrs["allow_peer_packets"] = 0
+        resource = price(
+            self.temporal,
+            tensor=self.tensor,
+            **({"rolling_band": band} if band else {}),
+        )
+        if band:
+            envelope = None
+            if reference and resource.get("rolling_extra_bytes") is not None:
+                old = price(reference)
+                planes = sum(cut >= 0 for cut in part.cut[1:]) * (
+                    reference[0] - self.window
+                )
+                extra = planes * sum(_face_bytes(field.shape, 0) for field in args[:6])
+                envelope = (
+                    old["extra_gpu_bytes"] + old.get("field_frontier_bytes", 0) + extra
+                )
+            width, cost = _admit_rolling(
+                resource, prod(shape), band, available, envelope=envelope
+            )
+            if (
+                cost is not None
+                and width
+                and (not reference or width >= self.key.minimum_band)
+            ):
+                attrs["rolling_band"] = width
+                return int(cost)
+        if reference:
+            raise _RollingUnavailable
+        return int(resource["extra_gpu_bytes"])
+
+
 def _prepare_shards(
     simulation,
     module,
@@ -831,125 +927,29 @@ def _prepare_shards(
     temporal: tuple,
     reference: tuple,
 ) -> _ShardStepper:
-    from beamz.simulation import execute
     from beamz.simulation.compile import compile_program
-    from beamz.simulation.cuda.engine import _prepare as host
 
     devices, axis, cuda = key.devices, key.axis, key.cuda
     program = compile_program(
         simulation,
-        num_steps=min(256, simulation.num_steps),
+        num_steps=min(host._CHUNK_STEPS, simulation.num_steps),
         backend="cuda_streamed",
         native_preparation=True,
         native_options=cuda,
     )
     _validate(program, native_effects=bool(temporal))
-    context = execute.build_step_context(program, low_memory=True)
-    _validate(program, context, native_effects=bool(temporal))
-    local_program = program
-    tensor_payload = ()
-    tensor = bool(program.coefficients.e_inverse_offdiagonal.size)
-    if tensor:
-        if not temporal or not getattr(module, "compiled_temporal_tensor", False):
-            raise _Unsupported(
-                "Sharded tensor CUDA requires a tensor-capable temporal component"
-            )
-        coeffs, tensor_payload = host._host_tensor(context, program.coefficients)
-        local_program = replace(program, coefficients=coeffs)
-    logical = {
-        name: tuple(getattr(program.grid, name.capitalize()).shape) for name in _FIELDS
-    }
-    groups, scatter_sources = host._host_sources(
-        context, logical.__getitem__, index_dtype=np.int64
+    context, logical, groups, scatter_sources, coeffs, tensor_payload = (
+        host._resident_inputs(module, program, temporal=temporal)
     )
-    length = (min if temporal else max)(shape[axis] for shape in logical.values())
-    window = depth = slots = exchange = guard = 0
-    fast_cpml = False
-    if temporal:
-        from beamz.simulation.cuda.runtime import _uniform_cpml_thickness
-
-        window, depth, slots = temporal
-        thickness = _uniform_cpml_thickness(context)
-        fast_cpml = (
-            not tensor
-            and not key.checkpoint
-            and program.config.metric_kind == "isotropic_uniform"
-            and thickness == 12
-            and not context.boundary.cpml.metallic_edges
-            and length // len(devices) >= window + 12
-        )
-        guard = _halo_guard(module) if fast_cpml else 2
-        if tensor:
-            window, depth = 8, 4
-            temporal = window, depth, slots
-        exchange = 2 * window if tensor else window
-        if length // len(devices) < exchange + guard:
-            raise _Unsupported("Temporal shards require sufficient halo depth")
-    count = len(devices)
-    edges = tuple(rank * length // count for rank in range(count + 1))
-    parts = tuple(
-        _Partition(logical, axis, length, a, b, exchange + guard)
-        for a, b in pairwise(edges)
-    )
+    tensor = bool(tensor_payload)
+    local_program = replace(program, coefficients=coeffs) if tensor else program
+    plan = _ShardPlan(module, key, logical, context, temporal, tensor)
     initial = host._initial_state(simulation, program, logical=logical)
-    shards, payloads = [], []
+    shards, payloads, shard_recordings = [], [], []
     domain_measure = 0.0
-    reserve = 512 << 20
+    reserve = _RESERVE_BYTES
     remaining = {}
-    shard_recordings = []
-    neighbor_storage = not temporal and getattr(module, "compiled_shard_rows", False)
-    per_link_packets = (
-        temporal
-        and axis == 0
-        and getattr(module, "compiled_temporal_packet_links", False)
-    )
-    staging_per_peer = 0
-    if temporal and axis != 0:
-        cpml = program.boundary.cpml
-        faces = sum(_face_bytes(shape, axis) for shape in logical.values())
-        faces += sum(
-            _face_bytes(term.slab.shape, axis)
-            for term in (*cpml.h_terms, *cpml.e_terms)
-            if term.axis != axis or not fast_cpml
-        )
-        staging_per_peer = 2 * (exchange + 1) * faces
-
-    def workspace(
-        args, settings, band: int, cells: int, available: int
-    ) -> tuple[int, int]:
-        """Price the selected temporal exchange and bound rolling by the old footprint."""
-
-        def price(choice: tuple, **kwargs) -> dict:
-            span, d, raw = choice
-            return module.moving_resource_plan(
-                args,
-                depth=d,
-                raw_slots=raw,
-                macro_slab_count=span // d,
-                **settings,
-                **kwargs,
-            )
-
-        options = dict(rolling_band=band) if band else {}
-        plan = price(temporal, tensor=tensor, **options)
-        width, storage = 0, None
-        if band:
-            envelope = None
-            if reference and plan.get("rolling_extra_bytes") is not None:
-                # The old workspace also includes the removed halo planes.
-                old = price(reference)
-                neighbors = sum(i >= 0 for i in settings["partition_cut"][1:])
-                plane = sum(_face_bytes(f.shape, 0) for f in args[:6])
-                extra = plane * neighbors * (reference[0] - window)
-                envelope = (
-                    old["extra_gpu_bytes"] + old.get("field_frontier_bytes", 0) + extra
-                )
-            width, storage = _admit_rolling(
-                plan, cells, band, available, envelope=envelope
-            )
-        if reference and (not width or width < key.minimum_band):
-            raise _RollingUnavailable
-        return width, int(plan["extra_gpu_bytes"] if storage is None else storage)
+    neighbor_storage = plan.neighbor_storage
 
     def close(owner, device: int) -> None:
         with _on_device(module, device):
@@ -958,11 +958,11 @@ def _prepare_shards(
     table = host._coefficient_table(simulation, module)
     lossless = frozenset() if tensor_payload else host._lossless_axes(program.grid)
     ranks = (-1, *devices, -1)
-    for rank, (ordinal, part) in enumerate(zip(devices, parts, strict=True)):
+    for rank, (ordinal, part) in enumerate(zip(devices, plan.parts, strict=True)):
         with _on_device(module, ordinal):
             neighbors = ranks[rank], ranks[rank + 2]
             staged = (True, True)
-            if neighbor_storage or staging_per_peer:
+            if neighbor_storage or plan.staging:
                 staged = tuple(
                     peer >= 0 and not module._has_direct_exchange(ordinal, peer)
                     for peer in neighbors
@@ -976,8 +976,8 @@ def _prepare_shards(
                 part,
                 staged,
                 _local_coefficients(local_program, table, part, lossless),
-                fixed_cpml=fast_cpml,
-                window=window,
+                fixed_cpml=plan.fixed,
+                window=plan.window,
                 tensor_payload=tensor_payload,
                 scatter_sources=scatter_sources,
             )
@@ -992,38 +992,21 @@ def _prepare_shards(
             if diagnostics is not None:
                 payload += diagnostics[3]
             info = module.device_info()
-            budget = cuda.budget or int(info["total_memory_bytes"] * 0.9)
             available = min(
-                remaining.get(ordinal, budget - reserve),
+                remaining.get(ordinal, _effective_budget(info, cuda.budget) - reserve),
                 info["free_memory_bytes"] - reserve,
             )
             if temporal:
-                payload += staging_per_peer * sum(staged)
-                shape = tuple(map(min, zip(*(f.shape for f in args[:6]), strict=True)))
-                settings: dict[str, Any] = dict(recorders=recorders, scatters=scatters)
-                if getattr(module, "compiled_shard_resource_cuts", False):
-                    settings.update(
-                        partition_cut=part.cut, boundary_code=attrs["boundary_code"]
-                    )
-                rolling = (
-                    fast_cpml
-                    and axis == 0
-                    and "partition_cut" in settings
-                    and depth % 8 == 0
-                    and getattr(module, "compiled_rolling_tiles", False)
+                payload += plan.staging * sum(staged)
+                payload += plan.workspace(
+                    packet,
+                    effects,
+                    part,
+                    info,
+                    simulation.num_steps,
+                    available - payload,
+                    reference,
                 )
-                band = (
-                    _rolling_band(shape, info, simulation.num_steps) if rolling else 0
-                )
-                width, cost = workspace(
-                    args, settings, band, prod(shape), available - payload
-                )
-                if width:
-                    attrs = dict(attrs, rolling_band=width)
-                payload += cost
-                if axis == 0 and not per_link_packets:
-                    # Older binaries can still exchange dense faces without scratch.
-                    attrs = dict(attrs, allow_peer_packets=0)
             if payload > available:
                 raise MemoryError(
                     f"CUDA shard {rank} needs {payload} bytes plus {reserve} reserve"
@@ -1038,7 +1021,7 @@ def _prepare_shards(
             )
             resources.callback(close, owner, ordinal)
             if local_tensor or recorders or scatters:
-                owner.configure_effects(local_tensor, scatters, recorders, window)
+                owner.configure_effects(local_tensor, scatters, recorders, plan.window)
             if not temporal:
                 owner._configure_shard(
                     geometry, *((neighbors,) if neighbor_storage else ())
@@ -1061,9 +1044,9 @@ def _prepare_shards(
             del packet, args, geometry
     layout = ()
     if temporal:
-        spans = tuple((p.lo, p.begin, p.end) for p in parts)
-        layout = (spans, axis, *temporal)
-        if per_link_packets:
+        spans = tuple((part.lo, part.begin, part.end) for part in plan.parts)
+        layout = (spans, axis, *plan.temporal)
+        if plan.peer_packets:
             layout += (_admit_peer_packets(devices, remaining, payloads, module),)
     return _ShardStepper(
         module=module,
@@ -1071,7 +1054,7 @@ def _prepare_shards(
         initial=initial,
         shards=tuple(shards),
         domain_measure=domain_measure,
-        edges=edges,
+        edges=plan.edges,
         payloads=tuple(payloads),
         temporal=layout,
         recordings=tuple(shard_recordings),
@@ -1095,12 +1078,6 @@ def _run_shards(
 ):
     import jax
 
-    from beamz.simulation.cuda.engine._runtime import (
-        _device_ownership,
-        _reserve,
-        _run_native,
-    )
-
     progress_callback = options.get("progress_callback")
     adaptive = options.get("termination") is not None
     if progress_callback is not None and options.get("wall_start") is None:
@@ -1108,7 +1085,10 @@ def _run_shards(
     checkpoint = segment is not None
     infos = {ordinal: module.device_info(ordinal) for ordinal in set(devices)}
     uuids = tuple(sorted({str(info["uuid"]) for info in infos.values()}))
-    with _device_ownership(uuids) as stack, jax.default_device(jax.devices("cpu")[0]):
+    with (
+        runtime._device_ownership(uuids) as stack,
+        jax.default_device(jax.devices("cpu")[0]),
+    ):
         cuda = cuda or _CudaOptions.from_env()
         key = _ShardKey(
             cuda,
@@ -1144,7 +1124,7 @@ def _run_shards(
                 raise _Unsupported("The admitted rolling band underfills this GPU")
             return prepare(temporal)
 
-        owner, reused = _reserve(
+        owner, reused = runtime._reserve(
             stack, simulation, set(uuids), lambda owner: owner.key == key, create
         )
         stepper = cast(_ShardStepper, owner)
@@ -1157,7 +1137,7 @@ def _run_shards(
             if progress_callback is not None and stepper.temporal
             else 1
         )
-        return _run_native(
+        return runtime._run_native(
             stepper,
             simulation,
             alignment=alignment,

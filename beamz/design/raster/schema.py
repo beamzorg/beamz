@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import operator
 from dataclasses import dataclass
+from itertools import count
 from typing import Any, Iterable
 
 import numpy as np
 
+from beamz.design.core import _polygon_parts
 from beamz.design.grid import RectilinearGrid as Grid
 from beamz.design.materials import Material
 
@@ -43,6 +45,20 @@ def _points(values: Iterable[Iterable[float]], dimensions: int) -> list[list[flo
 class Polygon:
     exterior: tuple[tuple[float, float], ...]
     holes: tuple[tuple[tuple[float, float], ...], ...] = ()
+
+    def _area(self):
+        from shapely.geometry import Polygon as ShapelyPolygon
+
+        return ShapelyPolygon(self.exterior, self.holes)
+
+    @classmethod
+    def _from_area(cls, area):
+        return [cls(vertices, holes) for vertices, holes in _polygon_parts(area)]
+
+    def _extrude(self, lower, upper, angle=0.0, reference=0.0):
+        if angle:
+            return TaperedExtrudedPolygon(self, lower, upper, angle, reference)
+        return ExtrudedPolygon(self, lower, upper)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -97,14 +113,25 @@ class Cylinder:
 
 
 @dataclass(frozen=True, slots=True)
-class ExtrudedPolygon:
+class _Extrusion:
     polygon: Polygon
     z_min: float
     z_max: float
 
-    def to_dict(self) -> dict[str, Any]:
+    @property
+    def _growth(self):
+        return 0.0
+
+    def _bounds(self):
+        xy = np.asarray(self.polygon.exterior)
+        growth = self._growth
+        return np.r_[xy.min(axis=0) - growth, self.z_min], np.r_[
+            xy.max(axis=0) + growth, self.z_max
+        ]
+
+    def _spec(self, kind):
         return {
-            "type": "extruded_polygon",
+            "type": kind,
             "polygon": self.polygon.to_dict(),
             "z_min": float(self.z_min),
             "z_max": float(self.z_max),
@@ -112,22 +139,40 @@ class ExtrudedPolygon:
 
 
 @dataclass(frozen=True, slots=True)
-class TaperedExtrudedPolygon:
-    polygon: Polygon
-    z_min: float
-    z_max: float
+class ExtrudedPolygon(_Extrusion):
+    def to_dict(self) -> dict[str, Any]:
+        return self._spec("extruded_polygon")
+
+
+@dataclass(frozen=True, slots=True)
+class TaperedExtrudedPolygon(_Extrusion):
     sidewall_angle_degrees: float
     width_to_z: float = 0.0
 
+    @property
+    def _growth(self):
+        height = self.z_max - self.z_min
+        slope = np.tan(np.radians(self.sidewall_angle_degrees))
+        return max(
+            0.0,
+            height * self.width_to_z * slope,
+            -height * (1 - self.width_to_z) * slope,
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
-            "type": "tapered_extruded_polygon",
-            "polygon": self.polygon.to_dict(),
-            "z_min": float(self.z_min),
-            "z_max": float(self.z_max),
+            **self._spec("tapered_extruded_polygon"),
             "sidewall_angle_degrees": float(self.sidewall_angle_degrees),
             "width_to_z": float(self.width_to_z),
         }
+
+
+def _validate_integers(values, name):
+    if np.issubdtype(values.dtype, np.floating):
+        if not np.isfinite(values).all() or np.any(values != np.floor(values)):
+            raise ValueError(f"{name} must be finite integers.")
+    elif not np.issubdtype(values.dtype, np.integer):
+        raise TypeError(f"{name} must use an integer numeric dtype.")
 
 
 def _mesh_arrays(vertices: Any, triangles: Any) -> tuple[np.ndarray, np.ndarray]:
@@ -139,11 +184,7 @@ def _mesh_arrays(vertices: Any, triangles: Any) -> tuple[np.ndarray, np.ndarray]
         raise ValueError("Mesh triangles must have shape (M, 3).")
     if not np.isfinite(vertices).all():
         raise ValueError("Mesh vertices must be finite.")
-    if np.issubdtype(triangles.dtype, np.floating):
-        if not np.isfinite(triangles).all() or np.any(triangles != np.floor(triangles)):
-            raise ValueError("Mesh triangle indices must be finite integers.")
-    elif not np.issubdtype(triangles.dtype, np.integer):
-        raise TypeError("Mesh triangle indices must use an integer dtype.")
+    _validate_integers(triangles, "Mesh triangle indices")
     if np.any(triangles < 0) or np.any(triangles > np.iinfo(np.uint32).max):
         raise ValueError("Mesh triangle indices must fit in uint32.")
     return vertices, triangles.astype(np.uint32, copy=False)
@@ -164,14 +205,18 @@ class MeshInspection:
 
     @property
     def topology_is_valid(self) -> bool:
-        return not any(
-            (
-                self.boundary_edges,
-                self.nonmanifold_edges,
-                self.inconsistent_edges,
-                self.degenerate_triangles,
-                self.self_intersections,
-            )
+        return not self._issues()
+
+    def _issues(self):
+        fields = (
+            "boundary_edges",
+            "nonmanifold_edges",
+            "inconsistent_edges",
+            "degenerate_triangles",
+            "self_intersections",
+        )
+        return tuple(
+            f"{name}={value}" for name in fields if (value := getattr(self, name))
         )
 
 
@@ -223,19 +268,12 @@ class Scene:
 
     def to_dict(self) -> dict[str, Any]:
         used_ids = {obj.id for obj in self.objects if obj.id}
-        next_id = 1
+        available = (number for number in count(1) if number not in used_ids)
         objects = []
         for obj in self.objects:
-            object_id = _integer(obj.id, "Object ID")
-            if object_id == 0:
-                while next_id in used_ids:
-                    next_id += 1
-                object_id = next_id
-                used_ids.add(object_id)
-                next_id += 1
             objects.append(
                 {
-                    "id": object_id,
+                    "id": _integer(obj.id, "Object ID") or next(available),
                     "material_id": _integer(obj.material_id, "Material ID"),
                     "priority": int(obj.priority),
                     "geometry": obj.geometry.to_dict(),
@@ -268,9 +306,4 @@ class Scene:
         """
         from .engine import rasterize
 
-        return rasterize(
-            self,
-            grid,
-            options=options,
-            cache_directory=cache_directory,
-        )
+        return rasterize(self, grid, options=options, cache_directory=cache_directory)

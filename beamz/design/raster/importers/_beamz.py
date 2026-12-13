@@ -5,29 +5,23 @@ from typing import Any
 import numpy as np
 
 from beamz._cache_tokens import HashToken, cache_token
+from beamz.design import structures
 
 from ..schema import (
     Box,
     Cylinder,
-    ExtrudedPolygon,
     Material,
     Object,
     Polygon,
     Scene,
     Sphere,
-    TaperedExtrudedPolygon,
 )
-
-
-def _material(value: Any) -> Material:
-    if isinstance(value, Material):
-        return value
-    epsilon_r, mu_r, conductivity = value.get_sample(0.0, 0.0, None)
-    return Material(
-        epsilon_r=epsilon_r,
-        mu_r=mu_r,
-        conductivity=conductivity,
-    )
+from ..schema import (
+    ExtrudedPolygon as ExtrudedPolygon,
+)
+from ..schema import (
+    TaperedExtrudedPolygon as TaperedExtrudedPolygon,
+)
 
 
 def _same_coordinate(first: float, second: float) -> bool:
@@ -57,14 +51,16 @@ def from_beamz(
     material_ids: dict[HashToken, int] = {}
 
     def add_material(value: Any) -> int:
-        material = _material(value)
+        material = (
+            value
+            if isinstance(value, Material)
+            else Material(*value.get_sample(0.0, 0.0, None))
+        )
         key = cache_token(material.cache_spec())
         if key not in material_ids:
             material_ids[key] = len(materials)
             materials.append(material)
         return material_ids[key]
-
-    from beamz.design import structures
 
     background_id = add_material(design.background)
     objects = []
@@ -107,31 +103,24 @@ def from_beamz(
             else:
                 # Only continue full edges on a padded side. An isolated
                 # vertex on the boundary stays at its physical coordinate.
-                points = [[float(x), float(y)] for x, y, *_ in item.vertices]
+                vertices, holes = structures._outline(item)
+                if len(vertices) < 3:
+                    raise TypeError(
+                        f"Unsupported BeamZ structure {type(item).__name__}."
+                    )
+                points = list(map(list, vertices))
                 for axis in (0, 1):
                     edge = physical_size[axis]
                     if edge == padded_size[axis]:
                         continue
                     on_edge = [_same_coordinate(p[axis], edge) for p in points]
-                    for i, here in enumerate(on_edge):
-                        if here and on_edge[i - 1]:
-                            points[i - 1][axis] = points[i][axis] = padded_size[axis]
-                vertices = tuple((x, y) for x, y in points)
-                holes = tuple(
-                    tuple((float(x), float(y)) for x, y, *_ in ring)
-                    for ring in getattr(item, "interiors", ())
+                    for end_index, here in enumerate(on_edge):
+                        if here and on_edge[end_index - 1]:
+                            points[end_index - 1][axis] = padded_size[axis]
+                            points[end_index][axis] = padded_size[axis]
+                vertices = tuple((px, py) for px, py in points)
+                geometry = Polygon(vertices, holes)._extrude(
+                    z, end, sidewall, float(getattr(item, "width_to_z", 0.0) or 0.0)
                 )
-                if len(vertices) < 3:
-                    raise TypeError(
-                        f"Unsupported BeamZ structure {type(item).__name__}."
-                    )
-                polygon = Polygon(vertices, holes)
-                if sidewall:
-                    reference = float(getattr(item, "width_to_z", 0.0) or 0.0)
-                    geometry = TaperedExtrudedPolygon(
-                        polygon, z, end, sidewall, reference
-                    )
-                else:
-                    geometry = ExtrudedPolygon(polygon, z, end)
         objects.append(Object(geometry, material_id, index, index))
     return Scene(tuple(materials), tuple(objects), background_id)

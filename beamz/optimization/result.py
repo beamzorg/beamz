@@ -80,11 +80,9 @@ class InverseDesignResult:
 
     @property
     def schedule_history(self):
-        return (
-            ()
-            if self.schedule is None
-            else tuple(self.schedule.values(i) for i in range(self.completed_steps))
-        )
+        if self.schedule is None:
+            return ()
+        return tuple(map(self.schedule.values, range(self.completed_steps)))
 
     def to_simulation(self, index=-1):
         beta = self.beta if self.schedule is None else self.settings(index)["beta"]
@@ -125,24 +123,18 @@ class InverseDesignResult:
     def _append(
         self, params, optimizer_state, record, *, gradient=None, snapshots=False
     ):
-        params = _readonly_array(params)
+        def capture(history, value):
+            current = _readonly_array(value)
+            return (*history, current) if snapshots else (current,)
+
+        initial = self.initial_objective
         return replace(
             self,
-            params=(*self.params, params) if snapshots else (params,),
+            params=capture(self.params, params),
             optimizer_state=optimizer_state,
             history=(*self.history, record),
-            grad=()
-            if gradient is None
-            else (
-                (*self.grad, _readonly_array(gradient))
-                if snapshots
-                else (_readonly_array(gradient),)
-            ),
-            initial_objective=(
-                record.objective_before
-                if self.initial_objective is None
-                else self.initial_objective
-            ),
+            grad=() if gradient is None else capture(self.grad, gradient),
+            initial_objective=record.objective_before if initial is None else initial,
         )
 
     def save(self, path):
@@ -203,7 +195,7 @@ def load_result(
                 raise ValueError(
                     "Checkpoint belongs to a different design or a different optimization problem."
                 )
-        params, grads = np.array(saved["params"]), np.array(saved["grad"])
+        params, grads = saved["params"], saved["grad"]
         try:
             history = tuple(OptimizationStep(**h) for h in meta["history"])
             n = len(history)
@@ -219,35 +211,31 @@ def load_result(
         if params.ndim != len(shape) + 1 or not 1 <= len(params) <= n + 1:
             raise ValueError("Invalid checkpoint parameter history.")
         check_density(params, (len(params), *shape), "Checkpoint parameters")
-        if (
-            grads.shape != (0,)
-            and (
-                grads.ndim != len(shape) + 1
-                or grads.shape[1:] != shape
-                or not 0 <= len(grads) <= n
-            )
-        ) or not np.isfinite(grads).all():
+        valid_shape = grads.shape == (0,) or (
+            grads.ndim == len(shape) + 1
+            and grads.shape[1:] == shape
+            and len(grads) <= n
+        )
+        if not valid_shape or not np.isfinite(grads).all():
             raise ValueError("Invalid checkpoint gradient shape or values.")
         parameters = (
             prepare_parameters(params[-1])
             if prepare_parameters is not None
             else jax.numpy.asarray(params[-1], dtype=jax.numpy.float32)
         )
+        template = optimizer.init(parameters)
         state = load_optimizer_state(
-            saved,
-            optimizer.init(parameters),
-            count=meta["leaf_count"],
-            prefix="opt_",
+            saved, template, count=meta["leaf_count"], prefix="opt_"
         )
     total = meta.get("total_steps")
     if total is not None and not 0 <= n <= total:
         raise ValueError("Checkpoint history exceeds its continuation schedule.")
     return InverseDesignResult(
         design,
-        tuple(_readonly_array(v) for v in params),
+        tuple(map(_readonly_array, params)),
         state,
         history,
-        tuple(_readonly_array(v) for v in grads),
+        tuple(map(_readonly_array, grads)),
         fingerprint,
         schedule,
         meta.get("initial_objective"),

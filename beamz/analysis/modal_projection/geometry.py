@@ -7,21 +7,16 @@ from typing import Any, cast
 import numpy as np
 
 from beamz import lattice
-from beamz.analysis._coordinates import _component_coordinates
 from beamz.analysis.data import AnalysisData, static_fields
-from beamz.const import LIGHT_SPEED, µm
+from beamz.const import LIGHT_SPEED
 from beamz.design.grid import Axis
 from beamz.devices._placement import _monitor_plane
 
 
 def _grid_shape(sim):
-    if isinstance(sim, AnalysisData):
-        return sim.coordinates.fields.grid_shape
-    fields = static_fields(sim)
+    fields = static_fields(sim.coordinates if isinstance(sim, AnalysisData) else sim)
     shape = getattr(fields, "grid_shape", None)
-    if shape is not None:
-        return tuple(map(int, shape))
-    return tuple(map(int, np.asarray(fields.permittivity).shape))
+    return np.shape(fields.permittivity) if shape is None else tuple(map(int, shape))
 
 
 def _analysis_grid(sim):
@@ -50,8 +45,7 @@ def _monitor_projection_phase(component, frequencies, dt):
     Therefore E has tau = 0 and H has tau = -dt/2.
     """
     freq_arr = np.atleast_1d(np.asarray(frequencies, dtype=float))
-    comp = str(component)
-    if comp.startswith("H"):
+    if str(component).startswith("H"):
         return np.exp(-1j * np.pi * freq_arr * float(dt))
     return np.ones_like(freq_arr, dtype=np.complex128)
 
@@ -65,9 +59,8 @@ def _modal_projection_spatial_phase(component, frequencies, plane_delay_s):
     to that H reference plane.
     """
     freq_arr = np.atleast_1d(np.asarray(frequencies, dtype=float))
-    comp = str(component)
     delay = float(plane_delay_s)
-    if comp.startswith("E") and delay != 0.0:
+    if str(component).startswith("E") and delay != 0.0:
         return np.exp(1j * 2.0 * np.pi * freq_arr * delay)
     return np.ones_like(freq_arr, dtype=np.complex128)
 
@@ -81,15 +74,13 @@ def _modal_projection_plane_delay_s(sim, spec, frequency, mode_neff):
         return 0.0
     freq = float(frequency)
     neff = float(np.real(np.asarray(mode_neff)))
-    if not 0.0 < freq < np.inf:
-        return 0.0
-    if not 0.0 < neff < np.inf:
+    if not (0.0 < freq < np.inf and 0.0 < neff < np.inf):
         return 0.0
     grid = _analysis_grid(sim)
     if grid is not None and grid.metric_kind_for(("x", "y")) != "isotropic_uniform":
         axis = cast(Axis, str(getattr(spec, "axis", "x")))
         center = tuple(map(float, getattr(spec, "center", (0.0, 0.0, 0.0))))
-        coordinate = center[{"x": 0, "y": 1, "z": 2}[axis]]
+        coordinate = center["xyz".index(axis)]
         index = int(np.argmin(np.abs(np.asarray(grid.centers(axis)) - coordinate)))
         d_axis = float(grid.cell_widths(axis)[index])
     else:
@@ -101,12 +92,20 @@ def _modal_projection_plane_delay_s(sim, spec, frequency, mode_neff):
 
 
 def _apply_modal_projection_spatial_phase(component, values, frequency, projection):
-    phase = _modal_projection_spatial_phase(
-        component,
-        np.asarray([float(frequency)], dtype=float),
-        float(projection.get("modal_plane_delay_s", 0.0)),
-    )[0]
-    return np.asarray(values, dtype=np.complex128) * phase
+    delay = float(projection.get("modal_plane_delay_s", 0.0))
+    samples = np.asarray(values, dtype=np.complex128)
+    return (
+        samples * _modal_projection_spatial_phase(component, frequency, delay)[0]
+        if delay
+        else samples
+    )
+
+
+def _projection_components(projection):
+    return projection.get("components") or (
+        projection["e_component"],
+        projection["h_component"],
+    )
 
 
 def _mode_components_for_port(spec):
@@ -140,18 +139,12 @@ def _clamp_monitor_grid_index(idx, limit):
     return max(0, min(int(idx), limit - 1))
 
 
-def _component_shape(sim, component):
-    if isinstance(sim, AnalysisData):
-        return sim.coordinates.fields.component_shapes[component]
-    fields = static_fields(sim)
-    shapes = getattr(fields, "component_shapes", None)
-    if shapes is not None:
-        return tuple(map(int, shapes[component]))
-    return tuple(map(int, np.asarray(getattr(fields, component)).shape))
-
-
 def _monitor_indices(sim: Any, monitor: Any, component: str) -> tuple:
-    shape = _component_shape(sim, component)
+    fields = static_fields(sim.coordinates if isinstance(sim, AnalysisData) else sim)
+    shapes = getattr(fields, "component_shapes", None)
+    shape = (
+        np.shape(getattr(fields, component)) if shapes is None else shapes[component]
+    )
     indices = monitor.get_grid_slice_3d(*[sim.resolution] * 3, shape)
     return tuple(
         _clamp_monitor_grid_index(index, limit)
@@ -162,8 +155,8 @@ def _monitor_indices(sim: Any, monitor: Any, component: str) -> tuple:
 def _indexed_coordinates(
     sim: Any, component: str, index: tuple, axis: str, grid: Any
 ) -> tuple[np.ndarray, np.ndarray]:
-    coords = _component_coordinates(
-        component, _grid_shape(sim), float(sim.resolution / µm), grid
+    coords = lattice._component_coordinates_m(
+        component, _grid_shape(sim), sim.resolution, grid
     )
     first, second = lattice.plane_axes_3d(axis)
 
@@ -196,7 +189,7 @@ def _monitor_analysis_plane_3d(
     else:
         indices = {
             name: _monitor_indices(sim, monitor, name)
-            for name in ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
+            for name in lattice._FIELD_COMPONENTS
         }
         if component is None:
             snapped = monitor.get_snapped_region(

@@ -4,6 +4,41 @@ import numpy as np
 import pytest
 
 import beamz as bz
+from beamz.const import EPS_0, MU_0
+from beamz.design import MaterialGrid
+
+
+def test_plane_wave_coefficients_keep_primal_and_dual_scaling_before_rounding():
+    shape = (8, 8, 8)
+    edges = [np.arange(9) * spacing for spacing in (20e-9, 23e-9, 26e-9)]
+    grid = bz.RectilinearGrid(*edges)
+    materials = MaterialGrid(
+        np.full(shape, 2.25), np.zeros(shape), np.ones(shape), 20e-9, shape, grid=grid
+    )
+    source = bz.PlaneWaveSource(
+        center=tuple(axis[4] for axis in edges),
+        size=(0, edges[1][-1], edges[2][-1]),
+        direction="+x",
+        background_index=1.5,
+        source_time=bz.GaussianPulse(5e14, 2e14),
+    )
+    simulation = bz.Simulation(
+        material_grid=materials,
+        sources=[source],
+        boundaries=[bz.PEC()],
+        time=np.arange(4) * grid.cfl_time_step(0.6),
+    )
+    specs = simulation.compile(backend="jax").sources
+    coefficients = {spec.component: spec.coeff for spec in specs}
+    impedance = np.sqrt(MU_0 / EPS_0) / source.background_index
+    area = edges[1][-1] * edges[2][-1]
+    amplitude = np.sqrt(2 * source.power * impedance / area)
+    primal = edges[0][4] - edges[0][3]
+    dual = (edges[0][5] - edges[0][3]) / 2
+    magnetic = amplitude * simulation.dt / (MU_0 * primal)
+    electric = amplitude * simulation.dt / (impedance * EPS_0 * 2.25 * dual)
+    np.testing.assert_array_equal(coefficients["Hz"], np.float32(magnetic))
+    np.testing.assert_array_equal(coefficients["Ey"], np.float32(electric))
 
 
 @pytest.mark.parametrize("axis", ["x", "y", "z"])

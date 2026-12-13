@@ -7,10 +7,13 @@ import json
 import os
 import uuid
 import zipfile
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import numpy as np
+
+from beamz.design.anisotropic import packed_to_matrix
+from beamz.design.discretization import _SMOOTHING
 
 from . import _native  # type: ignore[attr-defined]
 from .result import RasterResult
@@ -40,7 +43,7 @@ class RasterOptions:
         choices = {
             "metal_smoothing": {"staircase", "inherit"},
             "quality": {"fast", "balanced", "reference"},
-            "smoothing": {"volume", "farjadpour_diagonal", "farjadpour_full"},
+            "smoothing": _SMOOTHING,
             "components": {"all", "two_dimensional_tm", "two_dimensional_te"},
         }
         for name, allowed in choices.items():
@@ -75,8 +78,7 @@ def staircase_materials(scene: Scene, options: RasterOptions) -> tuple[int, ...]
                 frequency = sum(material.frequency_range) / 2
             minimum = float(np.real(material.eps_model(frequency)))
         else:
-            xx, yy, zz, xy, xz, yz = material.epsilon_r
-            minimum = np.linalg.eigvalsh(((xx, xy, xz), (xy, yy, yz), (xz, yz, zz)))[0]
+            minimum = np.linalg.eigvalsh(packed_to_matrix(material.epsilon_r))[0]
         if minimum < 1:
             metals.append(index)
     return tuple(metals)
@@ -173,13 +175,9 @@ class CompiledScene:
                 {
                     "schema": _CACHE_SCHEMA_VERSION,
                     "engine": _ENGINE_VERSION,
-                    "quality": options.quality,
-                    "smoothing": options.smoothing,
+                    **asdict(options),
                     "components": components,
-                    "metal_smoothing": options.metal_smoothing,
-                    "reference_frequency": options.reference_frequency,
                     "staircase_materials": metals,
-                    "periodic_axes": options.periodic_axes,
                 },
                 sort_keys=True,
             ).encode()

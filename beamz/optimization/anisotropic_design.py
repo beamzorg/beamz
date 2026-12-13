@@ -28,6 +28,9 @@ fraction, exactly like the scalar topology binding.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from functools import partial
+from itertools import accumulate
+from operator import mul
 
 import jax
 import jax.numpy as jnp
@@ -48,6 +51,8 @@ from beamz.design.anisotropic import (
 )
 from beamz.design.discretization import _has_cross_terms
 from beamz.design.materials import Material
+
+from ._validation import _density_shape
 
 
 def _validate_design_material(material, name: str) -> None:
@@ -92,12 +97,9 @@ def validate_design_materials(materials) -> tuple:
     materials = tuple(materials)
     if len(materials) < 2:
         raise ValueError("A design region needs at least two materials.")
-    names = (
-        ("material_min", "material_max")
-        if len(materials) == 2
-        else tuple(f"materials[{k}]" for k in range(len(materials)))
-    )
-    for material, name in zip(materials, names, strict=True):
+    endpoints = ("material_min", "material_max")
+    for index, material in enumerate(materials):
+        name = endpoints[index] if len(materials) == 2 else f"materials[{index}]"
         _validate_design_material(material, name)
     return materials
 
@@ -109,11 +111,9 @@ def solid_fractions(rho, count: int) -> list:
     ``count - 1`` channels otherwise. ``Q_k`` is the fraction of the cell
     holding material ``k`` or a later one.
     """
-    channels = [rho] if count == 2 else [rho[k] for k in range(count - 1)]
-    fractions = [channels[0]]
-    for channel in channels[1:]:
-        fractions.append(fractions[-1] * channel)
-    return fractions
+    if count == 2:
+        return [rho]
+    return list(accumulate((rho[index] for index in range(count - 1)), mul))
 
 
 def material_weights(rho, count: int) -> list:
@@ -185,9 +185,7 @@ class AnisotropicDesignBinding:
     @property
     def density_shape(self) -> tuple[int, ...]:
         """Physical density shape: the mask, with ``K - 1`` channels for K > 2."""
-        if len(self.materials) == 2:
-            return self.mask.shape
-        return (len(self.materials) - 1, *self.mask.shape)
+        return _density_shape(self.mask.shape, len(self.materials))
 
     @property
     def min_permittivity(self) -> float:
@@ -240,16 +238,19 @@ class AnisotropicDesignBinding:
         design = self._design_cell(rho, jnp) * jnp.asarray(self.mask, jnp.float32)
         out = {}
         for support, base in self.base_supports.items():
-            shape = base.shape[1:]
-            sampled = jax.vmap(
-                lambda v, support=support, shape=shape: collocate_yee_component(
-                    v, "Cell", support, shape
-                )
-            )(design)
-            out[support] = (
-                jnp.asarray(base) * (1.0 - self.mask_supports[support]) + sampled
+            sample = partial(
+                collocate_yee_component,
+                source="Cell",
+                target=support,
+                target_shape=base.shape[1:],
             )
+            fixed = jnp.asarray(base) * (1.0 - self.mask_supports[support])
+            out[support] = fixed + jax.vmap(sample)(design)
         return out
+
+    def _diagonal(self, supports):
+        for component in self.components:
+            yield component, supports[component][lattice._axis_index(component)]
 
     # -- compile-time grid --------------------------------------------------
 
@@ -274,8 +275,8 @@ class AnisotropicDesignBinding:
         indices = [lattice._axis_index(c) for c in self.components]
         grid = self.material_grid
         yee_materials = dict(grid.yee_materials)
-        for c in self.components:
-            yee_materials[lattice._TENSOR[c]] = supports[c][lattice._axis_index(c)]
+        for component, values in self._diagonal(supports):
+            yee_materials[lattice._TENSOR[component]] = values
         full = _has_cross_terms(supports.values())
         yee_tensors = dict(grid.yee_tensors)
         if full:
@@ -312,8 +313,7 @@ class AnisotropicDesignBinding:
         if not coefficients.e_inverse_offdiagonal.size:
             from beamz.simulation.differentiable import _bind_permittivity
 
-            values = ((c, supports[c][lattice._axis_index(c)]) for c in self.components)
-            return _bind_permittivity(program, values)
+            return _bind_permittivity(program, self._diagonal(supports))
         updates = {}
         for c in self.components:
             inverse = inverse_permittivity_components(supports[c], xp=jnp)

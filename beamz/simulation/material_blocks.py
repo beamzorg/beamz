@@ -7,6 +7,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from beamz._region_array import _material_tiles, flat_tiles
+
 BLOCK_SIZE = 32
 
 
@@ -51,13 +53,11 @@ class MaterialBlocks:
 
     def dense(self):
         """Gather at use sites so XLA can fuse reads into the field update."""
-        if self.headers.dtype == np.uint8:
-            return jnp.asarray(self.values)[jnp.asarray(self.headers)].reshape(
-                self.shape
-            )
-        linear = jnp.arange(self.size, dtype=jnp.int32)
-        header = jnp.asarray(self.headers)[linear >> 5]
-        index = jnp.where(header < 0, ~header, header + (linear & 31))
+        index = jnp.asarray(self.headers)
+        if index.dtype != np.uint8:
+            linear = jnp.arange(self.size, dtype=jnp.int32)
+            header = index[linear >> 5]
+            index = jnp.where(header < 0, ~header, header + (linear & 31))
         return jnp.asarray(self.values)[index].reshape(self.shape)
 
 
@@ -79,39 +79,37 @@ def compact_material(value):
         or not array.size
         or array.dtype.kind != "f"
         or array.dtype.itemsize not in (4, 8)
-        or not np.isfinite(array).all()
     ):
         return value
-    bits = array.ravel().view(np.uint32 if array.dtype.itemsize == 4 else np.uint64)
-    if np.all(bits == bits[0]):
-        return array.ravel()[0].copy()
     # A byte map uses one gather instead of two dependent gathers. Padding the
     # table to 256 entries proves every uint8 index is in bounds to XLA.
+    bits = array.view(np.uint32 if array.dtype.itemsize == 4 else np.uint64)
     table = np.empty(0, dtype=bits.dtype)
-    chunk = 1 << 20
-    for start in range(0, bits.size, chunk):
-        table = np.union1d(table, np.unique(bits[start : start + chunk]))
-        if table.size > 256:
-            break
+    for block in _material_tiles(array):
+        if not np.isfinite(block).all():
+            return value
+        if table.size <= 256:
+            table = np.union1d(table, np.unique(block.view(bits.dtype)))
+    if table.size == 1:
+        return table.view(array.dtype)[0]
     if table.size <= 256 and bits.size + 256 * array.itemsize <= 0.75 * array.nbytes:
-        codes = np.empty(bits.size, dtype=np.uint8)
-        for start in range(0, bits.size, chunk):
-            codes[start : start + chunk] = np.searchsorted(
-                table, bits[start : start + chunk]
-            )
+        codes = np.empty(bits.shape, dtype=np.uint8)
+        for part in flat_tiles(bits.shape, np.intp):
+            codes[part] = np.searchsorted(table, bits[part])
         pool = np.pad(table, (0, 256 - table.size), mode="edge").view(array.dtype)
-        return MaterialBlocks(pool, codes, array.shape)
-    pages = np.pad(bits, (0, -bits.size % BLOCK_SIZE), mode="edge").reshape(
-        -1, BLOCK_SIZE
-    )
-    constant = np.all(pages == pages[:, :1], axis=1)
+        return MaterialBlocks(pool, codes.ravel(), array.shape)
+    if array.size >= np.iinfo(np.int32).max:
+        return value
+    if padding := -bits.size % BLOCK_SIZE:
+        bits = np.pad(bits.ravel(), (0, padding), mode="edge")
+    pages = bits.reshape(-1, BLOCK_SIZE)
+    constant = pages.min(axis=1) == pages.max(axis=1)
     constants = np.unique(pages[constant, 0])
     mixed_count = np.count_nonzero(~constant)
     pool_size = constants.size + BLOCK_SIZE * mixed_count
     if (
         pool_size * array.itemsize + constant.size * 4 > 0.75 * array.nbytes
         or pool_size >= np.iinfo(np.int32).max
-        or array.size >= np.iinfo(np.int32).max
     ):
         return value
     pool = np.concatenate((constants, pages[~constant].ravel())).view(array.dtype)

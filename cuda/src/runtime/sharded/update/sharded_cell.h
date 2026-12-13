@@ -1,13 +1,12 @@
 #ifndef BEAMZ_CUDA_SHARDED_CELL_H_
 #define BEAMZ_CUDA_SHARDED_CELL_H_
 
-#include <cstdint>
+#include <type_traits>
 
-#include "launch.h"
-#include "sharded_numeric.h"
+#include "yee_primitives.cuh"
 
 #ifdef __CUDACC__
-#define BEAMZ_CELL __host__ __device__ inline
+#define BEAMZ_CELL __host__ __device__ __forceinline__
 #else
 #define BEAMZ_CELL inline
 #endif
@@ -18,177 +17,193 @@
 // replicated packed arrays, with each rank owning disjoint recurrence entries.
 namespace beamz::cuda::sharded {
 
-BEAMZ_CELL constexpr int CurlSource(int term) {
-  constexpr int sources[6] = {2, 1, 0, 2, 1, 0};
-  return sources[term];
-}
-BEAMZ_CELL constexpr int CurlAxis(int term) {
-  constexpr int axes[6] = {1, 0, 0, 2, 2, 1};
-  return axes[term];
+struct UniformField {
+  float* data;
+  int extent[3], stride[3];
+};
+struct UniformPsi {
+  yee::CpmlMemory memory;
+  int stride[3], origin;
+};
+struct UniformFace {
+  UniformField field;
+  int plane;
+};
+struct UniformBounds {
+  int begin[3], end[3];
+};
+struct UniformTiles {
+  UniformBounds bulk, inner;
+};
+struct ShardMetrics {
+  const int32_t* metadata;
+  const float* scale[3];
+  int size[3], kind;
+};
+struct UniformCoefficient {
+  const void* data;
+  int element_type, stride[3];
+
+  BEAMZ_CELL float At(const int point[3]) const {
+    const int index = point[0] * stride[0] + point[1] * stride[1] + point[2] * stride[2];
+    return static_cast<const float*>(data)[index];
+  }
+};
+
+template <bool Simple, bool Uniform>
+struct ShardPhase {
+  using Coefficient = std::conditional_t<Simple, const void*, UniformCoefficient>;
+  UniformField output[3], source[3];
+  const float* previous[3];
+  UniformFace halo[3][2];
+  UniformPsi psi[6];
+  Coefficient decay[3], scale[3];
+  int target_extent[3][3], source_extent[3][3];
+  std::conditional_t<Uniform, UniformTiles, ShardMetrics> domain;
+  int axis, origin, metallic, thickness;
+  bool return_curl;
+  float inverse_spacing;
+};
+
+template <bool Simple>
+using UniformPhase = ShardPhase<Simple, true>;
+
+BEAMZ_CELL int RowAddress(const UniformField& field, const int point[3]) {
+  const int pitch = field.stride[1];
+  if (pitch < field.extent[2] && point[2] >= pitch)
+    return BeamzRowTailOffset(point[0] * field.extent[1] + point[1], field.extent[0] * field.extent[1],
+                              field.extent[2], pitch, point[2]);
+  return point[0] * field.stride[0] + point[1] * pitch + point[2];
 }
 
-BEAMZ_CELL int Offset(const BeamzBuffer& a, const int p[3]) {
-  if (a.rank == 0) return 0;
-  int offset = 0;
-  for (int d = 0; d < 3; ++d)
-    offset = offset * static_cast<int>(a.dims[d]) + (a.dims[d] == 1 ? 0 : p[d]);
-  return offset;
-}
-
-BEAMZ_CELL int FieldOffset(const BeamzBuffer& field, const int p[3]) {
-  return BeamzSplitRows(field) ? BeamzOffset3D<false, true>(field, p[0], p[1], p[2])
-                              : Offset(field, p);
-}
-
-BEAMZ_CELL float HaloValue(const BeamzBuffer& face, const int p[3], int axis) {
+BEAMZ_CELL float HaloValue(const UniformFace& face, const int point[3], int axis) {
   // A direct peer descriptor retains its complete field and names the remote
   // plane in dims[3]. Staged descriptors contain one contiguous plane.
-  const int plane = face.rank == 4 ? int(face.dims[3]) : 0;
-  const int q[3] = {axis == 0 ? plane : p[0], axis == 1 ? plane : p[1],
-                    axis == 2 ? plane : p[2]};
-  return static_cast<const float*>(face.data)[FieldOffset(face, q)];
+  const int local[3] = {axis == 0 ? face.plane : point[0], axis == 1 ? face.plane : point[1],
+                        axis == 2 ? face.plane : point[2]};
+  return face.field.data[RowAddress(face.field, local)];
 }
 
-template<class Buffer>
-BEAMZ_CELL float Read(const Buffer& a, int offset) {
-  return static_cast<const float*>(a.data)[offset];
-}
+template <int Phase, int Rank, bool Edge, bool Simple, bool Uniform>
+struct ShardPoint {
+  const ShardPhase<Simple, Uniform>& view;
+  const int* point;
 
-BEAMZ_CELL float Decay(const BeamzLaunch& l, int component, const int p[3]) {
-  const auto& source = l.inputs[9 + component];
-  const auto& decay = l.inputs[6 + component];
-  return source.element_type == kBeamzS32 ? 1.0f : Read(decay, Offset(decay, p));
-}
-
-BEAMZ_CELL float Scale(const BeamzLaunch& l, int component, const int p[3], int index) {
-  const auto& source = l.inputs[9 + component];
-  if (source.element_type != kBeamzS32) return Read(source, Offset(source, p));
-  const auto* headers = static_cast<const int32_t*>(source.data);
-  const int header = headers[index >> 5];
-  return Read(l.inputs[6 + component], header < 0 ? ~header : header + (index & 31));
-}
-
-BEAMZ_CELL int PsiBase(const BeamzLaunch& l, int term) {
-  const auto& geometry = l.shard_geometry;
-  return geometry.dims[0] == 9
-      ? static_cast<const int32_t*>(geometry.data)[21 + term] : 0;
-}
-
-BEAMZ_CELL void Write(const BeamzBuffer& a, int offset, float value) {
-  static_cast<float*>(a.data)[offset] = value;
-}
-
-BEAMZ_CELL float Source(const BeamzLaunch& l, int component, const int global[3]) {
-  const auto* geometry = static_cast<const int32_t*>(l.shard_geometry.data);
-  const int axis = geometry[0], origin = geometry[1];
-  const int32_t* logical = geometry + 12 + 3 * component;
-  const BeamzBuffer& input = l.inputs[3 + component];
-  int local[3];
-  for (int d = 0; d < 3; ++d) {
-    if (global[d] < 0 || global[d] >= logical[d]) return 0.0f;
-    local[d] = global[d] - (d == axis ? origin : 0);
-    if (d != axis && (local[d] < 0 || local[d] >= input.dims[d])) return 0.0f;
+  BEAMZ_CELL int Global(int axis) const {
+    return point[axis] + (axis == (Rank < 0 ? view.axis : Rank) ? view.origin : 0);
   }
-  if (local[axis] < 0 || local[axis] >= input.dims[axis]) {
-    if (local[axis] != -1 && local[axis] != input.dims[axis]) return 0.0f;
-    const auto& face = l.shard_halos[2 * component + (local[axis] >= 0)];
-    return HaloValue(face, local, axis);
-  }
-  return Read(input, FieldOffset(input, local));
-}
 
-template <int Phase>
-BEAMZ_CELL float Difference(const BeamzLaunch& l, int component, int axis,
-                            const int global[3]) {
-  const auto* geometry = static_cast<const int32_t*>(l.shard_geometry.data);
-  const int size = geometry[12 + 3 * component + axis];
-  const int coordinate = global[axis];
-  float scale = l.inv_resolution;
-  if (l.metric_kind != 0) {
-    const int metric_index = l.metric_kind == 1 ? 0 : coordinate;
-    if (metric_index < 0 || (l.metrics[axis].rank != 0 &&
-        metric_index >= l.metrics[axis].dims[0])) return 0.0f;
-    scale = Read(l.metrics[axis], metric_index);
+  BEAMZ_CELL float operator()(int component, int dz, int dy, int dx) const {
+    const auto& field = view.source[component];
+    const int local[3] = {point[0] + dz, point[1] + dy, point[2] + dx};
+    if constexpr (!Edge)
+      return field.data[local[0] * field.stride[0] + local[1] * field.stride[1] + local[2]];
+    const int rank = Rank < 0 ? view.axis : Rank;
+    if constexpr (!Uniform) {
+      for (int axis = 0; axis < 3; ++axis) {
+        const int coordinate = local[axis] + (axis == rank ? view.origin : 0);
+        if (coordinate < 0 || coordinate >= view.source_extent[component][axis]) return 0.f;
+        if (axis != rank && (local[axis] < 0 || local[axis] >= field.extent[axis])) return 0.f;
+      }
+    }
+    if (local[rank] < 0 || local[rank] >= field.extent[rank]) {
+      if (!Uniform && local[rank] != -1 && local[rank] != field.extent[rank]) return 0.f;
+      return HaloValue(view.halo[component][local[rank] >= 0], local, rank);
+    }
+    return field.data[RowAddress(field, local)];
   }
-  int other[3] = {global[0], global[1], global[2]};
-  if constexpr (Phase == 0) {
-    if (coordinate < 0 || coordinate + 1 >= size) return 0.0f;
-    ++other[axis];
-    return FixedDifference(Source(l, component, other) - Source(l, component, global), scale);
+
+  template <int Term>
+  BEAMZ_CELL float Difference() const {
+    constexpr auto term = yee::TermAt(Term);
+    constexpr int axis = term.derivative_axis;
+    const int coordinate = Global(axis);
+    const int size = view.source_extent[term.source_component][axis];
+    float scale = view.inverse_spacing;
+    if constexpr (!Uniform) {
+      if (coordinate > size) return 0.f;
+      if (view.domain.kind) {
+        const int index = view.domain.kind == 1 ? 0 : coordinate;
+        if (index >= view.domain.size[axis]) return 0.f;
+        scale = view.domain.scale[axis][index];
+      }
+    }
+    return yee::Difference<Phase, Edge>(term, *this, scale, coordinate, size, view.metallic);
   }
-  if (coordinate < 0 || coordinate > size) return 0.0f;
-  if (coordinate == 0)
-    return (l.metallic_edges & (1 << (2 * axis)))
-        ? FixedDifference(Source(l, component, global), scale) : 0.0f;
-  --other[axis];
-  if (coordinate == size)
-    return (l.metallic_edges & (1 << (2 * axis + 1)))
-        ? FixedDifference(-Source(l, component, other), scale) : 0.0f;
-  return FixedDifference(Source(l, component, global) - Source(l, component, other), scale);
-}
 
-BEAMZ_CELL float CorrectCpml(const BeamzLaunch& l, int term, float derivative,
-                             const int local[3], const int global[3]) {
-  const auto* metadata = static_cast<const int32_t*>(l.inputs[12].data) + 5 * term;
-  const auto* geometry = static_cast<const int32_t*>(l.shard_geometry.data);
-  const int axis = metadata[1], low = metadata[2], high = metadata[3];
-  const int stop = geometry[3 + 3 * (term / 2) + axis];
-  const int coordinate = global[axis];
-  const float sign = static_cast<float>(metadata[4]);
-  const int packed = coordinate < low ? coordinate
-      : (coordinate >= stop - high ? low + coordinate - (stop - high) : -1);
-  if (packed < 0) return sign * derivative;
-  int p[3] = {local[0], local[1], local[2]};
-  p[axis] = packed - PsiBase(l, term);
-  const BeamzBuffer& psi = l.inputs[13 + 3 * l.nterms + term];
-  const int offset = Offset(psi, p);
-  const int coefficient = 13 + 3 * term;
-  const float next = FixedPsi(Read(l.inputs[coefficient + 1], packed), Read(psi, offset),
-                              Read(l.inputs[coefficient], packed), derivative);
-  Write(l.outputs[3 + term], offset, next);
-  return FixedCorrection(sign, derivative, Read(l.inputs[coefficient + 2], packed), next);
-}
+  template <int Term>
+  BEAMZ_CELL float Correct(float derivative) const {
+    int axis = yee::CpmlAxis(Term), low = view.thickness, high = low;
+    float sign = yee::CpmlSign(Term);
+    if constexpr (!Uniform) {
+      const auto* descriptor = view.domain.metadata + 5 * Term;
+      axis = descriptor[1];
+      low = descriptor[2];
+      high = descriptor[3];
+      sign = float(descriptor[4]);
+    }
+    const int packed = yee::CpmlIndex(Global(axis), view.target_extent[Term / 2][axis], low, high);
+    if (packed < 0) return sign * derivative;
+    const auto& slab = view.psi[Term];
+    const int offset = point[0] * slab.stride[0] + point[1] * slab.stride[1] +
+                       (Uniform ? point[2] : point[2] * slab.stride[2]) +
+                       (packed - slab.origin - point[axis]) * slab.stride[axis];
+    return slab.memory.template Correct<(Simple && Rank >= 0)>(packed, offset, sign, derivative);
+  }
+};
 
-template <int Phase, int component>
-BEAMZ_CELL void UpdateCell(const BeamzLaunch& l, int z, int y, int x) {
-  const BeamzBuffer& output = l.outputs[component];
-  if (z >= output.dims[0] || y >= output.dims[1] || x >= output.dims[2]) return;
-  const auto* geometry = static_cast<const int32_t*>(l.shard_geometry.data);
-  const int axis = geometry[0];
-  if (axis < 0 || axis > 2) return;
-  const int local[3] = {z, y, x};
-  int global[3] = {z, y, x};
-  global[axis] += geometry[1];
-  const int32_t* logical = geometry + 3 + 3 * component;
-  const int offset = FieldOffset(output, local);
-  for (int d = 0; d < 3; ++d) {
-    if (global[d] < 0 || global[d] >= logical[d]) {
-      Write(output, offset, 0.0f);
+template <int Phase, int Component, int Rank, bool Edge, bool Shell, bool Simple, bool Uniform>
+BEAMZ_CELL void UpdateUniformPoint(const ShardPhase<Simple, Uniform>& view, const int point[3]) {
+  const ShardPoint<Phase, Rank, Edge, Simple, Uniform> cell{view, point};
+  const auto& output = view.output[Component];
+  const auto* extent = view.target_extent[Component];
+  if constexpr (Edge) {
+    for (int axis = 0; axis < 3; ++axis)
+      if (point[axis] >= output.extent[axis]) return;
+  }
+  const int address = Edge ? RowAddress(output, point)
+                           : point[0] * output.stride[0] + point[1] * output.stride[1] + point[2];
+  if constexpr (Edge) {
+    for (int axis = 0; axis < 3; ++axis)
+      if ((!Uniform && cell.Global(axis) < 0) || cell.Global(axis) >= extent[axis]) {
+        output.data[address] = 0.f;
+        return;
+      }
+  }
+  const float first = cell.template Difference<2 * Component>();
+  const float second = cell.template Difference<2 * Component + 1>();
+  bool absorb = Shell;
+  if constexpr (!Uniform) absorb = view.domain.metadata != nullptr;
+  const float curl = absorb ? cell.template Correct<2 * Component>(first) +
+                              cell.template Correct<2 * Component + 1>(second)
+                            : first - second;
+  if constexpr (!Simple || Rank < 0) {
+    // Coupled tensor constitutive updates run in JAX after global assembly.
+    // Preserve curls at constrained sites until that coupling is complete.
+    if (view.return_curl) {
+      output.data[address] = curl;
       return;
     }
   }
-  const int first = 2 * component;
-  const float d0 = Difference<Phase>(l, CurlSource(first), CurlAxis(first), global);
-  const float d1 = Difference<Phase>(l, CurlSource(first+1), CurlAxis(first+1), global);
-  const float curl = l.nterms == 0 ? d0 - d1
-      : CorrectCpml(l, 2 * component, d0, local, global)
-      + CorrectCpml(l, 2 * component + 1, d1, local, global);
-  if (geometry[2]) {
-    // Coupled tensor constitutive updates run in JAX after global assembly.
-    // Preserve curls at constrained sites until that coupling is complete.
-    Write(output, offset, curl);
-    return;
+  const int logical = (point[0] * output.extent[1] + point[1]) * output.extent[2] + point[2];
+  const auto& table = view.decay[Component];
+  const auto& source = view.scale[Component];
+  float decay, scale;
+  if constexpr (Simple) {
+    const auto* values = static_cast<const float*>(table);
+    decay = Phase == 0 ? *values : 1.f;
+    scale = Phase == 0 ? *static_cast<const float*>(source) : yee::BlockMaterialSource(values, source, logical);
+  } else {
+    const bool packed = source.element_type == kBeamzS32;
+    decay = packed ? 1.f : table.At(point);
+    scale = packed ? yee::BlockMaterialSource(static_cast<const float*>(table.data), source.data, logical)
+                   : source.At(point);
   }
-  bool constrained = false;
-  for (int d = 0; d < 3; ++d) {
-    if ((Phase == 0) != (d == 2 - component)) continue;
-    constrained |= (global[d] == 0 && (l.metallic_edges & (1 << (2 * d)))) ||
-        (global[d] == logical[d] - 1 && (l.metallic_edges & (1 << (2 * d + 1))));
-  }
-  const float decay = Decay(l, component, local);
-  const float source = Scale(l, component, local, Offset(output, local));
-  const float next = FixedAdvance(Phase, Read(l.inputs[component], offset), decay, source, curl);
-  Write(output, offset, constrained ? 0.0f : next);
+  const float* previous = Simple && Rank >= 0 ? output.data : view.previous[Component];
+  const float next = yee::AdvanceYeeField(Phase, previous[address], decay, scale, curl);
+  const bool wall = Edge && yee::PecConstrained(extent, Phase, Component, view.metallic,
+                                               cell.Global(0), cell.Global(1), cell.Global(2));
+  output.data[address] = wall ? 0.f : next;
 }
 
 inline bool ValidBuffer(const BeamzBuffer& a) {

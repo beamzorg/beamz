@@ -15,6 +15,7 @@ from ..storage.material_blocks import (
 )
 from ._capabilities import _Unsupported, _validate
 from ._contracts import _CPML, _DFT, _FIELDS, _METRICS, _YEE, _Packet
+from ._plan import _RESERVE_BYTES
 
 _CHUNK_STEPS = 256
 _RECORDING_STAGING_BYTES = 64 << 20
@@ -139,15 +140,8 @@ def _compile(simulation: Any = "", module: Any = "", *, steps: int = 0, memory_b
     from beamz.simulation.compile import compile_program
 
     _require_cuda_abi(module)
-    if (
-        not simulation.is_3d
-        or simulation.grid.metric_kind
-        not in _METRICS
-        or (
-            simulation.grid.metric_kind != "isotropic_uniform"
-            and not getattr(module, "compiled_rectilinear", False)
-        )
-    ):
+    metrics = _METRICS if getattr(module, "compiled_rectilinear", False) else ("isotropic_uniform",)
+    if not simulation.is_3d or simulation.grid.metric_kind not in metrics:
         raise _Unsupported("A metric-aware module is required for nonuniform 3D grids")
     # The module's native constructor validates CUDA availability and the full
     # packet before execution. This is preparation only, with no FFI execution.
@@ -165,7 +159,7 @@ def _compile(simulation: Any = "", module: Any = "", *, steps: int = 0, memory_b
         # established frontend preserve auto/JAX and explicit-CUDA error policy.
         raise _Unsupported(str(error)) from error
     _validate(program, native_effects=hasattr(getattr(module, "NativeSession", None), "configure_effects"))
-    if 0 <= memory_budget <= (512 << 20):
+    if 0 <= memory_budget <= _RESERVE_BYTES:
         raise MemoryError("CUDA memory budget cannot fit preparation and context reserve")
     if exact_coefficients and not program.coefficients.e_inverse_offdiagonal.size:
         program = _lower_coefficients(program, module, _coefficient_table(simulation, module))
@@ -204,12 +198,9 @@ def _source_scatter(spec, shape, timing, component, *, index_dtype: type[np.int3
     if prod(shape) > np.iinfo(index_dtype).max:
         raise _Unsupported("Native sparse sources exceed the field index range")
     flat = np.asarray(0, dtype=index_dtype)
-    for axis, extent in enumerate(shape):
-        dims = [1, 1, 1]
-        dims[axis] = extent
-        coords = np.broadcast_to(np.arange(extent, dtype=index_dtype).reshape(dims), shape)
+    for axis, coordinates in enumerate(np.indices(shape, dtype=index_dtype, sparse=True)):
         try:
-            local = coords[spec.index]
+            local = np.broadcast_to(coordinates, shape)[spec.index]
         except (IndexError, TypeError) as error:
             raise _Unsupported("Source index requires the general scatter binding") from error
         flat = flat + local * index_dtype(prod(shape[axis + 1 :]))
@@ -267,6 +258,10 @@ def _recorder_channels(monitors):
             yield component.lower(), int(spec.record_interval), sign, index, indices, weights
 
 
+def _history_view(history):
+    return history.reshape(history.shape[0], prod(history.shape[1:]))
+
+
 def _recorder_packet(name, interval, sign, indices, weights, history):
     indices = np.asarray(indices)
     if np.max(indices, initial=0) > np.iinfo(np.int32).max:
@@ -275,7 +270,7 @@ def _recorder_packet(name, interval, sign, indices, weights, history):
         _FIELDS.index(name), interval, sign,
         np.ascontiguousarray(indices, dtype=np.int32),
         np.ascontiguousarray(weights, dtype=np.float32),
-        history.reshape(history.shape[0], prod(history.shape[1:])),
+        _history_view(history),
     )
 
 
@@ -342,6 +337,34 @@ def _spectral(program):
     return tuple(m for m in program.monitors if m.dft_enabled and m.freq_count and m.dft_point_count)
 
 
+def _resident_inputs(module, program, *, state=None, temporal=()):
+    """Lower the physical program once, before any rank cuts its own buffers."""
+    from beamz.simulation.execute import build_step_context
+
+    sharded = state is None
+    native_effects = bool(temporal) if sharded else hasattr(module.NativeSession, "configure_effects")
+    context = build_step_context(program, low_memory=True)
+    _validate(program, context, native_effects=native_effects)
+    if not sharded and state.polarization:
+        raise _Unsupported("Native compiler does not support dispersive state")
+    shapes = {name: tuple(getattr(program.grid, name.capitalize()).shape) for name in _FIELDS}
+    groups, scatters = _host_sources(context, shapes.__getitem__, index_dtype=np.int64 if sharded else np.int32)
+    coeffs, tensor = program.coefficients, ()
+    if coeffs.e_inverse_offdiagonal.size:
+        if sharded and not (temporal and getattr(module, "compiled_temporal_tensor", False)):
+            raise _Unsupported("Sharded tensor CUDA requires a tensor-capable temporal component")
+        coeffs, tensor = _host_tensor(context, coeffs)
+    elif not sharded and program.config.metric_kind != "isotropic_uniform":
+        coeffs = _pack_electric(coeffs, state)
+    return context, shapes, groups, scatters, coeffs, tensor
+
+
+def _effect_bytes(tensor, scatters, recording_bytes):
+    return recording_bytes + sum(value.nbytes for value in tensor) + sum(
+        array.nbytes for source in scatters for array in source[2:]
+    )
+
+
 def _host_program(module, state, ctx, coeffs, graph, sources, specs, steps, *,
                   ownership=True, known_zero=False):
     """Lower resident and halo-exchange packets from the same launch bank order."""
@@ -375,20 +398,11 @@ def _host_program(module, state, ctx, coeffs, graph, sources, specs, steps, *,
 
 def _capture(module, program, state, steps, *, minimum_recorder_chunk=1):
     from beamz.simulation.cuda import runtime as rt
-    from beamz.simulation.execute import build_step_context
 
-    ctx = build_step_context(program, low_memory=True)
-    _validate(program, ctx, native_effects=hasattr(module.NativeSession, "configure_effects"))
-    if state.polarization: raise _Unsupported("Native compiler does not support dispersive state")
-    groups, scatters = _host_sources(ctx, lambda name: getattr(state, name).shape)
+    ctx, _, groups, scatters, coeffs, tensor = _resident_inputs(module, program, state=state)
     spectral = _spectral(program)
     if spectral and state.dft_vec_re.dtype != np.float32:
         raise _Unsupported("Native vector DFT acquisition requires FP32 accumulators")
-    coeffs, tensor = program.coefficients, ()
-    if coeffs.e_inverse_offdiagonal.size:
-        coeffs, tensor = _host_tensor(ctx, coeffs)
-    elif program.config.metric_kind != "isotropic_uniform":
-        coeffs = _pack_electric(coeffs, state)
     graph = rt._graph_io(state, ctx, coeffs)
     clamp_source_tails = getattr(module, "compiled_clamped_source_tails", False)
     source_arguments = rt._source_group_arguments(groups, clamp_source_tails=clamp_source_tails)
@@ -397,10 +411,7 @@ def _capture(module, program, state, steps, *, minimum_recorder_chunk=1):
     recorders, chunk, recording_bytes = _recorder_inputs(
         program, state, minimum_chunk=minimum_recorder_chunk,
     )
-    effects_bytes = (
-        recording_bytes + sum(v.nbytes for v in tensor)
-        + sum(a.nbytes for _, _, *parts in scatters for a in parts)
-    )
+    effects_bytes = _effect_bytes(tensor, scatters, recording_bytes)
     if clamp_source_tails:
         attributes["clamp_source_tails"] = True
     return _Packet(buffers, attributes), (tensor, scatters, recorders), effects_bytes, chunk

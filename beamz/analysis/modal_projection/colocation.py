@@ -13,6 +13,15 @@ from beamz.devices.modes.fields import _normalize_profiles
 from . import geometry
 
 
+def _interpolate_columns(
+    values: np.ndarray, source, target, *, fill=None
+) -> np.ndarray:
+    result = np.empty((len(target), values.shape[1]), dtype=np.complex128)
+    for column, samples in zip(result.T, values.T, strict=True):
+        column[:] = np.interp(target, source, samples, left=fill, right=fill)
+    return result
+
+
 def _interpolate_plane_matrix_2d(
     values: np.ndarray,
     src0: np.ndarray,
@@ -20,10 +29,9 @@ def _interpolate_plane_matrix_2d(
     dst0: np.ndarray,
     dst1: np.ndarray,
 ) -> np.ndarray:
-    src0 = np.asarray(src0, dtype=np.float64).reshape(-1)
-    src1 = np.asarray(src1, dtype=np.float64).reshape(-1)
-    dst0 = np.asarray(dst0, dtype=np.float64).reshape(-1)
-    dst1 = np.asarray(dst1, dtype=np.float64).reshape(-1)
+    src0, src1, dst0, dst1 = (
+        np.asarray(axis, dtype=float).ravel() for axis in (src0, src1, dst0, dst1)
+    )
     arr = np.asarray(values, dtype=np.complex128)
     if arr.shape != (src0.size, src1.size):
         raise ValueError(
@@ -32,13 +40,8 @@ def _interpolate_plane_matrix_2d(
         )
     if np.array_equal(src0, dst0) and np.array_equal(src1, dst1):
         return arr.copy()
-    mid = np.empty((src0.size, dst1.size), dtype=np.complex128)
-    for row in range(src0.size):
-        mid[row, :] = np.interp(dst1, src1, arr[row, :])
-    out = np.empty((dst0.size, dst1.size), dtype=np.complex128)
-    for col in range(dst1.size):
-        out[:, col] = np.interp(dst0, src0, mid[:, col])
-    return out
+    intermediate = _interpolate_columns(arr.T, src1, dst1).T
+    return _interpolate_columns(intermediate, src0, dst0)
 
 
 def _colocate_monitor_component_matrix_3d(
@@ -67,7 +70,7 @@ def _colocate_monitor_component_matrix_3d(
             f"Component '{component}' has {data.shape[1]} samples but expected {n_src} from monitor geometry."
         )
     if np.array_equal(src0, target0) and np.array_equal(src1, target1):
-        return data.copy()
+        return data
     out = np.empty((len(data), len(target0) * len(target1)), dtype=np.complex128)
     for result, samples in zip(out, data, strict=True):
         plane = samples.reshape(src0.size, src1.size)
@@ -83,18 +86,14 @@ def _colocate_field_components_to_projection_3d(
     field_components: Mapping[str, np.ndarray],
     projection: Mapping[str, Any],
 ) -> dict[str, np.ndarray]:
-    target0 = projection.get("analysis_coords0")
-    target1 = projection.get("analysis_coords1")
+    targets = (projection.get("analysis_coords0"), projection.get("analysis_coords1"))
     axis = projection.get("axis")
-    if target0 is None or target1 is None or axis is None:
+    if axis is None or any(target is None for target in targets):
         return {
             name: np.asarray(value, dtype=np.complex128)
             for name, value in field_components.items()
         }
-    target0, target1 = (
-        np.asarray(target0, dtype=float),
-        np.asarray(target1, dtype=float),
-    )
+    target0, target1 = (np.asarray(target, dtype=float) for target in targets)
     colocated = {}
     for name, value in field_components.items():
         interp = _colocate_monitor_component_matrix_3d(

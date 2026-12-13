@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable as Callable
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from importlib import import_module
@@ -12,9 +13,14 @@ import numpy as np
 
 from beamz import lattice
 from beamz._cache_tokens import cache_token
+from beamz._helpers import positive_float
 from beamz.design.grid import RectilinearGrid
-from beamz.devices._immutable import immutable_snapshot, readonly_array
-from beamz.devices._placement import SnappedRegion
+from beamz.devices._immutable import _convert, immutable_snapshot, readonly_array
+from beamz.devices._placement import (
+    SnappedRegion,
+    snap_axis_aligned_line_region_grid,
+    snap_rectilinear_cell_center,
+)
 from beamz.devices.monitors.compiler import CompiledMonitorSpec
 from beamz.devices.monitors.monitors import _Monitor
 
@@ -49,12 +55,15 @@ class _RunConfigLike(Protocol):
     polarization_2d: str
 
 
-def _optional_member(owner: Any, name: str, expected: type) -> None:
+def _member(owner: Any, name: str, expected: type, *, optional: bool = False) -> None:
     value = getattr(owner, name)
-    if value is not None and not isinstance(value, expected):
-        raise TypeError(
-            f"{type(owner).__name__}.{name} must be a {expected.__name__} or None."
-        )
+    if not isinstance(value, expected) and not (optional and value is None):
+        label = f"a {expected.__name__} or None" if optional else expected.__name__
+        raise TypeError(f"{type(owner).__name__}.{name} must be {label}.")
+
+
+def _optional_float(value) -> float | None:
+    return None if value is None else float(value)
 
 
 def _counts(owner: Any, *names: str, positive: bool = False) -> None:
@@ -84,11 +93,9 @@ class SimulationPerformance:
     steps: int
 
     def __post_init__(self) -> None:
-        runtime_s = float(self.runtime_s)
-        if not 0.0 < runtime_s < np.inf:
-            raise ValueError(
-                "SimulationPerformance.runtime_s must be positive and finite."
-            )
+        runtime_s = positive_float(
+            float(self.runtime_s), name="SimulationPerformance.runtime_s"
+        )
         _counts(self, "cells", "steps", positive=True)
         object.__setattr__(self, "runtime_s", runtime_s)
 
@@ -150,17 +157,16 @@ class RunTermination:
             raise ValueError("RunTermination.time must be finite.")
         object.__setattr__(self, "time", time)
         object.__setattr__(self, "converged", bool(self.converged))
-        for name in (
+        _convert(
+            self,
+            _optional_float,
             "field_decay",
             "monitor_change",
             "source_decay",
             "energy",
             "peak_energy",
             "max_field",
-        ):
-            value = getattr(self, name)
-            if value is not None:
-                object.__setattr__(self, name, float(value))
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,17 +248,16 @@ class MaterialRegion:
     magnetic_tensors: Mapping[str, np.ndarray] = field(default_factory=dict)
 
     def __post_init__(self):
-        object.__setattr__(self, "permittivity", readonly_array(self.permittivity))
-        object.__setattr__(self, "permeability", readonly_array(self.permeability))
-        object.__setattr__(self, "origin", tuple(map(int, self.origin)))
-        object.__setattr__(self, "full_shape", tuple(map(int, self.full_shape)))
-        for name in (
+        _convert(self, readonly_array, "permittivity", "permeability")
+        _convert(self, _shape, "origin", "full_shape")
+        _convert(
+            self,
+            immutable_snapshot,
             "material_tensors",
             "yee_materials",
             "yee_tensors",
             "magnetic_tensors",
-        ):
-            object.__setattr__(self, name, immutable_snapshot(getattr(self, name)))
+        )
 
     def at_frequency(self, frequency: float) -> MaterialRegion:
         """Return the static region a CW mode solve at ``frequency`` sees."""
@@ -260,11 +265,11 @@ class MaterialRegion:
             return self
         folded = self.dispersion_folding.fold(frequency)
         support = folded["yee_materials"]
-        return MaterialRegion(
-            folded["permittivity"],
-            folded.get("permeability", self.permeability),
-            self.origin,
-            self.full_shape,
+        return replace(
+            self,
+            dispersion_folding=None,
+            permittivity=folded["permittivity"],
+            permeability=folded.get("permeability", self.permeability),
             material_tensors={
                 k: folded.get(k, v) if k in ("epsilon", "mu") else v
                 for k, v in self.material_tensors.items()
@@ -278,30 +283,20 @@ class MaterialRegion:
         )
 
 
-def _snapshot_material_region(runtime_fields, crop, origin):
+def _shape(values) -> tuple[int, ...]:
+    return tuple(map(int, values))
+
+
+def _snapshot_material_region(runtime_fields, crop=None, origin=None):
     """Keep the coefficients used by the source's 3D mode solve, including halos."""
     eps, mu = runtime_fields.permittivity, runtime_fields.permeability
     grid = runtime_fields.material_grid
-    # Node-aligned components retain one more sample than the voxel grid.
-    supports = tuple(
-        slice(s.start, None if s.stop is None else s.stop + 1) for s in crop
-    )
-
-    def packed(values: Mapping) -> dict:
-        return {
-            k: np.asarray(
-                v[
-                    (slice(None),)
-                    + (crop if k in ("epsilon", "mu", "mu_cell") else supports)
-                ]
-            )
-            for k, v in values.items()
-        }
-
+    window = lattice._YeeWindow((slice(None),) * eps.ndim if crop is None else crop)
+    crop, supports = window.cells, window.nodes
     tensors, yee = {}, {}
     if eps.ndim in (2, 3):
-        tensors = packed(
-            {k: v for k, v in grid.tensors.items() if k in ("epsilon", "mu")}
+        tensors = window.packed(
+            {key: grid.tensors[key] for key in ("epsilon", "mu") if key in grid.tensors}
         )
         if grid.uses_direct_yee_materials:
             yee = {
@@ -311,21 +306,20 @@ def _snapshot_material_region(runtime_fields, crop, origin):
             }
     folding = None
     if getattr(grid, "tensor_dispersion", ()):
-        from beamz.design.material_views import DispersionFolding
+        from beamz.design.material_views import DispersionFolding, _media_in, foldable
 
-        folding = DispersionFolding.from_material_grid(grid).crop(crop, supports)
-        if not folding.overlaps():
-            folding = None
+        if any(foldable(medium) for medium, _ in _media_in(grid, crop)):
+            folding = DispersionFolding.from_material_grid(grid).crop(crop, supports)
     return MaterialRegion(
         eps[crop],
         np.asarray(mu) if np.ndim(mu) == 0 else mu[crop],
-        tuple(origin),
+        window.origin if origin is None else origin,
         eps.shape,
         material_tensors=tensors,
         yee_materials=yee,
-        yee_tensors=packed(grid.yee_tensors),
+        yee_tensors=window.packed(grid.yee_tensors),
         dispersion_folding=folding,
-        magnetic_tensors=packed(getattr(grid, "magnetic_tensors", {})),
+        magnetic_tensors=window.packed(getattr(grid, "magnetic_tensors", {})),
     )
 
 
@@ -337,20 +331,13 @@ def material_region_for_monitor(
         return None
     axis = monitor.plane_normal
     permittivity = runtime_fields.permittivity
-    full_shape = permittivity.shape
-
     grid = runtime_fields.geometry
     if permittivity.ndim == 3:
-        from beamz.devices._placement import snap_rectilinear_cell_center
-
-        normal = "xyz".index(axis)
-        dim = 2 - normal
+        dim = "zyx".index(axis)
         plane, _ = snap_rectilinear_cell_center(
-            monitor.center[normal], grid.axis_edges(normal)
+            monitor.plane_position, grid.axis_edges(axis)
         )
     elif permittivity.ndim == 2:
-        from beamz.devices._placement import snap_axis_aligned_line_region_grid
-
         start, end = monitor.start, monitor.end
         snapped = snap_axis_aligned_line_region_grid(start, end, grid)
         if snapped is None:
@@ -371,21 +358,19 @@ def material_region_for_monitor(
 
     from beamz.devices.modes.plane import TENSOR_MODE_NORMAL_HALO
 
-    n = full_shape[dim]
-    plane = int(np.clip(plane, 0, n - 1))
+    count = permittivity.shape[dim]
+    plane = int(np.clip(plane, 0, count - 1))
     material = runtime_fields.material_grid
     radius = 2
     if material.yee_tensors or getattr(material, "magnetic_tensors", None):
         radius += TENSOR_MODE_NORMAL_HALO
-    start, stop = max(0, plane - radius), min(n, plane + radius + 1)
+    start, stop = max(0, plane - radius), min(count, plane + radius + 1)
     key = dim, start, stop
     if cache is not None and key in cache:
         return cache[key]
     crop = [slice(None)] * permittivity.ndim
     crop[dim] = slice(start, stop)
-    region = _snapshot_material_region(
-        runtime_fields, tuple(crop), tuple(s.start or 0 for s in crop)
-    )
+    region = _snapshot_material_region(runtime_fields, tuple(crop))
     if cache is not None:
         cache[key] = region
     return region
@@ -410,20 +395,14 @@ class FieldMetadata:
     materials: MaterialRegion | None = None
 
     def __post_init__(self):
-        _optional_member(self, "materials", MaterialRegion)
+        _member(self, "materials", MaterialRegion, optional=True)
         if not isinstance(self.component_shapes, Mapping):
             raise TypeError("FieldMetadata.component_shapes must be a mapping.")
-        object.__setattr__(self, "grid_shape", tuple(map(int, self.grid_shape)))
-        object.__setattr__(
-            self,
-            "component_shapes",
-            MappingProxyType(
-                {
-                    str(name): tuple(map(int, shape))
-                    for name, shape in self.component_shapes.items()
-                }
-            ),
-        )
+        shapes = {
+            str(name): _shape(shape) for name, shape in self.component_shapes.items()
+        }
+        object.__setattr__(self, "grid_shape", _shape(self.grid_shape))
+        object.__setattr__(self, "component_shapes", MappingProxyType(shapes))
 
     @property
     def permittivity(self):
@@ -497,8 +476,7 @@ class SimulationMetadata:
     grid: RectilinearGrid | None = None
 
     def __post_init__(self):
-        if not isinstance(self.fields, FieldMetadata):
-            raise TypeError("SimulationMetadata.fields must be FieldMetadata.")
+        _member(self, "fields", FieldMetadata)
         if self.grid is not None and not isinstance(self.grid, RectilinearGrid):
             raise TypeError("SimulationMetadata.grid must be RectilinearGrid or None.")
         offset = tuple(map(float, self.coordinate_offset))
@@ -599,24 +577,16 @@ class SimulationMetadata:
             raise TypeError("Result metadata requires a canonical CompiledGrid.")
         design = simulation.design
         shape = runtime_fields.permittivity.shape
-        dims = len(shape)
-        shapes: dict[str, tuple[int, ...]] = {
-            c: (1, 1) for c in lattice._FIELD_COMPONENTS
-        }
-        names = (
-            {c: c for c in lattice._FIELD_COMPONENTS}
-            if simulation.is_3d
-            else lattice._CANONICAL_2D[simulation.polarization, simulation.plane_2d]
+        shapes = runtime_fields.component_shapes
+        if not simulation.is_3d:
+            names = lattice._CANONICAL_2D[simulation.polarization, simulation.plane_2d]
+            shapes = {
+                name: shapes[names[name]] if name in names else (1, 1)
+                for name in lattice._FIELD_COMPONENTS
+            }
+        materials = (
+            _snapshot_material_region(runtime_fields) if store_full_materials else None
         )
-        for public, component in names.items():
-            shapes[public] = getattr(
-                getattr(runtime_fields, component, None), "shape", (1, 1)
-            )
-        materials = None
-        if store_full_materials:
-            materials = _snapshot_material_region(
-                runtime_fields, (slice(None),) * dims, (0,) * dims
-            )
         return cls(
             dt=simulation.dt,
             resolution=simulation.resolution,
@@ -644,20 +614,18 @@ def _raw_dft_fields(
     packed = spec.dft_packed_components
     components = range(6) if packed is None else packed
     mask = np.asarray(spec.dft_component_mask, dtype=np.float32)
-    region, shape = spec.dft_value_slice, spec.dft_shape
-    real = np.asarray(state.dft_vec_re[region]).reshape(shape)
-    imag = np.asarray(state.dft_vec_im[region]).reshape(shape)
+    real = np.asarray(spec.dft_view(state.dft_vec_re))
+    imag = np.asarray(spec.dft_view(state.dft_vec_im))
+    planar = () if config.is_3d else lattice._ACTIVE_2D[config.polarization_2d]
     fields = {}
     for slot, component in enumerate(components):
         if mask[component] <= 0.0:
             continue
         name = lattice._FIELD_COMPONENTS[component]
-        values = np.empty(shape[1:], dtype=np.complex128)
+        values = np.empty(real.shape[1:], dtype=np.complex128)
         values.real = real[slot]
         values.imag = imag[slot]
-        if not config.is_3d and name in lattice._ACTIVE_2D.get(
-            config.polarization_2d, lattice._ACTIVE_2D["te"]
-        ):
+        if name in planar:
             name, sign = lattice.public_component_2d(
                 name, config.plane_2d, config.polarization_2d
             )
@@ -770,8 +738,8 @@ class MonitorResults:
     def __post_init__(self):
         if not isinstance(self.monitor, _Monitor):
             raise TypeError("MonitorResults.monitor must be a canonical monitor.")
-        _optional_member(self, "material_region", MaterialRegion)
-        _optional_member(self, "sample_region", SnappedRegion)
+        _member(self, "material_region", MaterialRegion, optional=True)
+        _member(self, "sample_region", SnappedRegion, optional=True)
         object.__setattr__(self, "fields", _snapshot_fields(self.fields))
         # Raw and displayed spectra share one snapshot until normalization.
         for name, freeze in (
@@ -784,7 +752,9 @@ class MonitorResults:
             original = snapshot if raw is None or raw is value else freeze(raw)
             object.__setattr__(self, name, snapshot)
             object.__setattr__(self, "_raw_" + name, original)
-        for name in (
+        _convert(
+            self,
+            readonly_array,
             "power_history",
             "power_timestamps",
             "field_times",
@@ -792,17 +762,14 @@ class MonitorResults:
             "dft_frequencies",
             "dft_weight_sum",
             "integration_weights",
-        ):
-            object.__setattr__(self, name, readonly_array(getattr(self, name)))
+        )
         if self.field_times.shape != self.field_steps.shape:
             raise ValueError(
                 "Recorded field times and steps must have matching shapes."
             )
-        if self.objective_value is not None:
-            object.__setattr__(self, "objective_value", float(self.objective_value))
-        for name in ("dft_base_dt", "resolution", "normal_sign", "power_scale"):
-            object.__setattr__(self, name, float(getattr(self, name)))
-        object.__setattr__(self, "normal_axis", int(self.normal_axis))
+        _convert(self, _optional_float, "objective_value")
+        _convert(self, float, "dft_base_dt", "resolution", "normal_sign", "power_scale")
+        _convert(self, int, "normal_axis")
 
     def get_dft_frequencies(self):
         """Return frequencies associated with frequency-domain acquisitions.
@@ -953,14 +920,13 @@ class MonitorResults:
         application code receives instances from ``Simulation.run()`` or
         ``Simulation.advance()`` rather than calling it directly.
         """
-        i = int(spec.monitor_index)
-        fc = int(spec.freq_count)
         recorder = spec.recorder_index
         if recorder >= 0:
             stop = int(np.asarray(state.recorded_counts[recorder]))
             channels = zip(spec.components, spec.field_buffer_indices, strict=True)
             fields = {
-                c: np.asarray(state.recorded_fields[j][:stop]) for c, j in channels
+                name: np.asarray(state.recorded_fields[index][:stop])
+                for name, index in channels
             }
             return cls(
                 monitor=monitor,
@@ -972,20 +938,25 @@ class MonitorResults:
                 field_steps=np.asarray(state.recorded_steps[recorder][:stop], int),
                 sample_region=spec.sample_region,
             )
-        count = int(np.asarray(state.counts)[i])
-        weights = np.asarray(state.dft_weight_sum)[spec.dft_weight_slice]
+        index, bins = int(spec.monitor_index), int(spec.freq_count)
+        count = int(np.asarray(state.counts)[index])
+        weights = np.asarray(state.dft_weight_sum[spec.dft_weight_slice], float)
 
         def history(values: Any) -> np.ndarray:
-            return np.asarray(values[i, :count], dtype=float) if count else np.empty(0)
+            return (
+                np.asarray(values[index, :count], dtype=float) if count else np.empty(0)
+            )
 
-        spectrum = np.empty(0, dtype=np.complex64)
-        if spec.accumulate_frequency and fc > 0:
-            spectrum = np.asarray(
-                state.freq_flux_re[i, :fc], np.float32
-            ) + 1j * np.asarray(state.freq_flux_im[i, :fc], dtype=np.float32)
-        frequencies = np.asarray(monitor.freqs, dtype=float).reshape(-1)
-        if frequencies.size < fc:
-            frequencies = np.asarray(spec.freq_hz[:fc], dtype=float)
+        spectrum = np.empty(
+            bins if spec.accumulate_frequency and bins > 0 else 0, dtype=np.complex64
+        )
+        if spectrum.size:
+            spectrum.real = np.asarray(state.freq_flux_re[index, :bins])
+            spectrum.imag = np.asarray(state.freq_flux_im[index, :bins])
+        frequencies = (
+            monitor.freqs.ravel() if monitor.freqs.size >= bins else spec.freq_hz
+        )
+        complex_carrier = np.iscomplexobj(getattr(state, "ex", 0.0))
         return cls(
             monitor=monitor,
             fields={},
@@ -993,12 +964,10 @@ class MonitorResults:
             power_timestamps=history(state.timestamps),
             power_spectrum=spectrum,
             dft_fields=observe._OwnedFields(_raw_dft_fields(spec, state, config)),
-            dft_frequencies=frequencies[:fc],
-            dft_weight_sum=weights.astype(float, copy=False),
-            dft_base_dt=float(config.dt),
-            dft_amplitude_scale=1.0
-            if np.iscomplexobj(getattr(state, "ex", 0.0))
-            else 2.0,
+            dft_frequencies=np.asarray(frequencies[:bins], float),
+            dft_weight_sum=weights,
+            dft_base_dt=config.dt,
+            dft_amplitude_scale=1.0 if complex_carrier else 2.0,
             resolution=config.resolution,
             normal_axis=spec.normal_axis,
             normal_sign=spec.normal_sign,
@@ -1086,8 +1055,7 @@ class SimulationResults:
         return self._cuda_plan
 
     def __post_init__(self):
-        if not isinstance(self.metadata, SimulationMetadata):
-            raise TypeError("SimulationResults.metadata must be SimulationMetadata.")
+        _member(self, "metadata", SimulationMetadata)
         if not isinstance(self.monitors, Mapping):
             raise TypeError("SimulationResults.monitors must be a mapping.")
         for name, result in self.monitors.items():
@@ -1105,17 +1073,14 @@ class SimulationResults:
             raise ValueError(
                 "SimulationResults.source_launch_powers must match the number of sources."
             )
-        object.__setattr__(
-            self,
-            "source_launch_powers",
-            tuple(None if value is None else float(value) for value in launch_powers),
-        )
+        powers = tuple(map(_optional_float, launch_powers))
+        object.__setattr__(self, "source_launch_powers", powers)
         source = observe._normalization_index(
             self.normalization_source, len(self.sources)
         )
         object.__setattr__(self, "normalization_source", source)
-        _optional_member(self, "termination", RunTermination)
-        _optional_member(self, "performance", SimulationPerformance)
+        _member(self, "termination", RunTermination, optional=True)
+        _member(self, "performance", SimulationPerformance, optional=True)
 
     def __getitem__(self, name):
         """Return a named monitor result.
@@ -1452,7 +1417,6 @@ class SimulationResults:
             raise TypeError("SimulationResults.from_run requires Simulation.")
         if not isinstance(runtime_fields, CompiledGrid):
             raise TypeError("SimulationResults.from_run requires CompiledGrid.")
-        monitor_results_dict = dict(monitor_results)
         metadata = SimulationMetadata.from_simulation(
             simulation,
             runtime_fields=runtime_fields,
@@ -1460,16 +1424,16 @@ class SimulationResults:
         )
         if completed_steps is not None and completed_steps != simulation.num_steps:
             metadata = replace(metadata, time=simulation.time[: int(completed_steps)])
-        regions = {}
-        for name, result in monitor_results_dict.items():
+        regions, monitors = {}, dict(monitor_results)
+        for name, result in monitors.items():
             region = material_region_for_monitor(
                 simulation, result.monitor, runtime_fields=runtime_fields, cache=regions
             )
             if region is not result.material_region:
-                monitor_results_dict[name] = replace(result, material_region=region)
+                monitors[name] = replace(result, material_region=region)
         result = cls(
             metadata=metadata,
-            monitors=monitor_results_dict,
+            monitors=monitors,
             sources=simulation.sources,
             source_launch_powers=source_launch_powers,
             performance=performance,
@@ -1531,7 +1495,5 @@ class SimulationRun:
     state: SimulationState = field(repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        if not isinstance(self.results, SimulationResults):
-            raise TypeError("SimulationRun.results must be SimulationResults.")
-        if not isinstance(self.state, SimulationState):
-            raise TypeError("SimulationRun.state must be SimulationState.")
+        _member(self, "results", SimulationResults)
+        _member(self, "state", SimulationState)

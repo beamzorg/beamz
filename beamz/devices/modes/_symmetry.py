@@ -78,18 +78,15 @@ def project_mode_symmetry(
             # units do not suppress H when choosing the common mirror parity.
             overlap = 0.0
             for family in ("E", "H"):
-                norm = sum(
-                    float(np.vdot(v, v).real) for n, v in out.items() if n[0] == family
-                )
+                norm = correlation = 0.0
+                for name, values in out.items():
+                    if name[0] == family:
+                        norm += float(np.vdot(values, values).real)
+                        reflected = np.flip(values, index)
+                        dot = np.vdot(values, reflected)
+                        correlation += signs[name] * float(dot.real)
                 if norm > 0:
-                    overlap += (
-                        sum(
-                            float(np.vdot(v, signs[n] * np.flip(v, index)).real)
-                            for n, v in out.items()
-                            if n[0] == family
-                        )
-                        / norm
-                    )
+                    overlap += correlation / norm
             parity = 1 if overlap >= 0 else -1
             out = {
                 name: 0.5 * (value + parity * signs[name] * np.flip(value, index))

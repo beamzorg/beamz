@@ -25,6 +25,13 @@ def field_spec(axis, ndim=3):
     return P(*(MESH_AXIS if dim == axis else None for dim in range(ndim)))
 
 
+def mask_axis(value, mask, axis, fill=0):
+    """Apply a one-dimensional ownership mask across all transverse planes."""
+    shape = [1] * value.ndim
+    shape[axis] = mask.size
+    return jnp.where(mask.reshape(shape), value, fill)
+
+
 def scan_local_map(plan, distribute, *, assemble):
     """Split replicated state across owners or sum their disjoint contributions."""
 
@@ -83,21 +90,19 @@ def exchange_faces(value, *, axis, num_devices, lower=True, upper=True):
     The outer faces are zero, never periodic. Only source buffers have halos;
     the native phase returns owned cells in the original partition layout.
     """
-    low = jax.lax.slice_in_dim(value, 0, 1, axis=axis)
-    high = jax.lax.slice_in_dim(
-        value, value.shape[axis] - 1, value.shape[axis], axis=axis
-    )
-    from_low = (
-        jax.lax.ppermute(high, MESH_AXIS, [(i, i + 1) for i in range(num_devices - 1)])
-        if lower
-        else jnp.zeros_like(high)
-    )
-    from_high = (
-        jax.lax.ppermute(low, MESH_AXIS, [(i + 1, i) for i in range(num_devices - 1)])
-        if upper
-        else jnp.zeros_like(low)
-    )
-    return from_low, from_high
+    ranks = range(num_devices)
+
+    def send(direction, enabled):
+        start = value.shape[axis] - 1 if direction > 0 else 0
+        face = jax.lax.slice_in_dim(value, start, start + 1, axis=axis)
+        if not enabled:
+            return jnp.zeros_like(face)
+        routes = [
+            (rank, rank + direction) for rank in ranks if rank + direction in ranks
+        ]
+        return jax.lax.ppermute(face, MESH_AXIS, routes)
+
+    return send(1, lower), send(-1, upper)
 
 
 def exchange_halos(value, *, axis, num_devices, lower=True, upper=True):
@@ -153,6 +158,17 @@ def _owned_psi(value, term, layout, origin, extent):
     return jnp.where(mask, value, jnp.zeros_like(value))
 
 
+def _map_psi(state, program, transform):
+    """Pair each continuation buffer with its compiled derivative term."""
+    updates = {}
+    for phase in ("h", "e"):
+        name = f"cpml_psi_{phase}_terms"
+        terms = getattr(program.boundary.cpml, f"{phase}_terms")
+        pairs = zip(getattr(state, name), terms, strict=True)
+        updates[name] = tuple(transform(value, term) for value, term in pairs)
+    return updates
+
+
 def scan_local_cpml(state, program, *, assemble=False):
     """Keep normal CPML recurrences on their owners between scan boundaries.
 
@@ -161,29 +177,19 @@ def scan_local_cpml(state, program, *, assemble=False):
     arrays. This is internal storage, never a change to SimulationState's API.
     """
     plan = program.sharding
-    axis = plan.layout.axis
-    updates = {}
-    for phase in ("h", "e"):
-        name = f"cpml_psi_{phase}_terms"
-        values = []
-        for value, term in zip(
-            getattr(state, name),
-            getattr(program.boundary.cpml, f"{phase}_terms"),
-            strict=True,
-        ):
-            if term.axis != axis:
-                values.append(value)
-                continue
+    layout = plan.layout
 
-            def distribute(value, term=term):
-                layout = plan.layout
-                extent = (
-                    layout.padded_shapes[term.component][axis] // layout.num_devices
-                )
-                origin = jax.lax.axis_index(MESH_AXIS) * extent
-                return _owned_psi(value, term, layout, origin, extent)[None, ...]
+    def convert(value, term):
+        if term.axis != layout.axis:
+            return value
 
-            convert = scan_local_map(plan, distribute, assemble=assemble)
-            values.append(convert(value))
-        updates[name] = tuple(values)
-    return state._replace(**updates)
+        def distribute(buffer):
+            extent = (
+                layout.padded_shapes[term.component][layout.axis] // layout.num_devices
+            )
+            origin = jax.lax.axis_index(MESH_AXIS) * extent
+            return _owned_psi(buffer, term, layout, origin, extent)[None, ...]
+
+        return scan_local_map(plan, distribute, assemble=assemble)(value)
+
+    return state._replace(**_map_psi(state, program, convert))

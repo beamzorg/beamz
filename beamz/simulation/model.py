@@ -430,57 +430,43 @@ class AutoTermination:
     max_wall_time: float | None = None
 
     def __post_init__(self) -> None:
-        if self.max_wall_time is not None:
-            wall_time = float(self.max_wall_time)
-            if not np.isfinite(wall_time) or wall_time <= 0:
-                raise ValueError(
-                    "AutoTermination.max_wall_time must be finite and positive."
-                )
-            object.__setattr__(self, "max_wall_time", wall_time)
-        for name in ("field_decay", "source_decay"):
+        def threshold(name, valid, required):
             value = float(getattr(self, name))
-            if not np.isfinite(value) or value < 0.0:
-                raise ValueError(
-                    f"AutoTermination.{name} must be finite and non-negative."
-                )
+            if not np.isfinite(value) or not valid(value):
+                raise ValueError(f"AutoTermination.{name} must be {required}.")
             object.__setattr__(self, name, value)
-        monitor_change = self.monitor_change
-        if monitor_change is not None:
-            monitor_change = float(monitor_change)
-            if not np.isfinite(monitor_change) or monitor_change < 0.0:
-                raise ValueError(
-                    "AutoTermination.monitor_change must be finite, non-negative, or None."
-                )
-            object.__setattr__(self, "monitor_change", monitor_change)
-        for name, minimum in (
-            ("chunk_steps", 1),
-            ("min_steps", 0),
-            ("consecutive_checks", 1),
-            ("growth_checks", 1),
-        ):
+
+        if self.max_wall_time is not None:
+            threshold(
+                "max_wall_time", lambda seconds: seconds > 0, "finite and positive"
+            )
+        for name in ("field_decay", "source_decay"):
+            threshold(name, lambda value: value >= 0, "finite and non-negative")
+        if self.monitor_change is not None:
+            threshold(
+                "monitor_change",
+                lambda value: value >= 0,
+                "finite, non-negative, or None",
+            )
+        for name in ("chunk_steps", "min_steps", "consecutive_checks", "growth_checks"):
             value = getattr(self, name)
-            if (
-                isinstance(value, (bool, np.bool_))
-                or int(value) != value
-                or int(value) < minimum
-            ):
+            minimum = 0 if name == "min_steps" else 1
+            count = int(value)
+            if isinstance(value, (bool, np.bool_)) or count != value or count < minimum:
                 qualifier = "positive" if minimum else "non-negative"
                 raise ValueError(
                     f"AutoTermination.{name} must be a {qualifier} integer."
                 )
-            object.__setattr__(self, name, int(value))
-        names = tuple(str(name) for name in self.monitor_names)
-        if any(not name for name in names) or len(set(names)) != len(names):
+            object.__setattr__(self, name, count)
+        names = tuple(map(str, self.monitor_names))
+        if not all(names) or len(set(names)) != len(names):
             raise ValueError(
                 "AutoTermination.monitor_names must contain unique non-empty names."
             )
         object.__setattr__(self, "monitor_names", names)
-        growth_factor = float(self.growth_factor)
-        if not np.isfinite(growth_factor) or growth_factor <= 1.0:
-            raise ValueError(
-                "AutoTermination.growth_factor must be finite and greater than 1."
-            )
-        object.__setattr__(self, "growth_factor", growth_factor)
+        threshold(
+            "growth_factor", lambda factor: factor > 1, "finite and greater than 1"
+        )
         if self.field_decay == 0.0 and self.monitor_change is None:
             raise ValueError(
                 "AutoTermination requires field_decay > 0 or monitor_change to be set."

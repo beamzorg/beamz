@@ -28,6 +28,8 @@ from functools import lru_cache
 import numpy as np
 
 from beamz.const import LIGHT_SPEED
+from beamz.design import anisotropic as media_types
+from beamz.design.anisotropic import packed_to_matrix
 
 _STABLE = 1.0 + 1e-6  # neutral (static and Drude) modes sit on the unit circle
 
@@ -51,8 +53,8 @@ def _samples(active: int, count: int = 9) -> np.ndarray:
 
 def _statics(medium, family):
     """(own static tensor, other family's static tensor, poles) as packed tuples."""
-    eps = tuple(float(v) for v in np.asarray(medium.epsilon_r))
-    mu = tuple(float(v) for v in np.asarray(medium.mu_r))
+    eps = tuple(map(float, medium.epsilon_r))
+    mu = tuple(map(float, medium.mu_r))
     if family == "E":
         return eps, mu, tuple(medium.electric_poles)
     return mu, eps, tuple(medium.magnetic_poles)
@@ -60,11 +62,9 @@ def _statics(medium, family):
 
 def _implicit_static(static, poles, step) -> np.ndarray:
     """``eps' = eps_inf + sum_p (dt / (2 d_p)) B_p`` over the tensor poles."""
-    from beamz.design.anisotropic import TensorPole, packed_to_matrix
-
-    out = packed_to_matrix(np.asarray(static))
+    out = packed_to_matrix(static)
     for pole in poles:
-        if isinstance(pole, TensorPole) and pole.has_edot:
+        if isinstance(pole, media_types.TensorPole) and pole.has_edot:
             d = 1.0 + 0.5 * pole.damping / LIGHT_SPEED * step
             out = out + pole.edot_matrix * step / (2.0 * LIGHT_SPEED * d)
     return out
@@ -72,17 +72,13 @@ def _implicit_static(static, poles, step) -> np.ndarray:
 
 @lru_cache(maxsize=512)
 def _radius(static, other, poles, family, dt, spacings, polarization) -> float:
-    from beamz.design.anisotropic import GyrotropicPole, _cross_matrix, packed_to_matrix
-
     c = LIGHT_SPEED
     step = c * dt  # time in metres
-    h = np.asarray(spacings, dtype=np.float64)
-    s = _samples(len(h))
-    phase = 0.5 * np.pi * s[:, : len(h)]
-    kappa = np.zeros((len(s), 3))
-    cos = np.ones((len(s), 3))
-    kappa[:, : len(h)] = 2.0 / h * np.sin(phase)
-    cos[:, : len(h)] = np.cos(phase)
+    phase = 0.5 * np.pi * _samples(len(spacings))
+    distances = np.ones(3)
+    distances[: len(spacings)] = spacings
+    kappa = 2.0 / distances * np.sin(phase)
+    cos = np.cos(phase)
     eye = np.eye(3)
     curl = 1j * np.cross(eye, kappa[:, None, :])
 
@@ -91,35 +87,34 @@ def _radius(static, other, poles, family, dt, spacings, polarization) -> float:
 
     # Tensor poles solve with eps' (eps_inf with CCPR poles); gyrotropic
     # regions apply their increment afterwards through eps_inf alone.
-    solve = inverse(_implicit_static(static, poles, step))
-    plain = inverse(packed_to_matrix(np.asarray(static)))
-    other_m = inverse(packed_to_matrix(np.asarray(other)))
+    edot = any(getattr(p, "has_edot", False) for p in poles)
+    plain = inverse(packed_to_matrix(static))
+    solve = inverse(_implicit_static(static, poles, step)) if edot else plain
+    other_m = inverse(packed_to_matrix(other))
     count = len(poles)
     # The previous field change r, the centred B term's explicit half.
-    edot = any(getattr(p, "has_edot", False) for p in poles)
-    size = 6 + 6 * count + 3 * edot
-    r = slice(6 + 6 * count, size)
+    stop = 6 + 6 * count
+    size = stop + 3 * edot
+    r = slice(stop, size)
+    slots = tuple(slice(start, start + 3) for start in range(6, stop, 3))
     # Write explicit pole increments into their final matrix rows. Only the
     # aggregate tensor increment and the implicit half-steps need scratch space.
-    matrix = np.zeros((len(s), size, size), dtype=complex)
-    tensor_delta = np.zeros((len(s), 3, size), dtype=complex)
-    corrections = []
-    for i, pole in enumerate(poles):
-        p = slice(6 + 3 * i, 9 + 3 * i)
-        q = slice(p.start + 3 * count, p.stop + 3 * count)
+    matrix = np.zeros((len(phase), size, size), dtype=complex)
+    tensor_delta = np.zeros((len(phase), 3, size), dtype=complex)
+    for pole, p, q in zip(poles, slots[:count], slots[count:], strict=True):
         matrix[:, q, p] = eye
         row = matrix[:, p]
         half = 0.5 * pole.damping / c * step
         resonance = (pole.resonance / c * step) ** 2
         weight = _collocated(pole.weight_matrix, cos) * step**2 / c**2
-        if isinstance(pole, GyrotropicPole):
-            rotation = _collocated(_cross_matrix(pole.gyration), cos) * (step / c)
+        if isinstance(pole, media_types.GyrotropicPole):
+            precession = media_types._cross_matrix(pole.gyration)
+            rotation = _collocated(precession, cos) * (step / c)
             implicit = np.linalg.inv((1 + half) * eye - 0.5 * rotation)
             explicit = (1 - half) * eye + 0.5 * rotation
             row[:, :, :3] = implicit @ weight
             row[:, :, p] = (eye + implicit @ (explicit - resonance * eye)) - eye
             row[:, :, q] = -implicit @ explicit
-            corrections.append((p, None))
         else:
             d = 1.0 + half
             row[:, :, :3] = weight / d
@@ -128,10 +123,9 @@ def _radius(static, other, poles, family, dt, spacings, polarization) -> float:
             if edot:
                 row[:, :, r] = _collocated(pole.edot_matrix, cos) * (step / (2 * c * d))
             tensor_delta += row
-            corrections.append((p, row[:, :, r]))
     # E^{n+1} - E^n before the gyrotropic correction: the change every CCPR
     # pole's implicit B term sees.
-    change = np.zeros((len(s), 3, size), dtype=complex)
+    change = np.zeros_like(tensor_delta)
     change[:, :, 0:3] = -(step**2) * solve @ curl @ other_m @ curl
     change[:, :, 3:6] = step * solve @ curl
     change -= solve @ tensor_delta
@@ -139,11 +133,11 @@ def _radius(static, other, poles, family, dt, spacings, polarization) -> float:
     matrix[:, :3, :3] += eye
     matrix[:, 3:6, :3] = -step * other_m @ curl
     matrix[:, 3:6, 3:6] = eye
-    for p, half_b in corrections:
-        if half_b is None:
+    for pole, p in zip(poles, slots[:count], strict=True):
+        if isinstance(pole, media_types.GyrotropicPole):
             matrix[:, :3] -= plain @ matrix[:, p]
         elif edot:
-            matrix[:, p] += half_b @ change
+            matrix[:, p] += matrix[:, p, r] @ change
         matrix[:, p, p] += eye
     if edot:
         matrix[:, r, :] = change
@@ -154,8 +148,8 @@ def _radius(static, other, poles, family, dt, spacings, polarization) -> float:
         own = (0, 1) if in_plane else (2,)
         other_axes = (2,) if in_plane else (0, 1)
         keep = [*own, *(3 + a for a in other_axes)]
-        keep += [6 + 3 * i + a for i in range(2 * count + edot) for a in own]
-        matrix = matrix[:, keep][:, :, keep]
+        keep.extend(start + axis for start in range(6, size, 3) for axis in own)
+        matrix = matrix[:, *np.ix_(keep, keep)]
     return float(np.abs(np.linalg.eigvals(matrix)).max())
 
 
@@ -167,27 +161,16 @@ def amplification_radius(medium, family, dt, spacings, polarization=None) -> flo
     simulated field components (both when None). Material losses are omitted,
     which only removes damping. Neutral modes (static fields, Drude) sit at 1.
     """
-    static, other, poles = _statics(medium, family)
-    return _radius(
-        static,
-        other,
-        poles,
-        family,
-        float(dt),
-        tuple(float(h) for h in spacings),
-        polarization,
-    )
+    spacing = tuple(map(float, spacings))
+    return _radius(*_statics(medium, family), family, float(dt), spacing, polarization)
 
 
 def _courant_rate(medium, spacings) -> float:
     """(S / dt)^2 for the in-medium Courant number S (CFL at S = 1)."""
-    from beamz.design.anisotropic import packed_to_matrix
-
-    eps_floor = np.linalg.eigvalsh(packed_to_matrix(np.asarray(medium.epsilon_r)))[0]
-    mu_floor = np.linalg.eigvalsh(packed_to_matrix(np.asarray(medium.mu_r)))[0]
-    return float(
-        LIGHT_SPEED**2 * sum(1.0 / h**2 for h in spacings) / (eps_floor * mu_floor)
-    )
+    tensors = packed_to_matrix((medium.epsilon_r, medium.mu_r))
+    eps_floor, mu_floor = np.linalg.eigvalsh(tensors)[:, 0]
+    vacuum = LIGHT_SPEED**2 * sum(1.0 / spacing**2 for spacing in spacings)
+    return float(vacuum / (eps_floor * mu_floor))
 
 
 def max_stable_timestep(medium, family, spacings, polarization=None) -> float:
@@ -217,8 +200,6 @@ def max_stable_timestep(medium, family, spacings, polarization=None) -> float:
 
 def check_stability(medium, family, dt, grid) -> None:
     """Reject a timestep at which a medium's pole scheme grows in the bulk."""
-    from beamz.design.anisotropic import TensorPole
-
     static, _, poles = _statics(medium, family)
     step = LIGHT_SPEED * dt
     if np.linalg.eigvalsh(_implicit_static(static, poles, step))[0] <= 0.0:
@@ -240,7 +221,7 @@ def check_stability(medium, family, dt, grid) -> None:
     # Courant number alone is still stable; folding slows Lorentz/Drude poles.
     headroom = 1.0 - _courant_rate(medium, spacings) * dt**2
     if headroom > 0.0 and any(
-        isinstance(p, TensorPole) and p.edot is None for p in poles
+        isinstance(pole, media_types.TensorPole) and pole.edot is None for pole in poles
     ):
         hint = (
             " For poles far above the band of interest, medium.fold_fast_poles("

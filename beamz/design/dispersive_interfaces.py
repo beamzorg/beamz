@@ -41,15 +41,13 @@ class DispersiveInterface:
             raise ValueError("Interface fractions must sum to one.")
         if not np.isfinite(normal).all() or np.any((normal < 0) | (normal > 1)):
             raise ValueError("Interface normal weights must be in [0,1].")
-        for m in self.materials:
-            if (
-                np.ndim(m.permittivity)
-                or np.ndim(m.conductivity)
-                or m.conductivity != 0
-            ):
-                raise ValueError(
-                    "Polarized dispersive interfaces require scalar media without separate Ohmic conductivity; represent loss with poles."
-                )
+        if any(
+            np.ndim(m.permittivity) or np.ndim(m.conductivity) or m.conductivity != 0
+            for m in self.materials
+        ):
+            raise ValueError(
+                "Polarized dispersive interfaces require scalar media without separate Ohmic conductivity; represent loss with poles."
+            )
         if not any(isinstance(m, PoleResidue) for m in self.materials):
             raise ValueError(
                 "A dispersive interface requires at least one pole-residue medium."

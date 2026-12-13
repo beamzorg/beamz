@@ -44,10 +44,8 @@ class CudaBackendUnavailable(RuntimeError):
 
 
 def _env_enabled(name: str, *, default: bool) -> bool:
-    value = os.environ.get(name)
-    if value is None or not value.strip():
-        return default
-    return value.strip().lower() not in {"0", "false", "no", "off"}
+    value = os.getenv(name, "").strip().lower()
+    return value not in {"0", "false", "no", "off"} if value else default
 
 
 def cuda_flags_from_env() -> int:
@@ -289,16 +287,13 @@ def register_cuda_ffi_targets(module: ModuleType | None = None) -> tuple[str, ..
 
 
 def _available_status(extension, devices, capabilities, register):
-    targets = (
-        register_cuda_ffi_targets(extension)
-        if register
-        else tuple(_validated_registrations(extension))
-    )
+    targets = register_cuda_ffi_targets if register else _validated_registrations
+    registrations = tuple(targets(extension))
     return CudaBackendStatus(
         True,
         str(getattr(extension, "__version__", "unknown")),
         CUDA_ABI_VERSION,
-        targets,
+        registrations,
         devices,
         capabilities,
     )
@@ -345,9 +340,9 @@ def resolve_backend(backend: str | None) -> ResolvedBackend:
     if requested == "jax":
         return "jax"
     status = _ffi_status()
-    if requested == "auto" and not status.available:
-        return "jax"
     if not status.available:
+        if requested == "auto":
+            return "jax"
         raise CudaBackendUnavailable(
             f"CUDA execution backend was requested but is unavailable: {status.reason}. "
             "Build BeamZ's optional CUDA component, or use backend='jax'."
@@ -363,18 +358,13 @@ def resolve_backend(backend: str | None) -> ResolvedBackend:
     return "cuda_streamed"
 
 
-def _resolve_run(request, resolver, native):
-    """Admit physics before probing hardware or reading CUDA-only options."""
+def _cuda_rejection(request, full, tensor, multi):
+    """Reject invalid physics outright; return a reason when JAX may still run."""
     from beamz.devices.boundaries import Periodic
 
     run, materials = request.run, request.materials
-    name = run.backend
-    automatic = name == "auto"
-    mstep = run.cuda_schedule == "mstep"
-    sharded = run.sharding[0]
-    multi = sharded and run.sharding[2] != 1
-    full = materials.uses_full_permittivity
-    tensor = materials.tensor_dispersion or materials.requires_magnetic_tensor_update
+    name, sharded = run.backend, run.sharding[0]
+    implicit_or_temporal = name == "auto" or run.cuda_schedule == "mstep"
     periodic = any(isinstance(boundary, Periodic) for boundary in request.boundaries)
     if full and materials.metric_kind != "isotropic_uniform":
         if sharded or name == "cuda_mstep":
@@ -390,25 +380,33 @@ def _resolve_run(request, resolver, native):
             "Dispersive media currently support single-device execution only."
         )
 
-    rejection = None
     if materials.dispersion:
-        rejection = "Dispersive media require backend='jax' (including JAX GPU)."
-    elif tensor and (automatic or mstep):
-        rejection = "Tensor permeability and tensor-pole media require backend='jax' or backend='cuda_streamed'."
-    elif not request.domain.is_3d:
-        rejection = (
-            "CUDA execution currently requires a 3D simulation. Use backend='jax'."
-        )
-    elif full and (automatic or mstep):
-        rejection = "Full-tensor permittivity requires backend='jax' or backend='cuda_streamed'; the CUDA mstep schedule is not supported."
-    elif multi and (automatic or mstep):
-        rejection = "CUDA multi-device sharding requires backend='cuda_streamed'; use backend='jax' for other sharded configurations."
-    elif periodic:
-        rejection = "CUDA execution does not yet support periodic boundaries; use backend='jax'."
-    elif mstep and materials.metric_kind != "isotropic_uniform":
-        rejection = "cuda_mstep requires an unsharded isotropic uniform 3D grid"
+        return "Dispersive media require backend='jax' (including JAX GPU)."
+    if tensor and implicit_or_temporal:
+        return "Tensor permeability and tensor-pole media require backend='jax' or backend='cuda_streamed'."
+    if not request.domain.is_3d:
+        return "CUDA execution currently requires a 3D simulation. Use backend='jax'."
+    if full and implicit_or_temporal:
+        return "Full-tensor permittivity requires backend='jax' or backend='cuda_streamed'; the CUDA mstep schedule is not supported."
+    if multi and implicit_or_temporal:
+        return "CUDA multi-device sharding requires backend='cuda_streamed'; use backend='jax' for other sharded configurations."
+    if periodic:
+        return "CUDA execution does not yet support periodic boundaries; use backend='jax'."
+    if run.cuda_schedule == "mstep" and materials.metric_kind != "isotropic_uniform":
+        return "cuda_mstep requires an unsharded isotropic uniform 3D grid"
+    return None
 
-    if rejection and name != "jax" and (not automatic or mstep):
+
+def _resolve_run(request, resolver, native):
+    """Admit physics before probing hardware or reading CUDA-only options."""
+    run, materials = request.run, request.materials
+    name, mstep = run.backend, run.cuda_schedule == "mstep"
+    multi = run.sharding[0] and run.sharding[2] != 1
+    full = materials.uses_full_permittivity
+    tensor = materials.tensor_dispersion or materials.requires_magnetic_tensor_update
+    rejection = _cuda_rejection(request, full, tensor, multi)
+
+    if rejection and name != "jax" and (name != "auto" or mstep):
         raise CudaBackendUnavailable(rejection)
     if rejection or name == "jax":
         resolved = "jax"
@@ -421,14 +419,13 @@ def _resolve_run(request, resolver, native):
 
     from .sharding import _jax_devices_for_config, normalize_sharding_config
 
-    cuda = native or _CudaOptions.from_env(
-        sharded=sharded
-        and bool(
-            _jax_devices_for_config(
-                normalize_sharding_config(request.compiler_sharding)
-            )
-        )
-    )
+    cuda = native
+    if cuda is None:
+        sharded = run.sharding[0]
+        if sharded:
+            config = normalize_sharding_config(request.compiler_sharding)
+            sharded = bool(_jax_devices_for_config(config))
+        cuda = _CudaOptions.from_env(sharded=sharded)
     flags = cuda.flags
     if mstep:
         from .cuda.mstep.mstep_config import ALLOWED_FLAGS

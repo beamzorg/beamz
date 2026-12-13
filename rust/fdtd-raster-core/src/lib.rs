@@ -8,6 +8,7 @@ mod mesh;
 mod ownership;
 mod raster;
 mod scene;
+mod spatial;
 
 pub use error::{RasterError, Result};
 pub use geometry::{Aabb, ExtrudedPolygon, Geometry, Polygon2, TaperedExtrudedPolygon, Vec3};

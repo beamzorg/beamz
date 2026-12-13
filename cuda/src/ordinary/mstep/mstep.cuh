@@ -62,18 +62,7 @@ __device__ __forceinline__ float MstepCellAdvance(
     return beamz::cuda::generated::AdvanceYeeCell<Phase, 1>(inv_spacing, read, coefficient);
   return beamz::cuda::generated::AdvanceYeeCell<Phase, 2>(inv_spacing, read, coefficient);
 #else
-  const auto difference = [&](int c, int axis) {
-    constexpr int sign = Phase == 0 ? 1 : -1;
-    const float a = other(c, 0, 0, 0);
-    const float b = other(c, axis == 0 ? sign : 0, axis == 1 ? sign : 0,
-                          axis == 2 ? sign : 0);
-    return beamz::cuda::yee::ScaleYeeDifference(
-        Phase == 0 ? b - a : a - b, inv_spacing);
-  };
-  const auto a = beamz::cuda::yee::FirstCurlTerm(component);
-  const auto b = beamz::cuda::yee::SecondCurlTerm(component);
-  const float curl = difference(a.source_component, a.derivative_axis) -
-                     difference(b.source_component, b.derivative_axis);
+  const float curl = beamz::cuda::yee::InteriorCurl<Phase>(component, other, inv_spacing);
   return beamz::cuda::yee::AdvanceYeeField(Phase, old, decay, source, curl);
 #endif
 }
@@ -90,105 +79,52 @@ __device__ __forceinline__ float &MstepInput(float *shared, int c, int y, int x)
   return shared[MstepTile<X,Y>::input + c * MstepTile<X,Y>::threads + y * MstepTile<X,Y>::wx + x];
 }
 // Full field banks are canonical; compact addressing belongs only to edges.
-__device__ __forceinline__ int MstepFieldOffset(const BeamzBuffer &f, int z,
-                                                int y, int x) {
-  return z * f.plane_stride + y * f.row_stride + x;
-}
-__device__ __forceinline__ float MstepFieldRead(const BeamzBuffer &f, int z,
-                                                int y, int x) {
-  return static_cast<const float *>(f.data)[MstepFieldOffset(f, z, y, x)];
-}
 struct MstepHScalars {
   float decay[3], source[3];
 };
-template <bool Packed, bool ScalarH, int X, int Y, int K = 0>
-__device__ __forceinline__ void
-MstepStages(float *shared, const FusedYeePhase &h, const FusedYeePhase &e,
-            const PairFieldOutputs &final, const MstepHScalars &hc, int ox,
-            int oy, int oz, int wave, int mask) {
-  using Here = PairStage<X, Y, K>;
-  constexpr int phase = K % 2, shift = phase == 1 ? 1 : 0;
-  constexpr int sign = phase == 0 ? 1 : -1;
-  const auto &launch = phase == 0 ? h : e;
-  const int z = oz + wave - 2 - K / 2;
-  if (wave >= K) {
-    for (int i = threadIdx.x; i < Here::sx * Here::sy; i += blockDim.x) {
-      const int ix = i % Here::sx, iy = i / Here::sx;
-      const int x = ox - 2 + (K + 1) / 2 + ix;
-      const int y = oy - 2 + (K + 1) / 2 + iy;
-#pragma unroll
-      for (int c = 0; c < 3; ++c) {
-        float next = 0.f;
-        const auto &out = launch.outputs[c];
-        if (BufferContains(out, z, y, x)) {
-          auto other = [&](int component, int dz, int dy, int dx) {
-            if constexpr (K == 0) {
-              if (!dz)
-                return MstepInput<X,Y>(shared, component, iy + dy, ix + dx);
-              const auto &f = h.inputs[3 + component];
-              return BufferContains(f, z + dz, y + dy, x + dx)
-                         ? MstepFieldRead(f, z + dz, y + dy, x + dx)
-                         : 0.f;
-            } else {
-              return PairStage<X, Y, K - 1>::At(
-                  shared, component, z + dz, iy + shift + dy, ix + shift + dx);
-            }
-          };
-          auto difference = [&](int component, int axis) {
-            const float a = other(component, 0, 0, 0);
-            const float b = other(component, axis == 0 ? sign : 0,
-                                  axis == 1 ? sign : 0, axis == 2 ? sign : 0);
-            return beamz::cuda::yee::ScaleYeeDifference(
-                phase == 0 ? b - a : a - b, launch.inv_resolution);
-          };
-          const auto a = beamz::cuda::yee::FirstCurlTerm(c);
-          const auto b = beamz::cuda::yee::SecondCurlTerm(c);
-          const float curl = difference(a.source_component, a.derivative_axis) -
-                             difference(b.source_component, b.derivative_axis);
-          float old;
-          if constexpr (K == 1)
-            old = MstepInput<X,Y>(shared, c, iy + 1, ix + 1);
-          else if constexpr (K == 0)
-            old = MstepFieldRead(launch.inputs[c], z, y, x);
-          else
-            old = PairStage<X, Y, K - 2>::At(shared, c, z, iy + 1, ix + 1);
-          const int logical = (z * static_cast<int>(out.dims[1]) + y) *
-                                  static_cast<int>(out.dims[2]) +
-                              x;
-          float decay, source;
-          if constexpr (phase == 0 && ScalarH) {
-            decay = hc.decay[c];
-            source = hc.source[c];
-          } else if constexpr (phase == 1 && Packed) {
-            decay = 1.f;
-            source = beamz::cuda::yee::PackedMaterialSource(
-                launch.inputs[6 + c], launch.inputs[9 + c], logical);
-          } else {
-            decay = Read(launch.inputs[6 + c], z, y, x);
-            source = Read(launch.inputs[9 + c], z, y, x);
-          }
-          next = beamz::cuda::yee::AdvanceYeeField(phase, old, decay, source,
-                                                   curl);
-        }
-        if constexpr (K == 3) {
-          const int quadrant = (iy >= 8 ? 2 : 0) + (ix >= 16 ? 1 : 0);
-          if (mask & (1 << quadrant)) {
-            const auto &ef = final.fields[3 + c];
-            const auto &hf = final.fields[c];
-            static_cast<float *>(ef.data)[MstepFieldOffset(ef, z, y, x)] = next;
-            static_cast<float *>(hf.data)[MstepFieldOffset(hf, z, y, x)] =
-                PairStage<X, Y, 2>::At(shared, c, z, iy + 1, ix + 1);
-          }
-        } else
-          Here::At(shared, c, z, iy, ix) = next;
-      }
+
+struct MstepRange {
+  int ox, oy, mask, zb, zt;
+};
+
+__device__ __forceinline__ int MstepQuadrant(int iy, int ix) {
+  return (iy >= 8 ? 2 : 0) + (ix >= 16 ? 1 : 0);
+}
+
+template <int X, int Y>
+__device__ __forceinline__ MstepRange MstepColumn(
+    const int* masks, const int* bounds, int ntx, int segment) {
+  const int ox = blockIdx.x * X, oy = blockIdx.y * Y;
+  const int mask = masks[(oy / 16) * ntx + ox / 32] >> MstepQuadrant(oy % 16, ox % 32);
+  if (!mask) return {};
+  const int zb = bounds[0] + blockIdx.z * segment;
+  return {ox, oy, mask, zb, segment ? min(bounds[1], zb + segment) : bounds[1]};
+}
+
+template <bool ScalarH, int X, int Y>
+struct MstepQuadrants {
+  static constexpr bool column = true, boundary = false;
+  const MstepHScalars& coefficients;
+  int mask;
+
+  __device__ bool Owns(int iy, int ix) const {
+    return mask & (1 << MstepQuadrant(iy, ix));
+  }
+
+  __device__ float Input(float* shared, int component, int iy, int ix) const {
+    return MstepInput<X, Y>(shared, component, iy, ix);
+  }
+
+  __device__ float Magnetic(const FusedYeePhase& launch, int component, int z, int y, int x,
+                             float old, float curl) const {
+    if constexpr (ScalarH) {
+      return yee::AdvanceYeeField(0, old, coefficients.decay[component],
+                                 coefficients.source[component], curl);
+    } else {
+      return MaterialUpdate<0, false>(launch, component, z, y, x, old, curl);
     }
   }
-  __syncthreads();
-  if constexpr (K < 3)
-    MstepStages<Packed, ScalarH, X, Y, K + 1>(shared, h, e, final, hc, ox, oy, oz,
-                                        wave, mask);
-}
+};
 
 template <bool Packed, bool ScalarH, int X, int Y>
 __global__ __launch_bounds__(MstepTile<X,Y>::threads) void MstepColumnCore(
@@ -197,14 +133,8 @@ __global__ __launch_bounds__(MstepTile<X,Y>::threads) void MstepColumnCore(
     const __grid_constant__ PairFieldOutputs final,
     const __grid_constant__ BeamzBuffer masks,
     const __grid_constant__ BeamzBuffer bounds, int segment) {
-  const int ox = blockIdx.x * X, oy = blockIdx.y * Y;
-  const int shift = ((oy % 16) / 8) * 2 + (ox % 32) / 16;
-  const int mask = static_cast<const int *>(masks.data)[(oy / 16) * masks.dims[1] + ox / 32] >> shift;
-  if (!mask)
-    return;
-  const int zb = static_cast<const int *>(bounds.data)[0] + blockIdx.z * segment;
-  const int end = static_cast<const int *>(bounds.data)[1];
-  const int zt = segment ? min(end, zb + segment) : end;
+  const auto [ox, oy, mask, zb, zt] = MstepColumn<X, Y>(static_cast<const int*>(masks.data),
+      static_cast<const int*>(bounds.data), masks.dims[1], segment);
   if (zb >= zt) return;
   MstepHScalars hc{};
   if constexpr (ScalarH) {
@@ -225,11 +155,12 @@ __global__ __launch_bounds__(MstepTile<X,Y>::threads) void MstepColumnCore(
     for (int c = 0; c < 3; ++c) {
       const auto &f = h.inputs[3 + c];
       MstepInput<X,Y>(shared, c, y, x) =
-          BufferContains(f, z, gy, gx) ? MstepFieldRead(f, z, gy, gx) : 0.f;
+          BufferContains(f, z, gy, gx) ? Read3D(f, z, gy, gx) : 0.f;
     }
     __syncthreads();
-    MstepStages<Packed, ScalarH, X, Y>(shared, h, e, final, hc, ox,
-                                 oy, zb, wave, mask);
+    const MstepQuadrants<ScalarH, X, Y> quadrants{hc, mask};
+    PairStages<Packed, X, Y>(std::make_integer_sequence<int, 4>{}, shared, h, e, final,
+                             {ox, oy, zb, 0, 0, 0}, quadrants, wave);
   }
 }
 
@@ -277,8 +208,7 @@ __device__ __forceinline__ bool MstepOwnsCoreCell(
     const MstepPublicationView &publication, int z, int y, int x) {
   if (z < publication.bounds[0] || z >= publication.bounds[1]) return false;
   const int mask = publication.masks[(y / 16) * publication.mask_x + x / 32];
-  const int quadrant = ((y & 15) >= 8 ? 2 : 0) + ((x & 31) >= 16 ? 1 : 0);
-  return (mask & (1 << quadrant)) != 0;
+  return mask & (1 << MstepQuadrant(y & 15, x & 31));
 }
 
 struct MstepPackedCoreView {
@@ -291,28 +221,15 @@ struct MstepPackedCoreView {
   MstepPublicationView publication;
 #endif
 };
-__device__ __forceinline__ float MstepBlockMaterialSource(
+template <int Layout = 0>
+__device__ __forceinline__ float MstepMaterialSource(
     const MstepPackedCoreView &view, int component, int logical) {
   // Rank-two packed coefficients store one signed header per 32 cells.
   // A negative header points to one uniform value, a nonnegative header to
   // 32 exact dense values. It is not a byte-codebook ID array.
-  const int header = reinterpret_cast<const int32_t *>(view.codes[component])[logical >> 5];
-  const int index = header < 0 ? ~header : header + (logical & 31);
-  return view.tables[component][index];
-}
-template <int Layout = 0>
-__device__ __forceinline__ float MstepMaterialSource(
-    const MstepPackedCoreView &view, int component, int logical) {
-  if constexpr (Layout == 2) {
-    return MstepBlockMaterialSource(view, component, logical);
-  } else {
-    if constexpr (Layout == 0) {
-      if (view.code_ranks[component] == 2)
-        return MstepBlockMaterialSource(view, component, logical);
-    }
-    return beamz::cuda::yee::PackedMaterialSource(
-        view.tables[component], view.table_sizes[component], view.codes[component], logical);
-  }
+  return beamz::cuda::yee::PackedMaterialSource<Layout>(
+      view.tables[component], view.table_sizes[component], view.codes[component],
+      logical, view.code_ranks[component]);
 }
 struct MstepCoreLane {
   int ix, iy, x, y;
@@ -339,9 +256,6 @@ MstepPackedStage(float *shared, const MstepPackedCoreView &v,
                  int publish_zt) {
   using Stage = PairStage<X, Y, K>;
   constexpr int phase = K % 2, shift = phase == 1 ? 1 : 0;
-#if !BEAMZ_CUDA_MSTEP_TRACED_CELL
-  constexpr int sign = phase == 0 ? 1 : -1;
-#endif
   if (threadIdx.x < Stage::sx * Stage::sy) {
 #if BEAMZ_CUDA_MSTEP_INPLACE_EDGES
     int publication_offset = -1;
@@ -353,8 +267,7 @@ MstepPackedStage(float *shared, const MstepPackedCoreView &v,
       // XY rectangle and Z segment may publish, never a discarded halo.
       if (x >= ox && x < ox + X && y >= oy && y < oy + Y &&
           z >= publish_zb && z < publish_zt) {
-        const int quadrant = ((y - oy) >= 8 ? 2 : 0) + ((x - ox) >= 16 ? 1 : 0);
-        if (core_mask & (1 << quadrant)) {
+        if (core_mask & (1 << MstepQuadrant(y - oy, x - ox))) {
           const auto &p = v.publication;
           const int slot = p.slots[(z * p.qy + y / 8) * p.qx + x / 16];
           // All missing quadrants alias one spare slot; publishing those
@@ -376,20 +289,7 @@ MstepPackedStage(float *shared, const MstepPackedCoreView &v,
                                               lane.iy + shift + dy,
                                               lane.ix + shift + dx);
       };
-#if !BEAMZ_CUDA_MSTEP_TRACED_CELL
-      auto difference = [&](int component, int axis) {
-        float a = other(component, 0, 0, 0);
-        float b = other(component, axis == 0 ? sign : 0, axis == 1 ? sign : 0,
-                        axis == 2 ? sign : 0);
-        return beamz::cuda::yee::ScaleYeeDifference(phase == 0 ? b - a : a - b,
-                                                    v.inv);
-      };
       // c is unrolled; the same component/axis convention as all CUDA phases.
-      const auto a = beamz::cuda::yee::FirstCurlTerm(c);
-      const auto b = beamz::cuda::yee::SecondCurlTerm(c);
-      float curl = difference(a.source_component, a.derivative_axis) -
-                   difference(b.source_component, b.derivative_axis);
-#endif
       float old;
       if constexpr (K == 0) {
         const auto &f = v.input[c];
@@ -407,11 +307,7 @@ MstepPackedStage(float *shared, const MstepPackedCoreView &v,
         decay = 1.f;
         source = MstepMaterialSource<Layout>(v, c, logical[c]);
       }
-#if BEAMZ_CUDA_MSTEP_TRACED_CELL
-      float next = MstepCellAdvance<phase>(c, old, decay, source, v.inv, other);
-#else
-      float next = beamz::cuda::yee::AdvanceYeeField(phase, old, decay, source, curl);
-#endif
+      const float next = MstepCellAdvance<phase>(c, old, decay, source, v.inv, other);
 #if BEAMZ_CUDA_MSTEP_INPLACE_EDGES
       if constexpr (Publish && K < 2) {
         if (publication_offset >= 0)
@@ -448,20 +344,13 @@ MstepPackedStage(float *shared, const MstepPackedCoreView &v,
 template <int X, int Y, int Layout = 0, bool Publish = false>
 __global__ __launch_bounds__(MstepTile<X,Y>::threads, 1) void MstepPackedColumnCore(
     const MstepPackedCoreView v, const int *masks, const int *bounds, int ntx, int segment) {
-  const int ox = blockIdx.x * X, oy = blockIdx.y * Y;
-  const int shift = ((oy % 16) / 8) * 2 + (ox % 32) / 16;
-  const int mask = masks[(oy / 16) * ntx + ox / 32] >> shift;
-  if (!mask)
-    return;
-  const int zb = bounds[0] + blockIdx.z * segment;
-  const int zt = segment ? min(bounds[1], zb + segment) : bounds[1];
+  const auto [ox, oy, mask, zb, zt] = MstepColumn<X, Y>(masks, bounds, ntx, segment);
   if (zb >= zt) return;
   const auto l0 = MstepMakeLane<X,Y,0>(ox, oy, v.min_y, v.min_x);
   const auto l1 = MstepMakeLane<X,Y,1>(ox, oy, v.min_y, v.min_x);
   const auto l2 = MstepMakeLane<X,Y,2>(ox, oy, v.min_y, v.min_x);
   const auto l3 = MstepMakeLane<X,Y,3>(ox, oy, v.min_y, v.min_x);
-  const int quadrant = (l3.iy >= 8 ? 2 : 0) + (l3.ix >= 16 ? 1 : 0);
-  const bool owned = (mask & (1 << quadrant)) != 0;
+  const bool owned = mask & (1 << MstepQuadrant(l3.iy, l3.ix));
   const int wx = threadIdx.x % MstepTile<X,Y>::wx;
   const int wy = threadIdx.x / MstepTile<X,Y>::wx;
   const int gx = min(max(ox - 2 + wx, 0), v.min_x - 1);
@@ -539,15 +428,13 @@ __global__ __launch_bounds__(MstepTile<X,Y>::threads, 1) void MstepPackedColumnC
 #include "mstep_register.cuh"
 #endif
 
-template <int Phase, bool Cpml, bool Packed, bool UniformCpml = false,
-          bool HasMetallicEdges = true>
-__global__ void MstepEdgePhase(const __grid_constant__ BeamzLaunch launch,
-                               const __grid_constant__ BeamzBuffer cells,
-                               int ny, int nx, const MstepIndexDecode decode) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= cells.dims[0])
-    return;
-  const int row = static_cast<const int *>(cells.data)[i];
+struct MstepPoint {
+  int z, y, x;
+};
+
+__device__ __forceinline__ MstepPoint MstepEdgeCell(
+    const BeamzBuffer& cells, int index, int ny, int nx, MstepIndexDecode decode) {
+  const int row = static_cast<const int*>(cells.data)[index];
 #if BEAMZ_CUDA_MSTEP_EXACT_INDEX
   const int z = MstepQuotient(static_cast<uint32_t>(row), decode.plane);
   const int plane_row = row - z * ny * nx;
@@ -556,7 +443,18 @@ __global__ void MstepEdgePhase(const __grid_constant__ BeamzLaunch launch,
 #else
   const int z = row / (ny * nx), y = (row / nx) % ny, x = row % nx;
 #endif
-#if BEAMZ_CUDA_MSTEP_CPML_AXIS_MASK
+  return {z, y, x};
+}
+
+template <int Phase, bool Cpml, bool Packed, bool UniformCpml = false,
+          bool HasMetallicEdges = true>
+__global__ void MstepEdgePhase(const __grid_constant__ StreamedYeePhase launch,
+                               const __grid_constant__ BeamzBuffer cells,
+                               int ny, int nx, const MstepIndexDecode decode) {
+  const int index = blockIdx.x * blockDim.x + threadIdx.x;
+  if (index >= cells.dims[0]) return;
+  const auto [z, y, x] = MstepEdgeCell(cells, index, ny, nx, decode);
+#if BEAMZ_CUDA_MSTEP_CPML_AXIS_MASK || BEAMZ_CUDA_MSTEP_EDGE_SPECIALIZE
   if constexpr (Cpml && UniformCpml) {
     const int coordinate[] = {z, y, x};
     int axes = 0;
@@ -568,45 +466,29 @@ __global__ void MstepEdgePhase(const __grid_constant__ BeamzLaunch launch,
                                    launch.outputs[2].dims[axis]))
         axes |= 1 << axis;
     }
+#if BEAMZ_CUDA_MSTEP_CPML_AXIS_MASK
     // Only proven-inactive axes bypass the recurrence. Included axes retain
     // CorrectCpml's own staggered-extent, precision and packed-index checks.
-#define BEAMZ_MSTEP_AXIS_CASE(mask) \
-    case mask: \
-      YeeUpdate<Phase, true, 0, Packed, HasMetallicEdges, true, true, mask>::Apply( \
-          launch, z, y, x); \
-      break
     switch (axes) {
-      BEAMZ_MSTEP_AXIS_CASE(0);
-      BEAMZ_MSTEP_AXIS_CASE(1);
-      BEAMZ_MSTEP_AXIS_CASE(2);
-      BEAMZ_MSTEP_AXIS_CASE(3);
-      BEAMZ_MSTEP_AXIS_CASE(4);
-      BEAMZ_MSTEP_AXIS_CASE(5);
-      BEAMZ_MSTEP_AXIS_CASE(6);
-      BEAMZ_MSTEP_AXIS_CASE(7);
+      case 0: return YeeUpdate<Phase, true, 0, Packed, HasMetallicEdges, true, true, 0>::Apply(launch, z, y, x);
+      case 1: return YeeUpdate<Phase, true, 0, Packed, HasMetallicEdges, true, true, 1>::Apply(launch, z, y, x);
+      case 2: return YeeUpdate<Phase, true, 0, Packed, HasMetallicEdges, true, true, 2>::Apply(launch, z, y, x);
+      case 3: return YeeUpdate<Phase, true, 0, Packed, HasMetallicEdges, true, true, 3>::Apply(launch, z, y, x);
+      case 4: return YeeUpdate<Phase, true, 0, Packed, HasMetallicEdges, true, true, 4>::Apply(launch, z, y, x);
+      case 5: return YeeUpdate<Phase, true, 0, Packed, HasMetallicEdges, true, true, 5>::Apply(launch, z, y, x);
+      case 6: return YeeUpdate<Phase, true, 0, Packed, HasMetallicEdges, true, true, 6>::Apply(launch, z, y, x);
+      case 7: return YeeUpdate<Phase, true, 0, Packed, HasMetallicEdges, true, true, 7>::Apply(launch, z, y, x);
     }
-#undef BEAMZ_MSTEP_AXIS_CASE
-    return;
-  }
-#endif
-#if BEAMZ_CUDA_MSTEP_EDGE_SPECIALIZE && !BEAMZ_CUDA_MSTEP_CPML_AXIS_MASK
-  if constexpr (Cpml && UniformCpml) {
+#else
     // The first-step compact queue includes monitor samples and dependencies
     // around core ownership boundaries, not only physical absorbing cells.
     // Prove all three components are outside every absorbing slab before
     // bypassing the six recurrence eligibility tests and wall predicates.
-    const int low = launch.uniform_cpml_thickness;
-    const int high_z = min(min(launch.outputs[0].dims[0], launch.outputs[1].dims[0]),
-                           launch.outputs[2].dims[0]) - low;
-    const int high_y = min(min(launch.outputs[0].dims[1], launch.outputs[1].dims[1]),
-                           launch.outputs[2].dims[1]) - low;
-    const int high_x = min(min(launch.outputs[0].dims[2], launch.outputs[1].dims[2]),
-                           launch.outputs[2].dims[2]) - low;
-    if (z >= low && y >= low && x >= low &&
-        z < high_z && y < high_y && x < high_x) {
+    if (!axes) {
       YeeUpdate<Phase, false, 0, Packed, false, false, true>::Apply(launch, z, y, x);
       return;
     }
+#endif
   }
 #endif
   YeeUpdate<Phase, Cpml, 0, Packed, HasMetallicEdges, UniformCpml, true>::Apply(
@@ -615,20 +497,12 @@ __global__ void MstepEdgePhase(const __grid_constant__ BeamzLaunch launch,
 
 template <int Phase, bool Cpml, bool Packed, bool UniformCpml, bool CopyCore, bool HasMetallicEdges = true, int CoefficientLayout = 0>
 __global__ void MstepFullEdgePhase(
-    const __grid_constant__ BeamzLaunch launch,
+    const __grid_constant__ StreamedYeePhase launch,
     const __grid_constant__ BeamzBuffer cells, int ny, int nx,
     const MstepIndexDecode decode, const MstepPublicationView publication) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= cells.dims[0]) return;
-  const int row = static_cast<const int *>(cells.data)[i];
-#if BEAMZ_CUDA_MSTEP_EXACT_INDEX
-  const int z = MstepQuotient(static_cast<uint32_t>(row), decode.plane);
-  const int plane_row = row - z * ny * nx;
-  const int y = MstepQuotient(static_cast<uint32_t>(plane_row), decode.x);
-  const int x = plane_row - y * nx;
-#else
-  const int z = row / (ny * nx), y = (row / nx) % ny, x = row % nx;
-#endif
+  const int index = blockIdx.x * blockDim.x + threadIdx.x;
+  if (index >= cells.dims[0]) return;
+  const auto [z, y, x] = MstepEdgeCell(cells, index, ny, nx, decode);
   if constexpr (CopyCore) {
     if (MstepOwnsCoreCell(publication, z, y, x)) {
       const int slot = publication.slots[(z * publication.qy + y / 8) *
@@ -637,7 +511,7 @@ __global__ void MstepFullEdgePhase(
 #pragma unroll
       for (int c = 0; c < 3; ++c) {
         const auto &out = launch.outputs[c];
-        static_cast<float *>(out.data)[MstepFieldOffset(out, z, y, x)] =
+        static_cast<float *>(out.data)[BeamzOffset3D<false>(out, z, y, x)] =
             publication.fields[Phase * 3 + c][offset];
       }
       return;
@@ -672,11 +546,11 @@ struct MstepEdgeQueue {
     const auto decode = MakeMstepIndexDecode(ny, nx);
     if constexpr (compact)
       MstepEdgePhase<Phase, Cpml, Packed, Uniform, Metallic>
-          <<<blocks, 256, 0, stream>>>(launch, cells, ny, nx, decode);
+          <<<blocks, 256, 0, stream>>>(StreamedYeePhase(launch), cells, ny, nx, decode);
     else
       MstepFullEdgePhase<Phase, Cpml, Packed, Uniform,
                          Mode == MstepEdgeMode::Publish, Metallic, Layout>
-          <<<blocks, 256, 0, stream>>>(launch, cells, ny, nx, decode, publication);
+          <<<blocks, 256, 0, stream>>>(StreamedYeePhase(launch), cells, ny, nx, decode, publication);
   }
 
   template <int Phase, bool Packed, bool Metallic>

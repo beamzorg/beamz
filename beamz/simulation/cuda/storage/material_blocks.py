@@ -6,7 +6,6 @@ values. Classification is bit-exact, so mixed interfaces and anisotropy are
 never approximated. The three components share a coefficient pool.
 """
 
-from itertools import chain
 from typing import Any, Sequence
 
 import jax.numpy as jnp
@@ -19,11 +18,13 @@ BLOCK_SIZE = 32
 
 
 def _with_electric(coeffs: Any, decays: Sequence, sources: Sequence) -> Any:
-    return coeffs._replace(**{
-        f"e_{kind}_{axis}": value
-        for kind, values in (("decay", decays), ("source", sources))
-        for axis, value in zip("xyz", values, strict=True)
-    })
+    return coeffs._replace(
+        **{
+            f"e_{kind}_{axis}": value
+            for kind, values in (("decay", decays), ("source", sources))
+            for axis, value in zip("xyz", values, strict=True)
+        }
+    )
 
 
 def _pack_epsilon(epsilon: tuple, dt: float, coefficient_table: Any, max_bytes: int):
@@ -35,7 +36,9 @@ def _pack_epsilon(epsilon: tuple, dt: float, coefficient_table: Any, max_bytes: 
         return None
     pools, headers = packed
     table = coefficient_table(
-        np.ascontiguousarray(pools[0], dtype=np.float32), np.float32(dt), np.float32(EPS_0)
+        np.ascontiguousarray(pools[0], dtype=np.float32),
+        np.float32(dt),
+        np.float32(EPS_0),
     )
     return table, headers
 
@@ -100,76 +103,78 @@ def _layer_runs(array):
     return starts * length, bits[starts]
 
 
-def _pack_plane_dictionaries(dictionaries, max_bytes, asarray):
-    """Classify each physical plane and block alignment once, reusing literals."""
-    chunks = []
-    components = []
-
-    def classify(bits):
-        pages = bits.reshape(-1, BLOCK_SIZE)
-        mixed = np.any(pages != pages[:, :1], axis=1)
-        chunk = (pages[:, 0].copy(), mixed, pages[mixed].copy())
-        chunks.append(chunk)
-        return len(chunks) - 1
-
-    for bank, indices in dictionaries:
-        blocks = []
-        physical = {}
-        aligned = {}
-        carry = np.empty(0, np.uint32)
-        for plane in indices:
-            if plane not in physical:
-                values = np.ascontiguousarray(bank[plane]).ravel()
-                if not np.isfinite(values).all():
-                    return None
-                physical[plane] = values.view(np.uint32)
-            row = physical[plane]
-            start = 0
-            if carry.size:
-                start = min(BLOCK_SIZE - carry.size, row.size)
-                carry = np.concatenate((carry, row[:start]))
-                if carry.size == BLOCK_SIZE:
-                    blocks.append(classify(carry))
-                    carry = np.empty(0, np.uint32)
-                elif start == row.size:
-                    continue
-            end = start + (row.size - start) // BLOCK_SIZE * BLOCK_SIZE
-            key = (plane, start)
-            if end > start:
-                if key not in aligned:
-                    aligned[key] = classify(row[start:end])
-                blocks.append(aligned[key])
-            carry = row[end:]
-        if carry.size:
-            blocks.append(
-                classify(np.pad(carry, (0, BLOCK_SIZE - carry.size), mode="edge"))
-            )
-        components.append(blocks)
-
-    constants = np.unique(np.concatenate([bits[~mixed] for bits, mixed, _ in chunks]))
-    words = constants.size + sum(literals.size for _, _, literals in chunks)
-    count = sum(sum(chunks[k][0].size for k in blocks) for blocks in components)
-    if 4 * (count + words) > max_bytes or words >= np.iinfo(np.int32).max:
-        return None
-    pool = np.empty(words, np.uint32)
-    pool[: constants.size] = constants
-    offset = constants.size
-    templates = []
-    for bits, mixed, literals in chunks:
-        header = ~np.searchsorted(constants, bits).astype(np.int32)
-        header[mixed] = offset + BLOCK_SIZE * np.arange(
-            literals.shape[0], dtype=np.int32
+def _layer_pages(run, size):
+    """Represent complete runs by one page and each unaligned transition by one literal."""
+    starts, bits = run
+    first, offset = np.divmod(starts, BLOCK_SIZE)
+    pages = (size + BLOCK_SIZE - 1) // BLOCK_SIZE
+    lengths = np.diff(first, append=pages) - (offset != 0)
+    for begin in range(0, len(bits), 32768):
+        span = slice(begin, begin + 32768)
+        mixed = np.flatnonzero(offset[span])
+        rows = np.arange(bits[span].size) + np.cumsum(offset[span] != 0)
+        data = np.empty((len(rows) + len(mixed), BLOCK_SIZE), np.uint32)
+        repeats = np.ones(len(data), np.int64)
+        repeats[rows] = lengths[span]
+        data[rows] = bits[span, None]
+        changes = mixed + begin
+        data[rows[mixed] - 1] = np.where(
+            np.arange(BLOCK_SIZE) < offset[changes, None],
+            bits[changes - 1, None],
+            bits[changes, None],
         )
-        pool[offset : offset + literals.size] = literals.ravel()
-        offset += literals.size
-        templates.append(header)
-    headers = []
-    for blocks in components:
-        header = np.concatenate([templates[k] for k in blocks])
-        header.setflags(write=False)
-        headers.append(asarray(header[None, :]))
-    pool.setflags(write=False)
-    return (asarray(pool.view(np.float32)),) * len(components), tuple(headers)
+        yield None, data, repeats
+
+
+def _material_rows(array, dictionary, cache):
+    """Replay only compact uniform tiles and distinct physical planes."""
+    if dictionary is not None:
+        bank, ids = dictionary
+        for index in ids:
+            if index not in cache:
+                cache[index] = np.ascontiguousarray(bank[index]).ravel().view(np.uint32)
+            yield index, cache[index]
+        return
+    for number, region in enumerate(flat_tiles(array.shape, array.dtype)):
+        if number in cache:
+            yield None, cache[number]
+            continue
+        raw = np.asarray(physical_crop(array[region]))
+        base = np.asarray(broadcast_base(raw), np.float32).view(np.uint32)
+        word = base.flat[0]
+        if base.flat[-1] == word and np.all(base == word):
+            cache[number] = np.broadcast_to(word, (raw.size,))
+            yield None, cache[number]
+        else:
+            yield None, np.asarray(raw, np.float32).ravel().view(np.uint32)
+
+
+def _block_pages(array, dictionary, run, cache):
+    """Join partial blocks across tile boundaries without pooling their literals twice."""
+    if run is not None:
+        yield from _layer_pages(run, array.size)
+        return
+    carry = np.empty(0, np.uint32)
+    for plane, row in _material_rows(array, dictionary, cache):
+        start = 0
+        if carry.size:
+            start = min(BLOCK_SIZE - carry.size, row.size)
+            carry = np.concatenate((carry, row[:start]))
+            if carry.size < BLOCK_SIZE:
+                continue
+            yield None, carry[None, :], None
+        count, tail = divmod(row.size - start, BLOCK_SIZE)
+        if count:
+            key = None if plane is None else (plane, start)
+            pages = row[start : row.size - tail].reshape(count, BLOCK_SIZE)
+            if not row.strides[0]:
+                yield key, pages[:1], count
+            else:
+                yield key, pages, None
+        carry = row[row.size - tail :].copy()
+    if carry.size:
+        last = np.pad(carry, (0, BLOCK_SIZE - carry.size), mode="edge")
+        yield None, last[None, :], None
 
 
 def pack_material_blocks(
@@ -181,113 +186,70 @@ def pack_material_blocks(
     byte IDs. Native sessions upload directly from immutable host storage.
     """
     asarray = np.asarray if host else jnp.asarray
-    if len(values) == 0:
+    arrays = [
+        value if isinstance(value, RegionArray) else np.asarray(value)
+        for value in values
+    ]
+    if not arrays or any(array.ndim != 3 or not array.size for array in arrays):
         return None
-    arrays = []
-    for value in values:
-        array = value if isinstance(value, RegionArray) else np.asarray(value)
-        if array.ndim != 3 or not array.size:
-            return None
-        arrays.append(array)
-    # Two bounded passes discover constants, then write the final pool/headers.
-    # Flat block boundaries span rows/planes; a carry preserves their exact order.
-    unique = np.empty(0, np.uint32); mixed_count = 0; headers = []
-    # Full constant regions preserve the incoming block carry in their recorded
-    # output. Reuse their bit-exact scalar and final carry on the writing pass.
-    constant_regions = [{} for _ in arrays]
-    header_count = sum((array.size + BLOCK_SIZE - 1) // BLOCK_SIZE for array in arrays)
-    if 4 * header_count > max_bytes:
+    counts = [(array.size + BLOCK_SIZE - 1) // BLOCK_SIZE for array in arrays]
+    limit = min(max_bytes / 4 - sum(counts), np.iinfo(np.int32).max - 1)
+    if limit < 0:
         return None
     dictionaries = [plane_dictionary(array) for array in arrays]
-    if all(item is not None for item in dictionaries):
-        return _pack_plane_dictionaries(dictionaries, max_bytes, asarray)
-    runs = [_layer_runs(array) for array in arrays]
-    for write in (False, True):
-        if write:
-            pool_size = unique.size + BLOCK_SIZE * mixed_count
-            if 4 * (pool_size + header_count) > max_bytes or pool_size >= np.iinfo(np.int32).max:
-                return None
-            pool = np.empty(pool_size, np.uint32); pool[:unique.size] = unique; offset = unique.size
-        for array, summaries, run in zip(arrays, constant_regions, runs, strict=True):
-            if run is not None:
-                starts, bits = run
-                mixed = np.flatnonzero(starts % BLOCK_SIZE)
-                if not write:
-                    if not np.isfinite(bits.view(np.float32)).all():
-                        return None
-                    unique = np.union1d(unique, bits)
-                    mixed_count += len(mixed)
-                    continue
-                # Assign each page to the layer containing its first sample.
-                # Only pages crossing an unaligned interface require literals.
-                first_pages = (starts + BLOCK_SIZE - 1) // BLOCK_SIZE
-                pages = (array.size + BLOCK_SIZE - 1) // BLOCK_SIZE
-                repeats = np.diff(first_pages, append=pages)
-                ids = np.searchsorted(unique, bits).astype(np.int32)
-                header = np.repeat(~ids, repeats)
-                for i in range(0, mixed.size, 32768):
-                    transitions = mixed[i:i + 32768]
-                    positions = starts[transitions]
-                    header[positions // BLOCK_SIZE] = offset + BLOCK_SIZE * np.arange(len(transitions))
-                    left = np.arange(BLOCK_SIZE) < (positions % BLOCK_SIZE)[:, None]
-                    samples = np.where(left, bits[transitions - 1, None], bits[transitions, None])
-                    pool[offset:offset + samples.size] = samples.ravel()
-                    offset += samples.size
-                header.setflags(write=False)
-                headers.append(asarray(header[None, :]))
+    if None in dictionaries:
+        dictionaries = [None] * len(arrays)
+    sources = [
+        (array, dictionary, _layer_runs(array), {})
+        for array, dictionary in zip(arrays, dictionaries, strict=True)
+    ]
+    constants = np.empty(0, np.uint32)
+    words = 0
+    for source in sources:
+        seen = set()
+        for key, pages, _ in _block_pages(*source):
+            if key in seen:
                 continue
-            carry = np.empty(0, np.uint32); position = 0
-            if write: header = np.empty((array.size + 31) // 32, np.int32)
-            for number, region in enumerate(chain(flat_tiles(array.shape, array.dtype), (None,))):
-                if write and number in summaries:
-                    length, value, carry = summaries[number]
-                    header[position:position + length] = ~np.int32(np.searchsorted(unique, value))
-                    position += length
+            if key is not None:
+                seen.add(key)
+            if not np.isfinite(pages.view(np.float32)).all():
+                return None
+            uniform = np.all(pages == pages[:, :1], axis=1)
+            constants = np.union1d(constants, np.unique(pages[uniform, 0]))
+            words += BLOCK_SIZE * np.count_nonzero(~uniform)
+            if words + constants.size > limit:
+                return None
+    pool = np.empty(words + constants.size, np.uint32)
+    pool[: constants.size] = constants
+    offset = constants.size
+    headers = []
+    for source, count in zip(sources, counts, strict=True):
+        header = np.empty(count, np.int32)
+        position = 0
+        templates = {}
+        for key, pages, repeat in _block_pages(*source):
+            if key not in templates:
+                mixed = np.any(pages != pages[:, :1], axis=1)
+                literals = pages[mixed].ravel()
+                values32 = ~np.searchsorted(constants, pages[:, 0]).astype(np.int32)
+                values32[mixed] = offset + np.arange(0, literals.size, BLOCK_SIZE)
+                pool[offset : offset + literals.size] = literals
+                offset += literals.size
+                if key is not None:
+                    templates[key] = values32
+            else:
+                values32 = templates[key]
+            size = len(values32) if repeat is None else int(np.sum(repeat))
+            if isinstance(repeat, np.ndarray) and len(values32) > 1:
+                if size * values32.itemsize > TILE_BYTES:
+                    for value, length in zip(values32, repeat, strict=True):
+                        header[position : position + length] = value
+                        position += length
                     continue
-                if region is None:
-                    if not carry.size: continue
-                    bits = np.pad(carry, (0, BLOCK_SIZE-carry.size), mode="edge"); carry = np.empty(0, np.uint32)
-                else:
-                    raw = np.asarray(physical_crop(array[region]))
-                    if not write and 0 in raw.strides:
-                        base = np.asarray(broadcast_base(raw), np.float32).view(np.uint32)
-                        scalar = base.flat[0]
-                        if np.all(base == scalar) and np.all(carry == scalar):
-                            if not np.isfinite(scalar.view(np.float32)):
-                                return None
-                            pages, remainder = divmod(carry.size + raw.size, BLOCK_SIZE)
-                            carry = np.full(remainder, scalar, np.uint32)
-                            if pages:
-                                unique = np.union1d(unique, scalar)
-                            summaries[number] = (pages, scalar, carry)
-                            continue
-                    tile = np.asarray(raw, np.float32).reshape(-1)
-                    if not np.isfinite(tile).all(): return None
-                    bits = tile.view(np.uint32)
-                    if carry.size: bits = np.concatenate((carry, bits))
-                    complete = bits.size // BLOCK_SIZE * BLOCK_SIZE
-                    carry = bits[complete:].copy(); bits = bits[:complete]
-                pages = bits.reshape(-1, BLOCK_SIZE)
-                if not write and bits.size and bits[0] == bits[-1] and np.all(bits == bits[0]):
-                    value = bits[0]
-                    unique = np.union1d(unique, value)
-                    summaries[number] = (len(pages), value, carry)
-                    continue
-                uniform = np.all(pages == pages[:, :1], axis=1)
-                count = int(np.count_nonzero(~uniform))
-                if not write:
-                    unique = np.union1d(unique, np.unique(pages[uniform, 0])); mixed_count += count
-                    if 4 * (header_count + unique.size + BLOCK_SIZE * mixed_count) > max_bytes:
-                        return None
-                else:
-                    target = header[position:position+len(pages)]
-                    target[uniform] = ~np.searchsorted(unique, pages[uniform, 0]).astype(np.int32)
-                    target[~uniform] = offset + BLOCK_SIZE * np.arange(count, dtype=np.int32)
-                    pool[offset:offset+count*BLOCK_SIZE] = pages[~uniform].ravel()
-                    offset += count * BLOCK_SIZE; position += len(pages)
-            if write:
-                header.setflags(write=False)
-                headers.append(asarray(header[None, :]))
+                values32 = np.repeat(values32, repeat)
+            header[position : position + size] = values32
+            position += size
+        header.setflags(write=False)
+        headers.append(asarray(header[None, :]))
     pool.setflags(write=False)
-    shared = asarray(pool.view(np.float32))
-    return (shared,) * len(arrays), tuple(headers)
+    return (asarray(pool.view(np.float32)),) * len(arrays), tuple(headers)

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
+from copy import copy
 from dataclasses import dataclass, field, replace
 from dataclasses import fields as dataclass_fields
 from typing import Any, Literal, TypedDict, cast
@@ -17,14 +18,21 @@ from typing import Any, Literal, TypedDict, cast
 import numpy as np
 
 from beamz._cache_tokens import cache_token
+from beamz.const import LIGHT_SPEED
 from beamz.design.grid import RectilinearGrid
-from beamz.devices._immutable import immutable_snapshot, readonly_array
+from beamz.devices._immutable import _convert, immutable_snapshot, readonly_array
+from beamz.lattice import _FIELD_COMPONENTS as _COMPONENTS
 from beamz.lattice import component_axis_offsets_3d
 
 from . import _sampling
 from ._cache import _SolveCache
-from ._sampling import _axis_edges
-from ._symmetry import material_symmetric, mirror_closed, project_mode_symmetry
+from ._sampling import _axis_edges, _center_nodes
+from ._symmetry import (
+    _symmetry_report,
+    material_symmetric,
+    mirror_closed,
+    project_mode_symmetry,
+)
 from ._yee import (
     refine_x_mode_at_fixed_beta,
     transverse_grid_metrics,
@@ -32,31 +40,41 @@ from ._yee import (
 )
 from .constitutive import _tensor_shape, require_uniform_normal_spacing
 from .fields import (
+    SIGNED_AXES,
+    AxisName,
+    ComponentIndex,
+    DirectionName,
     _axis_coordinate,
     _axis_index,
+    _direction_sign,
+    _dominant_phase,
     _modal_power,
     _normalize_profiles,
     _numeric_wave_number,
     _phase_delay,
+    _unit_amplitude,
 )
-from .policy import candidate_rank
+from .fields import solver_axes as _solver_axes_for_axis
+from .policy import (
+    candidate_counts,
+    ranked_candidates,
+    requested_modes,
+    validate_selection,
+)
+from .policy import (
+    candidate_rank as candidate_rank,
+)
 from .result import Result
 from .solver import solve_grid
 
-AxisName = Literal["x", "y", "z"]
-DirectionName = Literal["+x", "-x", "+y", "-y", "+z", "-z"]
 PolarizationName = Literal["te", "tm"]
-ComponentIndex = tuple[slice | int, slice | int, slice | int]
 
 _LOGGER = logging.getLogger(__name__)
 
-_COMPONENTS = ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
 DISCRETE_MODE_CONTRACT = "beamz.devices.modes.DiscreteMode/v1"
 _AXIS_INDEX: dict[AxisName, Literal[0, 1, 2]] = {"x": 0, "y": 1, "z": 2}
-_AXIS_NAMES: tuple[AxisName, AxisName, AxisName] = ("x", "y", "z")
 
 
-_TENSOR_ENTRIES = ("xx", "yy", "zz", "xy", "xz", "yz")
 _COMPONENT_MEDIA = ("component_permittivity", "component_permeability")
 _PACKED_MEDIA = ("yee_tensors", "magnetic_tensors")
 _PLANE_MEDIA = (
@@ -117,19 +135,7 @@ class ModePlaneSpec:
     force_symmetry: bool = False
     min_aperture_fraction: float | None = None
 
-    def __post_init__(self) -> None:
-        fraction = self.min_aperture_fraction
-        if fraction is not None and not 0 <= fraction <= 1:
-            raise ValueError(
-                "min_aperture_fraction must be between zero and one or None"
-            )
-        if not isinstance(self.force_symmetry, bool):
-            raise TypeError("force_symmetry must be a bool")
-        eps = readonly_array(self.scalar_permittivity, dtype=np.complex128)
-        if eps.ndim != 2:
-            raise ValueError("scalar_permittivity must be a 2D transverse plane")
-        object.__setattr__(self, "scalar_permittivity", eps)
-
+    def _normalize_geometry(self, shape) -> None:
         axis = str(self.axis).lower()
         if axis not in _AXIS_INDEX:
             raise ValueError("axis must be one of 'x', 'y', or 'z'")
@@ -140,7 +146,7 @@ class ModePlaneSpec:
             if name == "solver_direction" and raw is None:
                 raw = self.direction
             direction = str(raw).lower()
-            if direction not in {"+x", "-x", "+y", "-y", "+z", "-z"}:
+            if direction not in SIGNED_AXES:
                 raise ValueError(
                     f"{name} must be one of '+x', '-x', '+y', '-y', '+z', '-z'"
                 )
@@ -167,14 +173,18 @@ class ModePlaneSpec:
                 raise ValueError(
                     f"grid shape {self.grid.shape_zyx} does not match {grid_shape}"
                 )
-            expected_profile_shape = tuple(
-                self.grid.shape["xyz".index(a)] for a in transverse_axes
-            )
-            if eps.shape != expected_profile_shape:
+            if shape != tuple(grid_shape["zyx".index(a)] for a in transverse_axes):
                 raise ValueError(
                     "scalar_permittivity shape must match the grid's transverse cells"
                 )
 
+    def __post_init__(self) -> None:
+        validate_selection(self)
+        eps = readonly_array(self.scalar_permittivity, dtype=np.complex128)
+        if eps.ndim != 2:
+            raise ValueError("scalar_permittivity must be a 2D transverse plane")
+        object.__setattr__(self, "scalar_permittivity", eps)
+        self._normalize_geometry(eps.shape)
         for name in _COMPONENT_MEDIA + _PACKED_MEDIA + _PLANE_MEDIA:
             value = getattr(self, name)
             if name.startswith("diagonal_"):
@@ -191,7 +201,7 @@ class ModePlaneSpec:
             object.__setattr__(self, name, immutable_snapshot(value))
 
         if self.yee_tensors:
-            self._validate_full_tensor_supports(axis)
+            self._validate_full_tensor_supports(self.axis)
 
         for name in ("frequency", "resolution", "dt"):
             if name == "dt" and self.dt is None:
@@ -202,24 +212,26 @@ class ModePlaneSpec:
                 raise ValueError(f"{name} must be finite and positive{suffix}")
             object.__setattr__(self, name, value)
         object.__setattr__(self, "center", tuple(map(float, self.center)))
-        for name in ("width", "height", "aperture_window_alpha"):
-            object.__setattr__(self, name, float(getattr(self, name)))
-        for name in (
-            "plane_index",
-            "offset_index",
-            "mode_index",
-            "num_modes",
-            "aperture_pad_cells",
-        ):
-            if name != "num_modes" or self.num_modes is not None:
-                object.__setattr__(self, name, int(getattr(self, name)))
-        object.__setattr__(self, "yee_refinement", bool(self.yee_refinement))
+        _convert(self, float, "width", "height", "aperture_window_alpha")
+        _convert(self, int, "plane_index", "offset_index", "mode_index")
+        if self.num_modes is not None:
+            _convert(self, int, "num_modes")
+        _convert(self, int, "aperture_pad_cells")
+        _convert(self, bool, "yee_refinement")
 
         if self.polarization is not None:
             pol = str(self.polarization).lower()
             if pol not in {"te", "tm"}:
                 raise ValueError("polarization must be 'te', 'tm', or None")
             object.__setattr__(self, "polarization", pol)
+
+    def _at_index(self, index: int) -> ModePlaneSpec:
+        """Select a member without copying or revalidating immutable materials."""
+        if self.mode_index == index:
+            return self
+        member = copy(self)
+        object.__setattr__(member, "mode_index", int(index))
+        return member
 
     def _validate_full_tensor_supports(self, axis) -> None:
         """Check the packed constitutive supports of a full-tensor port."""
@@ -242,15 +254,14 @@ class ModePlaneSpec:
             raise ValueError(
                 "Full-tensor modes require Yee-sampled permeability components"
             )
-        magnetic = any(
-            not np.all(np.asarray(v) == 1) for v in self.component_permeability.values()
-        )
         if self.magnetic_tensors:
             if set(self.magnetic_tensors) != {"mu_hx", "mu_hy", "mu_hz", "mu_cell"}:
                 raise ValueError(
                     "Full-tensor magnetic modes require all H-support and cell tensors"
                 )
-        elif magnetic:
+        elif any(
+            not np.all(np.asarray(v) == 1) for v in self.component_permeability.values()
+        ):
             raise ValueError(
                 "Full-tensor modes in magnetic media require packed magnetic tensors"
             )
@@ -388,6 +399,9 @@ def _solve_beamz_mode(
     # Use the same discrete Maxwell/refinement contract for x/y ports.
     # The legacy y conversion skipped Yee refinement, biasing transmission
     # when input and output ports used different axes on the same uniform grid.
+    caches: dict[str, Any] = dict(
+        candidate_cache=candidate_cache, basis_cache=basis_cache
+    )
     if (
         (spec.axis == "y" or (spec.axis == "z" and spec.yee_tensors))
         and spec.component_permittivity
@@ -397,16 +411,8 @@ def _solve_beamz_mode(
             or spec.grid.metric_kind == "isotropic_uniform"
         )
     ):
-        return _solve_mode_in_x_frame(
-            spec, candidate_cache=candidate_cache, basis_cache=basis_cache
-        )
-
-    return _prepare_discrete_mode(
-        spec,
-        _shared_mode_basis(
-            spec, candidate_cache=candidate_cache, basis_cache=basis_cache
-        ),
-    )
+        return _solve_mode_in_x_frame(spec, **caches)
+    return _prepare_discrete_mode(spec, _shared_mode_basis(spec, **caches))
 
 
 def _shared_mode_basis(spec, *, candidate_cache=None, basis_cache=None):
@@ -418,8 +424,7 @@ def _shared_mode_basis(spec, *, candidate_cache=None, basis_cache=None):
         for f in dataclass_fields(spec)
         if f.name != "mode_index"
     }
-    requested = max(spec.num_modes or 1, spec.mode_index + 1)
-    key = solve_grid, requested, cache_token(family)
+    key = solve_grid, requested_modes(spec), cache_token(family)
     if key not in basis_cache:
         basis_cache[key] = _resolve_mode_basis(spec, candidate_cache=candidate_cache)
     return basis_cache[key]
@@ -441,15 +446,10 @@ def _resolve_mode_basis(
     """Resolve the shared requested family before assigning any output indices."""
     solver_axes = _solver_axes_for_axis(spec.axis)
     # Preserve the uniform solver's micrometre step before multiplying by index.
-    solver_edges = []
-    for axis in solver_axes:
-        edges = (
-            np.arange(spec.grid_shape["zyx".index(axis)] + 1) * (spec.resolution / 1e-6)
-            if spec.grid is None
-            else spec.grid.axis_edges(axis) / 1e-6
-        )
-        solver_edges.append(tuple(map(float, edges)))
-    requested = max(spec.num_modes or 1, spec.mode_index + 1)
+    solver_edges = [
+        tuple(map(float, _axis_edges(spec, axis, unit=1e-6))) for axis in solver_axes
+    ]
+    requested = requested_modes(spec)
     # A single eigenpair cannot be reordered by polarization.
     mode_count = (
         2 * requested + 5
@@ -457,54 +457,33 @@ def _resolve_mode_basis(
         else requested
     )
 
-    # Rotate both tensor indices into the local (tangent, tangent, normal)
-    # frame. A diagonal medium uses native staggered material samples instead.
-    axes = dict(zip("xyz", (*solver_axes, spec.axis), strict=True))
-    transpose = tuple(spec.transverse_axes.index(a) for a in solver_axes)
-    coupled = bool(spec.offdiagonal_permittivity or spec.offdiagonal_permeability)
-    tensors = {}
-    for prefix, kind, material in (
-        ("eps_", "E", "permittivity"),
-        ("mu_", "H", "permeability"),
-    ):
-        diagonal = getattr(spec, "diagonal_" + material)
-        cross = getattr(spec, "offdiagonal_" + material)
-        components = getattr(spec, "component_" + material)
-        fallback = spec.scalar_permittivity if kind == "E" else None
-        if coupled and kind == "E":
-            fallback = diagonal.get("xx", fallback)
-        if not coupled and kind == "H":
-            fallback = np.ones_like(spec.scalar_permittivity)
-        for pair in _TENSOR_ENTRIES:
-            first, second = axes[pair[0]], axes[pair[1]]
-            if first == second:
-                value = diagonal.get(first * 2, fallback)
-                if not coupled:
-                    value = _sampling.plane_material_samples(
-                        spec, kind + first, components, value
-                    )
-            else:
-                value = cross.get("".join(sorted(first + second)))
-            if value is not None:
-                value = np.asarray(value, dtype=np.complex128).transpose(transpose)
-            tensors[prefix + pair] = tensors[prefix + pair[::-1]] = value
+    tensors = _sampling.solver_materials(
+        spec.axis,
+        spec.transverse_axes,
+        {
+            "xx": spec.scalar_permittivity,
+            **spec.diagonal_permittivity,
+            **spec.offdiagonal_permittivity,
+        },
+        {**spec.diagonal_permeability, **spec.offdiagonal_permeability},
+        spec=spec,
+    )
 
     # A dense substrate spectrum can exhaust the initial pool. Expand the
     # search only for heterogeneous cross sections with a confinement target.
-    limit = min(max(64, mode_count), max(1, 2 * spec.scalar_permittivity.size - 3))
     search = (
         spec.min_aperture_fraction is not None
         and np.ptp(np.real(spec.scalar_permittivity)) > 1e-12
     )
-    while True:
+    for count in candidate_counts(mode_count, spec.scalar_permittivity.size, search):
         result = _solve_candidate_pool(
             candidate_cache,
             **tensors,
             x_edges=solver_edges[0],
             y_edges=solver_edges[1],
             freqs=[spec.frequency],
-            direction="+" if str(spec.solver_direction).startswith("+") else "-",
-            num_modes=mode_count,
+            direction=str(spec.solver_direction)[0],
+            num_modes=count,
             target_neff=spec.target_neff,
             normal_axis=_AXIS_INDEX[spec.axis],
         )
@@ -512,15 +491,15 @@ def _resolve_mode_basis(
         candidates, fractions, qualifying = _sort_modes(
             _candidate_modes(result, spec), spec
         )
-        if not search or qualifying >= requested or mode_count >= limit:
-            return _ResolvedModeBasis(
-                result.solver_info or {},
-                candidates,
-                fractions,
-                mode_count,
-                qualifying if search else None,
-            )
-        mode_count = min(2 * mode_count, limit)
+        if not search or qualifying >= requested:
+            break
+    return _ResolvedModeBasis(
+        result.solver_info or {},
+        candidates,
+        fractions,
+        count,
+        qualifying if search else None,
+    )
 
 
 def _prepare_solver_fields(spec: ModePlaneSpec, basis: _ResolvedModeBasis):
@@ -535,48 +514,49 @@ def _prepare_solver_fields(spec: ModePlaneSpec, basis: _ResolvedModeBasis):
             f"Requested mode_index={spec.mode_index}, but only {len(candidates)} modes are available"
         )
     selected = candidates[spec.mode_index]
+    fields = selected["fields"]
     phase_component = _select_phase_reference_component(
-        spec.axis, spec.polarization, selected["fields"]
+        spec.axis, spec.polarization, fields
     )
-    phase_ref = _dominant_phase(selected["fields"][phase_component])
-    rotation = np.exp(-1j * phase_ref)
-    aligned = {name: value * rotation for name, value in selected["fields"].items()}
+    rotation = np.exp(-1j * _dominant_phase(fields[phase_component]))
+    aligned = {name: value * rotation for name, value in fields.items()}
 
-    symmetry_edges = tuple(_axis_edges(spec, a) for a in spec.transverse_axes)
-    centers = tuple(0.5 * (edge[:-1] + edge[1:]) for edge in symmetry_edges)
-    symmetry_supports = dict.fromkeys(aligned, centers)
-    rejected_axes = []
     if spec.force_symmetry:
+        axes = spec.transverse_axes
+        edges = tuple(_axis_edges(spec, axis) for axis in axes)
+        centers = tuple(_center_nodes(edge, 0) for edge in edges)
+        midpoints = tuple(spec.center[_AXIS_INDEX[axis]] for axis in axes)
         materials = {**spec.component_permittivity, **spec.component_permeability}
-        for a, edges_a, cells in zip(
-            spec.transverse_axes, symmetry_edges, centers, strict=True
-        ):
-            midpoint = spec.center[_AXIS_INDEX[a]]
-            storage_axis = "zyx".index(a)
+        rejected = []
+        for dimension, axis in enumerate(axes):
+            storage = "zyx".index(axis)
             for name, values in materials.items():
-                coords = cells if component_axis_offsets_3d(name)[a] == 0.5 else edges_a
+                support = centers if component_axis_offsets_3d(name)[axis] else edges
+                coords = support[dimension]
                 if (
                     values.ndim != 3
-                    or values.shape[storage_axis] != len(coords)
-                    or not mirror_closed(coords, midpoint)
-                    or not material_symmetric(values, storage_axis)
+                    or values.shape[storage] != len(coords)
+                    or not mirror_closed(coords, midpoints[dimension])
+                    or not material_symmetric(values, storage)
                 ):
-                    rejected_axes.append(a)
+                    rejected.append(axis)
                     break
-    aligned, symmetry_diagnostics = project_mode_symmetry(
-        aligned,
-        requested=spec.force_symmetry,
-        edges=symmetry_edges,
-        axes=spec.transverse_axes,
-        center=tuple(spec.center[_AXIS_INDEX[a]] for a in spec.transverse_axes),
-        materials=[
-            spec.scalar_permittivity,
-            *spec.diagonal_permittivity.values(),
-            *spec.diagonal_permeability.values(),
-        ],
-        supports=symmetry_supports,
-        rejected_axes=rejected_axes,
-    )
+        aligned, symmetry_diagnostics = project_mode_symmetry(
+            aligned,
+            requested=True,
+            edges=edges,
+            axes=axes,
+            center=midpoints,
+            materials=[
+                spec.scalar_permittivity,
+                *spec.diagonal_permittivity.values(),
+                *spec.diagonal_permeability.values(),
+            ],
+            supports=dict.fromkeys(aligned, centers),
+            rejected_axes=rejected,
+        )
+    else:
+        symmetry_diagnostics = _symmetry_report(False, (), {})
     edge_fraction = _mode_edge_fraction(aligned)
     if edge_fraction > 0.01:
         _LOGGER.warning(
@@ -618,12 +598,11 @@ def _prepare_discrete_mode(
     sign = _direction_sign(spec.direction)
     neff = complex(selected["neff"])
 
-    phase_ref_coord = _axis_coordinate(
-        phase_component,
-        _axis_index(indices.get(phase_component), spec.axis),
-        spec.axis,
-        spec.resolution,
-        spec.grid,
+    def coordinate(component, index):
+        return _axis_coordinate(component, index, spec.axis, spec.resolution, spec.grid)
+
+    phase_ref_coord = coordinate(
+        phase_component, _axis_index(indices.get(phase_component), spec.axis)
     )
     omega = 2.0 * np.pi * spec.frequency
     normal_spacing = (
@@ -638,14 +617,13 @@ def _prepare_discrete_mode(
         and bool(spec.component_permittivity)
         and neff.real > boundary_neff
     )
-    requested = bool(spec.yee_refinement)
-    attempted = requested and eligible
+    requested = spec.yee_refinement
+    attempted = requested and eligible and not spec.yee_tensors
     accepted = False
     rejection_reason = ""
     yee_validation: dict[str, Any] = {}
-    yee_residual = yee_frequency_ratio = yee_initial_frequency_ratio = np.nan
-    if requested and not eligible:
-        rejection_reason = "mode is not eligible for x-normal guided-mode refinement"
+    residual = ratio = initial_ratio = np.nan
+    wave: dict[str, Any] = dict(omega=omega, dt=spec.dt, direction_sign=sign)
     tensor_diagnostics = {}
     if spec.yee_tensors:
         if neff.real <= boundary_neff:
@@ -658,39 +636,29 @@ def _prepare_discrete_mode(
             profiles,
             indices,
             spec.yee_tensors,
-            omega=omega,
-            dt=spec.dt,
+            **wave,
             spacing=normal_spacing,
             beta=k_num,
-            direction_sign=sign,
             grid=spec.grid
             if spec.grid is not None and spec.grid.metric_kind != "isotropic_uniform"
             else None,
             magnetic_tensors=spec.magnetic_tensors or None,
         )
-        neff = complex(k_num * 299792458.0 / omega)
-        attempted = False
-    if attempted:
+        neff = complex(k_num * LIGHT_SPEED / omega)
+    elif attempted:
         inputs: dict[str, Any] = dict(
+            **wave,
             component_permittivity=spec.component_permittivity,
             component_permeability=spec.component_permeability,
-            omega=omega,
-            dt=spec.dt,
             resolution=normal_spacing,
-            direction_sign=sign,
             transverse_metrics=None
             if spec.grid is None
             else transverse_grid_metrics(indices, spec.grid)[0],
         )
-        k_num = float(k_num)
         try:
-            (
-                candidate,
-                yee_residual,
-                yee_frequency_ratio,
-                candidate_k_num,
-                yee_initial_frequency_ratio,
-            ) = refine_x_mode_at_fixed_beta(profiles, indices, k_num=k_num, **inputs)
+            candidate, residual, ratio, candidate_k_num, initial_ratio = (
+                refine_x_mode_at_fixed_beta(profiles, indices, k_num=k_num, **inputs)
+            )
             accepted, yee_validation = validate_x_mode_refinement(
                 profiles,
                 candidate,
@@ -704,6 +672,8 @@ def _prepare_discrete_mode(
                 profiles, k_num = candidate, float(candidate_k_num)
         except Exception as exc:
             rejection_reason = f"{type(exc).__name__}: {exc}"
+    if requested and not eligible:
+        rejection_reason = "mode is not eligible for x-normal guided-mode refinement"
     profiles, power_scale, signed_power = _normalize_profiles_by_phase_referenced_flux(
         profiles,
         indices,
@@ -720,14 +690,7 @@ def _prepare_discrete_mode(
     if signed_power < 0.0:
         profiles = _backward_mode_from_forward(profiles)
         signed_power = -signed_power
-    backward_profiles = (
-        {
-            name: (1 if name.startswith("E") else -1) * np.conjugate(value)
-            for name, value in profiles.items()
-        }
-        if spec.yee_tensors
-        else _backward_mode_from_forward(profiles)
-    )
+    backward_profiles = _backward_mode_from_forward(profiles, bool(spec.yee_tensors))
 
     diagnostics = {
         **solver_diagnostics,
@@ -758,9 +721,9 @@ def _prepare_discrete_mode(
         "yee_refinement_rejection_reason": rejection_reason,
         "yee_refinement_validation": yee_validation,
         "boundary_neff": float(boundary_neff),
-        "yee_residual": float(yee_residual),
-        "yee_frequency_ratio": float(yee_frequency_ratio),
-        "yee_initial_frequency_ratio": float(yee_initial_frequency_ratio),
+        "yee_residual": float(residual),
+        "yee_frequency_ratio": float(ratio),
+        "yee_initial_frequency_ratio": float(initial_ratio),
         "power_before_phase_reference": float(initial_power),
         "power_after_phase_reference": float(signed_power),
     }
@@ -774,15 +737,7 @@ def _prepare_discrete_mode(
         transverse_axes=spec.transverse_axes,
         phase_reference_component=phase_component,
         phase_reference_coord=float(phase_ref_coord),
-        phase_plane_coord=float(
-            _axis_coordinate(
-                "Ey" if spec.axis == "x" else "Ex",
-                spec.plane_index,
-                spec.axis,
-                spec.resolution,
-                spec.grid,
-            )
-        ),
+        phase_plane_coord=coordinate("E" + solver_axes[0], spec.plane_index),
         k_num_axis=float(k_num),
         power_scale=float(power_scale),
         diagnostics=diagnostics,
@@ -803,25 +758,24 @@ def _solve_mode_in_x_frame(
     Staggered component indices and their material arrays rotate together.
     """
     # Each entry gives the old axis represented by a new (x, y, z) axis.
-    axes = "yxz" if spec.axis == "y" else "zxy"
+    axes = spec.axis + "".join(_solver_axes_for_axis(spec.axis))
     to_x, restore = str.maketrans(axes, "xyz"), str.maketrans("xyz", axes)
     order = tuple("zyx".index(a) for a in reversed(axes))
-    pairs = {p: "".join(sorted(p.translate(restore))) for p in _TENSOR_ENTRIES}
-    packed = [_TENSOR_ENTRIES.index(p) for p in pairs.values()]
+    pairs = _sampling.tensor_pairs(axes)
+    packed = [_sampling.TENSOR_ENTRIES.index(pair) for pair in pairs.values()]
     spatial = (0, *(i + 1 for i in order))
 
     # Component arrays rotate in space. Packed tensors also permute both
     # constitutive indices. Plane data already uses the given transverse order.
     materials = {}
     for key in _COMPONENT_MEDIA:
-        source = getattr(spec, key)
-        target = {}
-        for name in _COMPONENTS:
-            original = name.translate(restore)
-            if original in source:
-                v = source[original]
-                target[name] = np.asarray(v).transpose(order) if np.ndim(v) == 3 else v
-        materials[key] = target
+        materials[key] = {
+            name.translate(to_x): np.transpose(values, order)
+            if np.ndim(values) == 3
+            else values
+            for name, values in getattr(spec, key).items()
+            if name in _COMPONENTS
+        }
     for key in _PACKED_MEDIA:
         materials[key] = {
             name.translate(to_x): np.asarray(v)[packed].transpose(spatial)
@@ -898,10 +852,9 @@ def _mode_edge_fraction(fields) -> float:
     This is a sampling diagnostic, not a modal power or confinement fraction.
     Corners belong to both adjacent edges. Inspect untapered solver fields.
     """
-    intensity = np.sum(
-        np.stack([np.abs(np.asarray(fields["E" + axis])) ** 2 for axis in "xyz"]),
-        axis=0,
-    )
+    intensity = np.abs(np.asarray(fields["Ex"])) ** 2
+    for name in ("Ey", "Ez"):
+        intensity = intensity + np.abs(np.asarray(fields[name])) ** 2
     total = float(np.sum(intensity))
     if total <= 0.0 or not np.isfinite(total):
         return 0.0
@@ -945,40 +898,19 @@ def _sort_modes(
     edges = [_axis_edges(spec, a) for a in axes]
     area = np.multiply.outer(*(np.diff(e) for e in edges))
     masks = [
-        abs((edge[:-1] + edge[1:]) / 2 - spec.center[_AXIS_INDEX[a]]) <= extent / 2
+        abs(_center_nodes(edge, 0) - spec.center[_AXIS_INDEX[a]]) <= extent / 2
         for a, edge, extent in zip(axes, edges, (spec.height, spec.width), strict=True)
     ]
     inside = np.logical_and.outer(*masks)
-    electric = tuple("E" + a for a in _solver_axes_for_axis(spec.axis))
-    ranks, fractions = [], []
-    for mode in candidates:
-        first, second = (abs(mode["fields"][key]) ** 2 for key in electric)
-        intensity = first + second
-        density = intensity * area
-        # This is transverse electric intensity, not electromagnetic power.
-        fraction = float(
-            np.sum(density * inside) / max(float(np.sum(density)), np.finfo(float).tiny)
-        )
-        fractions.append(fraction)
-        matches = True
-        if spec.polarization is not None:
-            preferred = first if spec.polarization == "te" else second
-            matches = np.sum(preferred) / (np.sum(intensity) + 1e-18) >= 0.5
-        ranks.append(
-            candidate_rank(
-                mode["neff"],
-                polarization_matches=bool(matches),
-                aperture_fraction=fraction,
-                minimum=spec.min_aperture_fraction,
-            )
-        )
-    order = sorted(range(len(candidates)), key=ranks.__getitem__, reverse=True)
-    qualifying = sum(pol and bool(confined) for pol, confined, _ in ranks)
-    return (
-        tuple(candidates[i] for i in order),
-        tuple(fractions[i] for i in order),
-        qualifying,
+    first, second = ("E" + axis for axis in _solver_axes_for_axis(spec.axis))
+    fields = (
+        (mode["neff"], mode["fields"][first], mode["fields"][second])
+        for mode in candidates
     )
+    order, fractions, qualifying = ranked_candidates(
+        fields, spec.polarization, area, inside, spec.min_aperture_fraction
+    )
+    return tuple(candidates[index] for index in order), fractions, qualifying
 
 
 def _select_phase_reference_component(
@@ -991,11 +923,6 @@ def _select_phase_reference_component(
         if strengths[preferred] >= 1e-9:
             return tangential[preferred]
     return tangential[int(np.argmax(strengths))]
-
-
-def _dominant_phase(field: np.ndarray) -> float:
-    flat = np.asarray(field, dtype=np.complex128).reshape(-1)
-    return float(np.angle(flat[np.argmax(abs(flat))])) if flat.size else 0.0
 
 
 def _build_profiles(
@@ -1012,16 +939,14 @@ def _build_profiles(
         edges = _axis_edges(spec, axis)
         widths = np.diff(edges)
         measures[axis, 0.5] = widths
-        measures[axis, 0.0] = (
-            0.5 * np.r_[widths[0], widths[:-1] + widths[1:], widths[-1]]
-        )
+        measures[axis, 0.0] = _sampling.dual_widths(widths)
         center = spec.center[_AXIS_INDEX[axis]]
         start = max(
             0, int(np.searchsorted(edges, center - extent / 2, "right")) - 1 - pad
         )
         stop = min(widths.size, int(np.searchsorted(edges, center + extent / 2)) + pad)
         if stop - start < 2:
-            nearest = int(np.argmin(np.abs(0.5 * (edges[:-1] + edges[1:]) - center)))
+            nearest = int(np.argmin(abs(_center_nodes(edges, 0) - center)))
             start = max(0, nearest - 1)
             stop = min(widths.size, start + 2)
         bounds[axis] = start, stop
@@ -1042,12 +967,13 @@ def _build_profiles(
             measures[row, offsets[row]][slices[0]],
             measures[column, offsets[column]][slices[1]],
         )
-        cropped = values[tuple(slices)]
-        rows, cols = (_tukey(n, spec.aperture_window_alpha) for n in cropped.shape)
-        window = np.outer(rows, cols)
-        profiles[name] = sign * cropped * window
-        if spec.direction == "-y" and name[0] == "E":
-            profiles[name] = -profiles[name]
+        orientation = -sign if spec.direction == "-y" and name[0] == "E" else sign
+        cropped = orientation * values[tuple(slices)]
+        if spec.aperture_window_alpha > 0:
+            cropped *= np.outer(
+                *(_tukey(n, spec.aperture_window_alpha) for n in cropped.shape)
+            )
+        profiles[name] = cropped
 
         index: list[slice | int] = list(slices)
         half = offsets[spec.axis] == 0.5
@@ -1061,13 +987,6 @@ def _build_profiles(
 
     power = _normalize_profiles(profiles, spec.axis, weights, sign)
     return profiles, indices, weights, power
-
-
-def _solver_axes_for_axis(axis: AxisName) -> tuple[AxisName, AxisName]:
-    return cast(
-        tuple[AxisName, AxisName],
-        tuple(value for value in _AXIS_NAMES if value != axis),
-    )
 
 
 def _tukey(count: int, alpha: float) -> np.ndarray:
@@ -1102,17 +1021,12 @@ def _normalize_profiles_by_phase_referenced_flux(
             -1j * omega * delay
         )
     flux = _modal_power(referenced, axis, d_area, direction_sign)
-    if (not np.isfinite(flux)) or abs(flux) <= np.finfo(float).tiny:
-        return profiles, 1.0, float(flux)
-    scale = float(np.sqrt(1.0 / abs(flux)))
-    return (
-        {
-            key: np.asarray(value, dtype=np.complex128) * scale
-            for key, value in profiles.items()
-        },
-        scale,
-        float(flux) * scale**2,
-    )
+    scale = _unit_amplitude(flux)
+    if scale != 1.0:
+        profiles = {
+            name: np.asarray(value, complex) * scale for name, value in profiles.items()
+        }
+    return profiles, scale, flux * scale**2
 
 
 def _runtime_oriented_profiles(
@@ -1134,12 +1048,9 @@ def _runtime_oriented_profiles(
 
 def _backward_mode_from_forward(
     profiles: dict[str, np.ndarray],
+    conjugate: bool = False,
 ) -> dict[str, np.ndarray]:
     return {
-        key: (-value if key.startswith("H") else value.copy())
+        key: (-1 if key.startswith("H") else 1) * (value.conj() if conjugate else value)
         for key, value in profiles.items()
     }
-
-
-def _direction_sign(direction: str) -> float:
-    return 1.0 if str(direction).startswith("+") else -1.0

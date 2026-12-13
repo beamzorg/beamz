@@ -5,16 +5,22 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from functools import singledispatch
-from typing import Any, cast, get_args
+from typing import Any, cast
 
 import jax.numpy as jnp
 import numpy as np
 
 from beamz.const import EPS_0, LIGHT_SPEED, MU_0
+from beamz.constitutive import _fit_shape
 from beamz.design.grid import RectilinearGrid
 from beamz.devices._placement import _aperture_slice
+from beamz.devices.modes.fields import AXES as _AXES
+from beamz.devices.modes.fields import CYCLIC_AXES as _TRANSVERSE_AXES
+from beamz.devices.modes.fields import SIGNED_AXES, _direction_sign
 from beamz.lattice import (
     _FIELD_COMPONENTS,
+    _TENSOR,
+    _axis_index,
     canonical_component_2d,
     component_axis_offsets_3d,
     component_material_at,
@@ -26,6 +32,7 @@ from .mode_launch import (
     Mode2DLaunchPlan,
     Mode3DLaunchPlan,
     ModeLaunchPlan,
+    _launch_amplitude_scale,
     plan_mode_source_launch,
 )
 from .planar_tfsf import compute_discrete_3d_phasor_residuals
@@ -169,6 +176,66 @@ class SourceLoweringContext:
     domain: Any | None = None
     grid: Any | None = None
 
+    def waveform(
+        self, source, offset=0.0, *, taper=None, analytic=True, dtype=jnp.float32
+    ):
+        """Use the segment clock and full program length for every drive."""
+        clock: dict[str, Any] = dict(t0=self.t0, dt=self.dt, num_steps=self.total_steps)
+        if taper is None:
+            shift = (lambda time, _dt: time + offset) if offset else None
+            values, quadrature = sample_source_waveforms(
+                source, offset_fn=shift, **clock
+            )
+        else:
+            _, values, quadrature = sample_tapered_mode_waveform(
+                source, taper, half_step=bool(offset), **clock
+            )
+        return TemporalWaveform(
+            jnp.asarray(values, dtype),
+            jnp.asarray(quadrature, dtype) if analytic else None,
+        )
+
+    def entry(
+        self,
+        component,
+        timing,
+        index,
+        values,
+        waveform,
+        power=None,
+        *,
+        target_shape=None,
+    ):
+        if target_shape is None:
+            target_shape = tuple(getattr(self.fields, component).shape)
+        return InjectionPlanEntry(
+            SpatialFieldProfile(component, timing, np.asarray(values)),
+            waveform,
+            SourceSupport(index, target_shape),
+            power,
+        )
+
+    def current(
+        self,
+        component,
+        timing,
+        index,
+        density,
+        waveform,
+        *,
+        spacing=1.0,
+        material=None,
+        power=None,
+    ):
+        """Convert volume or surface current to the matching Yee update units."""
+        if material is None:
+            material = component_material_at(self.fields, component, index)
+        constant = MU_0 if component.startswith("H") else EPS_0
+        values = (
+            np.asarray(density) * self.dt / (constant * np.asarray(material) * spacing)
+        )
+        return self.entry(component, timing, index, values, waveform, power)
+
 
 @singledispatch
 def lower_source(source: object, ctx: SourceLoweringContext) -> CompiledInjectionPlan:
@@ -200,8 +267,8 @@ def _lower_custom_source(
         target_shape = tuple(getattr(ctx.fields, canonical).shape)
     dtype = jnp.complex64 if np.iscomplexobj(source.waveform) else jnp.float32
     wave = TemporalWaveform(jnp.asarray(source.waveform, dtype=dtype))
-    entry = _injection_entry(
-        component, source.timing, source.index, coeff, wave, target_shape
+    entry = ctx.entry(
+        component, source.timing, source.index, coeff, wave, target_shape=target_shape
     )
     return CompiledInjectionPlan((entry,))
 
@@ -246,21 +313,6 @@ def _as_slab_spec(
     )
 
 
-def _injection_entry(
-    component: str,
-    timing: str,
-    index: tuple[Any, ...],
-    values,
-    waveform: TemporalWaveform,
-    target_shape: tuple[int, ...],
-    launched_power: float | None = None,
-) -> InjectionPlanEntry:
-    profile = SpatialFieldProfile(component, timing, np.asarray(values))
-    return InjectionPlanEntry(
-        profile, waveform, SourceSupport(index, target_shape), launched_power
-    )
-
-
 def _compile_injection_plan(
     plan: CompiledInjectionPlan,
     *,
@@ -287,15 +339,9 @@ def _compile_injection_plan(
 
 def _match_shape(profile: np.ndarray, target_shape: tuple[int, ...]) -> np.ndarray:
     profile = np.asarray(profile)
-    if profile.shape == target_shape:
-        return profile
     if profile.ndim != len(target_shape):
         return np.zeros(target_shape, dtype=profile.dtype)
-
-    overlap = tuple(map(slice, map(min, profile.shape, target_shape)))
-    out = np.zeros(target_shape, dtype=profile.dtype)
-    out[overlap] = profile[overlap]
-    return out
+    return _fit_shape(profile, target_shape, np, 0)
 
 
 def compile_source_specs(
@@ -329,7 +375,7 @@ def _validate_plane_wave_background(source, ctx, component, index, *, active=Non
     target = getattr(ctx.fields, component)
     if active is None:
         active = np.ones(target[index].shape, dtype=bool)
-    if not np.any(active):
+    elif not np.any(active):
         return
 
     def selected(value):
@@ -348,26 +394,16 @@ def _validate_plane_wave_background(source, ctx, component, index, *, active=Non
             if interface.component != component:
                 continue
             coordinates = np.unravel_index(interface.indices, target.shape)
-            bounds = tuple(
-                item.indices(size)
-                for item, size in zip(index, target.shape, strict=True)
-            )
             inside = np.ones(len(interface.indices), dtype=bool)
-            for coordinate, (start, stop, step) in zip(
-                coordinates, bounds, strict=True
+            local = []
+            for coordinate, item, size in zip(
+                coordinates, index, target.shape, strict=True
             ):
-                inside &= (
-                    (coordinate >= start)
-                    & (coordinate < stop)
-                    & ((coordinate - start) % step == 0)
-                )
-            local = tuple(
-                (coordinate[inside] - start) // step
-                for coordinate, (start, _, step) in zip(
-                    coordinates, bounds, strict=True
-                )
-            )
-            if np.any(active[local]):
+                start, stop, step = item.indices(size)
+                position, remainder = np.divmod(coordinate - start, step)
+                inside &= (position >= 0) & (coordinate < stop) & (remainder == 0)
+                local.append(position)
+            if np.any(active[tuple(position[inside] for position in local)]):
                 dispersive = True
                 break
         if np.any(conductivity != 0) or dispersive:
@@ -382,6 +418,7 @@ def _validate_plane_wave_background(source, ctx, component, index, *, active=Non
         raise ValueError(
             "Plane-wave injection sheet must be in the homogeneous background."
         )
+    return material
 
 
 @lower_source.register
@@ -414,7 +451,7 @@ def _lower_gaussian_beam_source(
     source: GaussianBeamSource, ctx: SourceLoweringContext
 ) -> CompiledInjectionPlan:
     grid = ctx.grid if _source_requires_rectilinear_operator(ctx) else None
-    waveform = _sample_temporal_waveform(source.source_time, ctx)
+    waveform = ctx.waveform(source.source_time)
     profile = gaussian_beam_field_profile(
         source, ctx.fields, resolution=ctx.resolution, grid=grid
     )
@@ -444,17 +481,12 @@ def _lower_gaussian_source(
         component=component,
         grid=ctx.grid,
     )
-    material_region = np.asarray(component_material_at(ctx.fields, component, index))
-    constant = MU_0 if is_te else EPS_0
-    values = -np.asarray(profile) * ctx.dt / (constant * material_region)
     times = ctx.t0 + np.arange(ctx.total_steps) * ctx.dt + 0.5 * ctx.dt
     signal = () if source.signal is None else source.signal
     samples = interpolate_time_signal(signal, times, ctx.dt)
     waveform = TemporalWaveform(jnp.asarray(samples, dtype=jnp.float32))
     timing = "h" if is_te else "pre_e"
-    entry = _injection_entry(
-        component, timing, index, values, waveform, tuple(target.shape)
-    )
+    entry = ctx.current(component, timing, index, -np.asarray(profile), waveform)
     return CompiledInjectionPlan((entry,))
 
 
@@ -466,24 +498,23 @@ def _lower_mode_source(
 
     options = {"grid": ctx.grid} if ctx.grid is not None else {}
 
-    def launch(profile: ModeSource, frequency: float) -> ModeLaunchPlan:
-        fields = fields_at_frequency(ctx.fields, frequency, source)
+    def launch(profile: ModeSource) -> ModeLaunchPlan:
+        fields = fields_at_frequency(ctx.fields, profile.frequency, source)
         return plan_mode_source_launch(
             profile, fields, resolution=ctx.resolution, dt=ctx.dt, **options
         )
 
-    if ctx.fields.permittivity.ndim != 3 or source.profile_frequencies().size <= 1:
-        plan = launch(source, source.frequency)
-        waveform = _sample_temporal_waveform(
-            source.source_time,
-            ctx,
-            offset_half_step=not hasattr(plan, "residuals"),
-            taper=source.band_taper,
-        )
+    frequencies = (
+        source.profile_frequencies() if ctx.fields.permittivity.ndim == 3 else ()
+    )
+    if len(frequencies) <= 1:
+        plan = launch(source)
+        offset = 0.0 if hasattr(plan, "residuals") else 0.5 * ctx.dt
+        waveform = ctx.waveform(source.source_time, offset, taper=source.band_taper)
         return _mode_launch_injection_plan(plan, waveform, ctx)
 
     # Partition the analytic signal across independently solved profile frequencies.
-    sampled = _sample_temporal_waveform(source.source_time, ctx)
+    sampled = ctx.waveform(source.source_time)
     analytic = np.asarray(sampled.values, float) + 1j * np.asarray(
         sampled.quadrature, float
     )
@@ -494,76 +525,39 @@ def _lower_mode_source(
     nodes, subbands = analytic_subband_waveforms(
         analytic,
         dt=ctx.dt,
-        profile_frequencies=source.profile_frequencies(),
+        profile_frequencies=frequencies,
         taper=taper,
     )
-    plans = []
-    for freq in nodes:
+    entries = []
+    single_mode = replace(source.mode_spec, num_freqs=1)
+    for frequency, signal in zip(nodes, subbands, strict=True):
         profile = source.updated_copy(
-            source_time=replace(source.source_time, freq0=float(freq)),
-            mode_spec=replace(source.mode_spec, num_freqs=1),
+            source_time=replace(source.source_time, freq0=float(frequency)),
+            mode_spec=single_mode,
             band_taper=None,
         )
-        plans.append(launch(profile, float(freq)))
-
-    scales = _broadband_launch_amplitude_scales(nodes, plans)
-    entries = []
-    for plan, signal, scale in zip(plans, subbands, scales, strict=True):
+        plan = launch(profile)
         if isinstance(plan, Mode3DLaunchPlan):
-            plan = replace(plan, launch_amplitude_scale=float(scale))
+            scale = _profile_launch_scale(plan)
+            if scale != plan.launch_amplitude_scale:
+                plan = replace(plan, launch_amplitude_scale=scale)
         temporal = TemporalWaveform(
-            jnp.asarray(np.real(signal), jnp.float32),
-            jnp.asarray(np.imag(signal), jnp.float32),
+            jnp.asarray(signal.real, jnp.float32), jnp.asarray(signal.imag, jnp.float32)
         )
         entries.extend(_mode_launch_injection_plan(plan, temporal, ctx).entries)
     return CompiledInjectionPlan(tuple(entries))
 
 
-def _sample_temporal_waveform(
-    signal,
-    ctx: SourceLoweringContext,
-    *,
-    offset_half_step: bool = False,
-    taper=None,
-) -> TemporalWaveform:
-    if taper is None:
-        values, quadrature = sample_source_waveforms(
-            signal,
-            t0=ctx.t0,
-            dt=ctx.dt,
-            num_steps=ctx.num_steps,
-            total_steps=ctx.total_steps,
-            offset_fn=(lambda t, dt: t + 0.5 * dt) if offset_half_step else None,
-        )
-    else:
-        _, values, quadrature = sample_tapered_mode_waveform(
-            signal,
-            taper,
-            t0=ctx.t0,
-            dt=ctx.dt,
-            num_steps=ctx.total_steps,
-            half_step=offset_half_step,
-        )
-    return TemporalWaveform(
-        jnp.asarray(values, jnp.float32), jnp.asarray(quadrature, jnp.float32)
-    )
+def _profile_launch_scale(plan, normalize=True):
+    scale = float(getattr(plan, "launch_amplitude_scale", 1.0) or 1.0)
+    ratio = getattr(plan, "launch_power_ratio", None) if normalize else None
+    return _launch_amplitude_scale(ratio, fallback=scale)
 
 
 def _broadband_launch_amplitude_scales(nodes, plans) -> np.ndarray:
     """Return the monitor-power correction for every profile-frequency node."""
-    scales = np.asarray(
-        [float(getattr(plan, "launch_amplitude_scale", 1.0) or 1.0) for plan in plans],
-        dtype=float,
-    )
-    if not scales.size or scales.size != np.asarray(nodes, float).size:
-        return scales
-
-    ratios = np.asarray(
-        [getattr(p, "launch_power_ratio", np.nan) for p in plans], float
-    )
-    valid = np.isfinite(ratios) & (ratios > 1e-24)
-    scales[valid] = 1.0 / np.sqrt(ratios[valid])
-    return scales
+    normalize = len(plans) == np.size(nodes)
+    return np.asarray([_profile_launch_scale(plan, normalize) for plan in plans], float)
 
 
 def _mode_launch_injection_plan(
@@ -571,43 +565,39 @@ def _mode_launch_injection_plan(
     waveform: TemporalWaveform,
     ctx: SourceLoweringContext,
 ) -> CompiledInjectionPlan:
-    if isinstance(plan, Mode2DLaunchPlan):
-        entries = []
-        normal_spacing = float(plan.normal_spacing or ctx.resolution)
-        magnetic = getattr(
-            getattr(ctx.fields, "material_grid", None), "magnetic_tensors", None
-        )
-        for entry in plan.entries:
-            component = entry.component
-            material_scale = MU_0 if component.startswith("H") else EPS_0
-            if magnetic and component.startswith("H"):
-                # Propagation maps H increments through the packed support
-                # tensor, not the scalar-mean permeability. Ports reject
-                # in-plane coupling, so its diagonal is the local inverse.
-                tensor = np.asarray(magnetic["mu_h" + component[-1].lower()])
-                material = tensor[
-                    min("xyz".index(component[-1].lower()), tensor.shape[0] - 1)
-                ][entry.index]
-            else:
-                material = component_material_at(ctx.fields, component, entry.index)
-            denominator = material_scale * np.asarray(material) * normal_spacing
-            field = getattr(ctx.fields, component)
-            target = np.shape(field[entry.index])
-            values = _match_shape(entry.profile, target) * ctx.dt / denominator
-            shape = tuple(field.shape)
-            entries.append(
-                _injection_entry(
-                    component, entry.timing, entry.index, values, waveform, shape
-                )
-            )
-        return CompiledInjectionPlan(tuple(entries))
+    if not isinstance(plan, Mode2DLaunchPlan):
+        if not hasattr(plan, "residuals"):
+            raise TypeError(f"Unsupported mode launch plan {type(plan).__name__}.")
+        launch_scale = _profile_launch_scale(plan, normalize=False)
+        power = getattr(plan, "launched_power", None)
+        return _residual_injections(plan.residuals, waveform, ctx, power, launch_scale)
 
-    if not hasattr(plan, "residuals"):
-        raise TypeError(f"Unsupported mode launch plan {type(plan).__name__}.")
-    launch_scale = float(getattr(plan, "launch_amplitude_scale", 1.0) or 1.0)
-    launched_power = getattr(plan, "launched_power", None)
-    power = None if launched_power is None else float(launched_power)
-    return _residual_injections(plan.residuals, waveform, ctx, power, launch_scale)
+    spacing = float(plan.normal_spacing or ctx.resolution)
+    materials = getattr(ctx.fields, "material_grid", None)
+    magnetic = getattr(materials, "magnetic_tensors", None)
+
+    def current(entry):
+        component, index = entry.component, entry.index
+        material = None
+        if magnetic and component.startswith("H"):
+            # Propagation maps H increments through the packed support
+            # tensor, not the scalar-mean permeability. Ports reject
+            # in-plane coupling, so its diagonal is the local inverse.
+            tensor = np.asarray(magnetic[_TENSOR[component]])
+            material = tensor[min(_axis_index(component), tensor.shape[0] - 1)][index]
+        shape = np.shape(getattr(ctx.fields, component)[index])
+        density = _match_shape(entry.profile, shape)
+        return ctx.current(
+            component,
+            entry.timing,
+            index,
+            density,
+            waveform,
+            spacing=spacing,
+            material=material,
+        )
+
+    return CompiledInjectionPlan(tuple(map(current, plan.entries)))
 
 
 def _residual_injections(
@@ -623,11 +613,8 @@ def _residual_injections(
         values = np.asarray(item.residual, dtype=np.complex128)
         if scale is not None:
             values = values * scale
-        shape = tuple(getattr(ctx.fields, item.component).shape)
         entries.append(
-            _injection_entry(
-                item.component, item.timing, item.index, values, waveform, shape, power
-            )
+            ctx.entry(item.component, item.timing, item.index, values, waveform, power)
         )
     return CompiledInjectionPlan(tuple(entries))
 
@@ -660,7 +647,7 @@ def gaussian_spatial_profile(
             start, stop = max(0, cell - radius), min(size, cell + radius + 1)
             samples = (jnp.arange(start, stop) + offset) * resolution
         else:
-            values = grid.centers(axis) if offsets[axis] else grid.axis_edges(axis)
+            values = _sample_axis(grid, axis, offsets[axis], slice(None), resolution)
             distance = np.abs(np.asarray(values) - center)
             active = np.flatnonzero(distance <= 4.0 * source.width)
             if active.size:
@@ -670,10 +657,9 @@ def gaussian_spatial_profile(
                 stop = start + 1
             samples = jnp.asarray(values[start:stop])
         slices.append(slice(start, stop))
-        shape = [1] * len(axes)
-        shape[d] = samples.size
-        squared.append(((samples - center) ** 2).reshape(shape))
-    distance_sq = sum(reversed(squared) if grid is None else squared)
+        squared.append((samples - center) ** 2)
+    distances = jnp.meshgrid(*squared, indexing="ij", sparse=True)
+    distance_sq = sum(reversed(distances) if grid is None else distances)
     return tuple(slices), jnp.exp(-distance_sq / (2 * source.width**2))
 
 
@@ -684,12 +670,9 @@ def _source_requires_rectilinear_operator(ctx: SourceLoweringContext) -> bool:
     return ctx.grid.metric_kind_for(axes) != "isotropic_uniform"
 
 
-_AXES: tuple[FieldAxis3D, FieldAxis3D, FieldAxis3D] = ("x", "y", "z")
-_BEAM_BASIS = {a: np.roll(np.eye(3), -i, axis=0) for i, a in enumerate(_AXES)}
-_TRANSVERSE_AXES: dict[FieldAxis3D, tuple[FieldAxis3D, FieldAxis3D]] = {
-    "x": ("y", "z"),
-    "y": ("z", "x"),
-    "z": ("x", "y"),
+_BEAM_BASIS = {
+    normal: np.eye(3)[["xyz".index(axis) for axis in (normal, *axes)]]
+    for normal, axes in _TRANSVERSE_AXES.items()
 }
 
 
@@ -740,17 +723,36 @@ def gaussian_beam_field_profile(
 
 
 def _parse_direction(direction: str) -> tuple[FieldAxis3D, float]:
-    if direction not in get_args(Direction3D):
+    if direction not in SIGNED_AXES:
         raise ValueError(f"Unsupported Gaussian beam direction {direction!r}.")
-    return cast(FieldAxis3D, direction[1]), (1.0 if direction[0] == "+" else -1.0)
+    return cast(FieldAxis3D, direction[1]), _direction_sign(direction)
 
 
 def _normalize(vector: np.ndarray, *, name: str) -> np.ndarray:
-    arr = np.asarray(vector, dtype=np.float64)
-    norm = float(np.linalg.norm(arr))
-    if not np.isfinite(norm) or norm <= 1e-30:
+    norm = np.linalg.norm(vector)
+    if not 1e-30 < norm < np.inf:
         raise ValueError(f"{name} must have non-zero finite norm.")
-    return arr / norm
+    return vector / norm
+
+
+def _sample_axis(grid, axis, offset, index, resolution) -> np.ndarray:
+    """Select physical Yee samples without allocating a uniform domain axis."""
+    if grid is not None:
+        return (grid.centers(axis) if offset else grid.axis_edges(axis))[index]
+    points = np.arange(index.start, index.stop) if isinstance(index, slice) else index
+    return np.asarray((points + offset) * resolution)
+
+
+def _beam_distance_squared(displacement, direction):
+    """Squared distance from the beam axis, using sparse Cartesian coordinates."""
+    return sum(
+        (
+            direction[first] * displacement[second]
+            - direction[second] * displacement[first]
+        )
+        ** 2
+        for first, second in ((0, 1), (1, 2), (2, 0))
+    )
 
 
 @dataclass(frozen=True)
@@ -775,19 +777,21 @@ class GaussianBeamProfile:
             "angle_theta",
             "angle_phi",
             "pol_angle",
-            "waist_radius",
             "waist_distance",
             "wavelength",
             "background_index",
             "power",
+            "waist_radius",
         ):
             value = float(getattr(self, name))
             if not np.isfinite(value) and not (
                 name == "waist_radius" and value == np.inf
             ):
                 raise ValueError(f"{name} must be finite.")
-        for name in ("waist_radius", "wavelength", "background_index"):
-            if float(getattr(self, name)) <= 0.0:
+            if (
+                name in ("waist_radius", "wavelength", "background_index")
+                and value <= 0
+            ):
                 raise ValueError(f"{name} must be positive.")
         if float(self.power) < 0.0:
             raise ValueError("power must be non-negative.")
@@ -871,53 +875,46 @@ class GaussianBeamProfile:
         aperture = self._transverse_slices(resolution, grid_shape, grid=grid)
         normal = _AXES.index(axis)
         k_hat = self.propagation_unit_vector()
-        k = self.propagation_vector()
+        normal_cosine = float(k_hat[normal])
         electric = self.electric_unit_vector()
         transverse = np.cross(k_hat, electric)
         magnetic = float(self.background_index) / np.sqrt(MU_0 / EPS_0) * transverse
-        envelope = self._envelope(k, electric, transverse)
+        envelope = self._envelope(k_hat)
         amplitude = self._power_amplitude_scale(
-            resolution, aperture, grid=grid, k_normal_abs=abs(float(k_hat[normal]))
+            resolution, aperture, grid=grid, k_normal_abs=abs(normal_cosine)
         )
 
         # Every Yee component uses one of two sample locations per axis.
         row, _ = plane_axes_3d(axis)
         samples = {}
-        for a, count in zip(_AXES[::-1], grid_shape, strict=True):
+        for name, count in zip(_AXES[::-1], grid_shape, strict=True):
             for offset in (0.0, 0.5):
-                last = count - int(offset != 0)
-                coordinates = None
-                if grid is not None:
-                    coordinates = grid.centers(a) if offset else grid.axis_edges(a)
-                if a == axis:
-                    if coordinates is None:
-                        nearest = round(center[a] / resolution - offset)
-                        index = max(0, min(nearest, last))
-                        points = (index + offset) * resolution
-                    else:
-                        index = int(np.argmin(abs(coordinates - center[a])))
-                        points = coordinates[index]
-                else:
-                    index = aperture[a]
+                last = count - int(bool(offset))
+                if name != axis:
+                    index = aperture[name]
                     if self.waist_radius == np.inf and index.stop == count:
                         index = slice(index.start, last + 1)
-                    points = (
-                        (np.arange(index.start, index.stop, dtype=float) + offset)
-                        * resolution
-                        if coordinates is None
-                        else coordinates[index]
+                elif grid is None:
+                    nearest = round(center[name] / resolution - offset)
+                    index = max(0, min(nearest, last))
+                else:
+                    coordinates = _sample_axis(
+                        grid, name, offset, slice(None), resolution
                     )
-                    points = points[:, None] if a == row else points[None, :]
-                samples[a, offset] = index, np.asarray(points) - center[a]
+                    index = int(np.argmin(abs(coordinates - center[name])))
+                points = _sample_axis(grid, name, offset, index, resolution)
+                if name == row:
+                    points = points[:, None]
+                samples[name, offset] = index, points - center[name]
 
         components, indices = {}, {}
-        for component in _FIELD_COMPONENTS:
+        factors = (*electric, *magnetic)
+        for component, factor in zip(_FIELD_COMPONENTS, factors, strict=True):
             offsets = component_axis_offsets_3d(component)
             x, y, z = (samples[a, offsets[a]] for a in _AXES)
             indices[component] = (z[0], y[0], x[0])
             values = envelope([x[1], y[1], z[1]])
-            vector = electric if component[0] == "E" else magnetic
-            values *= amplitude * float(vector["xyz".index(component[1])])
+            values *= amplitude * float(factor)
             components[component] = values
 
         return FieldProfile3D(
@@ -926,7 +923,7 @@ class GaussianBeamProfile:
             axis,
             self.direction_sign,
             self.omega,
-            float(k[normal]),
+            self.medium_wavenumber * normal_cosine,
             center[axis],
             center[axis],
             grid,
@@ -934,15 +931,11 @@ class GaussianBeamProfile:
 
     def _transverse_extents(self) -> tuple[float, float]:
         values = np.asarray(self.size, dtype=np.float64).reshape(-1)
-        if values.size == 1:
-            out = float(values[0]), float(values[0])
-        elif values.size == 2:
-            out = (float(values[0]), float(values[1]))
-        elif values.size == 3:
-            i, j = map(_AXES.index, _TRANSVERSE_AXES[self.axis])
-            out = float(values[i]), float(values[j])
-        else:
+        if values.size == 3:
+            values = values[["xyz".index(axis) for axis in _TRANSVERSE_AXES[self.axis]]]
+        if values.size not in (1, 2):
             raise ValueError("size must be a scalar, 2-tuple, or 3-tuple.")
+        out = float(values[0]), float(values[-1])
         if any((not np.isfinite(v)) or v <= 0.0 for v in out):
             raise ValueError("size extents must be positive finite values.")
         return out
@@ -968,39 +961,28 @@ class GaussianBeamProfile:
         }
 
     def _envelope(
-        self, k: np.ndarray, electric: np.ndarray, transverse: np.ndarray
+        self, direction: np.ndarray
     ) -> Callable[[list[np.ndarray]], np.ndarray]:
         """Resolve the beam frame once for all six staggered component grids."""
-        i, j = map(_AXES.index, _TRANSVERSE_AXES[self.axis])
+        first, second = map(_AXES.index, _TRANSVERSE_AXES[self.axis])
         radius, curvature, gouy = self._beam_radius_curvature_gouy()
-        radius2 = max(radius**2, 1e-300)
-        phase = (
-            -self.medium_wavenumber / (2.0 * curvature)
-            if np.isfinite(curvature)
-            else 0.0
+        coefficient = complex(
+            -1.0 / max(radius**2, 1e-300), -self.medium_wavenumber / (2 * curvature)
         )
         if self.angle_theta == 0.0:
             # At normal incidence the two transverse exponentials are separable.
-            c = complex(-1.0 / radius2, phase)
-            return lambda r: np.exp(c * r[i] ** 2 + 1j * gouy) * np.exp(c * r[j] ** 2)
-
-        magnetic = _normalize(transverse, name="magnetic polarization")
-
-        def oblique(r: list[np.ndarray]) -> np.ndarray:
-            u, v = (
-                sum(w * x for w, x in zip(vector, r, strict=True))
-                for vector in (electric, magnetic)
+            return lambda points: (
+                np.exp(coefficient * points[first] ** 2 + 1j * gouy)
+                * np.exp(coefficient * points[second] ** 2)
             )
-            rho2 = u**2 + v**2
+
+        wave = self.medium_wavenumber * direction
+
+        def oblique(points):
+            rho2 = _beam_distance_squared(points, direction)
             # Axial phase is applied later, when the sheet is extended.
-            a, b = -k[i] * r[i] + gouy, -k[j] * r[j]
-            phasor = (
-                np.exp(1j * a) * np.exp(1j * b)
-                if not phase
-                else np.exp(1j * (a + b + phase * rho2))
-            )
-            phasor *= np.exp(-rho2 / radius2)
-            return phasor
+            phase = gouy - wave[first] * points[first] - wave[second] * points[second]
+            return np.exp(coefficient * rho2 + 1j * phase)
 
         return oblique
 
@@ -1026,36 +1008,22 @@ class GaussianBeamProfile:
     ) -> float:
         if float(self.power) == 0.0:
             return 0.0
-        center_xyz = self._center_xyz()
-        t_axes = _TRANSVERSE_AXES[self.axis]
-        coords = []
-        for axis_name in t_axes:
-            item = transverse_slices[axis_name]
-            centers = (
-                (np.arange(item.start, item.stop) + 0.5) * resolution
-                if grid is None
-                else grid.centers(axis_name)[item]
-            )
-            coords.append(centers - center_xyz[axis_name])
-        a, b = coords[0][:, None], coords[1][None, :]
-        first, second = (_AXES.index(axis) for axis in t_axes)
-        e_hat = self.electric_unit_vector()
-        h_hat = self.magnetic_unit_vector()
-        u_coord = e_hat[first] * a + e_hat[second] * b
-        v_coord = h_hat[first] * a + h_hat[second] * b
-        rho2 = u_coord**2 + v_coord**2
-        radius, _curvature, _gouy = self._beam_radius_curvature_gouy()
+        center = self._center_xyz()
+        points = [np.asarray(0.0)] * 3
+        area = resolution**2
+        for dimension, axis in enumerate(_TRANSVERSE_AXES[self.axis]):
+            span = transverse_slices[axis]
+            offsets = _sample_axis(grid, axis, 0.5, span, resolution) - center[axis]
+            points[_AXES.index(axis)] = offsets[:, None] if dimension == 0 else offsets
+            if grid is not None:
+                widths = grid.cell_widths(axis)[span]
+                area = widths[:, None] if dimension == 0 else area * widths
+        rho2 = _beam_distance_squared(points, self.propagation_unit_vector())
+        radius, _, _ = self._beam_radius_curvature_gouy()
         envelope2 = np.exp(-2.0 * rho2 / max(radius**2, 1e-300))
-        eta = float(np.sqrt(MU_0 / EPS_0)) / float(self.background_index)
-        flux_scale = 0.5 * max(float(k_normal_abs), 1e-30) / eta
-        if grid is None:
-            flux = flux_scale * float(np.sum(envelope2)) * resolution**2
-        else:
-            area = np.outer(
-                *(grid.cell_widths(axis)[transverse_slices[axis]] for axis in t_axes)
-            )
-            flux = flux_scale * float(np.sum(envelope2 * area))
-        if (not np.isfinite(flux)) or flux <= 1e-300:
+        impedance = np.sqrt(MU_0 / EPS_0) / float(self.background_index)
+        flux = 0.5 * max(k_normal_abs, 1e-30) / impedance * np.sum(envelope2 * area)
+        if not 1e-300 < flux < np.inf:
             return 0.0
         return float(np.sqrt(float(self.power) / flux))
 

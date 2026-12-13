@@ -37,33 +37,19 @@ def interpolate_time_signal(signal, time, dt):
         ticks = times / dt
         if not np.all(np.isfinite(ticks)):
             raise ValueError("Source sample times must be finite in timestep units.")
-        valid = (ticks >= 0) & (ticks < values.size - 1)
-        low = np.floor(ticks[valid]).astype(np.intp)
-        fraction = ticks[valid] - low
-        result[valid] = (1 - fraction) * values[low] + fraction * values[low + 1]
-        result[(ticks >= values.size - 1) & (ticks < values.size)] = values[-1]
+        interpolated = np.interp(ticks, np.arange(values.size), values, left=0.0)
+        result = np.where(ticks < values.size, interpolated, 0.0)
     return float(result) if times.ndim == 0 else result
 
 
 def analytic_signal_quadrature(signal):
     """Return the Hilbert-transform quadrature of a real source waveform."""
     arr = np.asarray(signal, dtype=np.float64).reshape(-1)
-    n = int(arr.size)
-    if n <= 0:
-        return np.zeros((0,), dtype=np.float64)
-    if n == 1:
-        return np.zeros_like(arr, dtype=np.float64)
+    if arr.size < 2:
+        return np.zeros_like(arr)
+    from scipy.signal import hilbert
 
-    spectrum = np.fft.fft(arr)
-    weights = np.zeros((n,), dtype=np.float64)
-    weights[0] = 1.0
-    if n % 2 == 0:
-        weights[n // 2] = 1.0
-        weights[1 : n // 2] = 2.0
-    else:
-        weights[1 : (n + 1) // 2] = 2.0
-    analytic = np.fft.ifft(spectrum * weights)
-    return np.asarray(np.imag(analytic), dtype=np.float64)
+    return np.asarray(hilbert(arr), dtype=np.complex128).imag
 
 
 def chebyshev_frequency_nodes(freq0: float, fwidth: float, count: int) -> np.ndarray:
@@ -85,13 +71,12 @@ def sample_waveform(
     offset_fn,
     total_steps: int | None = None,
 ):
-    n = total_steps if total_steps is not None else num_steps
-    start = float(t0)
-    vals = np.zeros((n,), dtype=np.float32)
-    for i in range(n):
-        t = start + i * dt
-        vals[i] = float(get_signal_value(offset_fn(t, dt), dt))
-    return jnp.asarray(vals)
+    count = total_steps if total_steps is not None else num_steps
+    values = (
+        get_signal_value(offset_fn(float(t0) + step * dt, dt), dt)
+        for step in range(count)
+    )
+    return jnp.asarray(np.fromiter(values, dtype=np.float32, count=count))
 
 
 def sample_source_waveforms(
@@ -137,16 +122,14 @@ def partition_weights_by_frequency(
     profile_frequencies: np.ndarray,
 ) -> np.ndarray:
     """Return barycentric interpolation weights for broadband source profiles."""
-    nodes = np.sort(np.unique(np.asarray(profile_frequencies, dtype=float).reshape(-1)))
+    nodes = np.unique(np.asarray(profile_frequencies, dtype=float))
     if nodes.size == 0:
         raise ValueError("profile_frequencies must contain at least one frequency.")
     if np.any(nodes <= 0.0):
         raise ValueError("profile_frequencies must be strictly positive.")
     abs_freq = np.abs(np.asarray(fft_frequencies, dtype=float).reshape(-1))
-    weights = np.zeros((nodes.size, abs_freq.size), dtype=np.float64)
     if nodes.size == 1:
-        weights[0, :] = 1.0
-        return weights
+        return np.ones((1, abs_freq.size), dtype=float)
 
     center = 0.5 * (nodes[0] + nodes[-1])
     half_span = 0.5 * (nodes[-1] - nodes[0])
@@ -164,13 +147,10 @@ def partition_weights_by_frequency(
     delta = scaled_samples[:, None] - scaled_nodes[None, :]
     at_node = np.isclose(delta, 0.0, rtol=0.0, atol=8.0 * np.finfo(float).eps)
     regular = ~np.any(at_node, axis=1)
-    if np.any(regular):
-        values = barycentric[None, :] / delta[regular]
-        values /= np.sum(values, axis=1, keepdims=True)
-        weights[:, regular] = values.T
-    if np.any(~regular):
-        weights[:, ~regular] = at_node[~regular].T.astype(float)
-    return weights
+    weights = at_node.astype(float)
+    weights[regular] = barycentric / delta[regular]
+    weights[regular] /= weights[regular].sum(axis=1, keepdims=True)
+    return weights.T
 
 
 def band_taper_weights(times, taper):
@@ -186,13 +166,11 @@ def sample_tapered_mode_waveform(source_time, taper, *, t0, dt, num_steps, half_
         times += 0.5 * dt
     weights = band_taper_weights(times, taper)
     signal, quadrature = source_time.sample(times)
-    signal = np.asarray(signal, dtype=np.float32).reshape(-1)
-    quadrature = np.asarray(quadrature, dtype=np.float32).reshape(-1)
-    return (
-        times,
-        (signal * weights).astype(np.float32),
-        (quadrature * weights).astype(np.float32),
-    )
+
+    def tapered(values):
+        return (np.asarray(values, np.float32).reshape(-1) * weights).astype(np.float32)
+
+    return times, tapered(signal), tapered(quadrature)
 
 
 def analytic_subband_waveforms(
@@ -209,7 +187,7 @@ def analytic_subband_waveforms(
             np.asarray(profile_frequencies, dtype=float).reshape(-1),
             np.zeros((0, 0), dtype=np.complex128),
         )
-    nodes = np.sort(np.unique(np.asarray(profile_frequencies, dtype=float).reshape(-1)))
+    nodes = np.unique(np.asarray(profile_frequencies, dtype=float))
     spectrum = np.fft.fft(waveform)
     fft_freqs = np.fft.fftfreq(waveform.size, d=float(dt))
     weights = partition_weights_by_frequency(fft_freqs, nodes)
@@ -288,6 +266,21 @@ def gaussian(t, amplitude, center, width):
     return amplitude * np.exp(-((t - center) ** 2) / (2 * width**2))
 
 
+def _gaussian_carrier(time, amplitude, peak, width, frequency, remove_dc=False):
+    envelope = gaussian(time, float(amplitude), peak, width)
+    carrier = 2.0 * np.pi * float(frequency)
+    phase = carrier * time
+    dc = np.exp(-0.5 * (carrier * width) ** 2) if remove_dc else None
+
+    def drive(wave):
+        values = envelope * wave(phase)
+        if dc is not None:
+            values -= envelope * dc * wave(carrier * peak)
+        return values.astype(np.float32)
+
+    return drive(np.cos), drive(np.sin)
+
+
 @dataclass(frozen=True)
 class SampledSignal:
     """Immutable source-time samples on a uniform time grid.
@@ -330,12 +323,10 @@ class SampledSignal:
         freq0 = self.freq0
         if freq0 is None:
             spectrum = np.abs(np.fft.rfft(values))
-            if spectrum.size <= 1:
-                freq0 = 0.0
-            else:
-                freq0 = float(
-                    np.fft.rfftfreq(values.size, dt)[1:][np.argmax(spectrum[1:])]
-                )
+            freq0 = 0.0
+            if spectrum.size > 1:
+                peak = 1 + np.argmax(spectrum[1:])
+                freq0 = np.fft.rfftfreq(values.size, dt)[peak]
         object.__setattr__(self, "values", values)
         object.__setattr__(self, "quadrature", quadrature)
         object.__setattr__(self, "dt", dt)
@@ -346,12 +337,13 @@ class SampledSignal:
         """Interpolate in-phase and quadrature samples at physical times."""
         requested = np.asarray(time, dtype=float)
         sample_time = self.start_time + np.arange(self.values.size) * self.dt
-        signal = np.interp(requested, sample_time, self.values, left=0.0, right=0.0)
-        quadrature_values = cast(np.ndarray, self.quadrature)
-        quadrature = np.interp(
-            requested, sample_time, quadrature_values, left=0.0, right=0.0
-        )
-        return signal.astype(np.float32), quadrature.astype(np.float32)
+
+        def sample(values):
+            return np.interp(
+                requested, sample_time, values, left=0.0, right=0.0
+            ).astype(np.float32)
+
+        return sample(self.values), sample(self.quadrature)
 
     def spectrum(self, freqs: npt.ArrayLike, *, normalize: bool = False) -> np.ndarray:
         """Return the complex discrete-time spectrum at frequencies in hertz."""
@@ -484,19 +476,12 @@ class GaussianPulse:
         integrated carrier from its envelope in both quadratures. The resulting
         pulse has zero continuous-time integral and no window-dependent pedestal.
         """
-        t = np.asarray(time, dtype=float)
+        times = np.asarray(time, dtype=float)
         width = self._time_width()
         peak = float(self.offset) / max(float(self.fwidth), 1e-30)
-        envelope = float(self.amplitude) * np.exp(-((t - peak) ** 2) / (2.0 * width**2))
-        phase = 2.0 * np.pi * float(self.freq0) * t
-        signal = envelope * np.cos(phase)
-        quadrature = envelope * np.sin(phase)
-        if self.remove_dc_component:
-            carrier = 2.0 * np.pi * float(self.freq0)
-            dc = np.exp(-0.5 * (carrier * width) ** 2)
-            signal -= envelope * dc * np.cos(carrier * peak)
-            quadrature -= envelope * dc * np.sin(carrier * peak)
-        return signal.astype(np.float32), quadrature.astype(np.float32)
+        return _gaussian_carrier(
+            times, self.amplitude, peak, width, self.freq0, self.remove_dc_component
+        )
 
 
 @dataclass(frozen=True)
@@ -561,10 +546,9 @@ def gaussian_band_pulse(
         float(max_tail_uoc) * 1e-6 / LIGHT_SPEED, float(max_tail_cycles) / fmin
     )
     time = np.arange(0.0, source_end_time + tail_cap_time, float(dt))
-    envelope = gaussian(time, 1.0, peak_time, sigma)
-    phase = 2.0 * np.pi * float(carrier_frequency) * time
-    signal = np.asarray(envelope * np.cos(phase), dtype=np.float32)
-    signal_quadrature = np.asarray(envelope * np.sin(phase), dtype=np.float32)
+    signal, signal_quadrature = _gaussian_carrier(
+        time, 1.0, peak_time, sigma, carrier_frequency
+    )
     return GaussianBandPulse(
         frequencies=freqs,
         carrier_frequency=float(carrier_frequency),

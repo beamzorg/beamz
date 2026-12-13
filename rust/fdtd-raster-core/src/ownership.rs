@@ -3,7 +3,7 @@
 //! Resolve priority in XY between consecutive object heights, then union by
 //! material. The resulting prisms have disjoint interiors. Caps only retain
 //! the area not occupied by the same material on the other side of the plane.
-use geo::{BooleanOps, CoordsIter, MapCoords, MultiPolygon, Polygon as GeoPolygon, Rect};
+use geo::{BooleanOps, CoordsIter, MapCoords, MultiPolygon, Polygon as GeoPolygon};
 
 use crate::geometry::{
     InterfaceAssessment, InterfaceEvidence, add_extrusion_side_evidence, strictly_inside,
@@ -22,45 +22,42 @@ impl ResolvedExtrusions {
     }
 
     pub(crate) fn build_with_identity(scene: &Scene, preserve: bool) -> Option<Self> {
-        let mut inputs = Vec::new();
-        let mut heights = Vec::new();
-        for object in &scene.objects {
-            let (polygon, z_min, z_max) = match &object.geometry {
-                Geometry::Box { bounds } => (
-                    Rect::new(
-                        (bounds.min[0], bounds.min[1]),
-                        (bounds.max[0], bounds.max[1]),
-                    )
-                    .to_polygon(),
-                    bounds.min[2],
-                    bounds.max[2],
-                ),
-                Geometry::ExtrudedPolygon(extrusion) => {
-                    (extrusion.polygon.to_geo(), extrusion.z_min, extrusion.z_max)
-                }
-                _ => return None,
-            };
-            if z_max <= z_min || object.geometry.bounds().volume() == 0.0 {
-                continue;
-            }
-            // Material table aliases do not introduce physical boundaries.
-            let material_id = if preserve {
-                object.material_id
+        Self::resolve(scene, &scene.objects, preserve)
+    }
+
+    pub(crate) fn resolve<'a>(
+        scene: &Scene,
+        objects: impl IntoIterator<Item = &'a Object>,
+        preserve: bool,
+    ) -> Option<Self> {
+        // Material table aliases do not introduce physical boundaries.
+        let material = |id: usize| {
+            if preserve {
+                id
             } else {
                 scene
                     .materials
                     .iter()
-                    .position(|material| *material == scene.materials[object.material_id])
+                    .position(|value| *value == scene.materials[id])
                     .unwrap()
+            }
+        };
+        let mut inputs = Vec::new();
+        let mut heights = Vec::new();
+        for object in objects {
+            let bounds = object.geometry.bounds();
+            let polygon = match &object.geometry {
+                Geometry::Box { .. } => bounds.xy_rect().to_polygon(),
+                Geometry::ExtrudedPolygon(extrusion) => extrusion.polygon.to_geo(),
+                _ => return None,
             };
-            inputs.push((
-                object,
-                MultiPolygon(vec![polygon]),
-                z_min,
-                z_max,
-                material_id,
-            ));
-            heights.extend([z_min, z_max]);
+            let height = bounds.min[2]..bounds.max[2];
+            if height.is_empty() || bounds.volume() == 0.0 {
+                continue;
+            }
+            heights.extend([height.start, height.end]);
+            let region = MultiPolygon(vec![polygon]);
+            inputs.push((object, region, height, material(object.material_id)));
         }
         let coordinates = CoordinateRestore::new(
             inputs
@@ -79,15 +76,7 @@ impl ResolvedExtrusions {
         inputs.sort_by_key(|(object, ..)| (object.priority, object.id));
         heights.sort_by(f64::total_cmp);
         heights.dedup();
-        let background = if preserve {
-            scene.background_material
-        } else {
-            scene
-                .materials
-                .iter()
-                .position(|material| *material == scene.materials[scene.background_material])
-                .unwrap()
-        };
+        let background = material(scene.background_material);
         let empty = MultiPolygon::<f64>(vec![]);
         let mut layers = Vec::new();
         for height in heights.windows(2) {
@@ -95,8 +84,8 @@ impl ResolvedExtrusions {
             let mut materials = vec![empty.clone(); scene.materials.len()];
             // The highest (priority, ID) owns overlaps, even when it explicitly
             // paints background material. Only discard background after masking.
-            for (_, polygon, z_min, z_max, material_id) in inputs.iter().rev() {
-                if *z_min >= height[1] || *z_max <= height[0] {
+            for (_, polygon, span, material_id) in inputs.iter().rev() {
+                if span.start >= height[1] || span.end <= height[0] {
                     continue;
                 }
                 let visible = coordinates.restore(polygon.difference(&covered));
@@ -215,27 +204,21 @@ impl CoordinateRestore {
             axes[0].push(point.x);
             axes[1].push(point.y);
         }
+        let mut extent = 0.0_f64;
+        let mut magnitude = 0.0_f64;
         for axis in &mut axes {
             axis.sort_by(f64::total_cmp);
             axis.dedup();
+            if let (Some(first), Some(last)) = (axis.first(), axis.last()) {
+                extent = extent.max(last - first);
+                magnitude = magnitude.max(first.abs()).max(last.abs());
+            }
         }
-        let extent = axes
-            .iter()
-            .map(|axis| match (axis.first(), axis.last()) {
-                (Some(first), Some(last)) => last - first,
-                _ => 0.0,
-            })
-            .fold(0.0_f64, f64::max);
         let lattice_step = if extent > 0.0 {
             2.0_f64.powf((extent * 0.5).log2().trunc() - 29.0)
         } else {
             0.0
         };
-        let magnitude = axes
-            .iter()
-            .flatten()
-            .map(|v| v.abs())
-            .fold(0.0_f64, f64::max);
         Self {
             axes,
             tolerance: 2.0 * lattice_step + 16.0 * f64::EPSILON * magnitude,

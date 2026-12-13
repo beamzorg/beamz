@@ -7,12 +7,9 @@ import jax.numpy as jnp
 import numpy as np
 
 from beamz.analysis.data import AnalysisData, analysis_data
-from beamz.analysis.mode_projection import (
-    _build_port_projection,
-    _modal_coefficient_rows_3d,
-    _monitor_ports,
-)
-from beamz.analysis.sparameters import _wave_selectors
+from beamz.analysis.modal_projection.geometry import _projection_components
+from beamz.analysis.mode_projection import _modal_coefficient_rows_3d, _monitor_ports
+from beamz.analysis.sparameters import _projection_group, _wave_selectors
 from beamz.devices.modes.specs import ModeSpec
 from beamz.devices.monitors.monitors import ModeMonitor
 from beamz.devices.ports import Port
@@ -33,12 +30,9 @@ def _coupled_rows(
     """
     key = ("coupled_rows", ports[0].monitor_name, frequency)
     if key not in cache:
-        projections = [
-            _build_port_projection(data, p, data.monitor_geometry, frequency, cache)
-            for p in ports
-        ]
+        projections = _projection_group(data, ports, frequency, cache)
         rows = _modal_coefficient_rows_3d(projections)
-        if rows.shape[1] != len(projections[0]["components"]) * points:
+        if rows.shape[1] != len(_projection_components(projections[0])) * points:
             raise ValueError("3D modal projection and monitor sampling shapes differ.")
         rows = rows.reshape(len(ports), 2, -1)
         if _wave_selectors(ports[0], is_3d=True)[0] == "minus":
@@ -78,7 +72,7 @@ def build_mode_projector(results, monitor):
     matrices = np.zeros((nf, 2, count, 6, points), dtype=np.complex128)
     for i, frequency in enumerate(data.frequencies):
         projections, rows = _coupled_rows(data, ports, float(frequency), points, {})
-        names = projections[0]["components"]
+        names = _projection_components(projections[0])
         indices = [_FIELD_COMPONENTS.index(c) for c in names]
         matrices[i][:, :, indices] = rows.transpose(1, 0, 2).reshape(
             2, count, len(names), points

@@ -26,6 +26,7 @@ from beamz.devices.boundaries import bloch_storage_phases, bloch_wavevector
 from beamz.devices.monitors.compiler import compile_monitor_specs
 from beamz.devices.sources.compiler import compile_source_specs
 from beamz.lattice import (
+    _ACTIVE_2D,
     _FIELD_COMPONENTS,
     _assemble_materials,
     _inverse_distances,
@@ -60,6 +61,10 @@ from .sharding import (
 )
 
 
+def _run_fields(run):
+    return {field.name: getattr(run, field.name) for field in dataclass_fields(RunSpec)}
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class CompiledProgramKey(RunSpec):
     domain: DomainSpec
@@ -72,10 +77,7 @@ class CompiledProgramKey(RunSpec):
     @classmethod
     def from_request(cls, request: SimulationRequest, tuning=()) -> CompiledProgramKey:
         return cls(
-            **{
-                field.name: getattr(request.run, field.name)
-                for field in dataclass_fields(RunSpec)
-            },
+            **_run_fields(request.run),
             domain=request.domain,
             materials=request.materials,
             sources=tuple(map(cache_token, request.sources)),
@@ -116,6 +118,18 @@ def _resolved_setup_device_context(resolved_device):
 def clear_program_cache() -> None:
     """Drop cached immutable compiled plans."""
     _PROGRAM_CACHE.clear()
+
+
+def _cached(cache, key, capacity, prepare):
+    """Keep the most recently used immutable grids or programs alive."""
+    value = cache.get(key)
+    if value is not None:
+        cache.move_to_end(key)
+        return value
+    value = cache[key] = prepare()
+    if len(cache) > capacity:
+        cache.popitem(last=False)
+    return value
 
 
 def _elide_zero_conductivity_grid(value):
@@ -315,8 +329,9 @@ def _prepare_compilation(
     """Compile the horizon-dependent parts against the existing material layout."""
     from beamz.devices.sources.specs import PlaneWaveSource
 
+    run, domain = request.run, request.domain
     resolution = float(request.materials.resolution)
-    dt, num_steps = float(request.run.dt), int(request.run.num_steps)
+    dt, num_steps = float(run.dt), int(run.num_steps)
     layout = sharding.layout
     cfg = normalize_sharding_config(request.compiler_sharding)
     effective_sharding = (
@@ -339,38 +354,38 @@ def _prepare_compilation(
         dt,
         resolution,
         num_steps,
-        request.run.t0,
-        request.run.total_steps,
-        request.domain,
+        run.t0,
+        run.total_steps,
+        domain,
         grid=logical_fields.geometry,
     )
     monitor_specs = compile_monitor_specs(
         request.monitors,
         logical_fields,
         layout.padded_shapes,
-        request.domain.plane_2d,
+        domain.plane_2d,
         host=request._native_preparation,
+    )
+    settings = _run_fields(run)
+    del settings["total_steps"]
+    settings.update(
+        dt=dt,
+        num_steps=num_steps,
+        t0=float(run.t0),
+        loop_kind=_loop_kind(run.loop_kind),
+        sharding=effective_sharding,
+        backend=str(run.backend),
+        source_single_slab_dense=bool(run.source_single_slab_dense),
+        cuda_flags=int(run.cuda_flags),
+        cuda_graph_cache_capacity=int(run.cuda_graph_cache_capacity),
     )
     config = RunConfig(
         resolution=resolution,
-        dt=dt,
-        num_steps=num_steps,
-        plane_2d=request.domain.plane_2d,
-        is_3d=bool(request.domain.is_3d),
-        t0=float(request.run.t0),
+        plane_2d=domain.plane_2d,
+        is_3d=bool(domain.is_3d),
         metric_kind=request.materials.metric_kind,
-        polarization_2d=request.domain.polarization_2d,
-        loop_kind=_loop_kind(request.run.loop_kind),
-        source_single_slab_dense=bool(request.run.source_single_slab_dense),
-        backend=str(request.run.backend),
-        sharding=effective_sharding,
-        cuda_flags=int(request.run.cuda_flags),
-        cuda_graph_cache_capacity=int(request.run.cuda_graph_cache_capacity),
-        cuda_storage_axes=request.run.cuda_storage_axes,
-        cuda_memory_policy=request.run.cuda_memory_policy,
-        _cuda_memory_budget_bytes=request.run._cuda_memory_budget_bytes,
-        cuda_schedule=request.run.cuda_schedule,
-        cuda_expected_runs=request.run.cuda_expected_runs,
+        polarization_2d=domain.polarization_2d,
+        **settings,
     )
     return config, source_specs, monitor_specs
 
@@ -492,50 +507,44 @@ def _minimum_material(values: Any = "") -> float:
 
 def _check_magnetic_cfl(request: Any = "") -> None:
     """Bound the newly admitted fast magnetic media before allocating a grid."""
+    from beamz.design.anisotropic import packed_to_matrix
+
     materials = request.materials
-    h_axes, e_axes = (
-        ("xyz", "xyz")
-        if request.domain.is_3d
-        else ("xy", "z")
-        if request.domain.polarization_2d == "tm"
-        else ("z", "xy")
-    )
-    mu = min(
-        _minimum_material(
-            materials.yee_materials.get("mu_h" + a, materials.permeability)
+    domain = request.domain
+    active = _FIELD_COMPONENTS if domain.is_3d else _ACTIVE_2D[domain.polarization_2d]
+
+    def minimum(phase, prefix, fallback):
+        return min(
+            _minimum_material(materials.yee_materials.get(prefix + name[-1], fallback))
+            for name in active
+            if name.startswith(phase)
         )
-        for a in h_axes
-    )
+
+    mu = minimum("H", "mu_h", materials.permeability)
     if mu >= 1 and not (
         request.run.backend == "jax" and materials.uses_magnetic_tensors
     ):
         return
-    epsilon = min(
-        _minimum_material(
-            materials.yee_materials.get("eps_" + a, materials.permittivity)
-        )
-        for a in e_axes
-    )
+    epsilon = minimum("E", "eps_", materials.permittivity)
     # Coupled electric supports need the smallest eigenvalue, not their diagonal
     # mean. Only fast magnetic media pay this bounded, conservative preflight.
     for tensor in materials.yee_tensors.values():
         if tensor.shape[0] != 6:
             continue
         for part in _region_array.tiles(tensor.shape[1:], tensor.dtype, budget=1 << 18):
-            block = tensor[(slice(None), *part)]
-            matrix = np.zeros((*block.shape[1:], 3, 3), dtype=np.float64)
-            for axis in range(3):
-                matrix[..., axis, axis] = block[axis]
-            for index, (a, b) in enumerate(((0, 1), (0, 2), (1, 2)), 3):
-                matrix[..., a, b] = matrix[..., b, a] = block[index]
+            block = np.asarray(tensor[(slice(None), *part)], dtype=np.float64)
+            matrix = packed_to_matrix(np.moveaxis(block, 0, -1))
             epsilon = min(epsilon, float(np.min(np.linalg.eigvalsh(matrix))))
-    bound = materials.grid.cfl_time_step(
-        1.0, active_axes=("x", "y", "z") if request.domain.is_3d else ("x", "y")
-    ) * np.sqrt(max(0.0, epsilon * mu))
+    bound = _vacuum_cfl(request) * np.sqrt(max(0.0, epsilon * mu))
     if request.run.dt > bound * (1 + 1e-6) or not np.isfinite(bound) or bound <= 0:
         raise ValueError(
             f"Magnetic material timestep exceeds the conservative material CFL bound {bound:.9g} s; reduce the time step."
         )
+
+
+def _vacuum_cfl(request):
+    axes = tuple("xyz" if request.domain.is_3d else "xy")
+    return request.materials.grid.cfl_time_step(1.0, active_axes=axes)
 
 
 def _magnetic_kernel_permeability(materials, fields):
@@ -598,13 +607,9 @@ def _validate_media(
             raise ValueError(
                 "Dispersive media cannot yet be combined with full-tensor permittivity."
             )
-        material_geometry = materials.grid
-        if material_geometry is None:
+        if materials.grid is None:
             raise ValueError("Dispersive media require physical grid metrics.")
-        cfl_dt = material_geometry.cfl_time_step(
-            1.0, active_axes=("x", "y", "z") if request.domain.is_3d else ("x", "y")
-        )
-        if request.run.dt > cfl_dt * (1 + 1e-6):
+        if request.run.dt > _vacuum_cfl(request) * (1 + 1e-6):
             raise ValueError(
                 "Dispersive timestep exceeds the vacuum CFL stability bound."
             )
@@ -923,6 +928,23 @@ def _loop_kind(value):
     return value
 
 
+def _lower_program(request, signature, factory):
+    """Share constitutive storage across horizons, not across custom compilers."""
+    if factory is compile_simulation:
+        key = _preparation_key(signature)
+        for candidate, program in reversed(_PROGRAM_CACHE.items()):
+            if _preparation_key(candidate) != key:
+                continue
+            with preparation_phase("reuse_material_preparation"):
+                config, sources, monitors = _prepare_compilation(
+                    request, program.grid, program.sharding, _wavevector(request)
+                )
+                return replace(
+                    program, config=config, sources=sources, monitors=monitors
+                )
+    return factory(request)
+
+
 @trace_preparation("public_compile")
 def compile_program(
     simulation,
@@ -971,50 +993,23 @@ def compile_program(
         if run.backend == "cuda_streamed" and policy[0] == "calibrate":
             tuning = policy
     signature = CompiledProgramKey.from_request(request, tuning or overrides)
-    if cached := _PROGRAM_CACHE.get(signature):
-        _PROGRAM_CACHE.move_to_end(signature)
-        return cached
 
-    cuda_budget = run._cuda_memory_budget_bytes
-    with setup_context_factory(
-        "cpu" if cuda_budget or native_options else simulation.setup_device_resolved
-    ):
-        reusable = None
-        if compile_factory is compile_simulation:
-            preparation_key = _preparation_key(signature)
-            reusable = next(
-                (
-                    old_program
-                    for old_key, old_program in reversed(_PROGRAM_CACHE.items())
-                    if _preparation_key(old_key) == preparation_key
-                ),
-                None,
-            )
-        if reusable is None:
-            program = compile_factory(request)
-        else:
-            # Reuse existing ownership; changing a continuation segment's length
-            # must not allocate a second near-capacity coefficient bank.
-            with preparation_phase("reuse_material_preparation"):
-                config, sources, monitors = _prepare_compilation(
-                    request, reusable.grid, reusable.sharding, _wavevector(request)
-                )
-                program = replace(
-                    reusable, config=config, sources=sources, monitors=monitors
-                )
+    def prepare():
+        budget = run._cuda_memory_budget_bytes
+        device = "cpu" if budget or native_options else simulation.setup_device_resolved
+        with setup_context_factory(device):
+            program = _lower_program(request, signature, compile_factory)
+        if tuning is not None:
+            from .cuda.mstep.tuning import select_program
 
-    if tuning is not None:
-        from .cuda.mstep.tuning import select_program
+            program = select_program(program, signature, tuning)
+        if budget:
+            from .memory import _cuda_working_set
 
-        program = select_program(program, signature, tuning)
-    if cuda_budget:
-        from .memory import _cuda_working_set
+            _cuda_working_set(program, donate_state=True, enforce=True)
+        return program
 
-        _cuda_working_set(program, donate_state=True, enforce=True)
-    _PROGRAM_CACHE[signature] = program
-    if len(_PROGRAM_CACHE) > _MAX_COMPILED_PROGRAMS:
-        _PROGRAM_CACHE.popitem(last=False)
-    return program
+    return _cached(_PROGRAM_CACHE, signature, _MAX_COMPILED_PROGRAMS, prepare)
 
 
 _FIELD_GROUPS = {
@@ -1037,15 +1032,12 @@ _FIELD_GROUPS = {
 }
 
 _REFERENCED_COEFFICIENTS = {
-    prefix + axis
-    for prefix in (
-        "h_sigma_m_",
-        "e_conductivity_",
-        "e_permittivity_",
-        "e_inverse_diagonal_",
+    name
+    for name in UpdateCoefficients._fields
+    if name.startswith(
+        ("h_sigma_m_", "e_conductivity_", "e_permittivity_", "e_inverse_")
     )
-    for axis in "xyz"
-} | {"e_inverse_offdiagonal"}
+}
 
 
 def _add_memory_arrays(entries, name, value, category, residency="persistent"):
@@ -1053,24 +1045,21 @@ def _add_memory_arrays(entries, name, value, category, residency="persistent"):
     from .material_blocks import MaterialBlocks
     from .tensor_regions import TensorRegion
 
-    if isinstance(value, MaterialBlocks):
-        for part in ("values", "headers"):
+    if isinstance(value, (MaterialBlocks, TensorRegion)):
+        _add_memory_arrays(entries, name + ".values", value.values, category, residency)
+        if isinstance(value, MaterialBlocks):
             _add_memory_arrays(
-                entries, name + "." + part, getattr(value, part), category, residency
+                entries, name + ".headers", value.headers, category, residency
             )
         return
-    if isinstance(value, TensorRegion):
-        _add_memory_arrays(entries, name + ".values", value.values, category, residency)
-        return
-    try:
-        shape, dtype = tuple(int(v) for v in value.shape), np.dtype(value.dtype)
-    except Exception:
+    if not hasattr(value, "shape") or not hasattr(value, "dtype"):
         if isinstance(value, tuple):
             for index, item in enumerate(value):
                 _add_memory_arrays(
                     entries, f"{name}[{index}]", item, category, residency
                 )
         return
+    shape, dtype = tuple(map(int, value.shape)), np.dtype(value.dtype)
     entries.append(
         {
             "name": str(name),
@@ -1112,38 +1101,21 @@ def _compiled_memory_entries(program):
         else:
             _add_memory_arrays(owned, name, value, "compiled_update_coefficients")
 
-    def add_fields(
-        item: Any, prefix: str, names: tuple[str, ...], category: str
-    ) -> None:
+    def add_fields(item, prefix, category, names=None):
+        if names is None:
+            names = (field.name for field in dataclass_fields(item))
         for name in names:
             _add_memory_arrays(owned, f"{prefix}.{name}", getattr(item, name), category)
 
     dispersion = getattr(program, "dispersion", None)
     if dispersion is not None:
         category = "dispersion_coefficients"
-        interface_fields = (
-            "indices",
-            "fractions",
-            "weight",
-            "epsilon",
-            "a",
-            "b",
-            "response",
-            "harmonic_inf",
-            "harmonic_step",
-            "delta",
-        )
-        for items, prefix, state, names in (
-            (dispersion.regions, "dispersion", "polarization", ("a", "b", "weights")),
-            (
-                dispersion.interfaces,
-                "interface",
-                "interface_polarization",
-                interface_fields,
-            ),
+        for items, prefix, state in (
+            (dispersion.regions, "dispersion", "polarization"),
+            (dispersion.interfaces, "interface", "interface_polarization"),
         ):
             for index, item in enumerate(items):
-                add_fields(item, f"{prefix}[{index}]", names, category)
+                add_fields(item, f"{prefix}[{index}]", category)
                 shape = SimpleNamespace(shape=item.shape, dtype=np.complex64)
                 _add_memory_arrays(
                     owned, f"{state}[{index}]", shape, "polarization_state", "runtime"
@@ -1159,22 +1131,16 @@ def _compiled_memory_entries(program):
     cpml, metallic = program.boundary.cpml, program.boundary.metallic
     for phase, terms in (("h", cpml.h_terms), ("e", cpml.e_terms)):
         for index, term in enumerate(terms):
-            add_fields(
-                term,
-                f"cpml_{phase}[{index}]",
-                ("a", "b", "inv_kappa"),
-                "compiled_static_terms",
-            )
+            add_fields(term, f"cpml_{phase}[{index}]", "compiled_static_terms")
     for field in dataclass_fields(metallic):
         name = field.name.replace("_mask", "_metal_mask")
         _add_memory_arrays(
             owned, name, getattr(metallic, field.name), "compiled_static_terms"
         )
     for index, source in enumerate(program.sources):
-        add_fields(source, f"sources[{index}]", ("coeff", "waveform"), "sources")
+        add_fields(source, f"sources[{index}]", "sources", ("coeff", "waveform"))
     for index, monitor in enumerate(program.monitors):
-        names = tuple(field.name for field in dataclass_fields(monitor))
-        add_fields(monitor, f"monitors[{index}]", names, "monitors")
+        add_fields(monitor, f"monitors[{index}]", "monitors")
     return owned, referenced
 
 
