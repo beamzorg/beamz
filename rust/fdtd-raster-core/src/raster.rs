@@ -1795,21 +1795,44 @@ mod tests {
 
     use super::*;
 
-    fn box_scene(bounds: Aabb, epsilon: f64) -> Scene {
-        Scene::new(
-            vec![
-                Material::default(),
-                Material::new(epsilon, 1.0, 0.0).unwrap(),
-            ],
-            vec![Object {
-                id: 1,
-                material_id: 1,
-                priority: 0,
-                geometry: Geometry::Box { bounds },
-            }],
-            0,
-        )
+    fn unit_grid(shape: [usize; 3]) -> Grid {
+        UniformGrid {
+            min: [0.0; 3],
+            max: [1.0; 3],
+            shape,
+        }
+        .build()
         .unwrap()
+    }
+
+    fn single_object(geometry: Geometry, material: Material) -> Scene {
+        let object = Object {
+            id: 1,
+            material_id: 1,
+            priority: 0,
+            geometry,
+        };
+        Scene::new(vec![Material::default(), material], vec![object], 0).unwrap()
+    }
+
+    fn box_scene(bounds: Aabb, epsilon: f64) -> Scene {
+        single_object(
+            Geometry::Box { bounds },
+            Material::new(epsilon, 1.0, 0.0).unwrap(),
+        )
+    }
+
+    fn material_arrays(result: &RasterResult) -> impl Iterator<Item = &TensorArray> {
+        result
+            .epsilon
+            .iter()
+            .chain(&result.mu)
+            .chain(&result.conductivity)
+            .chain([
+                &result.cell_epsilon,
+                &result.cell_mu,
+                &result.cell_conductivity,
+            ])
     }
 
     #[test]
@@ -1842,29 +1865,7 @@ mod tests {
         options.compact_planes = true;
         let compact = rasterize(&scene, &grid, &options).unwrap();
         assert!(!compact.epsilon[0].plane_ids.is_empty());
-        for (expected, got) in reference
-            .epsilon
-            .iter()
-            .chain(&reference.mu)
-            .chain(&reference.conductivity)
-            .chain([
-                &reference.cell_epsilon,
-                &reference.cell_mu,
-                &reference.cell_conductivity,
-            ])
-            .zip(
-                compact
-                    .epsilon
-                    .iter()
-                    .chain(&compact.mu)
-                    .chain(&compact.conductivity)
-                    .chain([
-                        &compact.cell_epsilon,
-                        &compact.cell_mu,
-                        &compact.cell_conductivity,
-                    ]),
-            )
-        {
+        for (expected, got) in material_arrays(&reference).zip(material_arrays(&compact)) {
             assert_eq!(got.shape, expected.shape);
             let plane = got.shape[2] * got.shape[3];
             for (i, &value) in expected.values.iter().enumerate() {
@@ -1896,13 +1897,7 @@ mod tests {
         // terms. A later full tensor must restore those earlier values exactly.
         scene.materials[0].epsilon_r = SymmetricTensor([1.0, 1.0, 1.0, 1e-15, -0.0, 2e-15]);
         scene.materials[1].epsilon_r = SymmetricTensor([4.0, 5.0, 6.0, 0.1, 0.2, 0.3]);
-        let grid = UniformGrid {
-            min: [0.0; 3],
-            max: [1.0; 3],
-            shape: [73, 41, 31],
-        }
-        .build()
-        .unwrap();
+        let grid = unit_grid([73, 41, 31]);
         let index = ObjectIndex::build(&scene, &grid);
         let options = IntegrationOptions::default();
         let mut diagnostics = DiagnosticSummary::default();
@@ -1944,13 +1939,7 @@ mod tests {
     #[test]
     fn yee_shapes_are_component_specific() {
         let scene = box_scene(Aabb::new([0.0; 3], [1.0; 3]).unwrap(), 4.0);
-        let grid = UniformGrid {
-            min: [0.0; 3],
-            max: [1.0; 3],
-            shape: [2, 3, 4],
-        }
-        .build()
-        .unwrap();
+        let grid = unit_grid([2, 3, 4]);
         let result = rasterize(&scene, &grid, &IntegrationOptions::default()).unwrap();
         assert_eq!(result.epsilon[0].shape, [1, 5, 4, 2]);
         assert_eq!(result.epsilon[1].shape, [1, 5, 3, 3]);
@@ -1982,13 +1971,7 @@ mod tests {
             0,
         )
         .unwrap();
-        let grid = UniformGrid {
-            min: [0.0; 3],
-            max: [1.0; 3],
-            shape: [2, 3, 4],
-        }
-        .build()
-        .unwrap();
+        let grid = unit_grid([2, 3, 4]);
         let result = rasterize(&scene, &grid, &IntegrationOptions::default()).unwrap();
         assert!(
             result
@@ -2001,13 +1984,7 @@ mod tests {
     #[test]
     fn exact_box_fraction_is_volume_weighted() {
         let scene = box_scene(Aabb::new([0.25, 0.0, 0.0], [0.75, 1.0, 1.0]).unwrap(), 5.0);
-        let grid = UniformGrid {
-            min: [0.0; 3],
-            max: [1.0; 3],
-            shape: [1, 1, 1],
-        }
-        .build()
-        .unwrap();
+        let grid = unit_grid([1; 3]);
         let result = rasterize(&scene, &grid, &IntegrationOptions::default()).unwrap();
         assert_abs_diff_eq!(result.epsilon[1].values[0], 3.0, epsilon = 1e-6);
     }
@@ -2017,19 +1994,7 @@ mod tests {
         for axis in 0..3 {
             let mut upper = [2.0; 3];
             upper[axis] = 0.37;
-            let scene = Scene::new(
-                vec![Material::default(), Material::new(4.0, 1.0, 0.0).unwrap()],
-                vec![Object {
-                    id: 1,
-                    material_id: 1,
-                    priority: 0,
-                    geometry: Geometry::Box {
-                        bounds: Aabb::new([-1.0; 3], upper).unwrap(),
-                    },
-                }],
-                0,
-            )
-            .unwrap();
+            let scene = box_scene(Aabb::new([-1.0; 3], upper).unwrap(), 4.0);
             let options = IntegrationOptions::for_quality(Quality::Fast);
             let mut integral = AdaptiveIntegral {
                 scene: &scene,
@@ -2048,27 +2013,14 @@ mod tests {
 
     #[test]
     fn curved_fraction_quality_is_estimate_driven_and_never_disappears() {
-        let scene = Scene::new(
-            vec![Material::default(), Material::new(2.0, 1.0, 0.0).unwrap()],
-            vec![Object {
-                id: 1,
-                material_id: 1,
-                priority: 0,
-                geometry: Geometry::Sphere {
-                    center: [0.5; 3],
-                    radius: 0.4,
-                },
-            }],
-            0,
-        )
-        .unwrap();
-        let grid = UniformGrid {
-            min: [0.0; 3],
-            max: [1.0; 3],
-            shape: [1; 3],
-        }
-        .build()
-        .unwrap();
+        let scene = single_object(
+            Geometry::Sphere {
+                center: [0.5; 3],
+                radius: 0.4,
+            },
+            Material::new(2.0, 1.0, 0.0).unwrap(),
+        );
+        let grid = unit_grid([1; 3]);
         let exact_fraction = 4.0 * std::f64::consts::PI * 0.4_f64.powi(3) / 3.0;
         let fast_options = IntegrationOptions::for_quality(Quality::Fast);
         let fast_mixture = integrate_mixture(
@@ -2115,26 +2067,19 @@ mod tests {
                 vec![],
             )
             .unwrap();
-            Scene::new(
-                vec![Material::default(), Material::new(4.0, 1.0, 0.0).unwrap()],
-                vec![Object {
-                    id: 1,
-                    material_id: 1,
-                    priority: 0,
-                    geometry: Geometry::TaperedExtrudedPolygon(
-                        crate::TaperedExtrudedPolygon::new(
-                            polygon,
-                            0.041 * scale,
-                            0.937 * scale,
-                            17.3,
-                            0.37,
-                        )
-                        .unwrap(),
-                    ),
-                }],
-                0,
+            single_object(
+                Geometry::TaperedExtrudedPolygon(
+                    crate::TaperedExtrudedPolygon::new(
+                        polygon,
+                        0.041 * scale,
+                        0.937 * scale,
+                        17.3,
+                        0.37,
+                    )
+                    .unwrap(),
+                ),
+                Material::new(4.0, 1.0, 0.0).unwrap(),
             )
-            .unwrap()
         }
         let volume = Aabb::new([0.4, 4.0 / 6.0, 4.0 / 7.0], [0.6, 5.0 / 6.0, 5.0 / 7.0]).unwrap();
         let scaled = Aabb::new(
@@ -2170,26 +2115,13 @@ mod tests {
     fn fast_quality_does_not_erase_a_thin_tapered_layer() {
         let polygon =
             Polygon2::new(vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], vec![]).unwrap();
-        let scene = Scene::new(
-            vec![Material::default(), Material::new(4.0, 1.0, 0.0).unwrap()],
-            vec![Object {
-                id: 1,
-                material_id: 1,
-                priority: 0,
-                geometry: Geometry::TaperedExtrudedPolygon(
-                    crate::TaperedExtrudedPolygon::new(polygon, 0.0, 0.22, 10.0, 0.0).unwrap(),
-                ),
-            }],
-            0,
-        )
-        .unwrap();
-        let grid = UniformGrid {
-            min: [0.0; 3],
-            max: [1.0; 3],
-            shape: [1; 3],
-        }
-        .build()
-        .unwrap();
+        let scene = single_object(
+            Geometry::TaperedExtrudedPolygon(
+                crate::TaperedExtrudedPolygon::new(polygon, 0.0, 0.22, 10.0, 0.0).unwrap(),
+            ),
+            Material::new(4.0, 1.0, 0.0).unwrap(),
+        );
+        let grid = unit_grid([1; 3]);
         let result = rasterize(
             &scene,
             &grid,
@@ -2204,45 +2136,28 @@ mod tests {
     fn extruded_polygon_overlap_is_exact() {
         let polygon =
             Polygon2::new(vec![[0.0, 0.0], [0.5, 0.0], [0.5, 1.0], [0.0, 1.0]], vec![]).unwrap();
-        let scene = Scene::new(
-            vec![Material::default(), Material::new(9.0, 1.0, 0.0).unwrap()],
-            vec![Object {
-                id: 1,
-                material_id: 1,
-                priority: 0,
-                geometry: Geometry::ExtrudedPolygon(
-                    crate::ExtrudedPolygon::new(polygon, 0.0, 1.0).unwrap(),
-                ),
-            }],
-            0,
-        )
-        .unwrap();
-        let grid = UniformGrid {
-            min: [0.0; 3],
-            max: [1.0; 3],
-            shape: [1, 1, 1],
-        }
-        .build()
-        .unwrap();
+        let scene = single_object(
+            Geometry::ExtrudedPolygon(crate::ExtrudedPolygon::new(polygon, 0.0, 1.0).unwrap()),
+            Material::new(9.0, 1.0, 0.0).unwrap(),
+        );
+        let grid = unit_grid([1; 3]);
         let result = rasterize(&scene, &grid, &IntegrationOptions::default()).unwrap();
         assert_abs_diff_eq!(result.cell_epsilon.values[0], 5.0, epsilon = 1e-6);
     }
 
-    #[test]
-    fn two_dimensional_tm_only_emits_solver_components() {
+    fn raster_2d(output_components: OutputComponents) -> RasterResult {
         let scene = box_scene(Aabb::new([0.2, 0.2, 0.0], [0.8, 0.8, 1.0]).unwrap(), 12.0);
-        let grid = UniformGrid {
-            min: [0.0; 3],
-            max: [1.0; 3],
-            shape: [12, 11, 1],
-        }
-        .build()
-        .unwrap();
+        let grid = unit_grid([12, 11, 1]);
         let options = IntegrationOptions {
-            output_components: OutputComponents::TwoDimensionalTm,
+            output_components,
             ..IntegrationOptions::default()
         };
-        let result = rasterize(&scene, &grid, &options).unwrap();
+        rasterize(&scene, &grid, &options).unwrap()
+    }
+
+    #[test]
+    fn two_dimensional_tm_only_emits_solver_components() {
+        let result = raster_2d(OutputComponents::TwoDimensionalTm);
         assert!(result.epsilon[0].values.is_empty());
         assert!(result.epsilon[1].values.is_empty());
         assert!(!result.epsilon[2].values.is_empty());
@@ -2254,19 +2169,7 @@ mod tests {
 
     #[test]
     fn two_dimensional_te_only_emits_solver_components() {
-        let scene = box_scene(Aabb::new([0.2, 0.2, 0.0], [0.8, 0.8, 1.0]).unwrap(), 12.0);
-        let grid = UniformGrid {
-            min: [0.0; 3],
-            max: [1.0; 3],
-            shape: [12, 11, 1],
-        }
-        .build()
-        .unwrap();
-        let options = IntegrationOptions {
-            output_components: OutputComponents::TwoDimensionalTe,
-            ..IntegrationOptions::default()
-        };
-        let result = rasterize(&scene, &grid, &options).unwrap();
+        let result = raster_2d(OutputComponents::TwoDimensionalTe);
         assert!(!result.epsilon[0].values.is_empty());
         assert!(!result.epsilon[1].values.is_empty());
         assert!(result.epsilon[2].values.is_empty());
@@ -2280,13 +2183,7 @@ mod tests {
     #[test]
     fn diagonal_mode_is_harmonic_normal_to_axis_aligned_interface() {
         let scene = box_scene(Aabb::new([0.0, 0.0, 0.0], [0.5, 1.0, 1.0]).unwrap(), 4.0);
-        let grid = UniformGrid {
-            min: [0.0; 3],
-            max: [1.0; 3],
-            shape: [1, 1, 1],
-        }
-        .build()
-        .unwrap();
+        let grid = unit_grid([1; 3]);
         let options = IntegrationOptions {
             smoothing: SmoothingMode::FarjadpourDiagonal,
             ..IntegrationOptions::default()
@@ -2330,29 +2227,9 @@ mod tests {
         let polygon = Polygon2::new(vec![[-1.0, -1.0], [2.0, -1.0], [-1.0, 2.0]], vec![]).unwrap();
         let geometry =
             Geometry::ExtrudedPolygon(crate::ExtrudedPolygon::new(polygon, -1.0, 2.0).unwrap());
-        let scene = Scene::new(
-            vec![Material::default(), Material::new(4.0, 1.0, 0.0).unwrap()],
-            vec![Object {
-                id: 1,
-                material_id: 1,
-                priority: 0,
-                geometry: geometry.clone(),
-            }],
-            0,
-        )
-        .unwrap();
-        let grid = UniformGrid {
-            min: [0.0; 3],
-            max: [1.0; 3],
-            shape: [1; 3],
-        }
-        .build()
-        .unwrap();
-        let options = IntegrationOptions {
-            smoothing: SmoothingMode::FarjadpourFull,
-            ..IntegrationOptions::default()
-        };
-        let result = rasterize(&scene, &grid, &options).unwrap();
+        let scene = single_object(geometry.clone(), Material::new(4.0, 1.0, 0.0).unwrap());
+        let grid = unit_grid([1; 3]);
+        let result = full_tensor_raster(&scene, &grid);
 
         for (component, tensor) in [
             SupportSpec::EX,
@@ -2424,11 +2301,7 @@ mod tests {
     fn nonuniform_dual_volume_controls_support_tensor_fraction() {
         let scene = box_scene(Aabb::new([0.0, -1.0, -1.0], [1.0, 3.0, 5.0]).unwrap(), 4.0);
         let grid = Grid::new(vec![0.0, 1.0, 3.0], vec![0.0, 2.0], vec![0.0, 4.0]).unwrap();
-        let options = IntegrationOptions {
-            smoothing: SmoothingMode::FarjadpourFull,
-            ..IntegrationOptions::default()
-        };
-        let result = rasterize(&scene, &grid, &options).unwrap();
+        let result = full_tensor_raster(&scene, &grid);
 
         // Ey at x-edge 1 owns the nonuniform dual interval [0.5, 2.0]. The
         // high-index material occupies one third of it, so epsilon normal to
@@ -2447,18 +2320,8 @@ mod tests {
             Aabb::new([0.25, -1.0, -1.0], [0.75, 2.0, 2.0]).unwrap(),
         ] {
             let scene = box_scene(bounds, 4.0);
-            let grid = UniformGrid {
-                min: [0.0; 3],
-                max: [1.0; 3],
-                shape: [1; 3],
-            }
-            .build()
-            .unwrap();
-            let options = IntegrationOptions {
-                smoothing: SmoothingMode::FarjadpourFull,
-                ..IntegrationOptions::default()
-            };
-            let result = rasterize(&scene, &grid, &options).unwrap();
+            let grid = unit_grid([1; 3]);
+            let result = full_tensor_raster(&scene, &grid);
             assert!(result.diagnostics.smoothed_samples > 0);
             assert_eq!(result.diagnostics.ambiguous_interface_samples, 0);
         }
@@ -2467,18 +2330,8 @@ mod tests {
     #[test]
     fn multi_orientation_support_falls_back_to_volume_average() {
         let scene = box_scene(Aabb::new([0.0, 0.0, -1.0], [0.5, 0.5, 2.0]).unwrap(), 4.0);
-        let grid = UniformGrid {
-            min: [0.0; 3],
-            max: [1.0; 3],
-            shape: [1; 3],
-        }
-        .build()
-        .unwrap();
-        let options = IntegrationOptions {
-            smoothing: SmoothingMode::FarjadpourFull,
-            ..IntegrationOptions::default()
-        };
-        let result = rasterize(&scene, &grid, &options).unwrap();
+        let grid = unit_grid([1; 3]);
+        let result = full_tensor_raster(&scene, &grid);
         assert_abs_diff_eq!(result.cell_epsilon.values[0], 1.75, epsilon = 1e-6);
         assert!(result.diagnostics.fallback_multiple_orientations > 0);
     }
@@ -2512,18 +2365,8 @@ mod tests {
             0,
         )
         .unwrap();
-        let grid = UniformGrid {
-            min: [0.0; 3],
-            max: [1.0; 3],
-            shape: [1; 3],
-        }
-        .build()
-        .unwrap();
-        let options = IntegrationOptions {
-            smoothing: SmoothingMode::FarjadpourFull,
-            ..IntegrationOptions::default()
-        };
-        let result = rasterize(&scene, &grid, &options).unwrap();
+        let grid = unit_grid([1; 3]);
+        let result = full_tensor_raster(&scene, &grid);
         assert_eq!(result.diagnostics.fallback_multiple_objects, 0);
         assert!(result.diagnostics.smoothed_samples > 0);
         // The higher-priority object wins the overlap [0.4, 0.6].
@@ -2541,32 +2384,15 @@ mod tests {
 
     #[test]
     fn undefined_interface_normal_falls_back_without_nan() {
-        let scene = Scene::new(
-            vec![Material::default(), Material::new(4.0, 1.0, 0.0).unwrap()],
-            vec![Object {
-                id: 1,
-                material_id: 1,
-                priority: 0,
-                geometry: Geometry::Sphere {
-                    center: [0.5; 3],
-                    radius: 0.4,
-                },
-            }],
-            0,
-        )
-        .unwrap();
-        let grid = UniformGrid {
-            min: [0.0; 3],
-            max: [1.0; 3],
-            shape: [1; 3],
-        }
-        .build()
-        .unwrap();
-        let options = IntegrationOptions {
-            smoothing: SmoothingMode::FarjadpourFull,
-            ..IntegrationOptions::default()
-        };
-        let result = rasterize(&scene, &grid, &options).unwrap();
+        let scene = single_object(
+            Geometry::Sphere {
+                center: [0.5; 3],
+                radius: 0.4,
+            },
+            Material::new(4.0, 1.0, 0.0).unwrap(),
+        );
+        let grid = unit_grid([1; 3]);
+        let result = full_tensor_raster(&scene, &grid);
         assert!(
             result
                 .cell_epsilon
@@ -2575,6 +2401,14 @@ mod tests {
                 .all(|value| value.is_finite())
         );
         assert!(result.diagnostics.ambiguous_interface_samples > 0);
+    }
+
+    fn full_tensor_raster(scene: &Scene, grid: &Grid) -> RasterResult {
+        let options = IntegrationOptions {
+            smoothing: SmoothingMode::FarjadpourFull,
+            ..IntegrationOptions::default()
+        };
+        rasterize(scene, grid, &options).unwrap()
     }
 
     fn diagonal_smoothing() -> IntegrationOptions {
@@ -2589,13 +2423,7 @@ mod tests {
         // The x = 0.55 face crosses one column of cells, so the grid holds
         // background, fully filled and interface cells.
         let scene = box_scene(Aabb::new([0.0; 3], [0.55, 1.0, 1.0]).unwrap(), 4.0);
-        let grid = UniformGrid {
-            min: [0.0; 3],
-            max: [1.0; 3],
-            shape: [10, 3, 2],
-        }
-        .build()
-        .unwrap();
+        let grid = unit_grid([10, 3, 2]);
         let result = rasterize(&scene, &grid, &diagonal_smoothing()).unwrap();
         let summary = &result.diagnostics;
         let expected: usize = [
@@ -2627,26 +2455,8 @@ mod tests {
             mu_r: SymmetricTensor::isotropic(1.0),
             conductivity: SymmetricTensor::isotropic(0.0),
         };
-        let scene = |bounds| {
-            Scene::new(
-                vec![Material::default(), anisotropic],
-                vec![Object {
-                    id: 1,
-                    material_id: 1,
-                    priority: 0,
-                    geometry: Geometry::Box { bounds },
-                }],
-                0,
-            )
-            .unwrap()
-        };
-        let grid = UniformGrid {
-            min: [0.0; 3],
-            max: [1.0; 3],
-            shape: [4, 4, 4],
-        }
-        .build()
-        .unwrap();
+        let scene = |bounds| single_object(Geometry::Box { bounds }, anisotropic);
+        let grid = unit_grid([4, 4, 4]);
         let inside = scene(Aabb::new([0.25; 3], [0.75; 3]).unwrap());
         let outside = scene(Aabb::new([2.0; 3], [3.0; 3]).unwrap());
         let options = diagonal_smoothing();
