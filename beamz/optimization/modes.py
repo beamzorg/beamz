@@ -1,5 +1,7 @@
 """Fixed modal projections for objectives built from differentiable DFT fields."""
 
+from dataclasses import replace
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -46,28 +48,26 @@ def build_mode_projector(results, monitor):
     points = data.field("Ex").shape[-1]
     matrices = []
     cache = {}
+    mode = ModeSpec(
+        num_modes=count,
+        polarization=geometry.mode_spec.polarization or "te",
+        target_neff=geometry.mode_spec.target_neff,
+    )
+    ports = [
+        Port(
+            center=geometry.center,
+            size=geometry.size,
+            name=f"{monitor}_m{i}",
+            monitor_name=monitor,
+            direction="+",
+            mode_spec=replace(mode, mode_index=i),
+        )
+        for i in range(count)
+    ]
     for frequency in data.frequencies:
         projections = [
-            _build_port_projection(
-                data,
-                Port(
-                    center=geometry.center,
-                    size=geometry.size,
-                    name=f"{monitor}_m{index}",
-                    monitor_name=monitor,
-                    direction="+",
-                    mode_spec=ModeSpec(
-                        mode_index=index,
-                        num_modes=count,
-                        polarization=geometry.mode_spec.polarization or "te",
-                        target_neff=geometry.mode_spec.target_neff,
-                    ),
-                ),
-                geometry,
-                float(frequency),
-                cache,
-            )
-            for index in range(count)
+            _build_port_projection(data, p, geometry, float(frequency), cache)
+            for p in ports
         ]
         projection = projections[0]
         axis = projection["axis"]

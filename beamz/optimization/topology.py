@@ -483,16 +483,10 @@ def fold_high_side_yee_padding_to_shape(
                 f"size {size}, expected {target} or {target + 1}."
             )
 
-        core: list[Any] = [slice(None)] * out.ndim
-        core[axis] = slice(0, target)
-        folded = out[tuple(core)].copy()
-
-        last: list[Any] = [slice(None)] * out.ndim
-        last[axis] = target - 1
-        high: list[Any] = [slice(None)] * out.ndim
-        high[axis] = target
-        folded[tuple(last)] += out[tuple(high)]
-        out = folded
+        planes = np.moveaxis(out, axis, 0)
+        folded = planes[:target].copy()
+        folded[-1] += planes[target]
+        out = np.moveaxis(folded, 0, axis)
 
     return out
 

@@ -229,24 +229,29 @@ def shapely_geometry_to_polygons(geometry, *, material, min_area=0.0):
     list of Polygon
         Immutable BEAMZ polygons with interior rings represented as holes.
     """
-    polygons = []
-    min_area = float(max(0.0, min_area))
-    for polygon in _iter_shapely_polygons(geometry):
-        if polygon.area < min_area:
-            continue
-        interiors = []
-        for ring in polygon.interiors:
-            hole = ShapelyPolygon(ring)
-            if hole.area >= min_area:
-                interiors.append(list(ring.coords[:-1]))
-        polygons.append(
-            Polygon(
-                vertices=list(polygon.exterior.coords[:-1]),
-                interiors=interiors,
-                material=material,
-            )
+    return _extrude(geometry, material, min_area=min_area)
+
+
+def _extrude(
+    geometry, material, *, min_area: float = 0.0, z: float = 0.0, depth: float = 0.0
+) -> list[Polygon]:
+    """Build the exterior and holes directly at the layer's bottom surface."""
+    minimum = float(max(0.0, min_area))
+    return [
+        Polygon(
+            vertices=tuple(p.exterior.coords[:-1]),
+            material=material,
+            z=z,
+            depth=depth,
+            interiors=tuple(
+                tuple(ring.coords[:-1])
+                for ring in p.interiors
+                if ShapelyPolygon(ring).area >= minimum
+            ),
         )
-    return polygons
+        for p in _iter_shapely_polygons(geometry)
+        if p.area >= minimum
+    ]
 
 
 def density_to_polygons(

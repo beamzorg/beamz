@@ -77,46 +77,32 @@ def bind_modal_data(results, program, names, cache=None):
             raise ValueError(
                 "Differentiable simulation data currently supports ModeMonitor only."
             )
-        frequencies = tuple(float(f) for f in monitor.freqs)
-        amplitudes = tuple(
-            tuple(
-                ModePower(name, mode_index=m, direction=d)._bind_amplitude(
-                    results, program, frequencies, cache
-                )
-                for m in range(monitor.mode_spec.num_modes)
-            )
-            for d in ("+", "-")
-        )
+        frequencies = tuple(map(float, monitor.freqs))
+        modes = tuple(range(monitor.mode_spec.num_modes))
+        directions = ("+", "-")
         coords = MappingProxyType(
-            {
-                "direction": ("+", "-"),
-                "f": frequencies,
-                "mode_index": tuple(range(monitor.mode_spec.num_modes)),
-            }
+            dict(direction=directions, f=frequencies, mode_index=modes)
         )
-        plans.append((name, amplitudes, coords))
+        functions = []
+        for direction in directions:
+            for index in modes:
+                term = ModePower(name, mode_index=index, direction=direction)
+                functions.append(
+                    term._bind_amplitude(results, program, frequencies, cache)
+                )
+        plans.append((name, functions, coords))
 
     def data(state):
-        return MappingProxyType(
-            {
-                name: ModeData(
-                    ModeAmplitudes(
-                        jnp.stack(
-                            [
-                                jnp.stack(
-                                    [amplitude(state) for amplitude in direction],
-                                    axis=-1,
-                                )
-                                for direction in amplitudes
-                            ]
-                        ),
-                        ("direction", "f", "mode_index"),
-                        coords,
-                    ),
-                    source_power=float(results.sources[0].power),
-                )
-                for name, amplitudes, coords in plans
-            }
-        )
+        values = {}
+        for name, functions, coords in plans:
+            # Bound rows are ordered by direction, then by mode. Only the
+            # frequency samples in each row are dynamic.
+            rows = jnp.stack([fn(state) for fn in functions])
+            samples = rows.reshape(2, -1, len(coords["f"])).transpose(0, 2, 1)
+            amplitudes = ModeAmplitudes(samples, tuple(coords), coords)
+            values[name] = ModeData(
+                amplitudes, source_power=float(results.sources[0].power)
+            )
+        return MappingProxyType(values)
 
     return data

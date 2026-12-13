@@ -21,6 +21,7 @@ from beamz.analysis.mode_projection import (
 from beamz.analysis.sparameters import _wave_selectors
 from beamz.devices.monitors import ModeMonitor
 from beamz.devices.ports import Port
+from beamz.lattice import _FIELD_COMPONENTS
 from beamz.simulation.observe import normalization_from_result
 
 
@@ -233,26 +234,22 @@ class ModePower(ModalObjective):
             selected.append(int(matches[0]))
         if not selected:
             raise ValueError("ModePower requires at least one recorded frequency.")
-        port = Port(
-            center=monitor.center,
-            size=monitor.size,
-            name=f"{self.monitor}_mode_{self.mode_index}",
-            mode_spec=replace(
-                monitor.mode_spec,
-                mode_index=self.mode_index,
-                polarization=(
-                    monitor.mode_spec.polarization
-                    if program.config.is_3d
-                    else monitor.mode_spec.polarization
-                    or program.config.polarization_2d
-                ),
-            ),
-            direction="+",
-        )
+        mode = monitor.mode_spec
+        if not program.config.is_3d and not mode.polarization:
+            mode = replace(mode, polarization=program.config.polarization_2d)
+
+        def port(index: int) -> Port:
+            return Port(
+                center=monitor.center,
+                size=monitor.size,
+                name=f"{self.monitor}_mode_{index}",
+                mode_spec=replace(mode, mode_index=index),
+                direction="+",
+            )
+
+        monitor_index = list(results.monitors).index(self.monitor)
         spec = next(
-            item
-            for item in program.monitors
-            if item.monitor_index == list(results.monitors).index(self.monitor)
+            item for item in program.monitors if item.monitor_index == monitor_index
         )
         normalization = normalization_from_result(
             results,
@@ -276,61 +273,49 @@ class ModePower(ModalObjective):
         # Share physical mode bases across objectives, directions, and modes.
         # This cache belongs to one fixed simulation; it never follows updates.
         mode_cache = cache.setdefault(("mode_projections", self.monitor), {})
+        target = port(self.mode_index)
+        lane = int(self.direction == "-")
+        if program.config.is_3d:
+            branch = _wave_selectors(target, is_3d=True)[lane]
+            lane = 2 * self.mode_index + (branch == "minus")
         for frequency in np.asarray(data.frequencies)[selected]:
+            freq = float(frequency)
             if program.config.is_3d:
-                group_key = ("coupled_rows", self.monitor, float(frequency))
+                group_key = ("coupled_rows", self.monitor, freq)
                 if group_key not in cache:
                     projections = [
-                        _build_port_projection(
-                            data,
-                            port.updated_copy(
-                                name=f"{self.monitor}_mode_{m}",
-                                mode_spec=replace(port.mode_spec, mode_index=m),
-                            ),
-                            monitor,
-                            float(frequency),
-                            mode_cache,
-                        )
-                        for m in range(monitor.mode_spec.num_modes)
+                        _build_port_projection(data, port(i), monitor, freq, mode_cache)
+                        for i in range(mode.num_modes)
                     ]
                     cache[group_key] = (
                         projections,
                         _modal_coefficient_rows_3d(projections),
                     )
-                projections, coefficient_rows = cache[group_key]
+                projections, coefficients = cache[group_key]
                 projection = projections[self.mode_index]
-                components = projection["components"]
-                positive, negative = _wave_selectors(port, is_3d=True)
-                branch = positive if self.direction == "+" else negative
-                row = coefficient_rows[2 * self.mode_index + (branch == "minus")]
-                # Canonical ModeMonitor fields are already sampled at the common
-                # analysis-plane coordinates used by ordinary modal extraction.
-                if row.size != len(components) * spec.dft_point_count:
+                row = coefficients[lane]
+                # ModeMonitor samples are already on the analysis plane.
+                if row.size != len(projection["components"]) * spec.dft_point_count:
                     raise ValueError(
                         "3D modal projection and monitor sampling shapes differ."
                     )
-                rows.append(row)
             else:
                 projection = _build_port_projection(
-                    data, port, monitor, float(frequency), mode_cache
+                    data, target, monitor, freq, mode_cache
                 )
-                components = projection["components"]
-                pinv = projection["pinv"][0 if self.direction == "+" else 1]
-                rows.append(
-                    pinv * projection.get("projection_weights", np.ones(pinv.size))
-                )
+                pinv = projection["pinv"][lane]
+                row = pinv * projection.get("projection_weights", 1.0)
+            rows.append(row)
+            components = projection["components"]
+            delay = projection.get("modal_plane_delay_s", 0.0)
             phase_rows.append(
                 [
                     _monitor_projection_phase(c, [frequency], data.dt)[0]
-                    * _modal_projection_spatial_phase(
-                        c, [frequency], projection.get("modal_plane_delay_s", 0.0)
-                    )[0]
+                    * _modal_projection_spatial_phase(c, [frequency], delay)[0]
                     for c in components
                 ]
             )
-        indices = jnp.asarray(
-            [("Ex", "Ey", "Ez", "Hx", "Hy", "Hz").index(c) for c in components]
-        )
+        indices = jnp.asarray([_FIELD_COMPONENTS.index(c) for c in components])
         rows = jnp.asarray(np.stack(rows))
         phases = jnp.asarray(phase_rows)[:, :, None]
         norm = jnp.asarray(norm)[:, None, None]

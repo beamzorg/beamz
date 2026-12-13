@@ -24,12 +24,10 @@ from beamz.simulation.differentiation import (
     build_differentiable_scan,
 )
 from beamz.simulation.execute import (
-    _compiled_source_launch_powers,
-    _decode_monitor_results,
+    _run_results,
     build_scan,
     initial_program_state,
 )
-from beamz.simulation.results import SimulationResults
 
 from ._validation import check_density, step_count
 from .objectives import ModePower, WeightedObjective
@@ -155,44 +153,43 @@ class TopologyProblem:
                     "Sharded topology requires scalar two-material design."
                 )
         self._validate()
-        array = np.asarray if self.program.sharding.layout.enabled else jnp.asarray
-        self._mask = array(topology.region_mask)
-        self._base_eps = array(self.program.grid.material_grid.permittivity)
         self._distributed_solver = None
-        if self.program.sharding.layout.enabled:
+        program = self.program
+        t0 = float(simulation.time[0])
+        if program.sharding.layout.enabled:
             from beamz.simulation.differentiation import DifferentiableSimulation
             from beamz.simulation.distributed_differentiation import place_parameter
 
-            self._distributed_solver = DifferentiableSimulation(
-                self.program,
-                t0=float(simulation.time[0]),
-                checkpoint_interval=checkpoint_interval,
+            solver = DifferentiableSimulation(
+                program, t0=t0, checkpoint_interval=checkpoint_interval
             )
-            self._mask = place_parameter(self.program, topology.region_mask)
+            self._distributed_solver = solver
             self._base_eps = place_parameter(
-                self.program, np.asarray(self.program.grid.permittivity)
+                program, np.asarray(program.grid.permittivity)
             )
-            self._distributed_transform_options = self.topology._transform_options
+            options = topology._transform_options
             for name in ("mask", "fixed_structure_mask", "fixed_solid", "fixed_void"):
-                value = self._distributed_transform_options[name]
-                if value is not None:
-                    self._distributed_transform_options[name] = place_parameter(
-                        self.program, np.asarray(value)
-                    )
-            self._initial = self._distributed_solver.initial_state
+                if options[name] is not None:
+                    options[name] = place_parameter(program, np.asarray(options[name]))
+            self._mask = cast(jax.Array, options["mask"])
+            self._distributed_transform_options = options
+            self._initial = solver.initial_state
+            scan = solver.run_coefficients
         else:
-            self._initial = initial_program_state(
-                self.program, t=float(simulation.time[0]), current_step=0
-            )
-        empty_results = SimulationResults.from_run(
+            self._mask = jnp.asarray(topology.region_mask)
+            self._base_eps = jnp.asarray(program.grid.material_grid.permittivity)
+            self._initial = initial_program_state(program, t=t0, current_step=0)
+            build = build_differentiable_scan if backend == "cuda" else build_scan
+            scan = build(program, checkpoint_interval=self.checkpoint_interval)
+
+        empty_results = _run_results(
             simulation,
-            runtime_fields=self.program.grid,
-            monitor_results=_decode_monitor_results(
-                simulation, self.program, self._initial
-            ),
-            source_launch_powers=_compiled_source_launch_powers(
-                self.program, len(simulation.sources)
-            ),
+            program,
+            self._initial,
+            steps=0,
+            runtime_s=None,
+            completed_steps=None,
+            store_full_materials=False,
         )
         cache = {}
         reduce_objective = (
@@ -204,11 +201,6 @@ class TopologyProblem:
             term.bind_spectrum(empty_results, self.program, cache)
             for term in (() if objective is None else objective.terms)
         ]
-        if self._distributed_solver is not None:
-            scan = self._distributed_solver.run_coefficients
-        else:
-            build = build_differentiable_scan if backend == "cuda" else build_scan
-            scan = build(self.program, checkpoint_interval=self.checkpoint_interval)
 
         def simulate(density, beta):
             if self._design is not None:
@@ -438,62 +430,57 @@ class TopologyProblem:
             raise ValueError(
                 "Simulation timestep violates the CFL bound for the topology material range."
             )
+        self._validate_clearance()
+
+    def _validate_clearance(self) -> None:
+        sim = self.simulation
         # A fixed source or modal basis is valid only if its entire transverse
         # material slice is outside the design, with a two-cell sampling margin.
-        coordinates = np.nonzero(spec.region_mask)[::-1]
-        if any(
-            np.any(np.take(spec.region_mask, [0, -1], axis=a))
-            for a in range(spec.region_mask.ndim)
-        ):
+        mask = self.topology.region_mask
+        if any(np.take(mask, [0, -1], axis=i).any() for i in range(mask.ndim)):
             raise ValueError("The design region must stay inside the domain boundary.")
-        for device in (
-            *sim.sources,
-            *(m for m in sim.monitors if isinstance(m, ModeMonitor)),
-        ):
-            axis = (
-                "xyz".index(device.direction[-1])
-                if isinstance(device, GaussianBeamSource)
-                else int(np.argmin(np.asarray(device.size)))
-            )
-            if axis >= len(coordinates):
+        pml = self.program.grid.pml_data
+        planes = [m for m in sim.monitors if isinstance(m, ModeMonitor)]
+        for device in (*sim.sources, *planes):
+            if isinstance(device, GaussianBeamSource):
+                axis = "xyz".index(device.direction[-1])
+                clearance = max(2, device.max_shift + 1)
+            else:
+                axis = int(np.argmin(device.size))
+                clearance = 2
+            if axis >= mask.ndim:
                 raise ValueError(
                     "Optimization mode planes must be normal to an active grid axis."
                 )
             position = float(device.center[axis]) / sim.resolution
-            if grid.pml_data is not None:
-                sigma = grid.pml_data.get(f"sigma_{'xyz'[axis]}")
-                if sigma is not None:
-                    sigma = np.asarray(sigma)
-                    normal_axis = sigma.ndim - 1 - axis
-                    transverse = tuple(i for i in range(sigma.ndim) if i != normal_axis)
-                    profile = np.max(sigma, axis=transverse)
-                    plane_index = int(round(position))
-                    if 0 <= plane_index < profile.size and profile[plane_index] > 0:
-                        raise ValueError(
-                            "Keep source and mode-monitor planes outside the absorber along their normal axis."
-                        )
-            indices = coordinates[axis]
-            clearance = (
-                max(2, device.max_shift + 1)
-                if isinstance(device, GaussianBeamSource)
-                else 2
+            sigma = None if pml is None else pml.get("sigma_" + "xyz"[axis])
+            if sigma is not None:
+                profile = np.moveaxis(np.asarray(sigma), -1 - axis, 0)
+                index = round(position)
+                if 0 <= index < len(profile) and np.max(profile[index]) > 0:
+                    raise ValueError(
+                        "Keep source and mode-monitor planes outside the absorber along their normal axis."
+                    )
+            # Inspect only the slab in range of this plane. Extracting a dense
+            # coordinate list scales with the occupied volume of the design.
+            cells = np.moveaxis(mask, -1 - axis, 0)
+            nearby = np.flatnonzero(
+                np.abs(np.arange(len(cells)) - position) <= clearance
             )
-            if np.any(np.abs(indices - position) <= clearance):
+            if nearby.size and cells[nearby[0] : nearby[-1] + 1].any():
                 label = "two" if clearance == 2 else str(clearance)
                 raise ValueError(
                     f"Keep the design at least {label} cells away from source and mode-monitor planes."
                 )
-        if grid.pml_data is not None:
-            pml_mask = (
-                np.asarray(grid.pml_data["mask"])
-                if "mask" in grid.pml_data
-                else (np.asarray(grid.pml_data["sigma_x"]) > 0)
-                | (np.asarray(grid.pml_data["sigma_y"]) > 0)
-                | (np.asarray(grid.pml_data["sigma_z"]) > 0)
-            )
-            if pml_mask.shape != spec.region_mask.shape:
+        if pml is not None:
+            if "mask" in pml:
+                absorber = np.asarray(pml["mask"])
+            else:
+                x, y, z = (np.asarray(pml["sigma_" + a]) > 0 for a in "xyz")
+                absorber = x | y | z
+            if absorber.shape != mask.shape:
                 raise ValueError("Unsupported absorber mask for topology optimization.")
-            if np.any(pml_mask & spec.region_mask):
+            if np.any(absorber & mask):
                 raise ValueError("The design region must not overlap the absorber.")
 
     def _physical_density(self, density, beta):
@@ -515,18 +502,19 @@ class TopologyProblem:
 
     def _density(self, density):
         density = np.asarray(density, dtype=np.float32)
-        if self._distributed_solver is not None:
-            check_density(
-                density,
-                density.shape
-                if density.shape == self._mask.shape
-                else self.topology.region_mask.shape,
-            )
-            return cast(
-                jax.Array, self._distributed_solver.prepare_permittivity(density)
-            )
-        check_density(density, self.topology.density_shape)
-        return jnp.asarray(density)
+        solver = self._distributed_solver
+        padded = solver is not None and density.shape == self._mask.shape
+        check_density(density, density.shape if padded else self.topology.density_shape)
+        if solver is None:
+            return jnp.asarray(density)
+        return cast(jax.Array, solver.prepare_permittivity(density))
+
+    def _logical(self, values) -> np.ndarray:
+        """Strip the high-side padding of sharded density and gradient arrays."""
+        data = np.asarray(values)
+        if self._distributed_solver is None:
+            return data
+        return data[tuple(slice(0, n) for n in self.topology.density_shape)]
 
     def value(self, density, *, beta=1.0):
         """Evaluate the reduced scalar objective for latent design parameters."""
@@ -550,11 +538,7 @@ class TopologyProblem:
     def value_and_grad(self, density, *, beta=1.0):
         """Return the scalar objective and the selected backend's density gradient."""
         value, gradient = self._value_and_grad(self._density(density), self._beta(beta))
-        value, gradient = float(value), np.asarray(gradient)
-        if self._distributed_solver is not None:
-            gradient = gradient[
-                tuple(slice(0, n) for n in self.topology.region_mask.shape)
-            ]
+        value, gradient = float(value), self._logical(gradient)
         if not np.isfinite(value) or not np.isfinite(gradient).all():
             raise FloatingPointError(
                 "Nonfinite objective/gradient; check FDTD stability and source spectrum."
@@ -593,14 +577,8 @@ class TopologyProblem:
     def physical_density(self, result: TopologyResult):
         """Return final physical density at the recorded projection strength."""
         self._check_result(result)
-        density = np.asarray(
-            self._physical_density(
-                self._density(result.final_params), self._beta(result.beta)
-            )
-        )
-        if self._distributed_solver is not None:
-            density = density[tuple(slice(0, n) for n in self.topology.density_shape)]
-        return density
+        params = self._density(result.final_params)
+        return self._logical(self._physical_density(params, self._beta(result.beta)))
 
     def _check_result(self, result):
         if result.fingerprint != self.fingerprint:
@@ -655,14 +633,7 @@ class TopologyProblem:
             beta = self.topology.beta(0, num_steps)
             result = TopologyResult(
                 self,
-                (
-                    _readonly_array(
-                        np.asarray(density)[
-                            tuple(slice(0, n) for n in self.topology.density_shape)
-                        ],
-                        float,
-                    ),
-                ),
+                (_readonly_array(self._logical(density), float),),
                 self.topology._optimizer().init(density),
                 initial_objective=self.value(density, beta=beta),
                 fingerprint=self.fingerprint,
@@ -679,13 +650,7 @@ class TopologyProblem:
                 params = self._density(params)
                 gradient = self._distributed_solver.prepare_permittivity(gradient)
                 updated, state, change = distributed_update(params, state, gradient)
-                return (
-                    np.asarray(updated)[
-                        tuple(slice(0, n) for n in self.topology.region_mask.shape)
-                    ],
-                    state,
-                    float(change),
-                )
+                return self._logical(updated), state, float(change)
             state, change = self.topology.apply_parameter_gradient(
                 TopologyState(params, state), gradient
             )
@@ -788,28 +753,28 @@ class TopologyProblem:
             background = spec.materials[0]
             fractions = solid_fractions(physical, len(spec.materials))
             layers = list(zip(fractions, spec.materials[1:], strict=True))
-        for polygon in density_to_polygons(
+        polygons = density_to_polygons(
             spec.region_mask.astype(float),
-            level=0.5,
             material=background,
             mode="pixel_exact",
             **kwargs,
-        ):
-            design += polygon
+        )
         for fraction, material in layers:
-            for polygon in density_to_polygons(
-                np.where(spec.region_mask, fraction, spec.fixed_structure_mask),
-                level=threshold,
-                material=material,
-                mode=mode,
-                sample_spacing=sample_spacing,
-                region_mask=spec.region_mask,
-                fixed_solid=spec.fixed_solid,
-                fixed_void=spec.fixed_void,
-                **kwargs,
-            ):
-                design += polygon
-        return design
+            values = np.where(spec.region_mask, fraction, spec.fixed_structure_mask)
+            polygons.extend(
+                density_to_polygons(
+                    values,
+                    level=threshold,
+                    material=material,
+                    mode=mode,
+                    sample_spacing=sample_spacing,
+                    region_mask=spec.region_mask,
+                    fixed_solid=spec.fixed_solid,
+                    fixed_void=spec.fixed_void,
+                    **kwargs,
+                )
+            )
+        return design.updated_copy(structures=(*design.structures, *polygons))
 
 
 def _require_design_clear_of_tensor_media(

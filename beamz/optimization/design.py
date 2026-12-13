@@ -135,9 +135,9 @@ class InverseDesign(Specification):
         refines bilinear contour sampling in metres. Fixed cells remain exact.
         """
         from beamz.design.materials import Material
-        from beamz.design.structures import Polygon, Rectangle
+        from beamz.design.structures import Rectangle
 
-        from .polygonize import density_to_polygons
+        from .polygonize import _extrude, density_to_shapely_geometry
 
         self.design_region.check_params(params)
         if not 0 < threshold < 1:
@@ -156,7 +156,7 @@ class InverseDesign(Specification):
         is_3d = self._problem.program.config.is_3d
         z, depth = (float(low[2]), region.size[2]) if is_3d else (0.0, 0.0)
         design = self.simulation.design
-        design += Rectangle(
+        background = Rectangle(
             position=(low[0], low[1], z),
             width=region.size[0],
             height=region.size[1],
@@ -164,40 +164,28 @@ class InverseDesign(Specification):
             material=Material(region.eps_bounds[0]),
         )
         density = np.asarray(region.material_density(params, beta=beta))
-        layers = density if region.parameterization == "volumetric" else density[None]
-        layer_depth = (
-            region.pixel_size if region.parameterization == "volumetric" else depth
-        )
-        for index, layer in enumerate(layers):
-            layer_z = z + index * layer_depth
-            solid = region.fixed_solid
-            void = region.fixed_void
-            if region.parameterization == "volumetric":
-                solid = None if solid is None else solid[index]
-                void = None if void is None else void[index]
-            for polygon in density_to_polygons(
+        volumetric = region.parameterization == "volumetric"
+        step = region.pixel_size if volumetric else depth
+        solid = Material(region.eps_bounds[1])
+        structures = [*design.structures, background]
+
+        def layer_mask(mask, index: int):
+            return mask[index] if volumetric and mask is not None else mask
+
+        for i, layer in enumerate(density if volumetric else density[None]):
+            geometry = density_to_shapely_geometry(
                 layer,
                 level=threshold,
                 x0=low[0],
                 y0=low[1],
                 dx=region.pixel_size,
-                material=Material(region.eps_bounds[1]),
                 mode=mode,
                 sample_spacing=sample_spacing,
-                fixed_solid=solid,
-                fixed_void=void,
-            ):
-                design += Polygon(
-                    vertices=[(x, y, layer_z) for x, y, _ in polygon.vertices],
-                    interiors=[
-                        [(x, y, layer_z) for x, y, _ in ring]
-                        for ring in polygon.interiors
-                    ],
-                    material=polygon.material,
-                    depth=layer_depth,
-                    z=layer_z,
-                )
-        return design
+                fixed_solid=layer_mask(region.fixed_solid, i),
+                fixed_void=layer_mask(region.fixed_void, i),
+            )
+            structures.extend(_extrude(geometry, solid, z=z + i * step, depth=step))
+        return design.updated_copy(structures=structures)
 
     def to_simulation_data(self, params, *, beta=None):
         """Run either backend and return trace-preserving modal amplitudes."""
