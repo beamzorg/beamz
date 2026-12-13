@@ -204,32 +204,23 @@ class TopologyDesignRegion(Specification):
             or not np.isfinite(self.center).all()
         ):
             raise ValueError("size and center must be xyz triples, with finite center.")
-        if (
-            not np.isfinite(self.size[:2]).all()
-            or min(self.size[:2]) <= 0
-            or np.isnan(self.size[2])
-            or self.size[2] < 0
-        ):
+        x, y, z = self.size
+        if not (0 < x < np.inf and 0 < y < np.inf and z >= 0):
             raise ValueError(
                 "Require finite positive x/y sizes and nonnegative z size."
             )
-        if not np.isfinite(self.pixel_size) or self.pixel_size <= 0:
+        if not 0 < self.pixel_size < np.inf:
             raise ValueError("pixel_size must be finite and positive.")
         if (
             len(self.eps_bounds) != 2
-            or not np.isfinite(self.eps_bounds).all()
-            or not 0 < self.eps_bounds[0] < self.eps_bounds[1]
+            or not 0 < self.eps_bounds[0] < self.eps_bounds[1] < np.inf
         ):
             raise ValueError("Require finite 0 < eps_bounds[0] < eps_bounds[1].")
-        if self.parameterization == "volumetric" and (
-            not np.isfinite(self.size[2]) or self.size[2] <= 0
-        ):
+        if self.parameterization == "volumetric" and not 0 < z < np.inf:
             raise ValueError("Volumetric regions require finite positive z size.")
-        sizes = self.size if self.parameterization == "volumetric" else self.size[:2]
-        cells = np.asarray(sizes) / self.pixel_size
-        if np.any(np.round(cells) < 1) or not np.allclose(
-            cells, np.round(cells), rtol=0, atol=1e-6
-        ):
+        shape = self.params_shape
+        cells = np.asarray(self.size[: len(shape)]) / self.pixel_size
+        if min(shape) < 1 or not np.allclose(cells, shape[::-1], rtol=0, atol=1e-6):
             raise ValueError(
                 "Design-region sizes must be integer multiples of pixel_size."
             )
@@ -240,9 +231,7 @@ class TopologyDesignRegion(Specification):
         if any(not callable(t) for t in self.transformations + self.penalties):
             raise TypeError("Transformations and penalties must be callable.")
 
-        solid, void = fixed_density_masks(
-            self.fixed_solid, self.fixed_void, self.params_shape
-        )
+        solid, void = fixed_density_masks(self.fixed_solid, self.fixed_void, shape)
         object.__setattr__(self, "fixed_solid", solid)
         object.__setattr__(self, "fixed_void", void)
 
@@ -293,4 +282,11 @@ class TopologyDesignRegion(Specification):
             if self.penalty_input == "parameters"
             else self.material_density(params, beta=beta)
         )
-        return sum(penalty(density, self.pixel_size) for penalty in self.penalties)
+        return self._penalty(density)
+
+    def _penalty(self, density: Any) -> Any:
+        return (
+            sum(p(density, self.pixel_size) for p in self.penalties)
+            if self.penalties
+            else 0.0
+        )

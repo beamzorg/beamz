@@ -89,12 +89,8 @@ class TopologyProblem:
             raise ValueError("backend must be 'jax' or 'cuda'.")
         if backend == "cuda" and gradient_backend == "adjoint":
             raise ValueError("The spectral Maxwell adjoint requires backend='jax'.")
-        if (
-            isinstance(adjoint_decay_tolerance, bool)
-            or not isinstance(adjoint_decay_tolerance, (int, float))
-            or not np.isfinite(adjoint_decay_tolerance)
-            or not 0 < adjoint_decay_tolerance < 1
-        ):
+        tolerance = adjoint_decay_tolerance
+        if not isinstance(tolerance, (int, float)) or not 0 < tolerance < 1:
             raise ValueError(
                 "adjoint_decay_tolerance must be finite and between zero and one."
             )
@@ -107,19 +103,20 @@ class TopologyProblem:
         self.simulation = simulation
         self.topology = topology
         self.objective = objective
-        if objective is not None and not isinstance(
-            objective, (ModePower, WeightedObjective)
-        ):
+        if objective is None:
+            if not output_monitor_names:
+                raise ValueError("Supply an objective or output_monitor_names.")
+            terms = ()
+            self.frequency_requests = tuple(
+                (name, None) for name in output_monitor_names
+            )
+        elif isinstance(objective, (ModePower, WeightedObjective)):
+            terms = objective.terms
+            self.frequency_requests = tuple((t.monitor, t.frequencies) for t in terms)
+        else:
             raise TypeError(
                 "TopologyProblem supports ModePower and weighted modal objectives."
             )
-        if objective is None and not output_monitor_names:
-            raise ValueError("Supply an objective or output_monitor_names.")
-        self.frequency_requests = (
-            tuple((term.monitor, term.frequencies) for term in objective.terms)
-            if objective is not None
-            else tuple((name, None) for name in output_monitor_names or ())
-        )
         self._design = None
         compile_simulation = simulation
         if topology.materials is not None:
@@ -198,8 +195,7 @@ class TopologyProblem:
             else lambda _: jnp.asarray(0.0)
         )
         spectra = [
-            term.bind_spectrum(empty_results, self.program, cache)
-            for term in (() if objective is None else objective.terms)
+            term.bind_spectrum(empty_results, self.program, cache) for term in terms
         ]
 
         def simulate(density, beta):
@@ -291,8 +287,9 @@ class TopologyProblem:
                 raise ValueError("Density must match the topology density shape.")
             elif not isinstance(values, Tracer):
                 values = self._density(values)
+        beta = jnp.asarray(beta, dtype=jnp.float32)
         if self._spectral_adjoint is None:
-            state = self._simulate(values, jnp.asarray(beta, dtype=jnp.float32))
+            state = self._simulate(values, beta)
         else:
             # The low-level problem plans frequencies from its objective. A
             # data-returning caller must not silently access unplanned outputs.
@@ -303,9 +300,7 @@ class TopologyProblem:
                     raise ValueError(
                         "Requested monitor frequencies are not included in this adjoint problem's objective."
                     )
-            re, im, weights = self._spectral_adjoint._monitor_run(
-                values, jnp.asarray(beta, dtype=jnp.float32)
-            )
+            re, im, weights = self._spectral_adjoint._monitor_run(values, beta)
             state = self._initial._replace(
                 dft_vec_re=re, dft_vec_im=im, dft_weight_sum=weights
             )

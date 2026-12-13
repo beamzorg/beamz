@@ -1,6 +1,7 @@
 """User-defined objectives over differentiable simulation data."""
 
 from dataclasses import dataclass, field
+from typing import Any, Mapping
 
 import jax
 import jax.numpy as jnp
@@ -10,6 +11,7 @@ from jax.core import Tracer
 from beamz.devices.monitors import ModeMonitor
 from beamz.simulation.api import Simulation
 
+from .data import ModeData
 from .problem import TopologyProblem
 from .region import Specification, TopologyDesignRegion
 from .topology import TopologySpec
@@ -42,17 +44,11 @@ class InverseDesign(Specification):
         sizes = np.asarray(region.size[:ndim])
         if ndim == 3 and (not np.isfinite(sizes[2]) or sizes[2] <= 0):
             raise ValueError("A 3D design region requires finite positive thickness.")
-        low = (center[:ndim] - sizes / 2) / sim.resolution
-        counts = sizes / sim.resolution
-        if not (
-            np.allclose(low, np.round(low), rtol=0, atol=1e-6)
-            and np.allclose(counts, np.round(counts), rtol=0, atol=1e-6)
-        ):
+        bounds = np.stack((center[:ndim] - sizes / 2, sizes)) / sim.resolution
+        cells = np.rint(bounds)
+        if not np.allclose(bounds, cells, rtol=0, atol=1e-6):
             raise ValueError("Design-region bounds must align to the simulation grid.")
-        starts, counts = (
-            np.round(low).astype(int)[::-1],
-            np.round(counts).astype(int)[::-1],
-        )
+        starts, counts = cells.astype(int)[:, ::-1]
         if np.any(starts < 0) or np.any(starts + counts > shape):
             raise ValueError("The design region must lie inside the simulation.")
         slices = tuple(
@@ -61,18 +57,13 @@ class InverseDesign(Specification):
         )
         mask = np.zeros(shape, dtype=bool)
         mask[slices] = True
-        names = self.output_monitor_names
-        names = (
-            tuple(names)
-            if names is not None
-            else tuple(m.name for m in sim.monitors if isinstance(m, ModeMonitor))
-        )
-        available = {m.name for m in sim.monitors if isinstance(m, ModeMonitor)}
+        available = tuple(m.name for m in sim.monitors if isinstance(m, ModeMonitor))
+        requested = self.output_monitor_names
+        names = available if requested is None else tuple(requested)
         if (
             not names
-            or not all(isinstance(n, str) for n in names)
+            or not all(isinstance(n, str) and n in available for n in names)
             or len(set(names)) != len(names)
-            or not set(names) <= available
         ):
             raise ValueError(
                 "output_monitor_names must select unique existing ModeMonitor names."
@@ -100,22 +91,25 @@ class InverseDesign(Specification):
         object.__setattr__(self, "_problem", problem)
         object.__setattr__(self, "_slices", slices)
 
-    def _density(self, params, *, beta=None):
+    def _physical(self, params: Any, beta: float | None) -> jax.Array:
         if not isinstance(params, Tracer):
-            self.design_region.check_params(np.asarray(params))
-        physical = self.design_region.material_density(params, beta=beta)
-        target_shape = tuple(s.stop - s.start for s in self._slices)
+            self.design_region.check_params(params)
+        return self.design_region.material_density(params, beta=beta)
+
+    def _embed(self, physical: jax.Array) -> jax.Array:
+        # Planar density broadcasts through the extrusion, even on a 3D grid.
+        target = tuple(s.stop - s.start for s in self._slices)
         if self.design_region.parameterization == "planar":
-            target_shape = target_shape[-2:]
-        if physical.shape != target_shape:
+            target = target[-2:]
+        if physical.shape != target:
             physical = jax.image.resize(
-                physical, target_shape, method="linear", antialias=False
+                physical, target, method="linear", antialias=False
             )
-        return (
-            jnp.zeros(self._problem.topology.region_mask.shape, dtype=physical.dtype)
-            .at[self._slices]
-            .set(physical)
-        )
+        grid = jnp.zeros(self._problem.topology.region_mask.shape, dtype=physical.dtype)
+        return grid.at[self._slices].set(physical)
+
+    def _density(self, params, *, beta=None):
+        return self._embed(self._physical(params, beta))
 
     @property
     def initial_simulation(self):
@@ -143,21 +137,18 @@ class InverseDesign(Specification):
         if not 0 < threshold < 1:
             raise ValueError("threshold must lie strictly between zero and one.")
         region = self.design_region
-        center = np.asarray(region.center) + np.asarray(
-            self.simulation.coordinate_offset
+        y, x = self._slices[-2:]
+        dx = self.simulation.resolution
+        depth = region.size[2] if len(self._slices) == 3 else 0.0
+        z = (
+            region.center[2] + self.simulation.coordinate_offset[2] - depth / 2
+            if depth
+            else 0.0
         )
-        low = center - np.asarray(region.size) / 2
-        # Use the already-validated integer grid placement. Center-size arithmetic
-        # can leave a one-ulp seam against guides on the same cell edge.
-        low[:2] = [
-            self._slices[-1].start * self.simulation.resolution,
-            self._slices[-2].start * self.simulation.resolution,
-        ]
-        is_3d = self._problem.program.config.is_3d
-        z, depth = (float(low[2]), region.size[2]) if is_3d else (0.0, 0.0)
+        low = (x.start * dx, y.start * dx, z)
         design = self.simulation.design
         background = Rectangle(
-            position=(low[0], low[1], z),
+            position=low,
             width=region.size[0],
             height=region.size[1],
             depth=depth,
@@ -189,8 +180,11 @@ class InverseDesign(Specification):
 
     def to_simulation_data(self, params, *, beta=None):
         """Run either backend and return trace-preserving modal amplitudes."""
+        return self._modal_data(self._physical(params, beta))
+
+    def _modal_data(self, physical: jax.Array) -> Mapping[str, ModeData]:
         return self._problem.simulation_data(
-            self._density(params, beta=beta), monitor_names=self.output_monitor_names
+            self._embed(physical), monitor_names=self.output_monitor_names
         )
 
     def _evaluate(
@@ -203,17 +197,17 @@ class InverseDesign(Specification):
         penalty_weight=1.0,
         post_process_kwargs=None,
     ):
-        data = self.to_simulation_data(params, beta=beta)
+        physical = self._physical(params, beta)
+        data = self._modal_data(physical)
         post = jnp.asarray(post_process_fn(data, **(post_process_kwargs or {})))
-        penalty = penalty_weight * jnp.asarray(
-            self.design_region.penalty_value(params, beta=beta)
+        region = self.design_region
+        cost = (
+            region.penalty_value(params, beta=beta)
+            if region.penalty_input == "parameters"
+            else region._penalty(physical)
         )
-        if (
-            post.shape != ()
-            or jnp.iscomplexobj(post)
-            or penalty.shape != ()
-            or jnp.iscomplexobj(penalty)
-        ):
+        penalty = penalty_weight * jnp.asarray(cost)
+        if any(v.shape or jnp.iscomplexobj(v) for v in (post, penalty)):
             raise ValueError(
                 "post_process_fn and combined penalties must return real scalars."
             )
