@@ -100,134 +100,90 @@ def _material_color(structure, index):
     return "#{:02x}{:02x}{:02x}".format(int(r * 255), int(g * 255), int(b * 255))
 
 
-def _vertices_2d(vertices):
-    return [(float(v[0]), float(v[1])) for v in vertices or ()]
+def _polygon_rings(structure: Any) -> list:
+    """Keep the original winding of the exterior and every valid interior."""
+    exterior = getattr(structure, "vertices", ())
+    if exterior is None or len(exterior) < 3:
+        return []
+    return [
+        np.asarray(ring, dtype=float)[:, :2]
+        for ring in (exterior, *getattr(structure, "interiors", ()))
+        if len(ring) >= 3
+    ]
 
 
 def _draw_polygon(ax, structure, *, index=0, fill=True, alpha=None, edgecolor="black"):
-    vertices = _vertices_2d(getattr(structure, "vertices", ()))
-    if len(vertices) < 3:
-        return None
-
     from matplotlib.patches import PathPatch
     from matplotlib.path import Path
 
-    coords = []
-    codes = []
-    for path in [
-        vertices,
-        *[_vertices_2d(p) for p in getattr(structure, "interiors", ())],
-    ]:
-        if len(path) < 3:
-            continue
-        coords.append(path[0])
-        codes.append(Path.MOVETO)
-        coords.extend(path[1:])
-        codes.extend([Path.LINETO] * (len(path) - 1))
-        coords.append(path[0])
-        codes.append(Path.CLOSEPOLY)
-
-    facecolor = _material_color(structure, index) if fill else "none"
-    patch = PathPatch(
-        Path(np.asarray(coords), np.asarray(codes)),
-        facecolor=facecolor,
-        edgecolor=edgecolor,
-        linewidth=1.0,
-        alpha=0.22
-        if alpha is None and index == 0
-        else (0.65 if alpha is None else alpha),
+    rings = _polygon_rings(structure)
+    if not rings:
+        return None
+    paths = [Path(np.vstack((ring, ring[0])), closed=True) for ring in rings]
+    if alpha is None:
+        alpha = 0.22 if index == 0 else 0.65
+    return ax.add_patch(
+        PathPatch(
+            Path.make_compound_path(*paths),
+            facecolor=_material_color(structure, index) if fill else "none",
+            edgecolor=edgecolor,
+            linewidth=1.0,
+            alpha=alpha,
+        )
     )
-    ax.add_patch(patch)
-    return patch
 
 
 def draw_geometry(ax, design, *, sources=(), monitors=()):
     for index, structure in enumerate(getattr(design, "structures", ())):
         _draw_polygon(ax, structure, index=index)
-    for source in sources or ():
-        _draw_source(ax, source)
-    for monitor in monitors or ():
-        _draw_monitor(ax, monitor)
+    for device in sources or ():
+        _draw_device(ax, device, source=True)
+    for device in monitors or ():
+        _draw_device(ax, device, source=False)
 
 
-def _draw_source(ax, source):
-    spec = visual_spec_from_device(source)
+def _draw_device(ax: Any, device: Any, *, source: bool) -> None:
+    from matplotlib.patches import Circle, Rectangle
+
+    spec = visual_spec_from_device(device)
     if spec is None:
-        return None
-    center = tuple(float(v) for v in spec.center[:2])
-    direction = str(spec.direction or "").lower()
-    size = np.asarray(spec.size, dtype=float).reshape(-1)
-    width = float(np.max(np.abs(size[:2]))) if size.size else 0.25e-6
-    color = "crimson"
-    if direction in {"+x", "-x"}:
-        x = [center[0], center[0]]
-        y = [center[1] - 0.5 * width, center[1] + 0.5 * width]
-    elif direction in {"+y", "-y"}:
-        x = [center[0] - 0.5 * width, center[0] + 0.5 * width]
-        y = [center[1], center[1]]
-    else:
-        from matplotlib.patches import Circle
-
-        circle = Circle(
-            (center[0], center[1]),
-            radius=0.5 * width,
-            fill=False,
-            ec=color,
-            lw=1.5,
-        )
-        ax.add_patch(circle)
-        return circle
-    (line,) = ax.plot(x, y, color=color, linewidth=2.0, solid_capstyle="round")
-    return line
-
-
-def _monitor_rect(spec):
-    center = np.asarray(spec.center, dtype=float).reshape(-1)
-    size = np.asarray(spec.size, dtype=float).reshape(-1)
-    if center.size < 2 or size.size < 2:
-        return None
-    return (
-        float(center[0] - 0.5 * abs(size[0])),
-        float(center[1] - 0.5 * abs(size[1])),
-        float(abs(size[0])),
-        float(abs(size[1])),
-    )
-
-
-def _draw_monitor(ax, monitor):
-    spec = visual_spec_from_device(monitor)
-    if spec is None:
-        return None
-    if spec.kind == "monitor-line":
+        return
+    center = np.asarray(spec.center, dtype=float).ravel()[:2]
+    size = abs(np.asarray(spec.size, dtype=float).ravel()[:2])
+    if source:
+        direction = str(spec.direction or "").lower()
+        radius = 0.5 * max(size, default=0.25e-6)
+        if direction in {"+x", "-x", "+y", "-y"}:
+            delta = np.zeros(2)
+            delta["yx".index(direction[1])] = radius
+            ax.plot(
+                *np.column_stack((center - delta, center + delta)),
+                color="crimson",
+                lw=2,
+                solid_capstyle="round",
+            )
+        else:
+            ax.add_patch(
+                Circle(tuple(center), radius, fill=False, ec="crimson", lw=1.5)
+            )
+    elif spec.kind == "monitor-line":
         style = spec.style or {}
-        start = style.get("start")
-        end = style.get("end")
-        if start is None or end is None:
-            return None
-        (line,) = ax.plot(
-            [float(start[0]), float(end[0])],
-            [float(start[1]), float(end[1])],
-            color="navy",
-            linewidth=2.0,
+        start, end = style.get("start"), style.get("end")
+        if start is not None and end is not None:
+            ax.plot(
+                *np.asarray([start[:2], end[:2]], dtype=float).T, color="navy", lw=2
+            )
+    elif center.size == size.size == 2:
+        ax.add_patch(
+            Rectangle(
+                tuple(center - 0.5 * size),
+                *size,
+                facecolor="none",
+                ec="navy",
+                ls="--",
+                lw=1.5,
+            )
         )
-        return line
-
-    rect = _monitor_rect(spec)
-    if rect is None:
-        return None
-    from matplotlib.patches import Rectangle
-
-    patch = Rectangle(
-        rect[:2],
-        rect[2],
-        rect[3],
-        facecolor="none",
-        edgecolor="navy",
-        linestyle="--",
-        linewidth=1.5,
-    )
-    ax.add_patch(patch)
-    return patch
 
 
 def _draw_boundaries(ax, sim):
@@ -825,18 +781,13 @@ def _structure_z_bounds(structure, design) -> tuple[float, float]:
 
 def _planar_structure_geometry(structure):
     """Build a Shapely geometry for a planar BeamZ structure when available."""
-    vertices = _vertices_2d(getattr(structure, "vertices", ()))
-    if len(vertices) < 3:
+    rings = _polygon_rings(structure)
+    if not rings:
         return None
     from shapely.geometry import Polygon
     from shapely.geometry.polygon import orient
 
-    holes = [
-        _vertices_2d(interior)
-        for interior in getattr(structure, "interiors", ())
-        if len(interior) >= 3
-    ]
-    geometry = Polygon(vertices, holes=holes)
+    geometry = Polygon(rings[0], holes=rings[1:])
     if not geometry.is_valid:
         geometry = geometry.buffer(0)
     return orient(geometry, sign=1.0) if not geometry.is_empty else None
