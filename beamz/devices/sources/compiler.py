@@ -554,12 +554,6 @@ def _profile_launch_scale(plan, normalize=True):
     return _launch_amplitude_scale(ratio, fallback=scale)
 
 
-def _broadband_launch_amplitude_scales(nodes, plans) -> np.ndarray:
-    """Return the monitor-power correction for every profile-frequency node."""
-    normalize = len(plans) == np.size(nodes)
-    return np.asarray([_profile_launch_scale(plan, normalize) for plan in plans], float)
-
-
 def _mode_launch_injection_plan(
     plan: ModeLaunchPlan,
     waveform: TemporalWaveform,
