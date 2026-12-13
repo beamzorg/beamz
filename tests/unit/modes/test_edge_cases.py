@@ -24,8 +24,8 @@ from beamz.devices.modes.fields import (
 )
 from beamz.devices.modes.models import BoundarySpec, Grid, Materials, PmlSpec
 from beamz.devices.sources.mode_launch import (
+    _normalize_2d_launch_pair,
     _power_scale,
-    _scale_pair_for_power,
     _scale_profiles_for_power,
     _to_real_profile,
 )
@@ -681,7 +681,7 @@ def test_source_scaling_and_index_helpers_cover_edge_paths(caplog):
     scaled = _scale_profiles_for_power(profiles, 4.0)
     np.testing.assert_array_equal(scaled["Ey"], 2.0)
     assert scaled["Ez"] is None
-    first, second = _scale_pair_for_power(np.ones(1), np.ones(1), 4.0)
+    first, second = _normalize_2d_launch_pair(np.ones(1), np.ones(1), 2.0, 1.0, 4.0)
     np.testing.assert_array_equal(first, 2.0)
     np.testing.assert_array_equal(second, 2.0)
 

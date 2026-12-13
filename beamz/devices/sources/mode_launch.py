@@ -53,8 +53,8 @@ def _to_real_profile(profile, imag_ratio_warn=1e-2, eps=1e-30):
     """Project a launch profile to real-valued injection coefficients."""
     arr = np.asarray(profile, dtype=np.complex128)
     real = np.real(arr)
-    real_peak = float(np.max(np.abs(real))) if arr.size else 0.0
-    imag_peak = float(np.max(np.abs(np.imag(arr)))) if arr.size else 0.0
+    real_peak = np.abs(real).max(initial=0.0)
+    imag_peak = np.abs(arr.imag).max(initial=0.0)
     if real_peak > eps and imag_peak / real_peak > imag_ratio_warn:
         logger.debug(
             "Mode profile has non-negligible imaginary content before real projection: "
@@ -82,13 +82,6 @@ def _scale_profiles_for_power(profiles, power):
         if value is not None:
             profiles[key] = np.asarray(value) * scale
     return profiles
-
-
-def _scale_pair_for_power(first, second, power):
-    scale = _power_scale(power)
-    if scale == 1.0:
-        return first, second
-    return np.asarray(first) * scale, np.asarray(second) * scale
 
 
 @dataclass(frozen=True)
@@ -142,56 +135,24 @@ def unit_launch_profiles(mode: DiscreteMode) -> dict[str, np.ndarray]:
     return profiles
 
 
-def _modal_power_2d(e_profile, h_profile, signed_flux_sign, dl):
-    e = np.asarray(e_profile, dtype=np.complex128).reshape(-1)
-    h = np.asarray(h_profile, dtype=np.complex128).reshape(-1)
-    n = int(min(e.size, h.size))
-    if n <= 0:
-        return 0.0
-    measure = np.asarray(dl, dtype=float)
-    weights = measure if measure.ndim == 0 else measure.reshape(-1)[:n]
-    p = 0.5 * np.real(
-        np.sum(weights * float(signed_flux_sign) * e[:n] * np.conjugate(h[:n]))
-    )
-    return float(p)
+def _normalize_2d_launch_pair(
+    h: np.ndarray, e: np.ndarray, measure, sign: float, power: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Normalize on the shared line support before and after real projection."""
+    weights = np.asarray(measure, dtype=float) * sign
 
+    def unit(h: np.ndarray, e: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        electric, magnetic = np.asarray(e, dtype=complex), np.asarray(h, dtype=complex)
+        p = abs(float(0.5 * np.real(np.sum(weights * electric * np.conj(magnetic)))))
+        if 1e-30 < p < np.inf:
+            scale = np.sqrt(1.0 / p)
+            return h * scale, e * scale
+        return h, e
 
-def _normalize_2d_pair_by_power(h_profile, e_profile, signed_flux_sign, dl, eps=1e-30):
-    h = np.asarray(h_profile)
-    e = np.asarray(e_profile)
-    p = _modal_power_2d(e, h, signed_flux_sign=signed_flux_sign, dl=dl)
-    if np.isfinite(p) and abs(p) > eps:
-        scale = np.sqrt(1.0 / abs(p))
-        h = h * scale
-        e = e * scale
-    return h, e
-
-
-def _impedance_match_e_profile(e_profile, h_profile, z_target, eps=1e-12):
-    e = np.asarray(e_profile, dtype=np.complex128).reshape(-1)
-    h = np.asarray(h_profile, dtype=np.complex128).reshape(-1)
-    n = int(min(e.size, h.size))
-    if n <= 0:
-        return e_profile
-    denom = np.sum(h[:n] * np.conjugate(h[:n]))
-    if abs(denom) <= eps:
-        return e_profile
-    z_est = np.sum(e[:n] * np.conjugate(h[:n])) / denom
-    z_mag = float(abs(z_est))
-    if (not np.isfinite(z_mag)) or z_mag <= eps:
-        return e_profile
-    return np.asarray(e_profile) * (float(abs(z_target)) / z_mag)
-
-
-def _normalize_2d_launch_pair(first, second, *, flux_sign, resolution, power):
-    first, second = _normalize_2d_pair_by_power(
-        first, second, signed_flux_sign=flux_sign, dl=resolution
-    )
-    first, second = _to_real_profile(first), _to_real_profile(second)
-    first, second = _normalize_2d_pair_by_power(
-        first, second, signed_flux_sign=flux_sign, dl=resolution
-    )
-    return _scale_pair_for_power(first, second, power)
+    h, e = unit(h, e)
+    h, e = unit(_to_real_profile(h), _to_real_profile(e))
+    scale = _power_scale(power)
+    return (h, e) if scale == 1 else (h * scale, e * scale)
 
 
 def _plane_index(axis, normal_index, support):
@@ -201,9 +162,7 @@ def _plane_index(axis, normal_index, support):
 def _line_launch(
     source: ModeSource,
     context,
-    neff,
-    electric,
-    magnetic,
+    mode: tuple,
     normal_cells: int,
     transverse_edges: np.ndarray,
     polarization: str,
@@ -212,6 +171,7 @@ def _line_launch(
     grid: RectilinearGrid | None,
 ) -> Mode2DLaunchPlan:
     """Sample only the two tangential fields on their injection support."""
+    neff, electric, magnetic = mode
     axis, transverse = source.axis, context.transverse_axis
     tm = polarization == "tm"
     e_axis, h_axis = ("z", transverse) if tm else (transverse, "z")
@@ -240,7 +200,14 @@ def _line_launch(
                 np.sum(transverse_mu * weight)
                 / max(float(np.sum(weight)), np.finfo(float).tiny)
             )
-        e_profile = _impedance_match_e_profile(e_profile, h_profile, z_target)
+        # Both profiles were interpolated to the same transverse points.
+        conjugate = np.conj(h_profile)
+        norm = np.sum(h_profile * conjugate)
+        if abs(norm) > 1e-12:
+            impedance = abs(np.sum(e_profile * conjugate) / norm)
+            if 1e-12 < impedance < np.inf:
+                e_profile *= float(abs(z_target)) / float(impedance)
+
     # The legacy line-mode adapter does not use the same physical flux sign for
     # both axes. Orient the pair by its Poynting flux, rather than that adapter.
     if flux_sign * dir_sign * np.real(np.vdot(h_profile, e_profile)) < 0:
@@ -256,11 +223,7 @@ def _line_launch(
         if tm:
             measure = 0.5 * (np.pad(measure, (1, 0)) + np.pad(measure, (0, 1)))
     h_crop, e_crop = _normalize_2d_launch_pair(
-        h_profile[support],
-        e_profile[support],
-        flux_sign=flux_sign,
-        resolution=measure,
-        power=source.power,
+        h_profile[support], e_profile[support], measure, flux_sign, source.power
     )
     # The snapped source plane is an H cell centre. Place E on the immediately
     # adjacent node on the launched side. H updates first using E(t); E then
@@ -372,12 +335,11 @@ def _plan_2d_mode_source(
         if grid is not None
         else np.arange(transverse_cells + 1) * resolution
     )
+    selected = neffs[i], electric[i], magnetic[i]
     return _line_launch(
         source,
         context,
-        neffs[i],
-        electric[i],
-        magnetic[i],
+        selected,
         normal_cells,
         edges,
         polarization,
