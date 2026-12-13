@@ -31,7 +31,6 @@ from .planar_tfsf import compute_discrete_3d_phasor_residuals
 from .specs import (
     CustomSource,
     FieldAxis3D,
-    FieldIndex3D,
     FieldProfile3D,
     GaussianBeamSource,
     GaussianSource,
@@ -217,89 +216,55 @@ def _lower_custom_source(
         component = canonical
         coeff = sign * np.asarray(coeff)
         target_shape = tuple(getattr(ctx.fields, canonical).shape)
-    return CompiledInjectionPlan(
-        (
-            _injection_entry(
-                component=component,
-                timing=source.timing,
-                index=source.index,
-                values=coeff,
-                waveform=TemporalWaveform(
-                    jnp.asarray(
-                        source.waveform,
-                        dtype=jnp.complex64
-                        if np.iscomplexobj(source.waveform)
-                        else jnp.float32,
-                    )
-                ),
-                target_shape=target_shape,
-            ),
-        )
+    dtype = jnp.complex64 if np.iscomplexobj(source.waveform) else jnp.float32
+    wave = TemporalWaveform(jnp.asarray(source.waveform, dtype=dtype))
+    entry = _injection_entry(
+        component, source.timing, source.index, coeff, wave, target_shape
     )
+    return CompiledInjectionPlan((entry,))
 
 
 def _as_slab_spec(
-    component: str,
-    timing: str,
-    index: tuple[Any, ...],
-    coeff,
-    waveform: jnp.ndarray,
-    target_shape: tuple[int, ...],
+    entry: InjectionPlanEntry, coeff: Any, waveform: jnp.ndarray, source_index: int
 ) -> CompiledSourceSpec:
-    """Build a packed source spec, using slab metadata for slice/int indices."""
-    starts: list[int] = []
-    sizes: list[int] = []
-
-    if len(index) == len(target_shape):
-        for dim, key in enumerate(index):
+    index = entry.support.index
+    shape = entry.support.target_shape
+    profile = entry.profile
+    values = np.asarray(
+        coeff, dtype=np.complex64 if np.iscomplexobj(coeff) else np.float32
+    )
+    starts, sizes = [], []
+    if len(index) == len(shape):
+        for size, key in zip(shape, index, strict=True):
             if isinstance(key, slice):
-                start, stop, step = key.indices(target_shape[dim])
+                lo, hi, step = key.indices(size)
                 if step != 1:
                     break
-                starts.append(int(start))
-                sizes.append(int(stop - start))
-                continue
-            if isinstance(key, (int, np.integer)):
-                idx = int(key)
-                if idx < 0:
-                    idx += int(target_shape[dim])
-                if idx < 0 or idx >= int(target_shape[dim]):
-                    break
-                starts.append(idx)
-                sizes.append(1)
-                continue
-            break
-        else:
-            coeff_dtype = np.complex64 if np.iscomplexobj(coeff) else np.float32
-            coeff_np = np.asarray(coeff, dtype=coeff_dtype)
-            slab_sizes = tuple(sizes)
-            expected = int(np.prod(slab_sizes))
-            if coeff_np.size == expected:
-                coeff_np = coeff_np.reshape(slab_sizes)
-                return CompiledSourceSpec(
-                    component=component,
-                    timing=timing,
-                    index=index,
-                    coeff=jnp.asarray(coeff_np),
-                    waveform=waveform,
-                    is_slab=True,
-                    slab_starts=tuple(starts),
-                    slab_sizes=slab_sizes,
-                )
-
+            elif isinstance(key, (int, np.integer)) and -size <= int(key) < size:
+                lo = int(key) % size
+                hi = lo + 1
+            else:
+                break
+            starts.append(lo)
+            sizes.append(hi - lo)
+    slab = len(starts) == len(shape) == len(index) and values.size == int(
+        np.prod(sizes)
+    )
     return CompiledSourceSpec(
-        component=component,
-        timing=timing,
-        index=index,
-        coeff=jnp.asarray(
-            coeff, dtype=jnp.complex64 if np.iscomplexobj(coeff) else jnp.float32
-        ),
-        waveform=waveform,
+        profile.component,
+        profile.timing,
+        index,
+        jnp.asarray(values.reshape(sizes) if slab else values),
+        waveform,
+        is_slab=slab,
+        slab_starts=tuple(starts) if slab else None,
+        slab_sizes=tuple(sizes) if slab else None,
+        source_index=source_index,
+        launched_power=entry.launched_power,
     )
 
 
 def _injection_entry(
-    *,
     component: str,
     timing: str,
     index: tuple[Any, ...],
@@ -308,15 +273,9 @@ def _injection_entry(
     target_shape: tuple[int, ...],
     launched_power: float | None = None,
 ) -> InjectionPlanEntry:
+    profile = SpatialFieldProfile(component, timing, np.asarray(values))
     return InjectionPlanEntry(
-        profile=SpatialFieldProfile(
-            component=component,
-            timing=timing,
-            values=np.asarray(values),
-        ),
-        waveform=waveform,
-        support=SourceSupport(index=index, target_shape=target_shape),
-        launched_power=launched_power,
+        profile, waveform, SourceSupport(index, target_shape), launched_power
     )
 
 
@@ -327,44 +286,20 @@ def _compile_injection_plan(
     imag_tol: float = 1e-30,
     complex_fields: bool = False,
 ) -> tuple[CompiledSourceSpec, ...]:
-    """Emit runtime specs through the single source scheduling path."""
-    specs: list[CompiledSourceSpec] = []
+    specs = []
     for entry in plan.entries:
-        profile = entry.profile
-        support = entry.support
-        values = np.asarray(profile.values, dtype=np.complex128)
-        parts: list[tuple[Any, jnp.ndarray]] = [
-            (np.real(values), entry.waveform.values)
-        ]
+        values = np.asarray(entry.profile.values, dtype=np.complex128)
+        wave = entry.waveform.values
+        quad = entry.waveform.quadrature
         if complex_fields:
-            waveform = entry.waveform.values
-            if entry.waveform.quadrature is not None:
-                waveform = waveform - 1j * entry.waveform.quadrature
-            parts = [(values, waveform)]
-        imag_peak = float(np.max(np.abs(np.imag(values)))) if values.size else 0.0
-        if (
-            not complex_fields
-            and entry.waveform.quadrature is not None
-            and imag_peak > float(imag_tol)
-        ):
-            parts.append((-np.imag(values), entry.waveform.quadrature))
-
-        for coeff, waveform in parts:
-            spec = _as_slab_spec(
-                component=profile.component,
-                timing=profile.timing,
-                index=support.index,
-                coeff=coeff,
-                waveform=waveform,
-                target_shape=support.target_shape,
-            )
-            specs.append(
-                replace(
-                    spec,
-                    source_index=source_index,
-                    launched_power=entry.launched_power,
-                )
-            )
+            combined = wave if quad is None else wave - 1j * quad
+            specs.append(_as_slab_spec(entry, values, combined, source_index))
+        else:
+            specs.append(_as_slab_spec(entry, values.real, wave, source_index))
+            if quad is not None and np.max(np.abs(values.imag), initial=0) > float(
+                imag_tol
+            ):
+                specs.append(_as_slab_spec(entry, -values.imag, quad, source_index))
     return tuple(specs)
 
 
@@ -398,26 +333,17 @@ def compile_source_specs(
 ) -> tuple[CompiledSourceSpec, ...]:
     """Compile immutable source request objects into packed update specs."""
     ctx = SourceLoweringContext(
-        fields=fields,
-        resolution=resolution,
-        dt=dt,
-        t0=t0,
-        num_steps=num_steps,
-        total_steps=total_steps,
-        domain=domain,
-        grid=grid,
+        fields, resolution, dt, t0, num_steps, total_steps, domain, grid
     )
-    specs: list[CompiledSourceSpec] = []
-    for source_index, source in enumerate(source_specs):
-        specs.extend(
-            _compile_injection_plan(
-                lower_source(source, ctx),
-                source_index=source_index,
-                complex_fields=jnp.iscomplexobj(fields.Ex),
-            )
+    return tuple(
+        spec
+        for i, source in enumerate(source_specs)
+        for spec in _compile_injection_plan(
+            lower_source(source, ctx),
+            source_index=i,
+            complex_fields=jnp.iscomplexobj(fields.Ex),
         )
-
-    return tuple(specs)
+    )
 
 
 def _validate_plane_wave_background(source, ctx, component, index, *, active=None):
@@ -488,11 +414,9 @@ def _lower_plane_wave_source(source: PlaneWaveSource, ctx: SourceLoweringContext
     incident E and H waveforms are evaluated at their own Yee positions and
     times; no single-frequency phase approximation is used.
     """
-    if any(source.transverse_wavevector):
-        from .bloch import lower_bloch_plane_wave
-
-        return lower_bloch_plane_wave(source, ctx)
-    if not _source_requires_rectilinear_operator(ctx):
+    if not any(
+        source.transverse_wavevector
+    ) and not _source_requires_rectilinear_operator(ctx):
         plan = _lower_gaussian_beam_source(source, ctx)
         for entry in plan.entries:
             _validate_plane_wave_background(
@@ -503,88 +427,9 @@ def _lower_plane_wave_source(source: PlaneWaveSource, ctx: SourceLoweringContext
                 active=np.abs(entry.profile.values) > 1e-30,
             )
         return plan
-    grid = ctx.grid
-    assert grid is not None  # The rectilinear operator requires grid metrics.
-    if ctx.fields.permittivity.ndim != 3:
-        raise ValueError("Rectilinear PlaneWaveSource requires a 3D grid.")
-    axis, sign = _parse_direction(source.direction)
-    axis_id = _AXES.index(axis)
-    array_axis = _INDEX_AXES.index(axis)
-    transverse = [i for i in range(3) if i != axis_id]
-    for i in transverse:
-        edges = grid.axis_edges(_AXES[i])
-        lo, hi = (
-            source.center[i] - source.size[i] / 2,
-            source.center[i] + source.size[i] / 2,
-        )
-        if lo > edges[0] + 1e-12 or hi < edges[-1] - 1e-12:
-            raise ValueError(
-                "Rectilinear PlaneWaveSource must cover the full transverse domain."
-            )
-    edges = np.asarray(grid.axis_edges(axis))
-    k = int(np.argmin(abs(edges - source.center[axis_id])))
-    if not 1 <= k < len(edges) - 1:
-        raise ValueError(
-            "PlaneWaveSource must be inside the grid, away from its walls."
-        )
-    h_index = k - 1 if sign > 0 else k
-    h_coordinate = 0.5 * (edges[h_index] + edges[h_index + 1])
-    primal = edges[h_index + 1] - edges[h_index]
-    dual = 0.5 * (edges[k + 1] - edges[k - 1])
-    t1, t2 = _TRANSVERSE_AXES[axis]
-    e_hat = np.cos(source.pol_angle) * _unit_vector(t1) + np.sin(
-        source.pol_angle
-    ) * _unit_vector(t2)
-    h_hat = np.cross(sign * _unit_vector(axis), e_hat)
-    impedance = np.sqrt(MU_0 / EPS_0) / source.background_index
-    area = np.prod([np.ptp(grid.axis_edges(_AXES[i])) for i in transverse])
-    amplitude = np.sqrt(2 * source.power * impedance / area)
-    entries = []
-    for kind, vector, plane_index, spacing, incident_coordinate, offset in (
-        ("H", h_hat, h_index, primal, edges[k], 0.0),
-        ("E", e_hat, k, dual, h_coordinate, 0.5 * ctx.dt),
-    ):
-        delay = (
-            sign
-            * (incident_coordinate - edges[k])
-            * source.background_index
-            / LIGHT_SPEED
-        )
-        values, _ = sample_source_waveforms(
-            source.source_time,
-            t0=ctx.t0,
-            dt=ctx.dt,
-            num_steps=ctx.num_steps,
-            total_steps=ctx.total_steps,
-            offset_fn=lambda t, dt, shift=offset - delay: t + shift,
-        )
-        for i, factor in enumerate(vector):
-            if abs(factor) < 1e-14:
-                continue
-            component = kind + _AXES[i]
-            target = getattr(ctx.fields, component)
-            index = [slice(None)] * 3
-            index[array_axis] = slice(plane_index, plane_index + 1)
-            index = tuple(index)
-            material = np.asarray(component_material_at(ctx.fields, component, index))
-            _validate_plane_wave_background(source, ctx, component, index)
-            coefficient = (
-                amplitude * ctx.dt / (MU_0 * spacing)
-                if kind == "H"
-                else amplitude * ctx.dt / (impedance * EPS_0 * material * spacing)
-            )
-            entries.append(
-                _injection_entry(
-                    component=component,
-                    timing=kind.lower(),
-                    index=index,
-                    values=np.broadcast_to(factor * coefficient, target[index].shape),
-                    waveform=TemporalWaveform(jnp.asarray(values, dtype=jnp.float32)),
-                    target_shape=tuple(target.shape),
-                    launched_power=float(source.power),
-                )
-            )
-    return CompiledInjectionPlan(tuple(entries))
+    from .bloch import lower_bloch_plane_wave
+
+    return lower_bloch_plane_wave(source, ctx)
 
 
 @lower_source.register
@@ -636,18 +481,11 @@ def _lower_gaussian_source(
             total_steps=ctx.total_steps,
         )
     )
-    return CompiledInjectionPlan(
-        (
-            _injection_entry(
-                component=component,
-                timing="h" if is_te else "pre_e",
-                index=index,
-                values=values,
-                waveform=waveform,
-                target_shape=tuple(target.shape),
-            ),
-        )
+    timing = "h" if is_te else "pre_e"
+    entry = _injection_entry(
+        component, timing, index, values, waveform, tuple(target.shape)
     )
+    return CompiledInjectionPlan((entry,))
 
 
 @lower_source.register
@@ -827,14 +665,10 @@ def _mode_launch_injection_plan(
                 * ctx.dt
                 / denominator
             )
+            shape = tuple(getattr(ctx.fields, component).shape)
             entries.append(
                 _injection_entry(
-                    component=component,
-                    timing=entry.timing,
-                    index=entry.index,
-                    values=values,
-                    waveform=waveform,
-                    target_shape=tuple(getattr(ctx.fields, component).shape),
+                    component, entry.timing, entry.index, values, waveform, shape
                 )
             )
         return CompiledInjectionPlan(tuple(entries))
@@ -1057,13 +891,6 @@ def _as_xyz(value, *, name: str) -> tuple[float, float, float]:
     return (float(arr[0]), float(arr[1]), float(arr[2]))
 
 
-def _component_field_shape(
-    component: str,
-    grid_shape: tuple[int, int, int],
-) -> tuple[int, int, int]:
-    return component_shape_3d(component, grid_shape)
-
-
 @dataclass(frozen=True)
 class GaussianBeamProfile:
     """Generate a Gaussian beam as a prepared planar ``FieldProfile3D``."""
@@ -1110,13 +937,11 @@ class GaussianBeamProfile:
 
     @property
     def axis(self) -> FieldAxis3D:
-        axis, _sign = _parse_direction(self.direction)
-        return axis
+        return _parse_direction(self.direction)[0]
 
     @property
     def direction_sign(self) -> float:
-        _axis, sign = _parse_direction(self.direction)
-        return sign
+        return _parse_direction(self.direction)[1]
 
     @property
     def omega(self) -> float:
@@ -1181,67 +1006,78 @@ class GaussianBeamProfile:
             raise ValueError("Gaussian beam grid and field shape must match.")
 
         axis = self.axis
-        direction_sign = self.direction_sign
-        center_xyz: dict[FieldAxis3D, float] = dict(
-            zip(_AXES, _as_xyz(self.center, name="center"), strict=True)
-        )
-        transverse_slices = self._transverse_slices(resolution, grid_shape, grid=grid)
-        phase_ref_coord = float(center_xyz[axis])
-        phase_plane_coord = float(center_xyz[axis])
-        k_vector = self.propagation_vector()
-        k_axis = float(k_vector[_AXES.index(axis)])
-        e_hat = self.electric_unit_vector()
-        h_hat = (
+        center = dict(zip(_AXES, _as_xyz(self.center, name="center"), strict=True))
+        aperture = self._transverse_slices(resolution, grid_shape, grid=grid)
+        normal = _AXES.index(axis)
+        k_hat = self.propagation_unit_vector()
+        k = self.propagation_vector()
+        electric = self.electric_unit_vector()
+        magnetic = (
             float(self.background_index)
             / float(np.sqrt(MU_0 / EPS_0))
-            * np.cross(self.propagation_unit_vector(), e_hat)
+            * np.cross(k_hat, electric)
         )
         amplitude = self._power_amplitude_scale(
-            resolution,
-            transverse_slices,
-            grid=grid,
-            k_normal_abs=abs(
-                float(np.dot(self.propagation_unit_vector(), _unit_vector(axis)))
-            ),
+            resolution, aperture, grid=grid, k_normal_abs=abs(float(k_hat[normal]))
         )
 
-        components: dict[str, np.ndarray] = {}
-        indices: dict[str, FieldIndex3D] = {}
+        components, indices = {}, {}
         for component in _FIELD_COMPONENTS:
-            index = self._component_index(
-                component,
-                resolution=resolution,
-                grid_shape=grid_shape,
-                transverse_slices=transverse_slices,
-                grid=grid,
+            offsets = component_axis_offsets_3d(component)
+            shape = component_shape_3d(component, grid_shape)
+            physical = (
+                component_coordinates_rectilinear(component, grid)
+                if grid is not None
+                else {}
             )
-            coords = self._component_coordinate_arrays(
-                component,
-                index,
-                resolution=resolution,
-                grid=grid,
+            # Snap the normal once. Transverse slices have already been clipped
+            # to the material grid and can only grow by one exterior node.
+            plane = (
+                round(center[axis] / resolution - offsets[axis])
+                if grid is None
+                else int(np.argmin(np.abs(physical[axis] - center[axis])))
             )
-            scalar = self._scalar_profile(
-                coords,
-                center_xyz=center_xyz,
-                k_vector=k_vector,
-            )
-            vector = e_hat if component.startswith("E") else h_hat
-            component_axis = cast(FieldAxis3D, component[1].lower())
-            scalar *= amplitude * float(vector[_AXES.index(component_axis)])
-            components[component] = scalar
-            indices[component] = index
+            plane = max(0, min(plane, shape[2 - normal] - 1))
+            index: dict[FieldAxis3D, int | slice] = {axis: plane}
+            coords: dict[FieldAxis3D, np.ndarray] = {
+                axis: np.asarray(
+                    physical[axis][plane]
+                    if grid is not None
+                    else (plane + offsets[axis]) * resolution
+                )
+            }
+            for d, a in enumerate(_INDEX_AXES):
+                if a == axis:
+                    continue
+                span = aperture[a]
+                if self.waist_radius == np.inf and span.stop == grid_shape[d]:
+                    span = slice(span.start, shape[d])
+                index[a] = span
+                samples = (
+                    physical[a][span]
+                    if grid is not None
+                    else (
+                        np.arange(span.start, span.stop, dtype=np.float64) + offsets[a]
+                    )
+                    * resolution
+                )
+                coords[a] = samples[:, None] if len(coords) == 1 else samples[None, :]
+            values = self._scalar_profile(coords, center_xyz=center, k_vector=k)
+            vector = electric if component[0] == "E" else magnetic
+            values *= amplitude * float(vector["xyz".index(component[1])])
+            components[component] = values
+            indices[component] = (index["z"], index["y"], index["x"])
 
         return FieldProfile3D(
-            components=components,
-            indices=indices,
-            axis=axis,
-            direction_sign=direction_sign,
-            omega=self.omega,
-            k_axis=k_axis,
-            phase_ref_coord=phase_ref_coord,
-            phase_plane_coord=phase_plane_coord,
-            grid=grid,
+            components,
+            indices,
+            axis,
+            self.direction_sign,
+            self.omega,
+            float(k[normal]),
+            center[axis],
+            center[axis],
+            grid,
         )
 
     def _transverse_extents(self) -> tuple[float, float]:
@@ -1287,93 +1123,6 @@ class GaussianBeamProfile:
             stop = max(start + 1, min(stop, int(dims[axis_name])))
             out[axis_name] = slice(start, stop)
         return out
-
-    def _component_index(
-        self,
-        component: str,
-        *,
-        resolution: float,
-        grid_shape: tuple[int, int, int],
-        transverse_slices: dict[FieldAxis3D, slice],
-        grid: RectilinearGrid | None = None,
-    ) -> FieldIndex3D:
-        center_xyz = dict(zip(_AXES, _as_xyz(self.center, name="center"), strict=True))
-        offsets = component_axis_offsets_3d(component)
-        field_shape = _component_field_shape(component, grid_shape)
-        items: list[int | slice] = []
-        for dim, axis_name in enumerate(_INDEX_AXES):
-            if axis_name == self.axis:
-                if grid is None:
-                    raw = int(
-                        round(center_xyz[axis_name] / resolution - offsets[axis_name])
-                    )
-                else:
-                    coords = (
-                        grid.centers(axis_name)
-                        if offsets[axis_name]
-                        else grid.axis_edges(axis_name)
-                    )
-                    raw = int(np.argmin(np.abs(coords - center_xyz[axis_name])))
-                items.append(max(0, min(raw, int(field_shape[dim]) - 1)))
-                continue
-            source_slice = transverse_slices[axis_name]
-            start = max(0, min(int(source_slice.start or 0), int(field_shape[dim]) - 1))
-            stop = max(
-                start + 1,
-                min(int(source_slice.stop or start + 1), int(field_shape[dim])),
-            )
-            # A uniform full-cell wave includes the duplicated Yee face. The
-            # Huygens stencil needs that face when forming boundary currents.
-            if (
-                self.waist_radius == np.inf
-                and stop == grid_shape[dim]
-                and field_shape[dim] == grid_shape[dim] + 1
-            ):
-                stop += 1
-            items.append(slice(start, stop))
-        return (items[0], items[1], items[2])
-
-    def _component_coordinate_arrays(
-        self,
-        component: str,
-        index: FieldIndex3D,
-        *,
-        resolution: float,
-        grid: RectilinearGrid | None = None,
-    ) -> dict[FieldAxis3D, np.ndarray]:
-        offsets = component_axis_offsets_3d(component)
-        axis_values: dict[FieldAxis3D, np.ndarray] = {}
-        mesh_axes: list[FieldAxis3D] = []
-        mesh_values: list[np.ndarray] = []
-        physical = (
-            component_coordinates_rectilinear(component, grid)
-            if grid is not None
-            else None
-        )
-        for axis_name, item in zip(_INDEX_AXES, index, strict=True):
-            offset = offsets[axis_name]
-            if physical is not None:
-                values = physical[axis_name][item]
-            elif isinstance(item, slice):
-                values = (
-                    np.arange(item.start, item.stop, dtype=np.float64) + offset
-                ) * resolution
-            else:
-                values = (int(item) + offset) * resolution
-            coords = np.asarray(values)
-            axis_values[axis_name] = coords
-            if isinstance(item, slice):
-                mesh_axes.append(axis_name)
-                mesh_values.append(coords)
-
-        axis_values.update(
-            zip(
-                mesh_axes,
-                np.meshgrid(*mesh_values, indexing="ij", sparse=True),
-                strict=True,
-            )
-        )
-        return axis_values
 
     def _scalar_profile(
         self,

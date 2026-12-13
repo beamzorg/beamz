@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from beamz.const import LIGHT_SPEED
+from beamz.lattice import component_axis_offsets_3d
 
 if TYPE_CHECKING:
     from .discrete import ComponentIndex
@@ -16,11 +17,6 @@ _TANGENTIAL_COMPONENTS = {
     "x": ("Ey", "Ez", "Hz", "Hy"),
     "y": ("Ez", "Ex", "Hx", "Hz"),
     "z": ("Ex", "Ey", "Hy", "Hx"),
-}
-_STAGGERED_ALONG_AXIS = {
-    "x": {"Ex", "Hy", "Hz"},
-    "y": {"Ey", "Hx", "Hz"},
-    "z": {"Ez", "Hx", "Hy"},
 }
 
 
@@ -40,7 +36,7 @@ def _axis_coordinate(
 ) -> float:
     if index is None:
         return 0.0
-    offset = 1.0 if component in _STAGGERED_ALONG_AXIS[axis] else 0.5
+    offset = 0.5 + component_axis_offsets_3d(component)[axis]
     if grid is not None:
         coordinates = (
             np.asarray(grid.axis_edges(axis), dtype=float)[1:]

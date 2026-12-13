@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from types import SimpleNamespace
 from typing import cast
@@ -34,11 +34,6 @@ _FIELD_COMPONENTS_3D = ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
 _E_COMPONENTS_3D = ("Ex", "Ey", "Ez")
 _H_COMPONENTS_3D = ("Hx", "Hy", "Hz")
 _AXIS_POS_3D = {"z": 0, "y": 1, "x": 2}
-_STAGGERED_ALONG_AXIS = {
-    "x": {"Ex", "Hy", "Hz"},
-    "y": {"Ey", "Hx", "Hz"},
-    "z": {"Ez", "Hx", "Hy"},
-}
 
 
 def _shift_component_indices_along_axis(
@@ -146,7 +141,7 @@ def build_incident_3d_phasor_state(
             if masked:
                 mask_coord = (
                     ref_coord
-                    if comp_name in _STAGGERED_ALONG_AXIS[axis]
+                    if component_axis_offsets_3d(comp_name)[axis]
                     else plane_coord
                 )
                 if direction_sign * (coord - mask_coord) < -1e-12:
@@ -223,16 +218,17 @@ def launched_side_component_mask_3d(
     """Return a broadcast mask for the component-local launched side."""
     axis = field_profile.axis
     axis_pos = _AXIS_POS_3D[axis]
+    staggered = component_axis_offsets_3d(component)[axis]
     grid = getattr(field_profile, "grid", None)
     if grid is None or grid.metric_kind == "isotropic_uniform":
-        offset = 1.0 if component in _STAGGERED_ALONG_AXIS[axis] else 0.5
+        offset = 1.0 if staggered else 0.5
         coord = (np.arange(int(shape[axis_pos]), dtype=np.float64) + offset) * float(
             resolution
         )
     else:
         base = (
             np.asarray(grid.axis_edges(axis))[1:]
-            if component in _STAGGERED_ALONG_AXIS[axis]
+            if staggered
             else np.asarray(grid.centers(axis))
         )
         count = int(shape[axis_pos])
@@ -243,7 +239,7 @@ def launched_side_component_mask_3d(
         coord = base[:count]
     mask_coord = (
         float(field_profile.phase_ref_coord)
-        if component in _STAGGERED_ALONG_AXIS[axis]
+        if staggered
         else float(field_profile.phase_plane_coord)
     )
     launched = float(field_profile.direction_sign) * (coord - mask_coord) >= -1e-12
@@ -365,19 +361,12 @@ def shift_3d_component_index_to_local(
     component_slice: tuple[slice, slice, slice],
     field_shape: tuple[int, int, int],
 ) -> tuple:
-    out: list[int | slice] = []
-    for item, parent, dim in zip(index, component_slice, field_shape, strict=True):
+    out = []
+    normalized = normalize_3d_component_index(index, field_shape)
+    for item, parent, span in zip(index, component_slice, normalized, strict=True):
         base = int(parent.start or 0)
-        if isinstance(item, slice):
-            start, stop, step = item.indices(int(dim))
-            if step != 1:
-                raise ValueError("3D source component slices must be contiguous")
-            out.append(slice(int(start) - base, int(stop) - base))
-        else:
-            idx = int(item)
-            if idx < 0:
-                idx += int(dim)
-            out.append(idx - base)
+        lo = span.start - base
+        out.append(slice(lo, span.stop - base) if isinstance(item, slice) else lo)
     return tuple(out)
 
 
@@ -427,60 +416,36 @@ def local_3d_phasor_context(
         # Component slices add the node endpoints required by each staggering.
         # The metric crop itself needs exactly one edge more than its cells.
         grid_shape = tuple(reversed(geometry.shape))
-    lows = [int(v) for v in grid_shape]
-    highs = [0, 0, 0]
-    found = False
-
-    max_shift = int(max(1, max_shift))
-    for component, profile in field_profile.components.items():
-        index = field_profile.indices.get(component)
-        if profile is None or index is None:
+    padding = max(1, int(max_shift))
+    boxes = []
+    for name, profile in field_profile.components.items():
+        index = field_profile.indices.get(name)
+        if profile is None or index is None or isinstance(index[axis_pos], slice):
             continue
-        for shift in range(-max_shift, max_shift + 1):
-            shifted = _shift_component_indices_along_axis(
-                index,
-                axis,
-                shift,
-                field_shapes[component],
-            )
-            if shifted is None:
-                continue
-            shifted_slices = normalize_3d_component_index(
-                shifted,
-                field_shapes[component],
-            )
-            bounds = component_slices_to_cell_bbox(component, shifted_slices)
-            for dim, (lo, hi) in enumerate(bounds):
-                lows[dim] = min(lows[dim], int(lo))
-                highs[dim] = max(highs[dim], int(hi))
-            found = True
-
-    if not found:
+        # The union of the shifted supports is a single clipped interval.
+        shape = field_shapes[name]
+        plane = int(cast(int, index[axis_pos]))
+        start, stop = max(0, plane - padding), min(shape[axis_pos], plane + padding + 1)
+        if start >= stop:
+            continue
+        support = list(index)
+        support[axis_pos] = slice(start, stop)
+        spans = normalize_3d_component_index(tuple(support), shape)
+        boxes.append(component_slices_to_cell_bbox(name, spans))
+    if not boxes:
         return None
 
-    halo = 4
-    cell_bounds = cast(
-        tuple[tuple[int, int], tuple[int, int], tuple[int, int]],
-        tuple(
-            (
-                max(0, int(lo) - halo),
-                min(int(size), int(hi) + halo),
-            )
-            for lo, hi, size in zip(lows, highs, grid_shape, strict=True)
-        ),
+    # Include the four-cell stencil halo on each side.
+    z, y, x = tuple(
+        (max(0, min(s[0] for s in spans) - 4), min(n, max(s[1] for s in spans) + 4))
+        for n, spans in zip(grid_shape, zip(*boxes, strict=True), strict=True)
     )
+    cell_bounds = (z, y, x)
     component_slices = {
-        component: component_slices_from_cell_bounds(
-            component,
-            cell_bounds,  # type: ignore[arg-type]
-            field_shapes[component],
-        )
-        for component in _FIELD_COMPONENTS_3D
+        c: component_slices_from_cell_bounds(c, cell_bounds, shape)
+        for c, shape in field_shapes.items()
     }
-    if any(
-        any(int(s.stop or 0) <= int(s.start or 0) for s in slices)
-        for slices in component_slices.values()
-    ):
+    if any(s.stop <= s.start for slices in component_slices.values() for s in slices):
         return None
 
     local_geometry = None
@@ -502,95 +467,43 @@ def local_3d_phasor_context(
     if local_geometry is not None:
         local_fields.geometry = local_geometry
 
-    def local_material_attr(
-        attr: str,
-        slices: tuple[slice, slice, slice],
-    ) -> np.ndarray:
-        value = getattr(fields, attr)
-        local_shape = tuple(int(s.stop or 0) - int(s.start or 0) for s in slices)
-        if np.ndim(value) == 0:
-            arr = np.asarray(value)
-            return np.broadcast_to(arr, local_shape)
-        return np.asarray(physical_crop(value[slices]))
-
     for component, slices in component_slices.items():
-        field = getattr(fields, component)
-        shape = tuple(int(s.stop or 0) - int(s.start or 0) for s in slices)
-        setattr(
-            local_fields,
-            component,
-            np.broadcast_to(np.zeros((), dtype=field.dtype), shape),
-        )
-
-    for component, attr_prefix in (
-        ("Ex", "x"),
-        ("Ey", "y"),
-        ("Ez", "z"),
-    ):
-        slices = component_slices[component]
-        full_shape = field_shapes[component]
-        eps = local_material_attr(f"eps_{attr_prefix}", slices)
-        sig = local_material_attr(f"sig_{attr_prefix}", slices)
-        region = getattr(
-            fields,
-            f"region_{attr_prefix}",
-            (slice(None), slice(None), slice(None)),
-        )
-        setattr(local_fields, f"eps_{attr_prefix}", eps)
-        setattr(local_fields, f"sig_{attr_prefix}", sig)
-        setattr(
-            local_fields,
-            f"region_{attr_prefix}",
-            translate_region_to_local(region, slices, full_shape),
-        )
-
-    for component, attr in (
-        ("Hx", "sigma_m_hx"),
-        ("Hy", "sigma_m_hy"),
-        ("Hz", "sigma_m_hz"),
-    ):
-        setattr(
-            local_fields,
-            attr,
-            local_material_attr(attr, component_slices[component]),
-        )
+        shape = tuple(s.stop - s.start for s in slices)
+        zero = np.zeros((), dtype=getattr(fields, component).dtype)
+        setattr(local_fields, component, np.broadcast_to(zero, shape))
+        phase, a = component
+        names = ("eps_" + a, "sig_" + a) if phase == "E" else ("sigma_m_h" + a,)
+        for name in names:
+            value = getattr(fields, name)
+            crop = (
+                np.broadcast_to(np.asarray(value), shape)
+                if np.ndim(value) == 0
+                else np.asarray(physical_crop(value[slices]))
+            )
+            setattr(local_fields, name, crop)
+        if phase == "E":
+            region = getattr(
+                fields, "region_" + a, (slice(None), slice(None), slice(None))
+            )
+            local = translate_region_to_local(region, slices, field_shapes[component])
+            setattr(local_fields, "region_" + a, local)
 
     material_grid = getattr(fields, "material_grid", None)
-    tensors = getattr(fields, "yee_tensors", None)
-    if tensors is None:
-        tensors = getattr(material_grid, "yee_tensors", {})
-    tensor_crop = tuple(slice(int(lo), int(hi) + 1) for lo, hi in cell_bounds)
-    local_fields.yee_tensors = {
-        name: np.asarray(
-            values[
-                (
-                    slice(None),
-                    *(
-                        tensor_crop
-                        if name == "eps_node"
-                        else component_slices["E" + name[-1]]
-                    ),
-                )
-            ]
-        )
-        for name, values in tensors.items()
-    }
-    magnetic = getattr(fields, "magnetic_tensors", None)
-    if magnetic is None:
-        magnetic = getattr(material_grid, "magnetic_tensors", {})
-    local_fields.magnetic_tensors = {
-        name: np.asarray(values)[
-            (
-                slice(None),
-                *(
-                    cell_slice
-                    if name == "mu_cell"
-                    else component_slices["H" + name[-1]]
-                ),
-            )
-        ]
-        for name, values in magnetic.items()
-    }
+    nodes = tuple(slice(lo, hi + 1) for lo, hi in cell_bounds)
+    for family, phase, centered, box in (
+        ("yee_tensors", "E", "eps_node", nodes),
+        ("magnetic_tensors", "H", "mu_cell", cell_slice),
+    ):
+        tensors = getattr(fields, family, None)
+        if tensors is None:
+            tensors = getattr(material_grid, family, {})
+        cropped = {}
+        for name, values in tensors.items():
+            region = box if name == centered else component_slices[phase + name[-1]]
+            if phase == "H":
+                values = np.asarray(values)
+            cropped[name] = np.asarray(values[(slice(None), *region)])
+        setattr(local_fields, family, cropped)
 
     offset = (
         0.0
@@ -606,17 +519,12 @@ def local_3d_phasor_context(
         for component, index in field_profile.indices.items()
         if index is not None
     }
-    local_profile = FieldProfile3D(
-        components=field_profile.components,
-        indices=local_indices,  # type: ignore[arg-type]
-        axis=field_profile.axis,
-        direction_sign=field_profile.direction_sign,
-        omega=field_profile.omega,
-        k_axis=field_profile.k_axis,
+    local_profile = replace(
+        field_profile,
+        indices=local_indices,
         phase_ref_coord=float(field_profile.phase_ref_coord) - offset,
         phase_plane_coord=float(field_profile.phase_plane_coord) - offset,
-        grid=getattr(local_fields, "geometry", None),
-        power_weights=field_profile.power_weights,
+        grid=local_geometry,
     )
     return local_profile, local_fields, component_slices
 
