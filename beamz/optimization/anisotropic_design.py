@@ -316,31 +316,16 @@ class AnisotropicDesignBinding:
                 "non-symmetric or off-diagonal-conductive media."
             )
         coefficients = program.coefficients
-        updates = {}
-        from beamz.simulation.kernels import precompute_e_update_coefficients
+        if not coefficients.e_inverse_offdiagonal.size:
+            from beamz.simulation.differentiable import _bind_permittivity
 
-        grid, config = program.grid, program.config
-        full = coefficients.e_inverse_offdiagonal.size
+            values = ((c, supports[c][_axis_index(c)]) for c in self.components)
+            return _bind_permittivity(program, values)
+        updates = {}
         for c in self.components:
-            axis = c[-1]
-            if full:
-                inverse = inverse_permittivity_components(supports[c], xp=jnp)
-                updates[f"e_inverse_diagonal_{axis}"] = inverse[..., _axis_index(c)]
-                continue
-            eps = supports[c][_axis_index(c)]
-            if config.is_3d:
-                updates[f"e_permittivity_{axis}"] = eps
-            else:
-                decay, source = precompute_e_update_coefficients(
-                    grid.component_shapes[c],
-                    getattr(grid, "sig_" + axis),
-                    eps,
-                    config.dt,
-                    getattr(grid, "region_" + axis),
-                )
-                updates["e_decay_" + axis] = decay
-                updates["e_source_" + axis] = source
-        if full and self.coupled:
+            inverse = inverse_permittivity_components(supports[c], xp=jnp)
+            updates["e_inverse_diagonal_" + c[-1]] = inverse[..., _axis_index(c)]
+        if self.coupled:
             inverse = inverse_permittivity_components(supports["Node"], xp=jnp)
             updates["e_inverse_offdiagonal"] = inverse[..., 3:]
         return coefficients._replace(**updates)

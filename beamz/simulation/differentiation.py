@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 import operator
 from dataclasses import replace
+from functools import partial
 from types import MappingProxyType
 
 import jax
@@ -67,17 +68,16 @@ def _checkpoint_interval(value, program):
             return max(1, math.isqrt(num_steps))
         # The material VJP replays H and electric CPML history. A boundary
         # checkpoint keeps both field phases and both sets of CPML memories.
-        fields = program.grid
-        h_values = sum(math.prod(getattr(fields, f"H{axis}").shape) for axis in "xyz")
-        e_values = sum(math.prod(getattr(fields, f"E{axis}").shape) for axis in "xyz")
-        h_cpml = sum(
-            math.prod(term.slab.shape) for term in program.boundary.cpml.h_terms
-        )
-        e_cpml = sum(
-            math.prod(term.slab.shape) for term in program.boundary.cpml.e_terms
-        )
-        boundary_values = h_values + e_values + h_cpml + e_cpml
-        replay_values = h_values + e_cpml
+        cpml = program.boundary.cpml
+
+        def size(phase: str, terms: tuple) -> int:
+            fields = sum(
+                math.prod(getattr(program.grid, phase + a).shape) for a in "xyz"
+            )
+            return fields + sum(math.prod(term.slab.shape) for term in terms)
+
+        replay_values = size("H", cpml.e_terms)
+        boundary_values = replay_values + size("E", cpml.h_terms)
         return min(
             range(1, min(num_steps, CUDA_GRAPH_MAX_STEPS) + 1),
             key=lambda interval: (
@@ -113,7 +113,9 @@ def build_differentiable_scan(program: CompiledProgram, *, checkpoint_interval=N
 
 def _build_differentiable_scan(program: CompiledProgram, checkpoint_interval):
     cfg = program.config
-    if cfg.backend != "jax" and program.coefficients.e_inverse_offdiagonal.size:
+    cuda = cfg.backend != "jax"
+    dispersion = program.dispersion
+    if cuda and program.coefficients.e_inverse_offdiagonal.size:
         raise ValueError("Full-tensor CUDA autodiff requires backend='jax'.")
     distributed = program.sharding.layout.enabled
     if distributed:
@@ -122,11 +124,7 @@ def _build_differentiable_scan(program: CompiledProgram, checkpoint_interval):
         validate(program)
         if checkpoint_interval == 0:
             raise ValueError("Sharded autodiff requires checkpointing")
-    if (
-        cfg.backend != "jax"
-        and program.dispersion is not None
-        and program.dispersion.anisotropic is not None
-    ):
+    if cuda and dispersion is not None and dispersion.anisotropic is not None:
         raise ValueError(
             "Differentiating tensor permeability or tensor-pole media requires "
             "backend='jax'."
@@ -134,29 +132,19 @@ def _build_differentiable_scan(program: CompiledProgram, checkpoint_interval):
     if cfg.num_steps < 1:
         raise ValueError("Differentiable execution requires at least one timestep")
     interval = _checkpoint_interval(checkpoint_interval, program)
-    if program.dispersion is not None and (
-        program.dispersion.regions or program.dispersion.interfaces
-    ):
+    if dispersion is not None and (dispersion.regions or dispersion.interfaces):
         raise ValueError(
             "Differentiable material binding requires nondispersive materials"
         )
-    if cfg.backend != "jax" and cfg.cuda_storage_axes != (0, 1, 2) and not distributed:
+    native = cuda and not distributed
+    if native and cfg.cuda_storage_axes != (0, 1, 2):
         raise ValueError("CUDA autodiff requires BEAMZ_CUDA_STORAGE_AXES=012")
-    # Differentiable fields use contiguous logical Yee supports. Forward-only
-    # padding and temporal schedules do not define native adjoint layouts.
-    forward_only_flags = (
-        CUDA_FIELD_PAD32
-        | CUDA_FIELD_PAD64
-        | CUDA_FIELD_PAD_Y8
-        | CUDA_TEMPORAL_PAIR
-        | CUDA_CPML_PAIR
-    )
-    config = (
-        replace(cfg, cuda_flags=cfg.cuda_flags & ~forward_only_flags)
-        if cfg.backend != "jax"
-        else cfg
-    )
-    context = _step_context(program, config, differentiable=True)
+    # Adjoint layouts use logical Yee supports without forward-only padding or pairing.
+    if cuda:
+        pad = CUDA_FIELD_PAD32 | CUDA_FIELD_PAD64 | CUDA_FIELD_PAD_Y8
+        forward_only = pad | CUDA_TEMPORAL_PAIR | CUDA_CPML_PAIR
+        cfg = replace(cfg, cuda_flags=cfg.cuda_flags & ~forward_only)
+    context = _step_context(program, cfg, differentiable=True)
     update_kernel = (
         jax_sharding.select_kernel()
         if jax_sharding.supported(program, differentiable=True)
@@ -164,18 +152,18 @@ def _build_differentiable_scan(program: CompiledProgram, checkpoint_interval):
     )
     source_count = max((spec.source_index for spec in program.sources), default=-1) + 1
 
+    monitors = program.monitors
+    split = not distributed and any(mon.dft_enabled for mon in monitors)
+    values = tuple(mon.dft_value_slice for mon in monitors) if split else ()
+    weights = tuple(mon.dft_weight_slice for mon in monitors) if split else ()
+
     def split_dft(state):
-        if distributed:
+        if not split:
             return state
-        if not any(mon.dft_enabled for mon in program.monitors):
-            return state
-        values = tuple(mon.dft_value_slice for mon in program.monitors)
         return state._replace(
             dft_vec_re=tuple(state.dft_vec_re[key] for key in values),
             dft_vec_im=tuple(state.dft_vec_im[key] for key in values),
-            dft_weight_sum=tuple(
-                state.dft_weight_sum[mon.dft_weight_slice] for mon in program.monitors
-            ),
+            dft_weight_sum=tuple(state.dft_weight_sum[key] for key in weights),
         )
 
     def pack_dft(state):
@@ -188,7 +176,6 @@ def _build_differentiable_scan(program: CompiledProgram, checkpoint_interval):
         )
 
     native_step = None
-    native = cfg.backend != "jax" and not distributed
     if native:
         from beamz.simulation.cuda.differentiation import build_native_step
 
@@ -210,9 +197,8 @@ def _build_differentiable_scan(program: CompiledProgram, checkpoint_interval):
             )
             state = _scan_layout(state, program, cpml=True, dft=bool(program.monitors))
         state = split_dft(state)
-        if source_amplitudes is None:
-            sources = program.sources
-        else:
+        sources = program.sources
+        if source_amplitudes is not None:
             amplitudes = jnp.asarray(source_amplitudes)
             if amplitudes.shape != (source_count,):
                 raise ValueError(f"source_amplitudes must have shape {(source_count,)}")
@@ -236,36 +222,27 @@ def _build_differentiable_scan(program: CompiledProgram, checkpoint_interval):
             ), None
 
         def block(length: int):
-            # Each native graph has its own VJP. JAX replays a checkpointed
-            # scan of the same length, including a possible short final block.
-            if native_step is not None:
-                advance = native_step.for_steps(length) if interval else native_step
+            # Scans and native graphs use the same (carry, None) block interface,
+            # including the shortened final block.
+            if native_step is None:
+                scan = partial(jax.lax.scan, step, length=length)
+                return jax.checkpoint(scan, prevent_cse=False)
+            advance = native_step.for_steps(length) if interval else native_step
 
-                def run_native(carry):
-                    return advance(
-                        carry,
-                        coefficients,
-                        ctx,
-                        observation_origin,
-                        carry.current_step - initial_step,
-                    )
+            def run_native(carry, _):
+                offset = carry.current_step - initial_step
+                return advance(
+                    carry, coefficients, ctx, observation_origin, offset
+                ), None
 
-                return run_native
-
-            def scan(carry):
-                return jax.lax.scan(step, carry, None, length=length)[0]
-
-            return jax.checkpoint(scan, prevent_cse=False)
+            return run_native
 
         if not interval and native_step is None:
             return pack_dft(jax.lax.scan(step, state, None, length=cfg.num_steps)[0])
         chunks, tail = divmod(cfg.num_steps, interval or 1)
-        advance_block = block(interval or 1)
-        out = jax.lax.scan(
-            lambda carry, _: (advance_block(carry), None), state, None, length=chunks
-        )[0]
+        out, _ = jax.lax.scan(block(interval or 1), state, None, length=chunks)
         if tail:
-            out = block(tail)(out)
+            out, _ = block(tail)(out, None)
         if distributed:
             out = _scan_layout(
                 out, program, cpml=True, dft=bool(program.monitors), assemble=True

@@ -33,60 +33,61 @@ def topology_yee_permittivity(program, permittivity, mask):
     preserves reflection symmetry and positive material bounds; JAX applies its
     exact transpose when returning gradients to design cells.
     """
-    values = []
-    density_dtype = jnp.asarray(permittivity).dtype
-    selected = jnp.asarray(mask, dtype=density_dtype)
-    for component, axis in zip(("Ex", "Ey", "Ez"), "xyz", strict=True):
-        if program.sharding.layout.enabled:
-            from beamz.simulation import sharding
-            from beamz.simulation.distributed_differentiation import sample_material
+    from beamz.simulation import sharding
+    from beamz.simulation.distributed_differentiation import sample_material
 
-            fraction = sample_material(program, selected, component)
-            sampled = sample_material(program, selected * permittivity, component)
-            # Fixed host recipes must be placed eagerly even when the topology
-            # map is traced; region placement performs bounded device transfers.
+    layout = program.sharding.layout
+    selected = jnp.asarray(mask, dtype=jnp.asarray(permittivity).dtype)
+    weighted = selected * permittivity
+
+    def sample(values, component: str):
+        if layout.enabled:
+            return sample_material(program, values, component)
+        return _cell_centers_to_yee(values, component, program.config.polarization_2d)
+
+    values = []
+    for axis in "xyz":
+        component = "E" + axis
+        fixed = getattr(program.grid, "eps_" + axis)
+        if layout.enabled:
+            # Place the fixed host recipe eagerly, even during tracing.
             with jax.ensure_compile_time_eval():
-                fixed = sharding.place_tree(
-                    program,
-                    sharding._pad_high_to_shape(
-                        getattr(program.grid, f"eps_{axis}"),
-                        program.sharding.layout.padded_shapes[component],
-                        pad_value=1,
-                    ),
-                )
-        else:
-            pol = program.config.polarization_2d
-            fraction = _cell_centers_to_yee(selected, component, pol)
-            sampled = _cell_centers_to_yee(selected * permittivity, component, pol)
-            fixed = getattr(program.grid, f"eps_{axis}")
-        values.append(sampled + (1.0 - fraction) * fixed)
+                shape = layout.padded_shapes[component]
+                padded = sharding._pad_high_to_shape(fixed, shape, pad_value=1)
+                fixed = sharding.place_tree(program, padded)
+        fraction = sample(selected, component)
+        values.append(sample(weighted, component) + (1.0 - fraction) * fixed)
     return tuple(values)
 
 
 def topology_coefficients(program, permittivity, mask):
     """Bind scalar design permittivity to an existing execution plan."""
+    values = topology_yee_permittivity(program, permittivity, mask)
+    components = zip(("Ex", "Ey", "Ez"), values, strict=True)
+    return _bind_permittivity(
+        program, components, lossless=program.config.backend != "jax"
+    )
+
+
+def _bind_permittivity(program, components, *, lossless: bool = False):
+    """Update active E sites only, preserving every other compiled coefficient."""
+    grid, cfg = program.grid, program.config
     updates = {}
-    for axis, component, eps in zip(
-        "xyz",
-        ("Ex", "Ey", "Ez"),
-        topology_yee_permittivity(program, permittivity, mask),
-        strict=True,
-    ):
-        if program.config.is_3d:
-            updates[f"e_permittivity_{axis}"] = eps
-            if program.config.backend == "jax":
+    for component, eps in components:
+        axis = component[-1]
+        if cfg.is_3d:
+            updates["e_permittivity_" + axis] = eps
+            if not lossless:
                 continue
         decay, source = precompute_e_update_coefficients(
-            shape=program.grid.component_shapes[component],
-            conductivity=getattr(program.grid, f"sig_{axis}"),
-            permittivity=eps,
-            dt=program.config.dt,
-            region=getattr(program.grid, f"region_{axis}"),
+            grid.component_shapes[component],
+            getattr(grid, "sig_" + axis),
+            eps,
+            cfg.dt,
+            getattr(grid, "region_" + axis),
         )
-        updates[f"e_decay_{axis}"] = (
-            decay if program.config.backend == "jax" else jnp.float32(1.0)
-        )
-        updates[f"e_source_{axis}"] = source
+        updates["e_decay_" + axis] = jnp.float32(1.0) if lossless else decay
+        updates["e_source_" + axis] = source
     return program.coefficients._replace(**updates)
 
 
