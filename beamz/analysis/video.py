@@ -8,11 +8,11 @@ from typing import Any
 
 import numpy as np
 
-from beamz.analysis._coordinates import monitor_plane_coordinates_3d
+from beamz.analysis._coordinates import (
+    _component_coordinates,
+    monitor_plane_coordinates_3d,
+)
 from beamz.lattice import (
-    component_coordinates_2d_um,
-    component_coordinates_3d_um,
-    component_coordinates_rectilinear,
     coordinates_in_public_frame,
     plane_axes_3d,
 )
@@ -139,48 +139,26 @@ def _video_data(results, recording, *, field, plane, index):
                 f"Recorded {field!r} frame shape {frames.shape[1:]} does not match "
                 f"the monitor plane {(coord0.size, coord1.size)}."
             )
-        if region is not None and metadata.grid is not None:
-            horizontal_interval = region.axis_interval(horizontal)
-            vertical_interval = region.axis_interval(vertical)
-            assert horizontal_interval is not None and vertical_interval is not None
-            horizontal_edges = metadata.grid.axis_edges(horizontal)
-            vertical_edges = metadata.grid.axis_edges(vertical)
-            x_extent = (
-                horizontal_edges[int(horizontal_interval.start)] / _UM
-                - offset_by_axis[horizontal],
-                horizontal_edges[int(horizontal_interval.stop)] / _UM
-                - offset_by_axis[horizontal],
+
+        def bounds(axis: str, coordinates: np.ndarray) -> tuple[float, float]:
+            offset = offset_by_axis[axis]
+            if metadata.grid is None:
+                return _axis_extent(
+                    coordinates / _UM - offset, fallback_step=resolution_um
+                )
+            interval = region.axis_interval(axis)
+            assert interval is not None
+            edges = metadata.grid.axis_edges(axis)
+            return float(edges[interval.start] / _UM - offset), float(
+                edges[interval.stop] / _UM - offset
             )
-            y_extent = (
-                vertical_edges[int(vertical_interval.start)] / _UM
-                - offset_by_axis[vertical],
-                vertical_edges[int(vertical_interval.stop)] / _UM
-                - offset_by_axis[vertical],
-            )
-        else:
-            x_extent = _axis_extent(
-                coord1 / _UM - offset_by_axis[horizontal],
-                fallback_step=resolution_um,
-            )
-            y_extent = _axis_extent(
-                coord0 / _UM - offset_by_axis[vertical],
-                fallback_step=resolution_um,
-            )
-        plane_position = (
-            float(region.plane_coord)
-            if region is not None
-            else float(monitor.plane_position)
-        )
-        position_um = plane_position / _UM - offset_by_axis[normal]
+
+        extent = (*bounds(horizontal, coord1), *bounds(vertical, coord0))
+        position_um = region.plane_coord / _UM - offset_by_axis[normal]
         return _VideoData(
             frames,
             times,
-            (
-                float(x_extent[0]),
-                float(x_extent[1]),
-                float(y_extent[0]),
-                float(y_extent[1]),
-            ),
+            extent,
             horizontal,
             vertical,
             f"{normal}={position_um:.3g} um",
@@ -203,81 +181,31 @@ def _video_data(results, recording, *, field, plane, index):
             )
         selected_index %= frames.shape[frame_axis]
         frames = np.take(frames, selected_index, axis=frame_axis)
-        local_coordinates = (
-            {
-                axis: values / _UM
-                for axis, values in component_coordinates_rectilinear(
-                    field, metadata.grid
-                ).items()
-            }
-            if metadata.grid is not None
-            else component_coordinates_3d_um(
-                field,
-                metadata.fields.grid_shape,
-                resolution_um,
-            )
-        )
-        coordinates = coordinates_in_public_frame(local_coordinates, offsets_um)
         vertical, horizontal = plane_axes_3d(normal)
-        x_extent = _axis_extent(
-            coordinates[horizontal],
-            fallback_step=resolution_um,
-        )
-        y_extent = _axis_extent(
-            coordinates[vertical],
-            fallback_step=resolution_um,
-        )
-        position_um = coordinates[normal][selected_index]
-        return _VideoData(
-            frames,
-            times,
-            (*x_extent, *y_extent),
-            horizontal,
-            vertical,
-            f"{normal}={position_um:.3g} um",
-        )
+    else:
+        if frames.ndim != 3:
+            raise ValueError(
+                f"Full-domain 2D frames must have rank 3, got {frames.shape}."
+            )
+        horizontal, vertical = metadata.plane_2d
 
-    if frames.ndim != 3:
-        raise ValueError(f"Full-domain 2D frames must have rank 3, got {frames.shape}.")
-    vertical, horizontal = {
-        "xy": ("y", "x"),
-        "xz": ("z", "x"),
-        "yz": ("z", "y"),
-    }[metadata.plane_2d]
-    local_coordinates = (
-        {
-            axis: values / _UM
-            for axis, values in component_coordinates_rectilinear(
-                field,
-                metadata.grid,
-                plane=metadata.plane_2d,
-                polarization=metadata.polarization_2d,
-            ).items()
-        }
-        if metadata.grid is not None
-        else component_coordinates_2d_um(
-            field,
-            metadata.fields.grid_shape,
-            resolution_um,
-            metadata.plane_2d,
-            metadata.polarization_2d,
-        )
+    local = _component_coordinates(
+        field,
+        metadata.fields.grid_shape,
+        resolution_um,
+        metadata.grid,
+        plane="" if metadata.is_3d else metadata.plane_2d,
+        polarization=metadata.polarization_2d,
+        unit=_UM,
     )
-    coordinates = coordinates_in_public_frame(local_coordinates, offsets_um)
-    x_extent = _axis_extent(
-        coordinates[horizontal],
-        fallback_step=resolution_um,
-    )
-    y_extent = _axis_extent(
-        coordinates[vertical],
-        fallback_step=resolution_um,
-    )
+    coordinates = coordinates_in_public_frame(local, offsets_um)
+    x_extent = _axis_extent(coordinates[horizontal], fallback_step=resolution_um)
+    y_extent = _axis_extent(coordinates[vertical], fallback_step=resolution_um)
+    label = None
+    if metadata.is_3d:
+        label = f"{normal}={coordinates[normal][selected_index]:.3g} um"
     return _VideoData(
-        frames,
-        times,
-        (*x_extent, *y_extent),
-        horizontal,
-        vertical,
+        frames, times, (*x_extent, *y_extent), horizontal, vertical, label
     )
 
 

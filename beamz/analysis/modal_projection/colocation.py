@@ -7,16 +7,19 @@ from typing import Any
 
 import numpy as np
 
-from beamz.analysis.data import AnalysisData, static_fields
+from beamz.analysis._coordinates import _component_coordinates
 from beamz.const import µm
 from beamz.devices.modes.fields import _normalize_profiles
 from beamz.lattice import (
-    component_coordinates_3d_um,
-    component_coordinates_rectilinear,
     normal_plane_wave_transfer,
 )
 
-from .geometry import _monitor_component_plane_coords_3d, _plane_axes_for_port_axis
+from .geometry import (
+    _analysis_grid,
+    _grid_shape,
+    _monitor_component_plane_coords_3d,
+    _plane_axes_for_port_axis,
+)
 
 
 def _interpolate_plane_matrix_2d(
@@ -125,26 +128,13 @@ def _colocate_field_components_to_projection_3d(
 
 
 def _component_index_plane_coords_3d(sim, component, index, axis):
-    if isinstance(sim, AnalysisData):
-        grid_shape = sim.coordinates.fields.grid_shape
-        grid = sim.coordinates.grid
-    else:
-        fields = static_fields(sim)
-        grid = getattr(fields, "geometry", None)
-        grid_shape = getattr(fields, "grid_shape", None)
-        if grid_shape is None:
-            grid_shape = np.asarray(fields.permittivity).shape
-    if grid is None or grid.metric_kind == "isotropic_uniform":
-        coords = {
-            name: values * float(µm)
-            for name, values in component_coordinates_3d_um(
-                component,
-                tuple(int(v) for v in grid_shape),
-                float(sim.resolution / µm),
-            ).items()
-        }
-    else:
-        coords = component_coordinates_rectilinear(component, grid)
+    grid = _analysis_grid(sim)
+    coords = _component_coordinates(
+        component,
+        _grid_shape(sim),
+        float(sim.resolution / µm),
+        None if grid is None or grid.metric_kind == "isotropic_uniform" else grid,
+    )
     axis0, axis1 = _plane_axes_for_port_axis(axis)
     axis_indices = {"z": index[0], "y": index[1], "x": index[2]}
     coord0 = np.asarray(coords[axis0][axis_indices[axis0]], dtype=np.float64)

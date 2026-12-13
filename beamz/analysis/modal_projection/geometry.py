@@ -6,13 +6,12 @@ from typing import Any, cast
 
 import numpy as np
 
+from beamz.analysis._coordinates import _component_coordinates
 from beamz.analysis.data import AnalysisData, static_fields
 from beamz.const import LIGHT_SPEED, µm
 from beamz.design.grid import Axis
 from beamz.devices._placement import snap_plane_region_grid
 from beamz.lattice import (
-    component_coordinates_3d_um,
-    component_coordinates_rectilinear,
     yee_plane_coordinates_3d,
 )
 
@@ -276,15 +275,9 @@ def _monitor_component_plane_coords_3d(
         _clamp_monitor_grid_index(index, limit)
         for index, limit in zip(indices, field_shape, strict=True)
     )
-    if grid is None:
-        coords = {
-            name: values * float(µm)
-            for name, values in component_coordinates_3d_um(
-                component, _grid_shape(sim), float(sim.resolution / µm)
-            ).items()
-        }
-    else:
-        coords = component_coordinates_rectilinear(component, grid)
+    coords = _component_coordinates(
+        component, _grid_shape(sim), float(sim.resolution / µm), grid
+    )
     axis0, axis1 = _plane_axes_for_port_axis(axis)
     axis_slices: dict[str, Any] = dict(zip(("z", "y", "x"), indices, strict=True))
     common0, common1 = _monitor_common_plane_shape_3d(sim, monitor)
