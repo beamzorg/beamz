@@ -23,6 +23,7 @@ from beamz.lattice import component_axis_offsets_3d
 
 from . import _sampling
 from ._cache import _SolveCache
+from ._sampling import _axis_edges
 from ._symmetry import material_symmetric, mirror_closed, project_mode_symmetry
 from ._yee import (
     refine_x_mode_at_fixed_beta,
@@ -1067,13 +1068,6 @@ def _solver_axes_for_axis(axis: AxisName) -> tuple[AxisName, AxisName]:
         tuple[AxisName, AxisName],
         tuple(value for value in _AXIS_NAMES if value != axis),
     )
-
-
-def _axis_edges(spec: ModePlaneSpec, axis: AxisName) -> np.ndarray:
-    count = spec.grid_shape["zyx".index(axis)]
-    if spec.grid is None:
-        return np.arange(count + 1, dtype=float) * float(spec.resolution)
-    return np.asarray(spec.grid.axis_edges(axis), dtype=float)
 
 
 def _tukey(count: int, alpha: float) -> np.ndarray:

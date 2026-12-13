@@ -8,6 +8,7 @@ import numpy as np
 
 from beamz._region_array import any_nonzero
 from beamz.design.material_views import mode_port_folding, static_material_grid
+from beamz.devices.modes._sampling import _center_nodes
 from beamz.devices.modes.discrete import DiscreteMode, _SolverMode
 from beamz.devices.modes.plane import TENSOR_MODE_NORMAL_HALO, mode_plane_normal_bounds
 from beamz.devices.modes.specs import ModeData
@@ -86,19 +87,30 @@ def solve_tensor_mode_plane(
             if medium.electric_poles and np.any(active):
                 corrections.append((medium, active, weight[active]))
 
-    def collocated(mode: _SolverMode | DiscreteMode) -> np.ndarray:
+    def bounds(mode: _SolverMode | DiscreteMode) -> tuple[slice, ...]:
+        if not isinstance(mode, _SolverMode):
+            index = mode.component_indices["E" + axis]
+            return tuple(
+                slice(s.start, s.stop - 1) for s in index if isinstance(s, slice)
+            )
+        limits = []
+        for name, edges in zip(transverse, mode.grid_edges, strict=True):
+            values = grid.axis_edges(name)
+            lo, hi = (int(np.argmin(abs(values - v))) for v in (edges[0], edges[-1]))
+            limits.append(slice(lo, hi))
+        return tuple(limits)
+
+    def sample(mode: _SolverMode | DiscreteMode, out: np.ndarray) -> None:
         if isinstance(mode, _SolverMode):
-            return np.stack([mode.fields[name] for name in _FIELD_COMPONENTS])
-        profiles = unit_launch_profiles(mode)
-        for name in _FIELD_COMPONENTS:
-            offsets = component_axis_offsets_3d(name)
-            for dimension, a in enumerate(transverse):
-                if offsets[a] == 0:
-                    nodes = np.moveaxis(profiles[name], dimension, 0)
-                    profiles[name] = np.moveaxis(
-                        0.5 * (nodes[:-1] + nodes[1:]), 0, dimension
-                    )
-        return np.stack([profiles[name] for name in _FIELD_COMPONENTS])
+            fields = mode.fields
+        else:
+            fields = unit_launch_profiles(mode)
+            for name in _FIELD_COMPONENTS:
+                offsets = component_axis_offsets_3d(name)
+                for dimension, a in enumerate(transverse):
+                    if offsets[a] == 0:
+                        fields[name] = _center_nodes(fields[name], dimension)
+        np.stack([fields[name] for name in _FIELD_COMPONENTS], out=out)
 
     solver_only = field_representation == "solver"
     folding = mode_port_folding(materials, port)
@@ -107,9 +119,11 @@ def solve_tensor_mode_plane(
     eps = np.broadcast_to(background, (len(frequencies), *background.shape))
     if corrections:
         eps = eps.copy()
-    neffs, fields, diagnostics = [], [], []
+    neffs = np.empty((len(frequencies), spec.num_modes), complex)
+    diagnostics = []
+    samples = None
     crop: tuple[slice, ...] = ()
-    for frequency, profile in zip(frequencies, eps, strict=True):
+    for i, (frequency, profile) in enumerate(zip(frequencies, eps, strict=True)):
         view = materials
         if folding is not None:
             view = static_material_grid(materials, frequency, folding=folding)
@@ -131,49 +145,40 @@ def solve_tensor_mode_plane(
             height=spans[1],
             num_modes=spec.num_modes,
         )
-        modes = [solve_plane(mode_index=i) for i in range(spec.num_modes)]
-        if not fields:
-            if isinstance(modes[0], _SolverMode):
-                limits = []
-                for name, edges in zip(transverse, modes[0].grid_edges, strict=True):
-                    axis_edges = grid.axis_edges(name)
-                    lo, hi = (
-                        int(np.argmin(abs(axis_edges - v)))
-                        for v in (edges[0], edges[-1])
-                    )
-                    limits.append(slice(lo, hi))
-                crop = tuple(limits)
-            else:
-                index = modes[0].component_indices["E" + axis]
-                crop = tuple(
-                    slice(s.start, s.stop - 1) for s in index if isinstance(s, slice)
-                )
-        neffs.append([mode.neff for mode in modes])
-        fields.append([collocated(mode) for mode in modes])
-        contract = "solver_preview"
+        info = []
+        for j in range(spec.num_modes):
+            mode = solve_plane(mode_index=j)
+            if samples is None:
+                crop = bounds(mode)
+                shape = tuple(s.stop - s.start for s in crop)
+                samples = np.empty((*neffs.shape, 6, *shape), complex)
+            sample(mode, samples[i, j])
+            neffs[i, j] = mode.neff
+            info.append(mode.diagnostics)
+            del mode
+        contract = "solver"
         if not solver_only:
-            kind = "discrete_tensor" if view.uses_full_permittivity else "discrete"
-            contract = kind + "_preview"
-        info = tuple(mode.diagnostics for mode in modes)
-        diagnostics.append({**info[0], "contract": contract, "modes": info})
+            contract = "discrete_tensor" if view.uses_full_permittivity else "discrete"
+        diagnostics.append(
+            {**info[0], "contract": contract + "_preview", "modes": tuple(info)}
+        )
         # Release the per-frequency basis and folded volume.
-        del modes, solve_plane, view
+        del solve_plane, view
 
         for medium, active, weight in corrections:
             with np.errstate(divide="ignore", invalid="ignore"):
                 chi = medium.permittivity_tensor(frequency) - medium.permittivity_matrix
             profile[active] += weight * np.trace(chi).real / 3
-    if not fields:
+    if samples is None:
         raise IndexError("No mode frequencies to preview")
     edges = tuple(
         np.asarray(grid.axis_edges(a))[s.start : s.stop + 1] - offset["xyz".index(a)]
         for a, s in zip(transverse, crop, strict=True)
     )
 
-    samples = np.asarray(fields)
     return ModeData(
         frequencies=frequencies,
-        neffs=np.asarray(neffs),
+        neffs=neffs,
         e_fields=samples[:, :, :3],
         h_fields=samples[:, :, 3:],
         eps_profiles=eps[(slice(None), *crop)],
