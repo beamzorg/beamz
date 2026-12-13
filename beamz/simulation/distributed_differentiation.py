@@ -5,11 +5,15 @@ from functools import partial
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.sharding import PartitionSpec as P
 
 from beamz.lattice import component_axis_offsets_3d
 from beamz.simulation import distributed_monitors, sharding
-from beamz.simulation.distributed import exchange_halos
+from beamz.simulation.distributed import (
+    MESH_AXIS,
+    exchange_halos,
+    field_spec,
+    shard_map,
+)
 
 
 def validate(program):
@@ -91,18 +95,14 @@ def sample_material(program, value, component):
     """Interpolate owning cells plus one halo, including the exact transpose."""
     plan = program.sharding
     axis, count = plan.layout.axis, plan.layout.num_devices
-    spec = P(*("fdtd" if d == axis else None for d in range(3)))
+    spec = field_spec(axis)
     logical = program.grid.permittivity.shape
     shape = plan.layout.padded_shapes[component]
     offsets = component_axis_offsets_3d(component)
-    try:
-        shard_map = jax.shard_map
-    except AttributeError:
-        from jax.experimental.shard_map import shard_map
 
     @partial(shard_map, mesh=plan.mesh, in_specs=spec, out_specs=spec)
     def sample(local):
-        origin = jax.lax.axis_index("fdtd") * local.shape[axis]
+        origin = jax.lax.axis_index(MESH_AXIS) * local.shape[axis]
         result = exchange_halos(local, axis=axis, num_devices=count, upper=False)
         for d, name in enumerate("zyx"):
             positions = jnp.arange(shape[d] // count if d == axis else shape[d])

@@ -37,6 +37,7 @@ from beamz.simulation.boundary_masks import compact_boundary_masks
 from beamz.simulation.model import (
     AutoTermination,
     CompiledProgram,
+    RunConfig,
     SimulationState,
     UpdateCoefficients,
     _copy_initial_field,
@@ -683,24 +684,64 @@ def build_step_context(
     program, *, donate_state: bool = False, low_memory: bool | str = ""
 ):
     """Bind the shared source, boundary, and memory plan for one timestep."""
-    cfg = program.config
+    return _step_context(
+        program, program.config, donate_state=donate_state, low_memory=low_memory
+    )
+
+
+def _step_context(
+    program: CompiledProgram,
+    cfg: RunConfig,
+    *,
+    donate_state: bool = False,
+    low_memory: bool | str = "",
+    differentiable: bool = False,
+) -> update_runtime.CompiledStepContext:
+    # Single-device AD binds dynamic sources and uses the logical boundary and
+    # storage layout. Sharded AD retains the distributed capacity and mask plan.
+    logical = differentiable and not program.sharding.layout.enabled
     boundary = program.boundary
-    if cfg.backend == "jax" or cfg.sharding.enabled:
+    if not logical and (cfg.backend == "jax" or cfg.sharding.enabled):
         boundary = compact_boundary_masks(boundary)
+    if isinstance(low_memory, str):
+        low_memory = not logical and cuda_capacity_schedule(
+            program, donate_state=donate_state
+        )
     return update_runtime.CompiledStepContext(
         config=cfg,
         boundary=boundary,
-        source_batches=compiled_source_batches(program.sources),
+        source_batches=None
+        if differentiable
+        else compiled_source_batches(program.sources),
         metrics=program.metrics,
         resolution=float(cfg.resolution),
         dt=float(cfg.dt),
         dt_scalar=jnp.asarray(cfg.dt, dtype=jnp.float32),
         is_3d=cfg.is_3d,
-        sharding_plan=program.sharding,
-        low_memory=cuda_capacity_schedule(program, donate_state=donate_state)
-        if isinstance(low_memory, str)
-        else low_memory,
+        differentiable=differentiable,
+        sharding_plan=None if logical else program.sharding,
+        low_memory=low_memory,
     )
+
+
+def _scan_layout(
+    state: SimulationState,
+    program: CompiledProgram,
+    *,
+    cpml: bool,
+    dft: bool,
+    assemble: bool = False,
+) -> SimulationState:
+    """Convert the two independent recorder and absorber banks at scan boundaries."""
+    if cpml:
+        from beamz.simulation.distributed import scan_local_cpml
+
+        state = scan_local_cpml(state, program, assemble=assemble)
+    if dft:
+        from beamz.simulation.distributed_monitors import scan_local_dft
+
+        state = scan_local_dft(state, program, assemble=assemble)
+    return state
 
 
 def _scan_steps(
@@ -854,12 +895,7 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
         on_grid = jnp.abs(state.t - grid_time) <= clock_tolerance
         observation_origin = cast(jax.Array, jnp.where(on_grid, t0, state.t))
         observation_offset = cast(jax.Array, jnp.where(on_grid, state.current_step, 0))
-        if local_dft:
-            state = distributed_monitors.scan_local_dft(state, program)
-        if local_cpml:
-            from beamz.simulation.distributed import scan_local_cpml
-
-            state = scan_local_cpml(state, program)
+        state = _scan_layout(state, program, cpml=local_cpml, dft=local_dft)
         # Compute differentiable material scales once per invocation. Expressing
         # the lossy update as an increment avoids a field-sized division each step.
         if (
@@ -970,13 +1006,9 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
                     scan_out = advance(scan_out, tail, full * limit)
         else:
             scan_out = _scan_steps(step, state, cfg, checkpoint_interval)
-        if local_cpml:
-            scan_out = scan_local_cpml(scan_out, program, assemble=True)
-        if local_dft:
-            scan_out = distributed_monitors.scan_local_dft(
-                scan_out, program, assemble=True
-            )
-        return scan_out
+        return _scan_layout(
+            scan_out, program, cpml=local_cpml, dft=local_dft, assemble=True
+        )
 
     # Buffer donation is an explicit ownership transfer. The default executable
     # preserves its input state; callers may opt into the lower-memory variant when
