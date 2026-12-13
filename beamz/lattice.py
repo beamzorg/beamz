@@ -664,35 +664,23 @@ def _pad_with_boundary_ghosts(
             f"Logical boundary size {logical_size} is invalid for shape {array.shape}."
         )
 
-    def region(start, stop):
-        indices = [slice(None)] * array.ndim
-        indices[axis] = slice(start, stop)
-        return array[tuple(indices)]
-
-    physical = region(0, logical_size)
-    padding = region(logical_size, None)
-
-    def face(index):
-        if array.ndim == 2:
-            return region(index, index + 1)
-        return jnp.take(physical, jnp.array([index]), axis)
-
-    edges = (("front", "back"), ("bottom", "top"), ("left", "right"))
-    low_edge, high_edge = edges[axis - array.ndim]
+    # Work on the physical span only. Padded 3D shards keep their trailing cells.
+    along = jnp.moveaxis(array, axis, 0)
+    physical = along[:logical_size]
+    low, high = physical[:1], physical[-1:]
     if periodic:
-        low = face(logical_size - 1) / periodic_phase
-        high = face(0) * periodic_phase
-    else:
-        zero = jnp.zeros_like(region(0, 1))
-        low = zero if low_edge in metallic_edges else face(0)
-        high = zero if high_edge in metallic_edges else face(logical_size - 1)
-    if array.ndim == 2:
-        if periodic and low_edge in metallic_edges:
+        low, high = high / periodic_phase, low * periodic_phase
+    if not periodic or array.ndim == 2:
+        edges = (("front", "back"), ("bottom", "top"), ("left", "right"))
+        low_edge, high_edge = edges[axis - array.ndim]
+        if low_edge in metallic_edges:
             low = jnp.zeros_like(low)
-        if periodic and high_edge in metallic_edges:
+        if high_edge in metallic_edges:
             high = jnp.zeros_like(high)
-        return jnp.concatenate((low, physical, high), axis=axis)
-    return jnp.concatenate((low, physical, high, padding), axis=axis)
+    parts = (low, physical, high)
+    if array.ndim == 3:
+        parts += (along[logical_size:],)
+    return jnp.moveaxis(jnp.concatenate(parts), 0, axis)
 
 
 def h_boundary_views(

@@ -694,67 +694,63 @@ def _accumulate_dft(
 
 def _record_fields(program, state, abs_step, t_phys, fields):
     """Update every compiled FieldRecorder and return replacement state members."""
-    recorded_fields = list(state.recorded_fields)
-    recorded_steps = list(state.recorded_steps)
-    recorded_times = list(state.recorded_times)
-    recorded_counts = list(state.recorded_counts)
+    frames = list(state.recorded_fields)
+    steps, times, counts = map(
+        list, (state.recorded_steps, state.recorded_times, state.recorded_counts)
+    )
     for spec in program.monitors:
-        if spec.recorder_index < 0:
+        i = spec.recorder_index
+        if i < 0:
             continue
-        recorder_index = spec.recorder_index
-        count = recorded_counts[recorder_index]
-        capacity = recorded_steps[recorder_index].shape[0]
-        should_record = monitor_records_on_step(abs_step, spec.record_interval) & (
-            count < capacity
+        enabled = monitor_records_on_step(abs_step, spec.record_interval) & (
+            counts[i] < steps[i].size
         )
-        slot = jnp.minimum(count, capacity - 1)
-        for component, sign, buffer_index, shape, flat_idx, weights in zip(
-            spec.canonical_components,
-            spec.component_signs,
-            spec.field_buffer_indices,
-            spec.field_shapes,
-            spec.field_interp_flat_idx,
-            spec.field_interp_weights,
-            strict=True,
-        ):
-            value = (
-                jnp.sum(
-                    fields[component][
-                        sampling_coordinates(flat_idx, fields[component].shape)
-                    ]
-                    * weights,
-                    axis=-1,
-                ).reshape(shape)
-                if flat_idx.size
-                else fields[component][tuple(slice(0, size) for size in shape)]
+        indices = spec.field_buffer_indices
+        buffers = tuple(frames[j] for j in indices)
+
+        # Guard the interpolation as well as the frame and clock writes.
+        def record(
+            rows: tuple,
+            steps: jax.Array,
+            times: jax.Array,
+            slot: jax.Array,
+            spec: Any = spec,
+        ) -> tuple:
+            updated = []
+            for buffer, name, sign, shape, flat, weights in zip(
+                rows,
+                spec.canonical_components,
+                spec.component_signs,
+                spec.field_shapes,
+                spec.field_interp_flat_idx,
+                spec.field_interp_weights,
+                strict=True,
+            ):
+                field = fields[name]
+                if flat.size:
+                    samples = field[sampling_coordinates(flat, field.shape)]
+                    value = jnp.sum(samples * weights, axis=-1).reshape(shape)
+                else:
+                    value = field[tuple(map(slice, shape))]
+                updated.append(buffer.at[slot].set(value * sign))
+            return (
+                tuple(updated),
+                steps.at[slot].set(abs_step + 1),
+                times.at[slot].set(t_phys),
+                slot + 1,
             )
-            recorded_fields[buffer_index] = jax.lax.cond(
-                should_record,
-                lambda buffer, value=value * sign, slot=slot: buffer.at[slot].set(
-                    value
-                ),
-                lambda buffer: buffer,
-                recorded_fields[buffer_index],
-            )
-        recorded_steps[recorder_index] = jax.lax.cond(
-            should_record,
-            lambda buffer, slot=slot: buffer.at[slot].set(abs_step + 1),
-            lambda buffer: buffer,
-            recorded_steps[recorder_index],
+
+        rows, steps[i], times[i], counts[i] = jax.lax.cond(
+            enabled, record, lambda *args: args, buffers, steps[i], times[i], counts[i]
         )
-        recorded_times[recorder_index] = jax.lax.cond(
-            should_record,
-            lambda buffer, slot=slot: buffer.at[slot].set(t_phys),
-            lambda buffer: buffer,
-            recorded_times[recorder_index],
-        )
-        recorded_counts[recorder_index] = count + should_record.astype(jnp.int32)
-    return {
-        "recorded_fields": tuple(recorded_fields),
-        "recorded_steps": tuple(recorded_steps),
-        "recorded_times": tuple(recorded_times),
-        "recorded_counts": tuple(recorded_counts),
-    }
+        for j, row in zip(indices, rows, strict=True):
+            frames[j] = row
+    return dict(
+        recorded_fields=tuple(frames),
+        recorded_steps=tuple(steps),
+        recorded_times=tuple(times),
+        recorded_counts=tuple(counts),
+    )
 
 
 def update_monitors(

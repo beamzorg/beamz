@@ -524,20 +524,14 @@ def apply_post_source_boundaries(
         for axis in sorted(periodic_axes):
             if int(logical_shape[axis]) != int(material_shape[axis]) + 1:
                 continue
-            low = jnp.take(value, jnp.asarray([0]), axis=axis)
-            high = jnp.take(
-                value, jnp.asarray([int(logical_shape[axis]) - 1]), axis=axis
-            )
+            # The logical high face may precede the end of a padded shard.
+            end = int(logical_shape[axis])
+            leading = (slice(None),) * (axis % value.ndim)
+            low = (*leading, slice(1))
+            high = (*leading, slice(end - 1, end))
             phase = periodic_phases[axis] if periodic_phases else 1.0
-            seam = 0.5 * (low + high / phase)
-            low_index = [slice(None)] * value.ndim
-            high_index = [slice(None)] * value.ndim
-            low_index[axis] = slice(0, 1)
-            high_index[axis] = slice(
-                int(logical_shape[axis]) - 1, int(logical_shape[axis])
-            )
-            value = value.at[tuple(low_index)].set(seam)
-            value = value.at[tuple(high_index)].set(seam * phase)
+            seam = 0.5 * (value[low] + value[high] / phase)
+            value = value.at[low].set(seam).at[high].set(seam * phase)
         out.append(value)
     return tuple(out)
 
