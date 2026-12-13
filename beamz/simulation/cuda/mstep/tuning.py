@@ -104,7 +104,10 @@ def _apply(program, choice):
         # rotated-layout fast path by restoring its byte-ID/dense encoding once,
         # at setup; no block expansion occurs inside a timed invocation.
         from beamz.simulation.compile import _pack_cuda_lossless_e_coefficients
-        from beamz.simulation.cuda.storage.material_blocks import unpack_material_blocks
+        from beamz.simulation.cuda.storage.material_blocks import (
+            _with_electric,
+            unpack_material_blocks,
+        )
 
         shapes = program.boundary.logical_component_shapes
         sources = tuple(
@@ -119,15 +122,7 @@ def _apply(program, choice):
         )
         decays = (jax.numpy.float32(1),) * 3
         packed = _pack_cuda_lossless_e_coefficients(decays, sources)
-        if packed is not None:
-            decays, sources = packed
-        coefficients = coefficients._replace(
-            **{
-                f"e_{kind}_{c}": value
-                for kind, values in (("decay", decays), ("source", sources))
-                for c, value in zip("xyz", values, strict=True)
-            }
-        )
+        coefficients = _with_electric(coefficients, *(packed or (decays, sources)))
     return replace(
         program,
         coefficients=coefficients,

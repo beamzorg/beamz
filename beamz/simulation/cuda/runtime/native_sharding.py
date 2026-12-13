@@ -306,8 +306,7 @@ def _local_coefficients(
     program, coefficient_table, part: _Partition, *, pack_lossless=True
 ):
     from beamz._region_array import uniform_value
-    from beamz.const import EPS_0
-    from beamz.simulation.cuda.storage.material_blocks import pack_material_blocks
+    from beamz.simulation.cuda.storage.material_blocks import _pack_epsilon
 
     axis, lo, logical = part.axis, part.lo, part.logical
     changes = {}
@@ -326,16 +325,14 @@ def _local_coefficients(
                     epsilon = np.broadcast_to(np.asarray(value), logical[name])[
                         _slice(axis, lo, hi)
                     ]
-                packed = pack_material_blocks(
-                    (epsilon,), max_bytes=prod(epsilon.shape) * 4, host=True
+                packed = _pack_epsilon(
+                    (epsilon,),
+                    program.config.dt,
+                    coefficient_table,
+                    prod(epsilon.shape) * 4,
                 )
                 if packed is not None:
-                    tables, codes = packed
-                    changes[decay_name] = coefficient_table(
-                        np.ascontiguousarray(tables[0], dtype=np.float32),
-                        np.float32(program.config.dt),
-                        np.float32(EPS_0),
-                    )
+                    changes[decay_name], codes = packed
                     changes[source_name] = codes[0]
                     continue
         for kind in (decay_name, source_name):

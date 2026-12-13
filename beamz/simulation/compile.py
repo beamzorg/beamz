@@ -213,24 +213,20 @@ def _pack_cuda_coefficient_ids(value, *, max_values: int = 256):
     # arrays. A second bounded pass writes directly into the final packed buffer.
     # This is setup-only chunking; the time-stepping executable is unchanged.
     flat = array.ravel()
-    chunk = _CUDA_CODEBOOK_CHUNK_CELLS  # A multiple of four packed IDs.
+    chunk = _CUDA_CODEBOOK_CHUNK_CELLS
     table = np.empty(0, dtype=np.float32)
     for start in range(0, flat.size, chunk):
         table = np.union1d(table, np.unique(flat[start : start + chunk]))
         if table.size > min(max_values, 256):
             return None
-    packed = np.empty((flat.size + 3) // 4, dtype=np.uint32)
+    # CUDA reads byte IDs from the low to high byte of each int32.
+    ids = np.empty((flat.size + 3) & ~3, dtype=np.uint8)
+    ids[flat.size :] = 0
     for start in range(0, flat.size, chunk):
         block = flat[start : start + chunk]
-        ids = np.zeros((block.size + 3) & ~3, dtype=np.uint32)
-        ids[: block.size] = np.searchsorted(table, block)
-        packed[start // 4 : (start + block.size + 3) // 4] = (
-            ids[0::4]
-            | (ids[1::4] << np.uint32(8))
-            | (ids[2::4] << np.uint32(16))
-            | (ids[3::4] << np.uint32(24))
-        )
-    return jnp.asarray(table, dtype=jnp.float32), jnp.asarray(packed.view(np.int32))
+        ids[start : start + block.size] = np.searchsorted(table, block)
+    words = ids.view("<i4").astype(np.int32, copy=False)
+    return jnp.asarray(table), jnp.asarray(words)
 
 
 def _pack_below_byte_bound(sources):

@@ -12,7 +12,10 @@ from dataclasses import replace
 import jax.numpy as jnp
 import numpy as np
 
+from beamz.lattice import CURL_TERMS
 from beamz.simulation.cuda.engine._contracts import _FIELDS
+
+from .material_blocks import _pool_indices
 
 
 class _Rotation:
@@ -69,7 +72,10 @@ class _Rotation:
             axis = self.axes.index(term.axis)
             profiles = {}
             if not metadata_only:
-                if axis != (1, 0, 0, 2, 2, 1)[new] or term.sign != (1, -1)[new % 2]:
+                if (
+                    axis != CURL_TERMS[new // 2][new % 2][1]
+                    or term.sign != (1, -1)[new % 2]
+                ):
                     raise ValueError(
                         "Cyclic storage requires canonical 3D CPML curl terms"
                     )
@@ -197,24 +203,6 @@ def wrap_program_call(original, axes):
     inverse = rotation.inverse()
     components = rotation.components
 
-    def repack(value, shape):
-        # Four unsigned byte IDs per little-endian int32. Keep the lookup table
-        # unchanged and remove old tail bytes before transposing logical cells.
-        raw = value.astype(jnp.uint32)
-        unpacked = (
-            (raw[:, None] >> (8 * jnp.arange(4, dtype=jnp.uint32))) & 255
-        ).reshape(-1)
-        unpacked = (
-            unpacked[: math.prod(shape)].reshape(shape).transpose(axes).reshape(-1)
-        )
-        padded = jnp.pad(unpacked, (0, -unpacked.size % 4)).reshape(-1, 4)
-        return (
-            padded[:, 0]
-            | (padded[:, 1] << 8)
-            | (padded[:, 2] << 16)
-            | (padded[:, 3] << 24)
-        ).astype(jnp.int32)
-
     def call(state, ctx, coeffs, groups, monitors, nsteps, **clock):
         if axes == (0, 1, 2):
             return original(state, ctx, coeffs, groups, monitors, nsteps, **clock)
@@ -250,30 +238,22 @@ def wrap_program_call(original, axes):
             name: rotation.transpose(value)
             for name, value in rotation.by_component(coeffs).items()
         }
-        for phase in ("h", "e"):
-            for component, old in zip("xyz", components, strict=True):
-                source = getattr(coeffs, f"{phase}_source_{'xyz'[old]}")
-                decay = getattr(coeffs, f"{phase}_decay_{'xyz'[old]}")
-                if phase == "e" and source.dtype == jnp.int32 and source.ndim == 2:
-                    # Headers describe runs in the OLD component's flat order,
-                    # not a spatial tensor that can itself be transposed. A
-                    # shared preparation cache can supply this encoding even
-                    # when the rotated request normally prefers byte IDs.
-                    # Expand exactly on device and keep the transposition inside
-                    # the timed invocation. The generic dense core is valid;
-                    # retaining the old pool as decay would change the physics.
-                    shape = getattr(state, "e" + "xyz"[old]).shape
-                    linear = jnp.arange(math.prod(shape), dtype=jnp.int32)
-                    headers = source.reshape(-1)[linear >> 5]
-                    indices = jnp.where(headers < 0, ~headers, headers + (linear & 31))
-                    source = decay[indices].reshape(shape).transpose(axes)
-                    decay = jnp.float32(1)
-                elif phase == "e" and source.dtype == jnp.int32 and source.ndim == 1:
-                    source = repack(source, getattr(state, "e" + "xyz"[old]).shape)
-                else:
-                    source = rotation.transpose(source)
-                updates[f"{phase}_source_{component}"] = source
-                updates[f"{phase}_decay_{component}"] = rotation.transpose(decay)
+        # Only packed electric sources lack spatial axes. Rotate their
+        # logical cells before re-encoding byte IDs or expanding block headers.
+        for axis, old in zip("xyz", components, strict=True):
+            source, decay = "e_source_" + axis, "e_decay_" + axis
+            codes = updates[source]
+            if codes.dtype != jnp.int32 or codes.ndim not in (1, 2):
+                continue
+            shape = getattr(state, "e" + "xyz"[old]).shape
+            ids = _pool_indices(codes, math.prod(shape)).reshape(shape).transpose(axes)
+            if codes.ndim == 1:
+                updates[source] = jnp.pad(ids.ravel(), (0, -ids.size % 4)).view(
+                    jnp.int32
+                )
+            else:
+                updates[source] = updates[decay][ids]
+                updates[decay] = jnp.float32(1)
         new_groups = rotation.groups(groups)
         if monitors is not None:
             shapes = tuple(getattr(state, name).shape for name in _FIELDS)

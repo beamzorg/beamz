@@ -8,6 +8,11 @@ import numpy as np
 
 from beamz.simulation import _cuda_abi as abi
 
+from ..storage.material_blocks import (
+    _pack_epsilon,
+    _with_electric,
+    pack_material_blocks,
+)
 from ._capabilities import _METRICS, _Unsupported, _validate
 from ._contracts import _CPML, _DFT, _FIELDS, _YEE, _Packet
 
@@ -168,7 +173,6 @@ def _compile(simulation: Any = "", module: Any = "", *, steps: int = 0, memory_b
 
 
 def _pack_electric(coeffs, state):
-    from beamz.simulation.cuda.storage.material_blocks import pack_material_blocks
     from beamz.simulation.kernels import phase_materials
 
     material = tuple(map(np.asarray, phase_materials(coeffs, 1)))
@@ -192,11 +196,7 @@ def _pack_electric(coeffs, state):
         if packed is None:
             raise ValueError("Cannot losslessly encode rectilinear electric coefficients")
         tables, codes = packed
-    return coeffs._replace(**{
-        f"e_{kind}_{axis}": value
-        for kind, values in (("decay", tables), ("source", codes))
-        for axis, value in zip("xyz", values, strict=True)
-    })
+    return _with_electric(coeffs, tables, codes)
 
 
 def _source_scatter(spec, shape, timing, component, *, index_dtype: type[np.int32] | type[np.int64] = np.int32):
@@ -409,12 +409,8 @@ def _capture(module, program, state, steps, *, minimum_recorder_chunk=1):
 def _lower_coefficients(program, module, coefficient_table):
     from dataclasses import replace
 
-    import numpy as np
-
-    from beamz.const import EPS_0
     from beamz.design.discretization import _allclose_bounded
     from beamz.simulation.compile import _elide_uniform_grid
-    from beamz.simulation.cuda.storage.material_blocks import pack_material_blocks
 
     epsilon = []; lossless = True
     for component, axis in zip(("Ex", "Ey", "Ez"), "xyz", strict=True):
@@ -435,23 +431,11 @@ def _lower_coefficients(program, module, coefficient_table):
             raise _Unsupported("Installed coefficient lowering requires lossless materials")
         changes = {f"e_{kind}_{axis}": _elide_uniform_grid(getattr(program.coefficients, f"e_{kind}_{axis}")) for kind in ("decay", "source") for axis in "xyz"}
         return replace(program, coefficients=program.coefficients._replace(**changes))
-    packed = pack_material_blocks(tuple(epsilon), max_bytes=2**63 - 1, host=True)
+    packed = _pack_epsilon(tuple(epsilon), program.config.dt, coefficient_table, 2**63 - 1)
     if packed is None:
         raise ValueError("Cannot losslessly encode the epsilon tables")
-    tables, headers = packed
-    lowered = {}
-    changes = {}
-    for axis, table, codes in zip("xyz", tables, headers, strict=True):
-        key = id(table)
-        if key not in lowered:
-            lowered[key] = coefficient_table(
-                np.ascontiguousarray(table),
-                np.float32(program.config.dt),
-                np.float32(EPS_0),
-            )
-            if not np.isfinite(lowered[key]).all():
-                raise ValueError("Electric coefficients must remain finite FP32")
-            lowered[key].setflags(write=False)
-        changes["e_decay_" + axis] = lowered[key]
-        changes["e_source_" + axis] = codes
-    return replace(program, coefficients=program.coefficients._replace(**changes))
+    table, headers = packed
+    if not np.isfinite(table).all():
+        raise ValueError("Electric coefficients must remain finite FP32")
+    table.setflags(write=False)
+    return replace(program, coefficients=_with_electric(program.coefficients, (table,) * 3, headers))
