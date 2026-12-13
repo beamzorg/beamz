@@ -8,6 +8,7 @@ from typing import Any
 import jax.numpy as jnp
 import numpy as np
 
+from beamz._region_array import active_bounds
 from beamz.const import EPS_0
 from beamz.simulation.interface_dispersion import (
     advance_interface,
@@ -47,16 +48,14 @@ def periodic_support_average(value, cell_shape, periodic_axes, geometry=None):
     for axis in sorted(periodic_axes):
         if value.shape[axis] != cell_shape[axis] + 1:
             continue
-        low: list[slice | int] = [slice(None)] * value.ndim
-        high = low.copy()
-        low[axis], high[axis] = 0, -1
-        first, last = 1.0, 1.0
+        planes = np.moveaxis(value, axis, 0)
+        first = last = 1.0
         if geometry is not None:
-            physical_axis = ("zyx" if len(cell_shape) == 3 else "yx")[axis]
-            widths = geometry.cell_widths(physical_axis)
+            widths = geometry.cell_widths("zyx"[-value.ndim :][axis])
             first, last = float(widths[0]), float(widths[-1])
-        mean = (first * value[tuple(low)] + last * value[tuple(high)]) / (first + last)
-        value[tuple(low)] = value[tuple(high)] = mean
+        planes[0] = planes[-1] = (first * planes[0] + last * planes[-1]) / (
+            first + last
+        )
     return value
 
 
@@ -72,34 +71,39 @@ def compile_dispersion(
     alpha = {}
     for medium, supports in grid.material_grid.dispersion:
         poles = np.asarray(medium.poles, dtype=complex)
-        a = (2 + dt * poles[:, 0]) / (2 - dt * poles[:, 0])
-        b = dt * poles[:, 1] / (2 - dt * poles[:, 0])
+        scaled = dt * poles[:, 0]
+        a = (2 + scaled) / (2 - scaled)
+        b = dt * poles[:, 1] / (2 - scaled)
         response = 2 * b.real.sum()
-        # With complex E, conjugate poles have independent states: conjugating q
-        # would also conjugate the driving field and discard its second quadrature.
+        # A complex field drives conjugate poles independently.
         if complex_fields:
             a = np.concatenate((a, a.conj()))
             b = np.concatenate((b, b.conj()))
+        # Coefficients depend on the material, not the staggered component.
+        shape = (-1,) + (1,) * len(grid.material_grid.shape)
+        a_device = jnp.asarray(a.reshape(shape), dtype=jnp.complex64)
+        b_device = jnp.asarray(b.reshape(shape), dtype=jnp.complex64)
         for component, weight in supports.items():
-            weight = periodic_support_average(
-                weight, grid.material_grid.shape, periodic_axes, grid.geometry
-            )
-            locations = np.nonzero(weight > 1e-7)
-            if not locations[0].size:
-                continue
-            slices = tuple(slice(int(x.min()), int(x.max()) + 1) for x in locations)
-            cropped = np.asarray(weight[slices], dtype=np.float32)
-            reshape = (-1,) + (1,) * cropped.ndim
-            regions.append(
-                PolarizationRegion(
-                    component.lower(),
-                    slices,
-                    jnp.asarray(a.reshape(reshape), dtype=jnp.complex64),
-                    jnp.asarray(b.reshape(reshape), dtype=jnp.complex64),
-                    jnp.asarray(cropped),
-                    (len(a), *cropped.shape),
+            if periodic_axes:
+                weight = periodic_support_average(
+                    weight, grid.material_grid.shape, periodic_axes, grid.geometry
                 )
+            else:
+                weight = np.asarray(weight)
+            active = weight > 1e-7
+            if not active.any():
+                continue
+            slices = tuple(slice(*bounds) for bounds in active_bounds(active))
+            cropped = np.asarray(weight[slices], dtype=np.float32)
+            region = PolarizationRegion(
+                component.lower(),
+                slices,
+                a_device,
+                b_device,
+                jnp.asarray(cropped),
+                (len(a), *cropped.shape),
             )
+            regions.append(region)
             if component not in alpha:
                 alpha[component] = np.zeros(weight.shape, dtype=np.float64)
             alpha[component][slices] += response * cropped
@@ -148,6 +152,16 @@ def compile_dispersion(
 def initial_polarization(plan, continuation=None):
     """Allocate auxiliary media state: scalar ADE states, then tensor poles."""
     regions = (*plan.regions, *plan.interfaces)
+    if continuation is not None and continuation.polarization:
+        old = continuation.polarization
+        shapes = [r.shape for r in regions]
+        if plan.anisotropic is not None:
+            shapes.extend(s for r in plan.anisotropic.regions for s in r.state_shapes)
+        if [q.shape for q in old] != shapes:
+            raise ValueError(
+                "Continuation polarization does not match dispersive material layout."
+            )
+        return old
     fresh = tuple(jnp.zeros(r.shape, dtype=jnp.complex64) for r in regions)
     if plan.anisotropic is not None:
         from beamz.simulation.anisotropic import initial_states
@@ -155,15 +169,6 @@ def initial_polarization(plan, continuation=None):
         fresh += initial_states(
             plan.anisotropic, jnp.complex64 if plan.complex_fields else jnp.float32
         )
-    if continuation is not None and continuation.polarization:
-        old = continuation.polarization
-        if len(old) != len(fresh) or any(
-            q.shape != f.shape for q, f in zip(old, fresh, strict=True)
-        ):
-            raise ValueError(
-                "Continuation polarization does not match dispersive material layout."
-            )
-        return old
     return fresh
 
 
