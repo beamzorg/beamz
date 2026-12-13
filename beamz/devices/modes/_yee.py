@@ -73,10 +73,7 @@ def refine_x_mode_at_fixed_beta(
         transverse_metrics=transverse_metrics,
     )
     eps, mu = _component_material_vectors(
-        out,
-        indices,
-        component_permittivity=component_permittivity,
-        component_permeability=component_permeability,
+        out, indices, component_permittivity, component_permeability
     )
     omega_d = _discrete_frequency(omega, dt)
     target = (omega_d / _C0) ** 2
@@ -197,27 +194,12 @@ def _discrete_frequency(omega: float, dt: float | None) -> float:
 
 
 def _transverse_eigenpairs(
-    sparse,
-    spla,
-    curl_h,
-    curl_e,
-    eps,
-    mu,
-    delta,
-    seed,
-    target,
-    shape,
-    prior_factor,
+    sparse, spla, curl_h, curl_e, eps, mu, delta, seed, target, shape, prior_factor
 ):
     """Eliminate longitudinal E using the exact Yee divergence of epsilon E."""
     nz, ny = shape
     ex, hx, hy = nz * ny, (nz - 1) * (ny - 1), (nz - 1) * ny
-    if (
-        np.any(eps.imag)
-        or np.any(mu.imag)
-        or np.any(eps.real <= 0)
-        or np.any(mu.real <= 0)
-    ):
+    if any(np.any(v.imag) or np.any(v.real <= 0) for v in (eps, mu)):
         return None
     transverse = seed[ex:]
     phase = np.exp(-1j * np.angle(transverse[np.argmax(np.abs(transverse))]))
@@ -436,10 +418,7 @@ def validate_x_mode_refinement(
 
     candidate_profiles = _complex_profiles(candidate_profiles)
     eps, mu = _component_material_vectors(
-        candidate_profiles,
-        indices,
-        component_permittivity=component_permittivity,
-        component_permeability=component_permeability,
+        candidate_profiles, indices, component_permittivity, component_permeability
     )
     eps_weight, mu_weight = eps, mu
     if integration_weights is not None:
@@ -572,24 +551,14 @@ def _yee_curl_operators(
     return ce, ch, be, bh
 
 
-def _component_material_vectors(
-    profiles,
-    indices,
-    *,
-    component_permittivity,
-    component_permeability,
-):
+def _component_material_vectors(profiles, indices, permittivity, permeability):
     def vector(names, materials):
-        return np.concatenate(
-            [
-                _material(materials[name], indices[name], profiles[name].shape)
-                for name in names
-            ]
-        )
+        def samples(name):
+            return _material(materials[name], indices[name], profiles[name].shape)
 
-    return vector(_E_COMPONENTS, component_permittivity), vector(
-        _H_COMPONENTS, component_permeability
-    )
+        return np.concatenate([samples(name) for name in names])
+
+    return vector(_E_COMPONENTS, permittivity), vector(_H_COMPONENTS, permeability)
 
 
 def _complex_profiles(profiles: dict) -> dict[str, np.ndarray]:
@@ -618,11 +587,7 @@ def _ratio(electric: float | np.floating, magnetic: float | np.floating) -> floa
 
 
 def _ratio_change(candidate, seed):
-    if (
-        not np.isfinite(candidate)
-        or not np.isfinite(seed)
-        or min(candidate, seed) <= np.finfo(float).tiny
-    ):
+    if not all(np.finfo(float).tiny < v < np.inf for v in (candidate, seed)):
         return np.inf
     return float(max(candidate / seed, seed / candidate))
 

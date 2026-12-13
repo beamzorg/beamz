@@ -409,12 +409,7 @@ class GaussianPulse:
     def _time_width(self) -> float:
         return 1.0 / (2.0 * np.pi * max(float(self.fwidth), 1e-30))
 
-    def spectrum(
-        self,
-        freqs: npt.ArrayLike,
-        *,
-        normalize: bool = False,
-    ) -> np.ndarray:
+    def spectrum(self, freqs: npt.ArrayLike, *, normalize: bool = False) -> np.ndarray:
         """Return the analytic positive-frequency source spectrum.
 
         Parameters

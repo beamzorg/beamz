@@ -1034,11 +1034,7 @@ def _prepare_shards(
             if neighbor_storage and device_sm in ((8, 0), (8, 6), (9, 0), (12, 0)):
                 kind = "sharded"
             owner = module.NativeSession(
-                args,
-                attrs,
-                preserve_inputs=False,
-                kind=kind,
-                initialize_scratch=False,
+                args, attrs, preserve_inputs=False, kind=kind, initialize_scratch=False
             )
             resources.callback(close, owner, ordinal)
             if local_tensor or recorders or scatters:

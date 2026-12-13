@@ -546,10 +546,7 @@ def _project_modal_coefficients_3d_group(field_components, projections):
     field_vec = np.concatenate(field_parts)
     mode_matrix = _basis_matrix(basis, components)
     diagnostics = _modal_projection_reconstruction_diagnostics_from_matrix(
-        field_vec,
-        mode_matrix,
-        coeff,
-        component_slices=component_slices,
+        field_vec, mode_matrix, coeff, component_slices=component_slices
     )
     diagnostics["projected_signed_power"] = float(
         np.real(np.dot(coeff, overlap @ np.conjugate(coeff)))

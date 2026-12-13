@@ -52,10 +52,7 @@ def _colocate_monitor_component_matrix_3d(
     target1: np.ndarray,
 ) -> np.ndarray:
     src0, src1 = geometry._monitor_component_plane_coords_3d(
-        sim,
-        monitor,
-        component,
-        axis,
+        sim, monitor, component, axis
     )
     data = np.asarray(values, dtype=np.complex128)
     if data.ndim == 1:

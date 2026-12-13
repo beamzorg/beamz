@@ -61,17 +61,13 @@ from .results import (
     _raw_dft_fields,
 )
 
+# Magnetic and electric injections follow the phase used for normalization.
 SOURCE_PHASE_COMPONENTS = {
-    "pre_e": ("Ex", "Ey", "Ez"),
-    "h": ("Hx", "Hy", "Hz"),
-    "e": ("Ex", "Ey", "Ez"),
+    phase: _FIELD_COMPONENTS[3:] if phase == "h" else _FIELD_COMPONENTS[:3]
+    for phase in ("pre_e", "h", "e")
 }
-
-# Partition sources by leapfrog phase: magnetic and electric injections must sit next to
-# the update whose temporal staggering was used when their amplitudes were normalized.
 SourceBatchMap = dict[
-    tuple[str, str],
-    tuple[BatchedSlabGroup | None, tuple[CompiledSourceSpec, ...]],
+    tuple[str, str], tuple[BatchedSlabGroup | None, tuple[CompiledSourceSpec, ...]]
 ]
 
 # Native CUDA calls capture one graph node sequence per step. Keep captures small
@@ -595,10 +591,7 @@ def forward_step(
             state = state._replace(
                 **dict(zip(SimulationState._fields[:6], fields, strict=True))
             )
-    return state._replace(
-        t=t_phys,
-        current_step=next_step,
-    )
+    return state._replace(t=t_phys, current_step=next_step)
 
 
 class _BoundedCompileScan:
@@ -1136,13 +1129,10 @@ def program_is_compiled(
 
 
 def run_program(
-    program: CompiledProgram,
-    state: SimulationState,
-    *,
-    donate_state: bool = False,
+    program: CompiledProgram, state: SimulationState, *, donate_state: bool = False
 ) -> SimulationState:
     """Place state and coefficients, then execute the program's cached scan."""
-    scan, arguments = _prepare_execution(program, state, donate_state=donate_state)
+    scan, arguments = _prepare_execution(**locals())
     return scan(*arguments)
 
 
@@ -1173,13 +1163,10 @@ def _prepare_execution(program, state, *, donate_state=False, eager=False):
 
 def _execution_arguments(program, state, coeffs):
     """Keep grid-sized ADE arrays out of the compiled loop's constant payload."""
-    if program.dispersion is not None and program.dispersion.coefficients:
-        return (
-            state,
-            coeffs,
-            tuple(record[1:] for record in program.dispersion.coefficients),
-        )
-    return state, coeffs
+    if program.dispersion is None or not program.dispersion.coefficients:
+        return state, coeffs
+    poles = tuple(record[1:] for record in program.dispersion.coefficients)
+    return state, coeffs, poles
 
 
 def cuda_schedule_report(program, *, donate_state=False):
@@ -1213,23 +1200,16 @@ def _execution_report(program, *, donate_state, reason="", contract=None):
 
 
 def step_program(
-    program: CompiledProgram,
-    state: SimulationState,
-    *,
-    donate_state: bool = False,
+    program: CompiledProgram, state: SimulationState, *, donate_state: bool = False
 ) -> SimulationState:
     """Execute a program compiled for exactly one canonical timestep."""
     if program.config.num_steps != 1:
         raise ValueError("CompiledProgram.step() requires num_steps=1.")
-    return run_program(program, state, donate_state=donate_state)
+    return run_program(**locals())
 
 
 def _decode_monitor_results(
-    sim,
-    program,
-    state,
-    *,
-    owned_recordings: bool = False,
+    sim, program, state, *, owned_recordings: bool = False
 ) -> dict[str, MonitorResults]:
     """Detach packed monitor rows into the user-visible named mapping."""
     return {
@@ -1246,37 +1226,29 @@ def _decode_monitor_results(
 
 def _compiled_source_launch_powers(program, source_count: int):
     """Return a source power only when all of its compiled terms agree."""
-    values: list[list[float]] = [[] for _ in range(int(source_count))]
+    powers: list[float | None] = [None] * int(source_count)
+    conflicts = set()
     for spec in program.sources:
-        source_index = int(getattr(spec, "source_index", -1))
-        power = getattr(spec, "launched_power", None)
-        if 0 <= source_index < len(values) and power is not None:
-            values[source_index].append(float(power))
-    return tuple(
-        None
-        if not powers
-        or not all(
-            abs(value - powers[0]) <= 1e-10 * max(1.0, abs(powers[0]))
-            for value in powers
-        )
-        else powers[0]
-        for powers in values
-    )
+        index = int(getattr(spec, "source_index", -1))
+        value = getattr(spec, "launched_power", None)
+        if value is None or not 0 <= index < len(powers):
+            continue
+        power = float(value)
+        first = powers[index]
+        if first is None:
+            first = powers[index] = power
+        if not abs(power - first) <= 1e-10 * max(1.0, abs(first)):
+            conflicts.add(index)
+    return tuple(None if i in conflicts else p for i, p in enumerate(powers))
 
 
 def runtime_inputs(
-    program: CompiledProgram,
-    state: SimulationState | None,
-    *,
-    monitor_steps: int,
+    program: CompiledProgram, state: SimulationState | None, *, monitor_steps: int
 ) -> SimulationState:
     """Initialize a fresh segment or restore its continuation buffers."""
+    t, step = (program.config.t0, 0) if state is None else (state.t, state.current_step)
     return initial_program_state(
-        program,
-        t=program.config.t0 if state is None else state.t,
-        current_step=0 if state is None else state.current_step,
-        continuation=state,
-        monitor_steps=monitor_steps,
+        program, t=t, current_step=step, continuation=state, monitor_steps=monitor_steps
     )
 
 
@@ -1329,40 +1301,25 @@ class _ProgramStepper:
         return self.state, elapsed
 
 
-def _print_performance(performance: SimulationPerformance) -> None:
-    """Print the two execution-only statistics reported for a finished run."""
-    print(f"Simulation runtime: {performance.runtime_s:.2f} s")
-    print(f"GCUPS: {performance.gcups:.3f}")
-
-
 def compiled_xla_memory_analysis(
-    program: CompiledProgram,
-    state: SimulationState,
-    *,
-    monitor_steps: int,
+    program: CompiledProgram, state: SimulationState, *, monitor_steps: int
 ) -> dict:
     """Return backend memory data for the exact placed program and state."""
-    scan, arguments = _prepare_execution(
-        program, runtime_inputs(program, state, monitor_steps=monitor_steps)
-    )
+    scan, arguments = _prepare_execution(program, runtime_inputs(**locals()))
     compiled = (
         scan if hasattr(scan, "memory_analysis") else scan.lower(*arguments).compile()
     )
     analysis = getattr(compiled, "memory_analysis", lambda: None)()
     if analysis is None:
         return {"available": False}
-    return {
-        "available": True,
-        **{
-            name: value
-            for name in dir(analysis)
-            if not name.startswith("_")
-            and isinstance(
-                (value := getattr(analysis, name)),
-                (int, float, str, bool, type(None)),
-            )
-        },
+    scalars = (int, float, str, bool, type(None))
+    report = {
+        name: value
+        for name in dir(analysis)
+        if not name.startswith("_")
+        and isinstance(value := getattr(analysis, name), scalars)
     }
+    return {"available": True, **report}
 
 
 def _run_results(
@@ -1399,12 +1356,9 @@ def _run_results(
         performance=stats,
     )
     if stats is not None:
-        _print_performance(stats)
-    return (
-        replace(results, termination=termination)
-        if termination is not None
-        else results
-    )
+        print(f"Simulation runtime: {stats.runtime_s:.2f} s")
+        print(f"GCUPS: {stats.gcups:.3f}")
+    return results if termination is None else replace(results, termination=termination)
 
 
 _PROGRESS_CHUNK_COUNT = 20

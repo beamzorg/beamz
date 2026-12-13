@@ -21,9 +21,10 @@ from beamz.devices.modes.fields import _axis_coordinate, _axis_index, _phase_del
 
 from .specs import FieldProfile3D
 
-_FIELD_COMPONENTS_3D = ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
-_E_COMPONENTS_3D = ("Ex", "Ey", "Ez")
-_H_COMPONENTS_3D = ("Hx", "Hy", "Hz")
+_E_COMPONENTS_3D, _H_COMPONENTS_3D = (
+    lattice._FIELD_COMPONENTS[:3],
+    lattice._FIELD_COMPONENTS[3:],
+)
 _AXIS_POS_3D = {"z": 0, "y": 1, "x": 2}
 
 
@@ -61,11 +62,10 @@ def _require_k_axis(field_profile: FieldProfile3D) -> float:
     return float(field_profile.k_axis)
 
 
-def _component_axis_coordinate(fields, component, axis, index, resolution) -> float:
-    grid = getattr(fields, "geometry", None)
-    if grid is None or grid.metric_kind == "isotropic_uniform":
-        return _axis_coordinate(component, index, axis, resolution)
-    return _axis_coordinate(component, index, axis, resolution, grid)
+def _metric_grid(grid: RectilinearGrid | None) -> RectilinearGrid | None:
+    return (
+        grid if grid is not None and grid.metric_kind != "isotropic_uniform" else None
+    )
 
 
 def build_incident_3d_phasor_state(
@@ -82,6 +82,7 @@ def build_incident_3d_phasor_state(
     """Construct a complex carrier phasor for a local 3D incident field."""
     axis = field_profile.axis
     k_num = _require_k_axis(field_profile)
+    grid = _metric_grid(getattr(fields, "geometry", None))
     omega = float(field_profile.omega)
     plane_coord = float(field_profile.phase_plane_coord)
     ref_coord = float(field_profile.phase_ref_coord)
@@ -89,7 +90,7 @@ def build_incident_3d_phasor_state(
     pos = _AXIS_POS_3D[axis]
     field_arrays = {
         name: np.zeros(getattr(fields, name).shape, dtype=dtype)
-        for name in _FIELD_COMPONENTS_3D
+        for name in lattice._FIELD_COMPONENTS
     }
     for name, profile in field_profile.components.items():
         index = field_profile.indices.get(name)
@@ -103,7 +104,7 @@ def build_incident_3d_phasor_state(
         )
         support = list(index)
         for i in _shifted_planes(index, axis, target.shape, max_shift):
-            coord = _component_axis_coordinate(fields, name, axis, i, resolution)
+            coord = _axis_coordinate(name, i, axis, resolution, grid)
             if masked and direction_sign * (coord - mask_at) < -1e-12:
                 continue
             support[pos] = i
@@ -128,11 +129,12 @@ def deembed_3d_phasor_profiles(
     """Return local source-plane phasors in the source profile gauge."""
     axis = field_profile.axis
     k_num = _require_k_axis(field_profile)
+    grid = _metric_grid(getattr(fields, "geometry", None))
     omega = float(field_profile.omega)
     ref_coord = float(field_profile.phase_ref_coord)
     axis_pos = _AXIS_POS_3D[axis]
     out: dict[str, np.ndarray] = {}
-    for component in _FIELD_COMPONENTS_3D:
+    for component in lattice._FIELD_COMPONENTS:
         idx = field_profile.indices.get(component)
         if idx is None or component not in state:
             continue
@@ -154,9 +156,7 @@ def deembed_3d_phasor_profiles(
                 plane[region] += np.take(
                     residual.residual, axis_idx - start, axis=axis_pos
                 )
-        coord = _component_axis_coordinate(
-            fields, component, axis, axis_idx, resolution
-        )
+        coord = _axis_coordinate(component, axis_idx, axis, resolution, grid)
         base_time = float(t_e if component.startswith("E") else t_h)
         delay = _phase_delay(omega, k_num, coord - ref_coord)
         phase = omega * (base_time - delay)
@@ -176,8 +176,8 @@ def launched_side_component_mask_3d(
     axis_pos = _AXIS_POS_3D[axis]
     staggered = lattice.component_axis_offsets_3d(component)[axis]
     count = int(shape[axis_pos])
-    grid = getattr(field_profile, "grid", None)
-    if grid is None or grid.metric_kind == "isotropic_uniform":
+    grid = _metric_grid(getattr(field_profile, "grid", None))
+    if grid is None:
         offset = 1.0 if staggered else 0.5
         coord = (np.arange(count, dtype=float) + offset) * float(resolution)
     else:
@@ -203,28 +203,21 @@ def launched_side_component_mask_3d(
 
 
 def mask_incident_3d_state_to_launched_side(
-    field_profile: FieldProfile3D,
-    state: dict[str, np.ndarray],
-    *,
-    resolution: float,
+    field_profile: FieldProfile3D, state: dict[str, np.ndarray], *, resolution: float
 ) -> dict[str, np.ndarray]:
     """Keep only the side of an incident state that should enter the grid."""
     out: dict[str, np.ndarray] = {}
     for component, values in state.items():
         arr = np.asarray(values)
         mask = launched_side_component_mask_3d(
-            field_profile,
-            component,
-            arr.shape,
-            resolution=resolution,
+            field_profile, component, arr.shape, resolution=resolution
         )
         out[component] = np.where(mask, arr, np.zeros((), dtype=arr.dtype))
     return out
 
 
 def component_slices_to_cell_bbox(
-    component: str,
-    index: tuple[slice, slice, slice],
+    component: str, index: tuple[slice, slice, slice]
 ) -> tuple[tuple[int, int], tuple[int, int], tuple[int, int]]:
     offsets = lattice.component_axis_offsets_3d(component)
     bounds: list[tuple[int, int]] = []
@@ -265,8 +258,7 @@ def crop_local_residual(
 
 
 def normalize_3d_component_index(
-    index: tuple,
-    shape: tuple[int, int, int],
+    index: tuple, shape: tuple[int, int, int]
 ) -> tuple[slice, slice, slice]:
     out: list[slice] = []
     for item, dim in zip(index, shape, strict=True):
@@ -335,19 +327,13 @@ def translate_region_to_local(
 
 
 def local_3d_phasor_context(
-    field_profile: FieldProfile3D,
-    fields,
-    *,
-    resolution: float,
-    max_shift: int,
+    field_profile: FieldProfile3D, fields, *, resolution: float, max_shift: int
 ):
-    geometry = getattr(fields, "geometry", None)
-    if geometry is not None and geometry.metric_kind == "isotropic_uniform":
-        geometry = None
+    geometry = _metric_grid(getattr(fields, "geometry", None))
     axis = field_profile.axis
     axis_pos = _AXIS_POS_3D[axis]
     field_shapes = {}
-    for component in _FIELD_COMPONENTS_3D:
+    for component in lattice._FIELD_COMPONENTS:
         dims = tuple(map(int, getattr(fields, component).shape))
         if len(dims) != 3:
             raise ValueError(f"Expected a 3D shape, got {dims!r}.")
@@ -393,7 +379,7 @@ def local_3d_phasor_context(
         # Keep absolute parent coordinates and the parent metric class. All
         # six cropped supports must span the same complete cells and nodes.
         edges = []
-        for i, a in enumerate("zyx"):
+        for i, a in enumerate(("z", "y", "x")):
             cells = component_slices["E" + a][i]
             parent = np.asarray(geometry.axis_edges(a))
             if cells.stop >= parent.size:
@@ -461,9 +447,7 @@ def local_3d_phasor_context(
     )
     local_indices = {
         component: shift_3d_component_index_to_local(
-            index,
-            component_slices[component],
-            field_shapes[component],
+            index, component_slices[component], field_shapes[component]
         )
         for component, index in field_profile.indices.items()
         if index is not None
@@ -524,10 +508,10 @@ def dense_3d_delta_residuals(
 
 @partial(jax.jit, static_argnames=("dt", "resolution", "grid"))
 def _incident_h_step(state, sigma, dt, *, resolution, grid):
-    ex, ey, ez, hx, hy, hz = (state[c] for c in _FIELD_COMPONENTS_3D)
+    ex, ey, ez, hx, hy, hz = (state[c] for c in lattice._FIELD_COMPONENTS)
     curls = (
         lattice.curl_e_to_h_3d(ex, ey, ez, resolution)
-        if grid is None or grid.metric_kind == "isotropic_uniform"
+        if grid is None
         else lattice.curl_e_to_h_3d_metric(ex, ey, ez, grid)
     )
     return tuple(
@@ -540,11 +524,11 @@ def advance_incident_h_3d(
     fields, state, dt, *, resolution: float
 ) -> dict[str, np.ndarray]:
     """Advance a static incident state with one compiled H half-step."""
-    grid = getattr(fields, "geometry", None)
+    grid = _metric_grid(getattr(fields, "geometry", None))
     components = _H_COMPONENTS_3D
     sigma = tuple(getattr(fields, "sigma_m_h" + a) for a in "xyz")
     updated = _incident_h_step(
-        {c: jnp.asarray(state[c]) for c in _FIELD_COMPONENTS_3D},
+        {c: jnp.asarray(state[c]) for c in lattice._FIELD_COMPONENTS},
         tuple(map(jnp.asarray, sigma)),
         float(dt),
         resolution=resolution,
@@ -581,8 +565,8 @@ def advance_incident_h_3d(
         delta = (after[c] - (1.0 - beta) / (1.0 + beta) * old) * (1.0 + beta)
         increments.append(jnp.asarray(delta - 2.0 * beta * old))
     widths = None
-    if grid is not None and grid.metric_kind != "isotropic_uniform":
-        widths = tuple(np.asarray(grid.cell_widths(a)) for a in "xyz")
+    if grid is not None:
+        widths = tuple(np.asarray(grid.cell_widths(a)) for a in ("x", "y", "z"))
     mapped = apply_tensor_dense(
         tuple(increments),
         tuple(jnp.asarray(diagonal[c]) for c in components),
@@ -613,7 +597,7 @@ def _incident_e_step(
     )
     curls = (
         lattice.curl_h_to_e_3d(hx, hy, hz, resolution, **kwargs)
-        if grid is None or grid.metric_kind == "isotropic_uniform"
+        if grid is None
         else lattice.curl_h_to_e_3d_metric(hx, hy, hz, grid, **kwargs)
     )
     if coupled:
@@ -627,8 +611,8 @@ def _incident_e_step(
             _E_COMPONENTS_3D,
             dt,
             cell_widths=(
-                tuple(np.asarray(grid.cell_widths(a)) for a in "xyz")
-                if grid is not None and grid.metric_kind != "isotropic_uniform"
+                tuple(np.asarray(grid.cell_widths(a)) for a in ("x", "y", "z"))
+                if grid is not None
                 else None
             ),
         )
@@ -674,7 +658,7 @@ def advance_incident_e_3d(
         materials,
         float(dt),
         resolution=resolution,
-        grid=getattr(fields, "geometry", None),
+        grid=_metric_grid(getattr(fields, "geometry", None)),
         edges=frozenset(
             resolve_metallic_edges(getattr(fields, "boundaries", None), is_3d=True)
         ),

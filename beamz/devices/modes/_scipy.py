@@ -172,8 +172,7 @@ def _solve_reference(
     )
     residuals /= np.maximum(np.linalg.norm(vectors, axis=0), np.finfo(float).eps)
     neff = np.asarray(
-        [np.sqrt(-value + 0j) if diagonal else value for value in values],
-        np.complex128,
+        [np.sqrt(-value + 0j) if diagonal else value for value in values], np.complex128
     )
     order = np.argsort(-neff.real, kind="stable")
 
@@ -576,8 +575,7 @@ def _lorentz_orthogonalize_and_normalize(
         [abs(_transverse_power(mode, cell_areas)) for mode in modes], float
     )
     lorentz_norms = np.asarray(
-        [_lorentz_overlap(mode, mode, cell_areas) for mode in modes],
-        np.complex128,
+        [_lorentz_overlap(mode, mode, cell_areas) for mode in modes], np.complex128
     )
     error = 0.0
     for left_index, left in enumerate(modes):

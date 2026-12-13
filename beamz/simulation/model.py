@@ -94,12 +94,7 @@ class SimulationRequest:
     sources: tuple[object, ...]
     monitors: tuple[_Monitor, ...]
     boundaries: tuple[object, ...]
-    compiler_sharding: Any = field(
-        default=None,
-        compare=False,
-        hash=False,
-        repr=False,
-    )
+    compiler_sharding: Any = field(default=None, compare=False, hash=False, repr=False)
     _native_preparation: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
@@ -504,10 +499,7 @@ class ShardingLayout:
 
     def __post_init__(self) -> None:
         # Freeze nested mappings too; a frozen dataclass alone does not protect them.
-        for name in (
-            "logical_shapes",
-            "padded_shapes",
-        ):
+        for name in ("logical_shapes", "padded_shapes"):
             object.__setattr__(self, name, MappingProxyType(dict(getattr(self, name))))
 
 

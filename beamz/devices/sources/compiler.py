@@ -735,9 +735,7 @@ def gaussian_beam_field_profile(
         background_index=source.background_index,
         power=source.power,
     ).field_profile(
-        resolution=float(resolution),
-        grid_shape=tuple(map(int, shape)),
-        grid=grid,
+        resolution=float(resolution), grid_shape=tuple(map(int, shape)), grid=grid
     )
 
 

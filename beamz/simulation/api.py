@@ -1223,9 +1223,7 @@ class Simulation:
         program = self.compile(num_steps=num_steps, sharding=sharding, backend="jax")
         state = SimulationState.initial(program.grid, t=float(self.time[0]))
         return analyze_compiled_xla_memory(
-            program,
-            state,
-            monitor_steps=max(1, int(program.config.num_steps)),
+            program, state, monitor_steps=max(1, int(program.config.num_steps))
         )
 
     def advance(

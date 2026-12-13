@@ -205,12 +205,7 @@ def build_native_step(program, context, update_kernel, split_dft, pack_dft):
         out = native_forward(values, observe=False)
         old, coeffs, sources, clock = values
         out = update_monitors(
-            program,
-            out,
-            old.current_step,
-            out.t,
-            context.dt_scalar,
-            *out[:6],
+            program, out, old.current_step, out.t, context.dt_scalar, *out[:6]
         )
         h_source = any(getattr(coeff_flags, f"h_source_{axis}") for axis in "xyz")
         e_source = any(getattr(coeff_flags, name) for name in _E_SOURCE)

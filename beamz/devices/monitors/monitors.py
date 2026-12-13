@@ -198,12 +198,7 @@ class _Monitor:
         )
 
     def get_analysis_plane_coords_3d(
-        self,
-        *,
-        dx: float,
-        dy: float,
-        dz: float,
-        field_shape: tuple[int, ...],
+        self, *, dx: float, dy: float, dz: float, field_shape: tuple[int, ...]
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return canonical tangential analysis coordinates in metres."""
         snapped = self.get_snapped_region(dx=dx, dy=dy, dz=dz, field_shape=field_shape)
@@ -298,13 +293,7 @@ class FieldRecorder(_Monitor):
     region: str = field(init=False)
 
     def __init__(
-        self,
-        components=("Ez",),
-        interval=10,
-        *,
-        name="fields",
-        center=None,
-        size=None,
+        self, components=("Ez",), interval=10, *, name="fields", center=None, size=None
     ):
         components = _components(components, "FieldRecorder components")
         if (center is None) != (size is None):

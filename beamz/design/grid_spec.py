@@ -286,7 +286,14 @@ class GridSpec:
         else:
             grid = _realize_uniform_grid(design, self._target_spacing(), spec=self)
         dimensions = 3 if float(design.depth) > 0.0 else 2
-        return _validate_grid_budget(grid, self, dimensions=dimensions)
+        _validate_grid_shape_budget(
+            grid.shape,
+            self,
+            dimensions=dimensions,
+            context="realized grid",
+            minimum_spacing=grid.minimum_spacing,
+        )
+        return grid
 
     def resolve_time_step(
         self, resolution: float | RectilinearGrid, *, dims: int
@@ -300,15 +307,9 @@ class GridSpec:
         """
         if isinstance(resolution, RectilinearGrid):
             active_axes = ("x", "y", "z") if int(dims) == 3 else ("x", "y")
-            return resolution.cfl_time_step(
-                self.courant,
-                active_axes=active_axes,
-            )
-        return (
-            float(self.courant)
-            * float(resolution)
-            / (LIGHT_SPEED * np.sqrt(float(max(1, int(dims)))))
-        )
+            return resolution.cfl_time_step(self.courant, active_axes=active_axes)
+        speed = LIGHT_SPEED * np.sqrt(float(max(1, int(dims))))
+        return float(self.courant) * float(resolution) / speed
 
 
 @dataclass(frozen=True, slots=True)
@@ -327,20 +328,6 @@ class _OpposingFeature:
     upper: tuple[float, float]
     width: float
     normal: tuple[float, float]
-
-
-def _validate_grid_budget(
-    grid: RectilinearGrid, spec: GridSpec, *, dimensions: int
-) -> RectilinearGrid:
-    """Reject a realized grid before material and field arrays can exhaust memory."""
-    _validate_grid_shape_budget(
-        grid.shape,
-        spec,
-        dimensions=dimensions,
-        context="realized grid",
-        minimum_spacing=grid.minimum_spacing,
-    )
-    return grid
 
 
 def _validate_grid_shape_budget(
@@ -428,17 +415,8 @@ def _realize_uniform_grid(
             context="uniform spacing preflight",
             minimum_spacing=spacing,
         )
-    if float(design.depth) > 0.0:
-        return RectilinearGrid.uniform(
-            (0.0, 0.0, 0.0),
-            (nx * spacing, ny * spacing, nz * spacing),
-            (nx, ny, nz),
-        )
-    return RectilinearGrid.uniform(
-        (0.0, 0.0, 0.0),
-        (nx * spacing, ny * spacing, 1.0),
-        (nx, ny, 1),
-    )
+    upper = nx * spacing, ny * spacing, nz * spacing if dimensions == 3 else 1.0
+    return RectilinearGrid.uniform((0.0, 0.0, 0.0), upper, (nx, ny, nz))
 
 
 def _design_coordinate_offset(design: Any) -> AxisValues:
@@ -836,8 +814,7 @@ def _realize_graded_grid(design: Any, spec: GridSpec) -> RectilinearGrid:
     coordinate_offset = _design_coordinate_offset(design)
     regions = _geometry_regions(design, spec, coordinate_offset)
     background_spacing = _clamp_spacing(
-        wavelength / (_material_index(design.background) * spec.min_steps_per_wvl),
-        spec,
+        wavelength / (_material_index(design.background) * spec.min_steps_per_wvl), spec
     )
     dimensions = 2 if float(design.depth) == 0.0 else 3
     constraints = []
@@ -888,10 +865,7 @@ def _realize_graded_grid(design: Any, spec: GridSpec) -> RectilinearGrid:
     edges = []
     for axis, (coords, limits) in enumerate(constraints):
         axis_edges = mesher.make_axis_edges(
-            coords,
-            limits,
-            max_cells=spec.max_cells_per_axis,
-            axis_name="xyz"[axis],
+            coords, limits, max_cells=spec.max_cells_per_axis, axis_name="xyz"[axis]
         )
         edges.append(axis_edges)
         predicted_counts[axis] = int(axis_edges.size - 1)

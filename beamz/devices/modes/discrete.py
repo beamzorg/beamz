@@ -1005,12 +1005,10 @@ def _polarization_fraction(
 
 
 def _select_phase_reference_component(
-    axis: AxisName,
-    polarization: PolarizationName | None,
-    fields: dict[str, np.ndarray],
+    axis: AxisName, polarization: PolarizationName | None, fields: dict[str, np.ndarray]
 ) -> str:
     tangential = tuple("H" + a for a in _solver_axes_for_axis(axis))
-    strengths = [float(np.max(np.abs(fields[name]))) for name in tangential]
+    strengths = [np.max(np.abs(fields[name])) for name in tangential]
     if polarization is not None:
         preferred = 1 if polarization == "te" else 0
         if strengths[preferred] >= 1e-9:
@@ -1020,25 +1018,11 @@ def _select_phase_reference_component(
 
 def _dominant_phase(field: np.ndarray) -> float:
     flat = np.asarray(field, dtype=np.complex128).reshape(-1)
-    if flat.size == 0:
-        return 0.0
-    return float(np.angle(flat[int(np.argmax(np.abs(flat)))]))
-
-
-def _launch_plane(spec: ModePlaneSpec, component: str) -> int:
-    """Locate a launch sample on its staggered normal support."""
-    half_cell = component_axis_offsets_3d(component)[spec.axis] == 0.5
-    if spec.axis == "z":
-        # The z launch convention selects a plane per field family and
-        # clips it to the last sample of each compact component support.
-        plane = spec.plane_index if component[0] == "E" else spec.offset_index
-        return int(np.clip(plane, 0, spec.grid_shape[0] - 1 - int(half_cell)))
-    return spec.offset_index if half_cell else spec.plane_index
+    return float(np.angle(flat[np.argmax(abs(flat))])) if flat.size else 0.0
 
 
 def _build_profiles(
-    fields: dict[str, np.ndarray],
-    spec: ModePlaneSpec,
+    fields: dict[str, np.ndarray], spec: ModePlaneSpec
 ) -> tuple[
     dict[str, np.ndarray], dict[str, ComponentIndex], dict[str, np.ndarray], float
 ]:
@@ -1082,13 +1066,20 @@ def _build_profiles(
             measures[column, offsets[column]][slices[1]],
         )
         cropped = values[tuple(slices)]
-        window = _tukey2d(cropped.shape, alpha=spec.aperture_window_alpha)
+        rows, cols = (_tukey(n, spec.aperture_window_alpha) for n in cropped.shape)
+        window = np.outer(rows, cols)
         profiles[name] = sign * cropped * window
         if spec.direction == "-y" and name[0] == "E":
             profiles[name] = -profiles[name]
 
         index: list[slice | int] = list(slices)
-        index.insert("zyx".index(spec.axis), _launch_plane(spec, name))
+        half = offsets[spec.axis] == 0.5
+        plane = spec.offset_index if half else spec.plane_index
+        if spec.axis == "z":
+            # The z convention selects a plane by family and clips to each support.
+            plane = spec.plane_index if name[0] == "E" else spec.offset_index
+            plane = int(np.clip(plane, 0, spec.grid_shape[0] - 1 - int(half)))
+        index.insert("zyx".index(spec.axis), plane)
         indices[name] = index[0], index[1], index[2]
 
     power = _normalize_profiles(profiles, spec.axis, weights, sign)
@@ -1109,16 +1100,9 @@ def _axis_edges(spec: ModePlaneSpec, axis: AxisName) -> np.ndarray:
     return np.asarray(spec.grid.axis_edges(axis), dtype=float)
 
 
-def _tukey2d(shape: tuple[int, int], alpha: float) -> np.ndarray:
-    rows, cols = shape
-    return _tukey(rows, alpha)[:, None] * _tukey(cols, alpha)[None, :]
-
-
 def _tukey(count: int, alpha: float) -> np.ndarray:
-    if count <= 0:
-        return np.ones((0,), dtype=np.float64)
     if count <= 2 or alpha <= 0.0:
-        return np.ones((count,), dtype=np.float64)
+        return np.ones(max(0, count), dtype=np.float64)
     n = np.arange(count, dtype=np.float64)
     width = max(float(alpha) * (count - 1) / 2.0, np.finfo(float).eps)
     left = 0.5 * (1.0 + np.cos(np.pi * (n / width - 1.0)))
@@ -1162,16 +1146,15 @@ def _normalize_profiles_by_phase_referenced_flux(
 
 
 def _runtime_oriented_profiles(
-    profiles: dict[str, np.ndarray],
-    axis: AxisName,
-    direction_sign: float,
+    profiles: dict[str, np.ndarray], axis: AxisName, direction_sign: float
 ) -> dict[str, np.ndarray]:
     out = {
         key: np.asarray(value, dtype=np.complex128) for key, value in profiles.items()
     }
     if axis == "y":
         for name in ("Ex", "Hz") if direction_sign > 0 else ("Ez", "Hx"):
-            out[name] = -out[name]
+            if name in out:
+                out[name] = -out[name]
     return out
 
 

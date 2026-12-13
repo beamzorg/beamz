@@ -137,7 +137,10 @@ def _solve_materials(
         eps_max = np.max(np.abs(eps), axis=(0, 1))
         mu_max = np.max(np.abs(mu), axis=(0, 1))
         target_neff = float(np.sqrt(np.max(eps_max * mu_max)))
-    shift = _shift_target_neff(float(target_neff))
+    # Nudge ARPACK away from exact eigenvalues using an absolute or relative step.
+    step = float(10 * np.finfo(np.float32).eps)
+    target = float(target_neff)
+    shift = target + step if step > abs(target * step) else target * (1.0 + step)
     diagonal = material_grid.is_diagonal
     solve = (
         solve_diagonal_scipy_reference if diagonal else solve_tensorial_scipy_reference
@@ -222,37 +225,20 @@ def _solve_materials(
     )
 
 
-def _resolve_pml_spec(
-    pml: PmlSpec | tuple[int, int] | None,
-) -> PmlSpec:
-    """Normalize user PML input into a PmlSpec."""
-    # The public API accepts compact tuples, but the solver only sees validated
-    # PmlSpec objects.
+def _resolve_pml_spec(pml: PmlSpec | tuple[int, int] | None) -> PmlSpec:
     if pml is None:
         return PmlSpec()
-    if isinstance(pml, PmlSpec):
-        return pml
-    return PmlSpec.from_num_cells(pml)
+    return pml if isinstance(pml, PmlSpec) else PmlSpec.from_num_cells(pml)
 
 
 def _resolve_boundary_spec(
     boundary: BoundarySpec | tuple[str, str] | None,
 ) -> BoundarySpec:
-    """Normalize user boundary input into a BoundarySpec."""
-    # BoundarySpec handles case normalization and allowed-value validation.
     if boundary is None:
         return BoundarySpec()
     if isinstance(boundary, BoundarySpec):
         return boundary
     return BoundarySpec(low=cast(tuple[BoundaryCondition, BoundaryCondition], boundary))
-
-
-def _shift_target_neff(target_neff: float) -> float:
-    """Nudge the shift target away from exact eigenvalues for ARPACK stability."""
-    target_shift = float(10 * np.finfo(np.float32).eps)
-    if abs(target_shift) > abs(target_neff * target_shift):
-        return target_neff + target_shift
-    return target_neff * (1.0 + target_shift)
 
 
 def _validate_edges(name: str, values: Sequence[float], cell_count: int) -> np.ndarray:
@@ -268,20 +254,18 @@ def _validate_edges(name: str, values: Sequence[float], cell_count: int) -> np.n
 
 
 def _resolve_freqs(
-    *,
-    freqs: Sequence[float] | None,
-    wavelength: float | Sequence[float] | None,
+    *, freqs: Sequence[float] | None, wavelength: float | Sequence[float] | None
 ) -> tuple[float, ...]:
     """Resolve exactly one frequency or wavelength input into frequencies."""
     if (freqs is None) == (wavelength is None):
         raise ValueError("provide exactly one of freqs or wavelength")
     if freqs is not None:
-        values = tuple(float(freq) for freq in freqs)
+        values = tuple(map(float, freqs))
     else:
         # Wavelengths are in microns because C_0 is stored in um/s.
         wavelengths = np.asarray(wavelength, dtype=float).reshape(-1)
         values = tuple(float(C_0 / value) for value in wavelengths)
-    if not values or any(not np.isfinite(freq) or freq <= 0 for freq in values):
+    if not values or not all(0 < freq < np.inf for freq in values):
         raise ValueError("frequencies must be finite and positive")
     return values
 

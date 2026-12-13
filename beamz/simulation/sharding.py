@@ -66,22 +66,16 @@ def _select_sharding_axis(axis: str, grid_shape: tuple[int, int, int]) -> str:
 
 
 def _jax_devices_for_config(cfg: ShardingConfig) -> tuple[object, ...]:
-    # Choose devices deterministically to keep cache keys and array placement
-    # reproducible.
     if not cfg.enabled:
         return ()
+    backend = cfg.backend or "default"
+    unavailable = f"No JAX devices are available for backend {backend!r}"
     try:
-        devices = (
-            tuple(jax.devices(cfg.backend)) if cfg.backend else tuple(jax.devices())
-        )
+        devices = tuple(jax.devices(cfg.backend) if cfg.backend else jax.devices())
     except Exception as exc:
-        backend = cfg.backend or "default"
-        raise ValueError(
-            f"No JAX devices are available for backend {backend!r}"
-        ) from exc
+        raise ValueError(unavailable) from exc
     if not devices:
-        backend = cfg.backend or "default"
-        raise ValueError(f"No JAX devices are available for backend {backend!r}")
+        raise ValueError(unavailable)
     num_devices = len(devices) if cfg.num_devices is None else int(cfg.num_devices)
     if num_devices <= 1:
         return ()
@@ -94,11 +88,7 @@ def _jax_devices_for_config(cfg: ShardingConfig) -> tuple[object, ...]:
 
 
 def build_sharding_plan(
-    fields,
-    cfg: ShardingConfig,
-    *,
-    is_3d: bool,
-    aligned_components: bool = False,
+    fields, cfg: ShardingConfig, *, is_3d: bool, aligned_components: bool = False
 ) -> ShardingPlan:
     """Resolve one logical layout, padding only the selected partition axis."""
     shape = tuple(map(int, fields.permittivity.shape))
@@ -212,29 +202,21 @@ def lower_compiled_arrays(coefficients, boundary, layout: ShardingLayout):
         h_terms=tuple(_lower_cpml_term(term, layout) for term in boundary.cpml.h_terms),
         e_terms=tuple(_lower_cpml_term(term, layout) for term in boundary.cpml.e_terms),
     )
-    masks = {
-        f"{component.lower()}_mask": _pad_high_to_shape(
-            getattr(boundary.metallic, f"{component.lower()}_mask"),
-            layout.padded_shapes[component],
-            # Storage-only cells behave like PEC cells and remain identically zero.
-            pad_value=True,
-        )
-        for component in _FIELD_COMPONENTS
-    }
-    return coefficients, replace(
-        boundary,
-        cpml=cpml,
-        metallic=replace(boundary.metallic, **masks),
-    )
+    # Storage-only cells behave like PEC cells and remain identically zero.
+    masks = {}
+    for component in _FIELD_COMPONENTS:
+        key = component.lower() + "_mask"
+        mask = getattr(boundary.metallic, key)
+        shape = layout.padded_shapes[component]
+        masks[key] = _pad_high_to_shape(mask, shape, pad_value=True)
+    metallic = replace(boundary.metallic, **masks)
+    return coefficients, replace(boundary, cpml=cpml, metallic=metallic)
 
 
 _METRIC_SOURCE_COMPONENTS = {
-    "e_to_h_x": "Ey",
-    "e_to_h_y": "Ex",
-    "e_to_h_z": "Ex",
-    "h_to_e_x": "Hy",
-    "h_to_e_y": "Hx",
-    "h_to_e_z": "Hx",
+    f"{source}_to_{target}_{axis}": source.upper() + ("y" if axis == "x" else "x")
+    for source, target in ("eh", "he")
+    for axis in "xyz"
 }
 
 
@@ -364,11 +346,8 @@ def _prepare_component(program, component, value):
     layout = program.sharding.layout
     if layout.enabled and _is_host_array(value):
         shape = layout.padded_shapes[component]
-        target = _array_sharding(
-            program,
-            jax.ShapeDtypeStruct(shape, value.dtype),
-            program.sharding.mesh,
-        )
+        padded = jax.ShapeDtypeStruct(shape, value.dtype)
+        target = _array_sharding(program, padded, program.sharding.mesh)
         return _trace_placement(
             f"padded.{component}",
             value,
@@ -423,11 +402,7 @@ def _place_array(value, target):
 
 def pad_component(program, component: str, value):
     """Pad one logical component to its optional device-partition shape."""
-    return _pad_high_to_shape(
-        value,
-        program.sharding.layout.padded_shapes[component],
-        pad_value=0.0,
-    )
+    return _pad_high_to_shape(value, program.sharding.layout.padded_shapes[component])
 
 
 def crop_component(program, component: str, value):

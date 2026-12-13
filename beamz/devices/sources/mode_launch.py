@@ -23,6 +23,7 @@ from beamz.devices._placement import (
 from beamz.devices.modes import line
 from beamz.devices.modes.discrete import (
     DiscreteMode,
+    _runtime_oriented_profiles,
     _solve_beamz_mode,
     solve_beamz_mode,
     solve_solver_mode,
@@ -58,7 +59,7 @@ def _to_real_profile(profile, imag_ratio_warn=1e-2, eps=1e-30):
 
 def _power_scale(power) -> float:
     value = float(power)
-    if not np.isfinite(value) or value < 0.0:
+    if not 0 <= value < np.inf:
         raise ValueError(
             f"ModeSource power must be a non-negative finite value, got {power!r}."
         )
@@ -115,16 +116,10 @@ ModeLaunchPlan = Mode2DLaunchPlan | Mode3DLaunchPlan
 
 def unit_launch_profiles(mode: DiscreteMode) -> dict[str, np.ndarray]:
     """Orient the unit-power Yee profiles used by source injection."""
-    profiles = {
-        name: np.asarray(value, dtype=np.complex128)
-        for name, value in mode.profiles.items()
-    }
-    if mode.axis == "y" and not mode.diagnostics.get("canonical_axis_rotation", False):
-        flip = ("Ex", "Hz") if mode.direction[0] == "+" else ("Ez", "Hx")
-        for name in flip:
-            if name in profiles:
-                profiles[name] = -profiles[name]
-    return profiles
+    axis = "x" if mode.diagnostics.get("canonical_axis_rotation", False) else mode.axis
+    return _runtime_oriented_profiles(
+        dict(mode.profiles), axis, 1 if mode.direction[0] == "+" else -1
+    )
 
 
 def _normalize_2d_launch_pair(
@@ -170,11 +165,7 @@ def snap_source_plane(
 
 
 def _plan_2d_mode_source(
-    source: ModeSource,
-    fields,
-    resolution: float,
-    dt: float | None,
-    grid=None,
+    source: ModeSource, fields, resolution: float, dt: float | None, grid=None
 ) -> Mode2DLaunchPlan:
     polarization = str(getattr(fields, "polarization_2d", "tm"))
     requested = source.mode_spec.polarization
@@ -183,11 +174,8 @@ def _plan_2d_mode_source(
             f"ModeSource polarization {requested!r} does not match the "
             f"Simulation polarization {polarization!r}."
         )
-    _require_cell_mode_materials(
-        getattr(fields, "material_grid", None),
-        operation="2D ModeSource",
-        port=source,
-    )
+    materials = getattr(fields, "material_grid", None)
+    _require_cell_mode_materials(materials, operation="2D ModeSource", port=source)
     permittivity = np.asarray(fields.permittivity)
     axis = source.axis
     ny, nx = permittivity.shape
@@ -341,8 +329,7 @@ def source_plane_solver(
         )
         solve_plane = solve_mode_plane_3d
         solver_direction = "+y" if axis == "y" else direction
-        if grid is not None and grid.metric_kind == "isotropic_uniform":
-            grid = None
+        grid = planar_tfsf._metric_grid(grid)
     return partial(
         solve_plane,
         np.asarray(fields.permittivity),
@@ -373,17 +360,11 @@ def source_plane_solver(
 
 
 def _plan_3d_mode_source(
-    source: ModeSource,
-    fields,
-    resolution: float,
-    dt: float | None,
-    grid=None,
+    source: ModeSource, fields, resolution: float, dt: float | None, grid=None
 ) -> Mode3DLaunchPlan:
     shape = np.shape(fields.permittivity)
     axis = source.axis
-    metric_grid = (
-        grid if grid is not None and grid.metric_kind != "isotropic_uniform" else None
-    )
+    metric_grid = planar_tfsf._metric_grid(grid)
     spans = source.transverse_size
     snapped = snap_source_plane(
         source.center, spans, source.signed_direction, shape, resolution, grid
@@ -545,11 +526,7 @@ def _launch_power_diagnostics_3d(
 
 
 def _yee_plane_power_3d(
-    source: ModeSource,
-    field_profile: FieldProfile3D,
-    fields,
-    *,
-    resolution: float,
+    source: ModeSource, field_profile: FieldProfile3D, fields, *, resolution: float
 ) -> float:
     """Calibrate launch power with the production monitor's Yee quadrature.
 
@@ -558,15 +535,10 @@ def _yee_plane_power_3d(
     """
     component_shapes = {
         component: tuple(getattr(fields, component).shape)
-        for component in ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
+        for component in lattice._FIELD_COMPONENTS
     }
     grid_shape = lattice.common_grid_shape_3d(fields)
-    geometry = getattr(fields, "geometry", None)
-    metric_grid = (
-        geometry
-        if geometry is not None and geometry.metric_kind != "isotropic_uniform"
-        else None
-    )
+    metric_grid = planar_tfsf._metric_grid(getattr(fields, "geometry", None))
     region = snap_source_plane(
         source.center,
         source.transverse_size,
@@ -617,12 +589,7 @@ _LAUNCH_PLANS: dict[tuple, tuple[weakref.ref, object, ModeLaunchPlan]] = {}
 
 
 def plan_mode_source_launch(
-    source: ModeSource,
-    fields,
-    *,
-    resolution: float,
-    dt: float | None,
-    grid=None,
+    source: ModeSource, fields, *, resolution: float, dt: float | None, grid=None
 ) -> ModeLaunchPlan:
     try:
         key = (id(fields), id(grid), source, float(resolution), dt)
