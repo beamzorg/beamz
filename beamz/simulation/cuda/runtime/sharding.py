@@ -78,10 +78,7 @@ def _phase(state, ctx, coeffs, *, phase):
             terms,
             local_psi,
             metrics,
-            metric_kind=runtime._metric_kind_code(ctx),
-            dt=ctx.dt,
-            resolution=ctx.resolution,
-            cuda_flags=ctx.config.cuda_flags,
+            ctx=ctx,
             metallic_edges=ctx.boundary.cpml.metallic_edges,
             shard_geometry=geometry,
             shard_halos=distributed.phase_halos(

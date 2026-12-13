@@ -13,8 +13,8 @@ from ..storage.material_blocks import (
     _with_electric,
     pack_material_blocks,
 )
-from ._capabilities import _METRICS, _Unsupported, _validate
-from ._contracts import _CPML, _DFT, _FIELDS, _YEE, _Packet
+from ._capabilities import _Unsupported, _validate
+from ._contracts import _CPML, _DFT, _FIELDS, _METRICS, _YEE, _Packet
 
 _CHUNK_STEPS = 256
 _RECORDING_STAGING_BYTES = 64 << 20

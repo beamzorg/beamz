@@ -18,9 +18,11 @@ from beamz.simulation.backend import CUDA_ABI_VERSION
 from beamz.simulation.cuda.engine._contracts import (
     _DFT,
     _FIELDS,
+    _METRICS,
     _fields,
     _graph_updates,
 )
+from beamz.simulation.kernels import CompiledStepContext
 from beamz.simulation.kernels import phase_inputs as _phase_inputs
 from beamz.simulation.kernels import phase_materials as _phase_materials
 from beamz.simulation.kernels import replace_phase as _replace_phase
@@ -28,20 +30,13 @@ from beamz.simulation.model import SimulationState
 
 _PHASE_H = 0
 _PHASE_E = 1
-_COMPONENT_CODE = {name: index for index, name in enumerate(("Hx", "Hy", "Hz"))}
-_COMPONENT_CODE.update({name: index for index, name in enumerate(("Ex", "Ey", "Ez"))})
+_COMPONENT_CODE = {family + a: i for family in "HE" for i, a in enumerate("xyz")}
 _EMPTY = np.empty((0,), dtype=np.float32)
 _EMPTY_SOURCE_GROUP = (
     np.zeros((0, 1, 1, 1), dtype=np.float32),
     np.zeros((0, 1), dtype=np.float32),
     np.zeros((0, 3), dtype=np.int32),
 )
-_METRIC_KIND_CODE = {
-    "isotropic_uniform": 0,
-    "axis_uniform": 1,
-    "rectilinear": 2,
-}
-
 _FIELD_COUNT = abi.FIELD_COUNT
 _CPML_TERM_COUNT = abi.CPML_TERM_COUNT
 _SOURCE_GROUP_COUNT = abi.SOURCE_GROUP_COUNT
@@ -117,14 +112,10 @@ def _cpml_parameters(terms):
     )
 
 
-def _shape(value):
-    return jax.ShapeDtypeStruct(value.shape, value.dtype)
-
-
 def _ffi_call(target, result_values, aliases):
     return jax.ffi.ffi_call(
         target,
-        tuple(_shape(value) for value in result_values),
+        tuple(jax.ShapeDtypeStruct(v.shape, v.dtype) for v in result_values),
         input_output_aliases=aliases,
         vmap_method="sequential",
     )
@@ -301,24 +292,14 @@ def reverse_material_step(
         )
         phase = jax.ShapeDtypeStruct((monitors * steps, frequencies), jnp.float32)
         extra = (phase,) * 3
-    attributes = dict(
-        abi_version=np.int32(CUDA_ABI_VERSION),
-        cuda_flags=np.int32(ctx.config.cuda_flags),
-        nterms=np.int32(nterms),
-        dt=np.float32(ctx.dt),
-        resolution=np.float32(ctx.resolution),
-        boundary_code_h=np.int32(
-            _boundary_code(ctx.boundary.cpml.metallic_edges, h_terms)
-        ),
-        boundary_code_e=np.int32(
-            _boundary_code(ctx.boundary.cpml.metallic_edges, e_terms)
-        ),
-        metric_kind=_metric_kind_code(ctx),
-        e_gradient_mask=np.int32(
-            sum(1 << index for index, active in enumerate(axes) if active)
-            | (8 if saved_curl else 0)
-            | (16 if old_e else 0)
-        ),
+    edges = ctx.boundary.cpml.metallic_edges
+    gradient_mask = sum(1 << i for i, enabled in enumerate(axes) if enabled)
+    attributes = _launch_attributes(
+        ctx,
+        nterms=nterms,
+        boundary_code_h=_boundary_code(edges, h_terms),
+        boundary_code_e=_boundary_code(edges, e_terms),
+        e_gradient_mask=gradient_mask | (8 if saved_curl else 0) | (16 if old_e else 0),
     )
     outputs = launch.call(abi.CUDA_MATERIAL_ADJOINT_TARGET, attributes, extra=extra)
     state = cotangent._replace(**dict(zip(names, outputs[:6], strict=True)))
@@ -363,41 +344,46 @@ def _phase_metrics(ctx, phase: int):
     return (metrics.h_to_e_z, metrics.h_to_e_y, metrics.h_to_e_x)
 
 
-def _metric_kind_code(ctx) -> np.int32:
+def _launch_attributes(ctx: CompiledStepContext, **integers: int) -> dict[str, Any]:
+    # The physical scales are FP32. Every other scalar in these FFI signatures
+    # is int32, including booleans and the metric enum.
     try:
-        return np.int32(_METRIC_KIND_CODE[ctx.config.metric_kind])
-    except KeyError as exc:
+        metric = _METRICS.index(ctx.config.metric_kind)
+    except ValueError as exc:
         raise ValueError(
             f"Unsupported CUDA derivative metric kind: {ctx.config.metric_kind!r}"
         ) from exc
+    return dict(
+        abi_version=np.int32(CUDA_ABI_VERSION),
+        cuda_flags=np.int32(ctx.config.cuda_flags),
+        dt=np.float32(ctx.dt),
+        resolution=np.float32(ctx.resolution),
+        metric_kind=np.int32(metric),
+        **{key: np.int32(value) for key, value in integers.items()},
+    )
 
 
 def _program_attributes(ctx, nsteps: int, plan: NativeSchedulePlan):
-    return {
-        "abi_version": np.int32(CUDA_ABI_VERSION),
-        "cuda_flags": np.int32(ctx.config.cuda_flags),
-        "graph_cache_capacity": np.int32(ctx.config.cuda_graph_cache_capacity),
-        "nsteps": np.int32(nsteps),
-        "dt": np.float32(ctx.dt),
-        "resolution": np.float32(ctx.resolution),
-        "boundary_code": np.int32(
-            _boundary_code(
-                ctx.boundary.cpml.metallic_edges,
-                (*ctx.boundary.cpml.h_terms, *ctx.boundary.cpml.e_terms),
-            )
+    cpml = ctx.boundary.cpml
+    nz, ny, nx = plan.logical_shape
+    return _launch_attributes(
+        ctx,
+        graph_cache_capacity=ctx.config.cuda_graph_cache_capacity,
+        nsteps=nsteps,
+        boundary_code=_boundary_code(
+            cpml.metallic_edges, (*cpml.h_terms, *cpml.e_terms)
         ),
-        "metric_kind": _metric_kind_code(ctx),
-        "program_layout": np.int32(plan.layout),
-        "cpml_enabled": np.int32(ctx.boundary.cpml.enabled),
-        "monitor_count": np.int32(plan.monitor_count),
-        "coincident_source_group_mask": np.int32(plan.coincident_source_group_mask),
-        "disjoint_source_group_mask": np.int32(plan.disjoint_source_group_mask),
-        "schedule_flags": np.int32(plan.flags),
-        "logical_z": np.int32(plan.logical_shape[0]),
-        "logical_y": np.int32(plan.logical_shape[1]),
-        "logical_x": np.int32(plan.logical_shape[2]),
-        "temporal_steps": np.int32(plan.temporal_steps),
-    }
+        program_layout=plan.layout,
+        cpml_enabled=cpml.enabled,
+        monitor_count=plan.monitor_count,
+        coincident_source_group_mask=plan.coincident_source_group_mask,
+        disjoint_source_group_mask=plan.disjoint_source_group_mask,
+        schedule_flags=plan.flags,
+        logical_z=nz,
+        logical_y=ny,
+        logical_x=nx,
+        temporal_steps=plan.temporal_steps,
+    )
 
 
 @dataclass(slots=True)
@@ -448,10 +434,7 @@ def _ffi_phase(
     psi_terms,
     metrics,
     *,
-    metric_kind,
-    dt,
-    resolution,
-    cuda_flags,
+    ctx,
     metallic_edges,
     differentiable=False,
     shard_geometry=None,
@@ -472,15 +455,11 @@ def _ffi_phase(
     if shard_geometry is not None:
         launch.arguments.append(shard_geometry)
     launch.arguments.extend(shard_halos)
-    attributes = dict(
-        abi_version=np.int32(CUDA_ABI_VERSION),
-        cuda_flags=np.int32(cuda_flags),
-        phase=np.int32(phase),
-        nterms=np.int32(len(terms)),
-        dt=np.float32(dt),
-        resolution=np.float32(resolution),
-        boundary_code=np.int32(_boundary_code(metallic_edges, terms)),
-        metric_kind=np.int32(metric_kind),
+    attributes = _launch_attributes(
+        ctx,
+        phase=phase,
+        nterms=len(terms),
+        boundary_code=_boundary_code(metallic_edges, terms),
     )
     if differentiable:
         return _phase_with_vjp(
@@ -502,10 +481,7 @@ def _update_phase(state, ctx, coeffs, phase):
         phase,
         *_phase_inputs(state, ctx, coeffs, phase),
         _phase_metrics(ctx, phase),
-        metric_kind=_metric_kind_code(ctx),
-        dt=ctx.dt,
-        resolution=ctx.resolution,
-        cuda_flags=ctx.config.cuda_flags,
+        ctx=ctx,
         metallic_edges=ctx.boundary.cpml.metallic_edges,
         differentiable=ctx.differentiable,
         tensor_payload=tensor_payload,
@@ -999,10 +975,10 @@ def _add_monitors(launch, state, packed, origin, offset, *, phase_steps=1, host=
         )
         dft = (xp.zeros((0,), np.float32),) * 3
     else:
-        dft = (state.dft_vec_re, state.dft_vec_im, state.dft_weight_sum)
+        dft = tuple(getattr(state, name) for name in _DFT)
         if any(value.dtype != jnp.float32 for value in dft):
             raise ValueError("CUDA program graph requires float32 DFT accumulators")
-    count, frequencies = packed[2].shape
+    count, frequencies = packed[abi.MONITOR_FREQUENCIES_INPUT].shape
     phase = tuple(
         xp.zeros((max(1, count) * phase_steps, frequencies), np.float32)
         for _ in range(3)

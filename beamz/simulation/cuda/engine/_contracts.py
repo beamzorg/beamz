@@ -9,6 +9,8 @@ import numpy as np
 from beamz.simulation import _cuda_abi as abi
 from beamz.simulation.model import _StateContract as _StateContract
 
+# Metric codes are positional in the native ABI.
+_METRICS = ("isotropic_uniform", "axis_uniform", "rectilinear")
 _FIELDS = ("hx", "hy", "hz", "ex", "ey", "ez")
 _DFT = ("dft_vec_re", "dft_vec_im", "dft_weight_sum")
 _PHASES = ("pre_e", "h", "e")
