@@ -36,15 +36,15 @@ fn write_spatial_ownership_diagnostics() {
     let mut output = std::io::BufWriter::new(std::fs::File::create(output).unwrap());
     for support in request.supports {
         let component = match support.component.as_str() {
-            "cell" => Component::Cell,
-            "ex" => Component::Ex,
-            "ey" => Component::Ey,
-            "ez" => Component::Ez,
+            "cell" => SupportSpec::CELL,
+            "ex" => SupportSpec::EX,
+            "ey" => SupportSpec::EY,
+            "ez" => SupportSpec::EZ,
             _ => panic!("unknown component"),
         };
-        let shape = component.support().logical_shape(&request.grid);
+        let shape = component.logical_shape(&request.grid);
         assert!((0..3).all(|axis| support.index[axis] < shape[axis]));
-        let volume = component.support().volume(&request.grid, support.index);
+        let volume = component.volume(&request.grid, support.index);
         {
             let scene = &resolved.scene;
             let index = &resolved_index;

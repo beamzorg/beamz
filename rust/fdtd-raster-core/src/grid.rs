@@ -13,50 +13,35 @@ pub(crate) struct SupportSpec {
     axes: [AxisLocation; 3],
 }
 
+use AxisLocation::{Center, Edge};
+
 impl SupportSpec {
-    pub(crate) const CELL: Self = Self::new([
-        AxisLocation::Center,
-        AxisLocation::Center,
-        AxisLocation::Center,
-    ]);
-    pub(crate) const NODE: Self =
-        Self::new([AxisLocation::Edge, AxisLocation::Edge, AxisLocation::Edge]);
-    pub(crate) const EX: Self =
-        Self::new([AxisLocation::Center, AxisLocation::Edge, AxisLocation::Edge]);
-    pub(crate) const EY: Self =
-        Self::new([AxisLocation::Edge, AxisLocation::Center, AxisLocation::Edge]);
-    pub(crate) const EZ: Self =
-        Self::new([AxisLocation::Edge, AxisLocation::Edge, AxisLocation::Center]);
-    pub(crate) const HX: Self = Self::new([
-        AxisLocation::Edge,
-        AxisLocation::Center,
-        AxisLocation::Center,
-    ]);
-    pub(crate) const HY: Self = Self::new([
-        AxisLocation::Center,
-        AxisLocation::Edge,
-        AxisLocation::Center,
-    ]);
-    pub(crate) const HZ: Self = Self::new([
-        AxisLocation::Center,
-        AxisLocation::Center,
-        AxisLocation::Edge,
-    ]);
+    pub(crate) const CELL: Self = Self::new([Center; 3]);
+    pub(crate) const NODE: Self = Self::new([Edge; 3]);
+    pub(crate) const EX: Self = Self::new([Center, Edge, Edge]);
+    pub(crate) const EY: Self = Self::new([Edge, Center, Edge]);
+    pub(crate) const EZ: Self = Self::new([Edge, Edge, Center]);
+    pub(crate) const HX: Self = Self::new([Edge, Center, Center]);
+    pub(crate) const HY: Self = Self::new([Center, Edge, Center]);
+    pub(crate) const HZ: Self = Self::new([Center, Center, Edge]);
+    pub(crate) const ELECTRIC: [Self; 3] = [Self::EX, Self::EY, Self::EZ];
+    pub(crate) const MAGNETIC: [Self; 3] = [Self::HX, Self::HY, Self::HZ];
+
     const fn new(axes: [AxisLocation; 3]) -> Self {
         Self { axes }
     }
 
     pub(crate) fn logical_shape(self, grid: &Grid) -> [usize; 3] {
         let cells = grid.shape();
-        std::array::from_fn(|axis| cells[axis] + usize::from(self.axes[axis] == AxisLocation::Edge))
+        std::array::from_fn(|axis| cells[axis] + usize::from(self.axes[axis] == Edge))
     }
 
     /// Actual staggered sample location, not the midpoint of a clipped dual volume.
     pub(crate) fn point(self, grid: &Grid, index: [usize; 3]) -> [f64; 3] {
         let edges = [&grid.x_edges, &grid.y_edges, &grid.z_edges];
         std::array::from_fn(|axis| match self.axes[axis] {
-            AxisLocation::Center => 0.5 * (edges[axis][index[axis]] + edges[axis][index[axis] + 1]),
-            AxisLocation::Edge => {
+            Center => 0.5 * (edges[axis][index[axis]] + edges[axis][index[axis] + 1]),
+            Edge => {
                 let value = edges[axis][index[axis]];
                 if index[axis] + 1 == edges[axis].len() {
                     // The domain's final face owns its interior limit. Otherwise
@@ -79,8 +64,8 @@ impl SupportSpec {
     pub(crate) fn volume(self, grid: &Grid, index: [usize; 3]) -> Aabb {
         let edges = [&grid.x_edges, &grid.y_edges, &grid.z_edges];
         let bounds: [[f64; 2]; 3] = std::array::from_fn(|axis| match self.axes[axis] {
-            AxisLocation::Center => [edges[axis][index[axis]], edges[axis][index[axis] + 1]],
-            AxisLocation::Edge => edge_dual_bounds(edges[axis], index[axis]),
+            Center => [edges[axis][index[axis]], edges[axis][index[axis] + 1]],
+            Edge => edge_dual_bounds(edges[axis], index[axis]),
         });
         Aabb {
             min: [bounds[0][0], bounds[1][0], bounds[2][0]],
@@ -101,7 +86,7 @@ impl SupportSpec {
             let e = edges[axis];
             let last = e.len() - 1;
             if periodic[axis]
-                && self.axes[axis] == AxisLocation::Edge
+                && self.axes[axis] == Edge
                 && (index[axis] == 0 || index[axis] == last)
             {
                 volume.min[axis] = e[0] - 0.5 * (e[last] - e[last - 1]);
@@ -120,10 +105,7 @@ impl SupportSpec {
         let mut point = self.point(grid, index);
         let edges = [&grid.x_edges, &grid.y_edges, &grid.z_edges];
         for axis in 0..3 {
-            if periodic[axis]
-                && self.axes[axis] == AxisLocation::Edge
-                && index[axis] + 1 == edges[axis].len()
-            {
+            if periodic[axis] && self.axes[axis] == Edge && index[axis] + 1 == edges[axis].len() {
                 point[axis] = edges[axis][0];
             }
         }
