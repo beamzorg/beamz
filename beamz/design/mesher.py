@@ -21,17 +21,6 @@ def _cell_count(value: float) -> int:
     return max(1, int(np.ceil(value - tolerance)))
 
 
-def _refined_cell_count(current: int, required_factor: float) -> int:
-    """Increase an interval count without overshooting a coupled boundary."""
-    # An interval participates in constraints at both ends. Jumping directly by
-    # the apparent boundary-width ratio can reverse the violation and make the
-    # neighboring interval over-refine in response. A bounded proportional step
-    # converges much faster than +1 on long intervals while remaining well damped.
-    fractional_growth = min(max(float(required_factor) - 1.0, 0.0), 0.05)
-    increment = max(1, int(np.ceil(int(current) * fractional_growth)))
-    return int(current) + increment
-
-
 @dataclass(frozen=True, slots=True)
 class _SpacingProfile:
     """Piecewise-linear spacing profile and its integrated cell density."""
@@ -246,7 +235,7 @@ class _GradedMesher:
         def check_budget(counts, reason: str) -> None:
             if max_cells is None:
                 return
-            estimated = sum(int(value) for value in counts)
+            estimated = sum(map(int, counts))
             if estimated <= int(max_cells):
                 return
             limiting = int(np.argmin(caps))
@@ -262,8 +251,9 @@ class _GradedMesher:
                 "local refinement."
             )
 
-        theoretical_slope = 2.0 * (self.max_scale - 1.0) / (self.max_scale + 1.0)
-        slope = theoretical_slope * self.transition_safety
+        scale = self.max_scale
+        slope = 2.0 * (scale - 1.0) / (scale + 1.0) * self.transition_safety
+        interval_lengths = np.diff(coords)
         target_tolerance = 128.0 * np.finfo(float).eps
 
         for _slope_pass in range(self.max_slope_passes):
@@ -277,7 +267,6 @@ class _GradedMesher:
             # hard cap. Its profile density can be just above one because the
             # envelope also grades neighboring cells; blindly taking ceil would
             # split it into the new sliver that this propagation is meant to avoid.
-            interval_lengths = np.diff(coords)
             counts[interval_lengths <= caps * (1.0 + target_tolerance)] = 1
             for _refinement_pass in range(self.max_refinement_passes):
                 edges, starts = self._realize(profiles, counts)
@@ -308,8 +297,12 @@ class _GradedMesher:
                     np.maximum.at(factors, owners, required)
                     refine = np.unique(owners)
                     reason = "neighbor-ratio refinement"
-                for i in refine:
-                    counts[i] = _refined_cell_count(counts[i], factors[i])
+                # Bound growth at both ends so a correction doesn't over-refine
+                # the neighbouring interval and reverse the violation.
+                growth = np.clip(factors[refine] - 1.0, 0.0, 0.05)
+                counts[refine] += np.maximum(
+                    1, np.ceil(counts[refine] * growth).astype(np.int64)
+                )
                 check_budget(counts, reason)
             slope *= 0.65
 

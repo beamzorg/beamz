@@ -17,34 +17,10 @@ from beamz.design.structures import (
 _DEFAULT_DOMAIN_SIZE = object()
 
 
-def _material_key(material):
-    """Return a hashable key for a material based on its physical properties."""
-    if hasattr(material, "cache_spec"):
-        return material.cache_spec()
-    return (
-        getattr(material, "permittivity", None),
-        getattr(material, "permeability", None),
-        getattr(material, "conductivity", None),
-    )
-
-
-def _merge_group_key(structure):
-    """Return a hashable key for planar-union compatibility.
-
-    Structures can only be merged safely when both their material properties and
-    their z/depth placement match; the shapely union ignores z entirely.
-    """
-    return (
-        _material_key(getattr(structure, "material", None)),
-        getattr(structure, "z", None),
-        getattr(structure, "depth", None),
-        getattr(structure, "sidewall_angle", None),
-        getattr(structure, "width_to_z", None),
-    )
-
-
 def _unify_polygons(structures: tuple) -> tuple:
     """Replace each compatible group at its first position in painter's order."""
+    # Planar union ignores z. Carry the extrusion through grouping and rebuild.
+    placement = ("z", "depth", "sidewall_angle", "width_to_z")
     groups = {}
     for index, shape in enumerate(structures):
         # Rings retain their parametric inner and outer radii.
@@ -55,7 +31,17 @@ def _unify_polygons(structures: tuple) -> tuple:
         holes = [path for path in (getattr(shape, "interiors", ()) or ()) if path]
         polygon = ShapelyPolygon(shape.vertices, holes)
         if polygon.is_valid:
-            groups.setdefault(_merge_group_key(shape), {})[index] = polygon
+            material = shape.material
+            key = (
+                material.cache_spec()
+                if hasattr(material, "cache_spec")
+                else tuple(
+                    getattr(material, k, None)
+                    for k in ("permittivity", "permeability", "conductivity")
+                )
+            )
+            extrusion = tuple(getattr(shape, k, None) for k in placement)
+            groups.setdefault((key, extrusion), {})[index] = polygon
 
     result = [[shape] for shape in structures]
     for group in groups.values():
@@ -71,6 +57,7 @@ def _unify_polygons(structures: tuple) -> tuple:
             continue
         first = next(iter(group))
         source = structures[first]
+        attributes: dict[str, Any] = {k: getattr(source, k, 0.0) for k in placement}
         for index in group:
             result[index] = []
         result[first] = [
@@ -78,10 +65,7 @@ def _unify_polygons(structures: tuple) -> tuple:
                 vertices=part.exterior.coords[:-1],
                 interiors=[ring.coords[:-1] for ring in part.interiors],
                 material=source.material,
-                depth=getattr(source, "depth", 0.0),
-                z=getattr(source, "z", 0.0),
-                sidewall_angle=getattr(source, "sidewall_angle", 0.0),
-                width_to_z=getattr(source, "width_to_z", 0.0),
+                **attributes,
             )
             for part in parts
         ]
