@@ -58,12 +58,11 @@ import numpy as np
 from beamz.constitutive import (
     expand_packed,
     inverse_permittivity_components,
-    lossy_tensor_inverse,
 )
 from beamz.simulation.anisotropic import (
+    _TENSOR,
     InverseOperator,
     TensorPolarizationRegion,
-    _active_components,
     _axis_index,
     _crop,
     _crop_inverse,
@@ -72,6 +71,7 @@ from beamz.simulation.anisotropic import (
     _pole_fractions,
     _register_fields,
     _scatter,
+    _tensor_inverse,
     _use_native,
     apply_tensor_operator,
     electric_losses,
@@ -254,14 +254,12 @@ def electric_kernel_tensors(grid, dt, periodic, base=None):
         name: np.array(expand_packed(value), dtype=np.float64)
         for name, value in base.items()
     }
-    components = _active_components("E", grid)
     for poles, fraction in media:
         box = _make_box("E", fraction > 1e-7, grid, periodic)
         cropped = jnp.asarray(fraction[box.cell_slices], dtype=jnp.float32)
         sites, node = _edot_tensors(cropped, _edot_drive(poles, dt), box)
-        for component, part, value in zip(components, box.slices, sites, strict=True):
-            tensors["eps_" + component[-1].lower()][(slice(None), *part)] += value
-        tensors["eps_node"][(slice(None), *box.shared_slices)] += node
+        for (c, part, _), value in zip(box._tensor_sites, (*sites, node), strict=True):
+            tensors[_TENSOR[c]][(slice(None), *part)] += value
     return tensors
 
 
@@ -289,24 +287,14 @@ def compile_ccpr_region(region, poles, fraction, grid, dt, periodic):
     if box.family == "E" and material_grid.uses_full_permittivity:
         tensors = electric_kernel_tensors(grid, dt, periodic)
         assert tensors is not None  # The active electric CCPR region contributes to K.
-        components = box.components
-        support = {c: tensors["eps_" + c[-1].lower()] for c in components}
         _require_positive_definite(
-            [
-                *(
-                    support[c][(slice(None), *s)]
-                    for c, s in zip(components, box.slices, strict=True)
-                ),
-                tensors["eps_node"][(slice(None), *box.shared_slices)],
-            ],
+            (
+                tensors[_TENSOR[c]][(slice(None), *part)]
+                for c, part, _ in box._tensor_sites
+            ),
             "eps_inf",
         )
-        diagonal, cross = lossy_tensor_inverse(
-            support,
-            tensors["eps_node"],
-            electric_losses(grid, components, dt),
-            "Node",
-        )
+        diagonal, cross = _tensor_inverse(grid, box.components, dt, tensors)
         inverse, static = _crop_inverse(diagonal, cross, box), None
     else:
         sites, node = _edot_tensors(cropped, drive, box)

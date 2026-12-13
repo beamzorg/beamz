@@ -52,11 +52,18 @@ from beamz.constitutive import (
     lossy_tensor_inverse,
 )
 from beamz.design.material_views import port_cells
-from beamz.lattice import _ACTIVE_2D, _FIELD_COMPONENTS
+from beamz.lattice import _ACTIVE_2D, _FIELD_COMPONENTS, _MATERIAL_SUPPORTS
 
 _HALO = 2
 _PAIR = {(0, 1): 0, (0, 2): 1, (1, 2): 2}
 _SHARED = {"E": "Node", "H": "Cell"}
+_TENSOR = {
+    s.component: name
+    for name, s in _MATERIAL_SUPPORTS.items()
+    if s.cell != "conductivity"
+}
+_TENSOR.update(Node="eps_node", Cell="mu_cell")
+_LOSS = {"E": ("sig_", EPS_0), "H": ("sigma_m_h", MU_0)}
 _PACKED_IDENTITY = np.array([1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
 
 
@@ -85,6 +92,10 @@ class YeeBox:
     @property
     def _sites(self):
         return zip(self.components, self.slices, self.shapes, strict=True)
+
+    @property
+    def _tensor_sites(self):
+        return (*self._sites, (self.shared, self.shared_slices, self.shared_shape))
 
     def _material_at(self, value, source: str, target: str, shape: tuple) -> np.ndarray:
         """Remap real coefficients without applying a Bloch phase."""
@@ -322,10 +333,7 @@ def apply_operator(values, operator: InverseOperator, box: YeeBox):
 
 
 def _crop(state, box: YeeBox):
-    return tuple(
-        getattr(state, c.lower())[s]
-        for c, s in zip(box.components, box.slices, strict=True)
-    )
+    return tuple(getattr(state, c.lower())[s] for c, s, _ in box._sites)
 
 
 def _scatter(state, box: YeeBox, values):
@@ -630,8 +638,7 @@ def _crop_or_fill(value, part, shape) -> np.ndarray:
 
 def _crop_inverse(diagonal, cross, box: YeeBox) -> InverseOperator:
     cropped = tuple(
-        jnp.asarray(diagonal[c][s], dtype=jnp.float32)
-        for c, s in zip(box.components, box.slices, strict=True)
+        jnp.asarray(diagonal[c][s], dtype=jnp.float32) for c, s, _ in box._sites
     )
     cross = cross[box.shared_slices]
     if len(box.components) < 2 or not np.any(np.abs(cross) > 1e-12):
@@ -649,21 +656,27 @@ def magnetic_losses(grid, components, dt) -> dict:
     }
 
 
+def _tensor_inverse(grid, components: tuple, dt: float, tensors, *, lossy: bool = True):
+    """Use one support convention for propagation, polarization and static media."""
+    family = components[0][0]
+    shared = _SHARED[family]
+    loss = electric_losses if family == "E" else magnetic_losses
+    return lossy_tensor_inverse(
+        {c: tensors[_TENSOR[c]] for c in components},
+        tensors[_TENSOR[shared]],
+        loss(grid, components, dt) if lossy else {},
+        shared,
+    )
+
+
 def _diagonal_inverse(grid, box, dt):
-    electric = box.family == "E"
-    field_prefix = "eps_" if electric else "mu_h"
-    loss_prefix = "sig_" if electric else "sigma_m_h"
-    loss_scale = dt / (2.0 * (EPS_0 if electric else MU_0))
+    loss_prefix, vacuum = _LOSS[box.family]
+    scale = dt / (2.0 * vacuum)
     diagonal = []
-    for component, part, shape in zip(
-        box.components, box.slices, box.shapes, strict=True
-    ):
-        axis = component[-1].lower()
-        base = _crop_or_fill(getattr(grid, field_prefix + axis), part, shape)
-        loss = _crop_or_fill(getattr(grid, loss_prefix + axis), part, shape)
-        diagonal.append(
-            jnp.asarray(1.0 / (base + loss_scale * loss), dtype=jnp.float32)
-        )
+    for component, part, shape in box._sites:
+        base = _crop_or_fill(getattr(grid, _TENSOR[component]), part, shape)
+        loss = _crop_or_fill(getattr(grid, loss_prefix + component[-1]), part, shape)
+        diagonal.append(jnp.asarray(1.0 / (base + scale * loss), dtype=jnp.float32))
     return InverseOperator(tuple(diagonal), None)
 
 
@@ -720,60 +733,52 @@ def coupled_operators(grid, box: YeeBox, dt, media):
     support, exactly like the symmetric full-tensor update. Returns
     ``(inverse, damping)`` operators, ``damping`` None when ``B`` vanishes.
     """
-    from beamz.design.anisotropic import packed_to_matrix
+    from beamz.design.materials import _MATRIX_INDEX
 
     materials = grid.material_grid
     components = box.components
     count = len(components)
     index = [_axis_index(c) for c in components]
-    supports = tuple(box._sites)
-    if count > 1:
-        supports += ((box.shared, box.shared_slices, box.shared_shape),)
+    supports = box._tensor_sites if count > 1 else box._sites
     move = box._material_at
-
-    if box.family == "E":
-        full = materials.uses_full_permittivity
-        names = {c: "eps_" + c[-1].lower() for c in components}
-        shared_name, packed = "eps_node", materials.yee_tensors
-        loss_names = {c: "sig_" + c[-1].lower() for c in components}
-        scale = dt / (2.0 * EPS_0)
-    else:
-        full = bool(materials.magnetic_tensors)
-        names = {c: "mu_h" + c[-1].lower() for c in components}
-        shared_name, packed = "mu_cell", materials.magnetic_tensors
-        loss_names = {c: "sigma_m_h" + c[-1].lower() for c in components}
-        scale = dt / (2.0 * MU_0)
-    cropped = np.asarray(
-        [np.asarray(f, dtype=np.float64)[box.cell_slices] for _, f in media]
+    electric = box.family == "E"
+    full = (
+        materials.uses_full_permittivity
+        if electric
+        else bool(materials.magnetic_tensors)
     )
-    extras = [_static_extras(medium, box.family, dt) for medium, _ in media]
+    packed = materials.yee_tensors if electric else materials.magnetic_tensors
+    loss_prefix, vacuum = _LOSS[box.family]
+    scale = dt / (2.0 * vacuum)
+    # Restrict each medium to the active axes once for every target support.
+    submatrix = np.ix_(index, index)
+    slots = _MATRIX_INDEX[submatrix]
+    extras = []
+    for medium, fraction in media:
+        extra, loss = _static_extras(medium, box.family, dt)
+        cropped = np.asarray(fraction, dtype=np.float64)[box.cell_slices]
+        extras.append((cropped, extra[submatrix], loss[submatrix]))
     inverses, losses = {}, {}
     for support, part, shape in supports:
-        tensor = np.zeros((*shape, count, count))
-        loss = np.zeros((*shape, count, count))
         if full:
-            name = names.get(support, shared_name)
-            values = expand_packed(packed[name])[(slice(None), *part)]
-            matrix = packed_to_matrix(np.moveaxis(values, 0, -1))
-            tensor += matrix[..., index, :][..., :, index]
-        for k, (component, own_part, own_shape) in enumerate(box._sites):
-            if not full:
-                if box.family == "E":
-                    value = _crop_or_fill(
-                        getattr(grid, names[component]), own_part, own_shape
-                    )
-                    tensor[..., k, k] += move(value, component, support, shape)
-                else:
-                    tensor[..., k, k] += 1.0
-            sigma = _crop_or_fill(
-                getattr(grid, loss_names[component], 0.0), own_part, own_shape
-            )
-            if np.any(sigma != 0.0):
-                loss[..., k, k] += scale * move(sigma, component, support, shape)
-        for fraction, (extra_tensor, extra_loss) in zip(cropped, extras, strict=True):
+            values = expand_packed(packed[_TENSOR[support]])[(slice(None), *part)]
+            tensor = np.moveaxis(values[slots], (0, 1), (-2, -1))
+        else:
+            tensor = np.zeros((*shape, count, count))
+        loss = np.zeros_like(tensor)
+        for k, (c, cut, extent) in enumerate(box._sites):
+            if not full and electric:
+                value = _crop_or_fill(getattr(grid, _TENSOR[c]), cut, extent)
+                tensor[..., k, k] = move(value, c, support, shape)
+            elif not full:
+                tensor[..., k, k] = 1.0
+            sigma = _crop_or_fill(getattr(grid, loss_prefix + c[-1], 0.0), cut, extent)
+            if np.any(sigma):
+                loss[..., k, k] = scale * move(sigma, c, support, shape)
+        for fraction, extra_tensor, extra_loss in extras:
             weight = move(fraction, "Cell", support, shape)[..., None, None]
-            tensor += weight * extra_tensor[np.ix_(index, index)]
-            loss += weight * extra_loss[np.ix_(index, index)]
+            tensor += weight * extra_tensor
+            loss += weight * extra_loss
         inverses[support] = np.linalg.inv(tensor + loss)
         losses[support] = loss
 
@@ -836,7 +841,7 @@ def vacuum_coefficient_grid(grid, periodic_axes=frozenset()):
     if box is None:
         return grid, materials.yee_tensors
     changes = {}
-    for component, part in zip(box.components, box.slices, strict=True):
+    for component, part, _ in box._sites:
         axis = component[-1].lower()
         shape = tuple(grid.component_shapes[component])
         for prefix, value in (("eps_", 1.0), ("sig_", 0.0)):
@@ -848,30 +853,25 @@ def vacuum_coefficient_grid(grid, periodic_axes=frozenset()):
     tensors = materials.yee_tensors
     if materials.uses_full_permittivity:
         node = expand_packed(tensors["eps_node"])[(slice(None), *box.shared_slices)]
-        ring = np.zeros(box.shared_shape, dtype=bool)
-        seam_axes = {axis for axis, _ in box.seams}
-        for position, axis in enumerate(("z", "y", "x")[-len(box.shared_shape) :]):
-            if axis in seam_axes:
-                continue
-            for end in (0, -1):
-                edge: list[int | slice] = [slice(None)] * len(box.shared_shape)
-                edge[position] = end
-                ring[tuple(edge)] = True
-        if np.any(np.abs(node[3:][:, ring]) > 1e-10):
+        # Only non-periodic faces need a diagonal halo around this box.
+        axes = "zyx"[-len(box.shared_shape) :]
+        seams = dict(box.seams)
+        if any(
+            np.any(np.abs(np.moveaxis(node[3:], i, 0)[[0, -1]]) > 1e-10)
+            for i, axis in enumerate(axes, 1)
+            if axis not in seams
+        ):
             raise ValueError(
                 "Non-symmetric or off-diagonal-conductive media must stay at "
                 f"least {_HALO + 1} cells from other off-diagonal permittivity."
             )
         identity = _PACKED_IDENTITY.reshape((6,) + (1,) * len(box.shared_shape))
         tensors = dict(tensors)
-        for component, part in zip(box.components, box.slices, strict=True):
-            name = "eps_" + component[-1].lower()
+        for component, part, _ in box._tensor_sites:
+            name = _TENSOR[component]
             values = expand_packed(tensors[name]).copy()
             values[(slice(None), *part)] = identity
             tensors[name] = values
-        values = expand_packed(tensors["eps_node"]).copy()
-        values[(slice(None), *box.shared_slices)] = identity
-        tensors["eps_node"] = values
     return replace(grid, **changes), tensors
 
 
@@ -895,10 +895,8 @@ def _compile_magnetic(grid, periodic_axes, dt, inverse_for_box) -> MagneticPlan 
     cell_shape = tuple(grid.material_grid.shape)
     components = _active_components("H", grid)
     active = np.zeros(cell_shape, dtype=bool)
-    for name, component in (
-        *((f"mu_h{c[-1].lower()}", c) for c in components),
-        ("mu_cell", "Cell"),
-    ):
+    for component in (*components, "Cell"):
+        name = _TENSOR[component]
         if name not in tensors:
             continue
         values = expand_packed(tensors[name])
@@ -1196,21 +1194,11 @@ def compile_anisotropic(
             if electric_inverse is not None:
                 return electric_inverse
             tensors = material_grid.yee_tensors
-            return lossy_tensor_inverse(
-                {c: tensors["eps_" + c[-1].lower()] for c in components},
-                tensors["eps_node"],
-                electric_losses(grid, components, dt),
-                "Node",
-            )
-        if family == "H" and magnetic_update:
+        elif family == "H" and magnetic_update:
             tensors = material_grid.magnetic_tensors
-            return lossy_tensor_inverse(
-                {c: tensors["mu_h" + c[-1].lower()] for c in components},
-                tensors["mu_cell"],
-                magnetic_losses(grid, components, dt),
-                "Cell",
-            )
-        return None
+        else:
+            return None
+        return _tensor_inverse(grid, components, dt, tensors)
 
     def inverse_for_box(box):
         media = static_media(grid, box.family)

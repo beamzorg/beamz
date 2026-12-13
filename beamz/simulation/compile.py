@@ -817,7 +817,7 @@ def _compile_coefficients(
                 "Full-tensor permittivity with conductive or sponge-PML loss "
                 "requires backend='jax'; native CUDA updates are lossless."
             )
-        from .anisotropic import _seam_phases, electric_losses, lossy_tensor_inverse
+        from .anisotropic import _seam_phases, _tensor_inverse
         from .ccpr import electric_kernel_tensors
 
         # CCPR poles fold their implicit E' coupling into the kernel tensors,
@@ -835,11 +835,8 @@ def _compile_coefficients(
             "E" + axis for axis in "xyz" if "eps_" + axis in support_tensors
         )
         # Conductive loss enters as the semi-implicit (eps + sigma dt / 2 eps0)^-1.
-        diagonal, cross = lossy_tensor_inverse(
-            {c: support_tensors["eps_" + c[-1].lower()] for c in components},
-            support_tensors["eps_node"],
-            electric_losses(fields, components, dt) if lossy else {},
-            "Node",
+        diagonal, cross = _tensor_inverse(
+            fields, components, dt, support_tensors, lossy=lossy
         )
         if support_tensors is request.materials.yee_tensors:
             electric_inverse = diagonal, cross
