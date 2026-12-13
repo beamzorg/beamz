@@ -11,6 +11,7 @@ from beamz.analysis.modal_projection.diagnostics import (
     _modal_projection_reconstruction_diagnostics_from_matrix,
 )
 from beamz.analysis.modal_projection.geometry import (
+    _clamp_monitor_grid_index,
     _modal_projection_plane_delay_s,
     _mode_components_for_port,
     _monitor_analysis_plane_3d,
@@ -23,7 +24,11 @@ from beamz.devices.modes.discrete import DISCRETE_MODE_CONTRACT
 from beamz.devices.modes.discrete import (
     _solve_cached_beamz_mode as solve_beamz_mode,
 )
-from beamz.devices.modes.fields import _modal_overlap, _normalize_profiles
+from beamz.devices.modes.fields import (
+    _TANGENTIAL_COMPONENTS,
+    _modal_overlap,
+    _normalize_profiles,
+)
 from beamz.devices.modes.line import (
     ModeLineContext,
     cell_permeability,
@@ -59,46 +64,18 @@ def _monitor_profile_slice(sim, monitor, axis, mode_spec=None):
         )
     perm, _mu, origin, full_shape = materials
     if perm.ndim == 3:
-        z_idx, y_idx, x_idx = monitor.get_grid_slice_3d(
-            sim.resolution,
-            sim.resolution,
-            sim.resolution,
-            full_shape,
-        )
-
-        def _clamp(idx, limit):
-            if isinstance(idx, slice):
-                start = 0 if idx.start is None else int(idx.start)
-                stop = limit if idx.stop is None else int(idx.stop)
-                start = max(0, min(start, max(limit - 1, 0)))
-                stop = max(start + 1, min(stop, limit))
-                return slice(start, stop)
-            ii = int(idx)
-            return max(0, min(ii, limit - 1))
-
-        z_idx = _clamp(z_idx, full_shape[0])
-        y_idx = _clamp(y_idx, full_shape[1])
-        x_idx = _clamp(x_idx, full_shape[2])
-        global_indices = (z_idx, y_idx, x_idx)
-        local_indices = []
-        for idx, offset in zip(global_indices, origin, strict=True):
-            if isinstance(idx, slice):
-                local_indices.append(
-                    slice(
-                        None if idx.start is None else int(idx.start) - offset,
-                        None if idx.stop is None else int(idx.stop) - offset,
-                    )
-                )
-            else:
-                local_indices.append(int(idx) - offset)
-        z_idx, y_idx, x_idx = local_indices
-        eps_slice = np.asarray(perm[z_idx, y_idx, x_idx], dtype=np.complex128)
-        if eps_slice.ndim != 2:
-            eps_slice = np.atleast_2d(eps_slice)
-        npts = int(eps_slice.size)
-        local_idx = np.arange(npts, dtype=int)
-        d_area = float(sim.resolution) * float(sim.resolution)
-        return eps_slice, local_idx, d_area
+        indices = monitor.get_grid_slice_3d(*([sim.resolution] * 3), full_shape)
+        local = []
+        for idx, limit, offset in zip(indices, full_shape, origin, strict=True):
+            part = _clamp_monitor_grid_index(idx, limit)
+            local.append(
+                slice(part.start - offset, part.stop - offset)
+                if isinstance(part, slice)
+                else part - offset
+            )
+        eps = np.atleast_2d(np.asarray(perm[tuple(local)], dtype=np.complex128))
+        dx = float(sim.resolution)
+        return eps, np.arange(eps.size, dtype=int), dx * dx
     if perm.ndim != 2:
         raise NotImplementedError("Modal extraction supports 2D or 3D only.")
     grid = sim.coordinates.grid
@@ -163,66 +140,41 @@ def _build_discrete_port_projection_3d(
         raise ValueError("The discrete 3D modal contract requires 3D materials.")
 
     axis = parts["axis"]
-    axis_index = {"z": 0, "y": 1, "x": 2}[axis]
+    axis_index = "zyx".index(axis)
     grid = sim.coordinates.grid
-    if grid is not None and grid.metric_kind != "isotropic_uniform":
+    metric_grid = (
+        grid if grid is not None and grid.metric_kind != "isotropic_uniform" else None
+    )
+    if metric_grid is not None:
         snapped_region = snap_plane_region_grid(
             center=monitor.center,
             size=monitor.size,
             plane_normal=axis,
-            grid=grid,
+            grid=metric_grid,
         )
         plane_index = int(snapped_region.plane_index)
     else:
-        z_idx, y_idx, x_idx = monitor.get_grid_slice_3d(
-            sim.resolution,
-            sim.resolution,
-            sim.resolution,
-            full_shape,
-        )
-        normal_index = {"z": z_idx, "y": y_idx, "x": x_idx}[axis]
-        if isinstance(normal_index, slice):
-            start = 0 if normal_index.start is None else int(normal_index.start)
-            stop = (
-                full_shape[axis_index]
-                if normal_index.stop is None
-                else int(normal_index.stop)
-            )
-            plane_index = int(
-                np.clip(
-                    (start + max(start + 1, stop) - 1) // 2,
-                    0,
-                    full_shape[axis_index] - 1,
-                )
-            )
-        else:
-            plane_index = int(np.clip(int(normal_index), 0, full_shape[axis_index] - 1))
+        dx = float(sim.resolution)
         snapped_region = monitor.get_snapped_region(
-            dx=float(sim.resolution),
-            dy=float(sim.resolution),
-            dz=float(sim.resolution),
-            field_shape=full_shape,
+            dx=dx, dy=dx, dz=dx, field_shape=full_shape
         )
+        normal = monitor.get_grid_slice_3d(dx, dx, dx, full_shape)[axis_index]
+        count = full_shape[axis_index]
+        if isinstance(normal, slice):
+            start = int(normal.start or 0)
+            stop = count if normal.stop is None else int(normal.stop)
+            normal = (start + max(start + 1, stop) - 1) // 2
+        plane_index = int(np.clip(int(normal), 0, count - 1))
     if direction_sign > 0.0:
         offset_index = max(0, plane_index - 1)
     else:
         offset_index = min(max(full_shape[axis_index] - 2, 0), plane_index + 1)
 
     mode_spec = monitor.mode_spec
-    num_modes = int(
-        max(
-            int(mode_spec.num_modes or 0),
-            int(spec.mode_index) + 1,
-        )
-    )
-    center = tuple(float(value) for value in monitor.center)
-    size = tuple(float(value) for value in monitor.size_spec)
-    if axis == "x":
-        width, height = size[1], size[2]
-    elif axis == "y":
-        width, height = size[0], size[2]
-    else:
-        width, height = size[0], size[1]
+    num_modes = max(int(mode_spec.num_modes or 0), int(spec.mode_index) + 1)
+    center = tuple(map(float, monitor.center))
+    size = tuple(map(float, monitor.size_spec))
+    width, height = (value for a, value in zip("xyz", size, strict=True) if a != axis)
 
     # The scalar raster alone cannot reproduce smoothed or anisotropic Yee
     # coefficients. Use the same retained constitutive data as the source solve.
@@ -256,16 +208,14 @@ def _build_discrete_port_projection_3d(
         snapped_region=snapped_region,
         material_origin_zyx=origin,
         solver=solve_beamz_mode,
-        grid=grid
-        if grid is not None and grid.metric_kind != "isotropic_uniform"
-        else None,
+        grid=metric_grid,
     )
     proj_components = tuple(parts.get("projection_components_3d", ()))
     if not proj_components:
         raise ValueError(f"Port axis {axis!r} has no 3D projection components.")
     # Match the flux monitor's cell-center aperture quadrature.
     d_area = width * height / max(analysis_coords0.size * analysis_coords1.size, 1)
-    if grid is not None and grid.metric_kind != "isotropic_uniform":
+    if metric_grid is not None:
         if snapped_region is None:
             raise RuntimeError("Rectilinear mode projection requires a snapped region.")
         integration_weights = yee_plane_area_weights(
@@ -273,128 +223,58 @@ def _build_discrete_port_projection_3d(
         )
     else:
         integration_weights = float(d_area)
-    _, plus_components = _discrete_mode_projection_grids_3d(
-        sim,
-        discrete_mode,
-        discrete_mode.backward_profiles,
-        monitor=monitor,
-        axis=axis,
-        components=proj_components,
-        analysis_coords0=analysis_coords0,
-        analysis_coords1=analysis_coords1,
-    )
-    _, minus_components = _discrete_mode_projection_grids_3d(
-        sim,
-        discrete_mode,
-        discrete_mode.profiles,
-        monitor=monitor,
-        axis=axis,
-        components=proj_components,
-        analysis_coords0=analysis_coords0,
-        analysis_coords1=analysis_coords1,
-    )
-    if any(
-        name not in plus_components or name not in minus_components
-        for name in proj_components
-    ):
-        missing_components = [
-            name
-            for name in proj_components
-            if name not in plus_components or name not in minus_components
-        ]
-        raise RuntimeError(
-            "Discrete mode is missing projection components: "
-            + ", ".join(missing_components)
+
+    def measured(profiles: dict, direction: int) -> dict:
+        _, values = _discrete_mode_projection_grids_3d(
+            sim,
+            discrete_mode,
+            profiles,
+            monitor=monitor,
+            axis=axis,
+            components=proj_components,
+            analysis_coords0=analysis_coords0,
+            analysis_coords1=analysis_coords1,
+        )
+        missing = [name for name in proj_components if name not in values]
+        if missing:
+            raise RuntimeError(
+                "Discrete mode is missing projection components: " + ", ".join(missing)
+            )
+        fields = {
+            k: np.asarray(values[k], dtype=np.complex128) for k in proj_components
+        }
+        if discrete_mode.diagnostics.get("full_tensor_operator", False):
+            # Launch and DFT both use exp(+i omega t), so the measured phasor
+            # is the conjugate of the launch phasor.
+            fields = {k: np.conjugate(v) for k, v in fields.items()}
+        _normalize_profiles(
+            fields,
+            axis=axis,
+            measure=integration_weights,
+            direction_sign=float(direction_sign),
+            max_scale=1e6,
+        )
+        # Keep the directional interpolation response and the source's flux watt.
+        return _sample_modal_basis_normal_3d(
+            fields,
+            axis=axis,
+            plane_position=center["xyz".index(axis)],
+            wave_number=discrete_mode.k_num_axis,
+            direction=direction,
+            direction_sign=float(direction_sign),
+            measure=integration_weights,
+            grid_shape=full_shape,
+            resolution=sim.resolution,
+            grid=grid,
         )
 
-    plus_components = {
-        name: np.asarray(plus_components[name], dtype=np.complex128)
-        for name in proj_components
-    }
-    minus_components = {
-        name: np.asarray(minus_components[name], dtype=np.complex128)
-        for name in proj_components
-    }
-    if discrete_mode.diagnostics.get("full_tensor_operator", False):
-        # Launch phasors use exp(+i omega t); recorded DFTs use exp(+i omega t)
-        # in the integral, and therefore store their complex conjugates.
-        plus_components = {
-            name: np.conjugate(value) for name, value in plus_components.items()
-        }
-        minus_components = {
-            name: np.conjugate(value) for name, value in minus_components.items()
-        }
-    _normalize_profiles(
-        plus_components,
-        axis=axis,
-        measure=integration_weights,
-        direction_sign=float(direction_sign),
-        max_scale=1e6,
-    )
-    _normalize_profiles(
-        minus_components,
-        axis=axis,
-        measure=integration_weights,
-        direction_sign=float(direction_sign),
-        max_scale=1e6,
-    )
-    # Preserve the directional measurement response, then normalize each
-    # measured basis to the same discrete flux watt as the source and monitor.
-    sampling = dict(
-        axis=axis,
-        plane_position=center[{"x": 0, "y": 1, "z": 2}[axis]],
-        wave_number=discrete_mode.k_num_axis,
-        measure=integration_weights,
-        grid_shape=full_shape,
-        resolution=sim.resolution,
-        grid=grid,
-    )
-    plus_components = _sample_modal_basis_normal_3d(
-        plus_components, direction=-1, direction_sign=float(direction_sign), **sampling
-    )
-    minus_components = _sample_modal_basis_normal_3d(
-        minus_components, direction=1, direction_sign=float(direction_sign), **sampling
-    )
+    plus = measured(discrete_mode.backward_profiles, -1)
+    minus = measured(discrete_mode.profiles, 1)
     if axis == "z" and discrete_mode.diagnostics.get("canonical_axis_rotation", False):
         # The canonical x-frame solver carries +z in its forward profiles.
-        # Keep the established z-port convention: a_plus is the +z branch.
-        plus_components, minus_components = minus_components, plus_components
-    overlap_matrix = np.asarray(
-        [
-            [
-                _modal_overlap(
-                    plus_components,
-                    plus_components,
-                    axis,
-                    integration_weights,
-                    direction_sign=direction_sign,
-                ),
-                _modal_overlap(
-                    plus_components,
-                    minus_components,
-                    axis,
-                    integration_weights,
-                    direction_sign=direction_sign,
-                ),
-            ],
-            [
-                _modal_overlap(
-                    minus_components,
-                    plus_components,
-                    axis,
-                    integration_weights,
-                    direction_sign=direction_sign,
-                ),
-                _modal_overlap(
-                    minus_components,
-                    minus_components,
-                    axis,
-                    integration_weights,
-                    direction_sign=direction_sign,
-                ),
-            ],
-        ],
-        dtype=np.complex128,
+        plus, minus = minus, plus
+    overlap_matrix = _overlap_matrix(
+        (plus, minus), axis, integration_weights, direction_sign
     )
     mode_neff = float(np.real(np.asarray(discrete_mode.neff)))
     if not np.isfinite(mode_neff) or mode_neff <= 0.0:
@@ -407,14 +287,8 @@ def _build_discrete_port_projection_3d(
         "components": tuple(proj_components),
         "condition_number": float(np.linalg.cond(overlap_matrix)),
         "mode_neff": mode_neff,
-        "mode_components": {
-            name: np.asarray(plus_components[name], dtype=np.complex128)
-            for name in proj_components
-        },
-        "mode_components_bwd": {
-            name: np.asarray(minus_components[name], dtype=np.complex128)
-            for name in proj_components
-        },
+        "mode_components": plus,
+        "mode_components_bwd": minus,
         "overlap_matrix": overlap_matrix,
         "axis": axis,
         "direction_sign": float(direction_sign),
@@ -634,6 +508,58 @@ def _build_port_projection(
     return projection
 
 
+def _overlap_matrix(
+    basis, axis: str, measure, direction_sign: float = 1.0
+) -> np.ndarray:
+    return np.asarray(
+        [
+            [_modal_overlap(a, b, axis, measure, direction_sign) for b in basis]
+            for a in basis
+        ],
+        dtype=np.complex128,
+    )
+
+
+def _mode_basis(projections, components) -> list[dict]:
+    basis = []
+    for p in projections:
+        for key in ("mode_components", "mode_components_bwd"):
+            values = p.get(key, {})
+            basis.append(
+                {
+                    k: np.asarray(values.get(k, ()), dtype=np.complex128).ravel()
+                    for k in components
+                }
+            )
+    return basis
+
+
+def _basis_matrix(basis, components) -> np.ndarray:
+    return np.column_stack(
+        [np.concatenate([mode[c] for c in components]) for mode in basis]
+    )
+
+
+def _overlap_rows(basis, axis: str, measure, direction_sign: float = 1.0) -> dict:
+    """Linear overlap weights for each tangential component of every mode."""
+    e1, e2, h1, h2 = _TANGENTIAL_COMPONENTS[axis]
+    rows = {}
+    for e, h, sign in ((e1, h1, 1), (e2, h2, -1)):
+        weights = np.asarray(
+            measure[e] if isinstance(measure, dict) else measure
+        ).reshape(-1)
+        scale = 0.25 * direction_sign * sign * weights
+        for c, partner in ((e, h), (h, e)):
+            rows[c] = np.stack([scale * np.conj(mode[partner]) for mode in basis])
+    return rows
+
+
+def _solve_overlap(system: np.ndarray, rhs: np.ndarray, condition: float) -> np.ndarray:
+    if condition < 1e8:
+        return np.linalg.solve(system, rhs)
+    return np.linalg.pinv(system) @ rhs
+
+
 def _modal_coefficient_rows_3d(projections):
     """Linear rows for the ordinary coupled forward/backward overlap system.
 
@@ -642,42 +568,14 @@ def _modal_coefficient_rows_3d(projections):
     """
     first = projections[0]
     components = first["components"]
-    axis = first["axis"]
-    pairs = {
-        "x": (("Ey", "Hz"), ("Ez", "Hy")),
-        "y": (("Ez", "Hx"), ("Ex", "Hz")),
-        "z": (("Ex", "Hy"), ("Ey", "Hx")),
-    }[axis]
+    basis = _mode_basis(projections, components)
     measure = first.get("integration_weights", first["d_area"])
-    basis = [
-        p[key]
-        for p in projections
-        for key in ("mode_components", "mode_components_bwd")
-    ]
-    rhs_rows = []
-    for mode in basis:
-        row = {}
-        for (e, h), sign in zip(pairs, (1, -1), strict=True):
-            weights = np.asarray(
-                measure[e] if isinstance(measure, dict) else measure
-            ).reshape(-1)
-            scale = 0.25 * first["direction_sign"] * sign * weights
-            row[e] = scale * np.conj(np.asarray(mode[h]).ravel())
-            row[h] = scale * np.conj(np.asarray(mode[e]).ravel())
-        rhs_rows.append(np.concatenate([row[c] for c in components]))
-    rhs_rows = np.asarray(rhs_rows)
-    mode_matrix = np.column_stack(
-        [
-            np.concatenate([np.asarray(mode[c]).ravel() for c in components])
-            for mode in basis
-        ]
-    )
-    system = rhs_rows @ mode_matrix
+    rows = _overlap_rows(basis, first["axis"], measure, first["direction_sign"])
+    rhs = np.concatenate([rows[c] for c in components], axis=1)
+    system = rhs @ _basis_matrix(basis, components)
     if not np.isfinite(system).all():
         raise ValueError("Invalid 3D modal overlap system.")
-    if np.linalg.cond(system) < 1e8:
-        return np.linalg.solve(system, rhs_rows)
-    return np.linalg.pinv(system) @ rhs_rows
+    return _solve_overlap(system, rhs, float(np.linalg.cond(system)))
 
 
 def _project_modal_coefficients_3d_group(field_components, projections):
@@ -694,60 +592,20 @@ def _project_modal_coefficients_3d_group(field_components, projections):
     if len(components) == 0 or axis not in {"x", "y", "z"}:
         raise ValueError("3D modal group projection is missing components or axis.")
 
-    basis = []
     for proj in projections:
         if tuple(proj.get("components", ())) != components:
             raise ValueError("Grouped 3D modal projections must share components.")
         if str(proj.get("axis", "")).lower() != axis:
             raise ValueError("Grouped 3D modal projections must share an axis.")
-        basis.append(
-            {
-                name: np.asarray(
-                    proj.get("mode_components", {}).get(name, []),
-                    dtype=np.complex128,
-                ).reshape(-1)
-                for name in components
-            }
-        )
-        basis.append(
-            {
-                name: np.asarray(
-                    proj.get("mode_components_bwd", {}).get(name, []),
-                    dtype=np.complex128,
-                ).reshape(-1)
-                for name in components
-            }
-        )
-
+    basis = _mode_basis(projections, components)
     rhs = np.asarray(
         [
-            _modal_overlap(
-                field_components,
-                mode,
-                axis,
-                d_area,
-                direction_sign=direction_sign,
-            )
+            _modal_overlap(field_components, mode, axis, d_area, direction_sign)
             for mode in basis
         ],
         dtype=np.complex128,
     )
-    overlap = np.asarray(
-        [
-            [
-                _modal_overlap(
-                    basis_i,
-                    basis_j,
-                    axis,
-                    d_area,
-                    direction_sign=direction_sign,
-                )
-                for basis_j in basis
-            ]
-            for basis_i in basis
-        ],
-        dtype=np.complex128,
-    )
+    overlap = _overlap_matrix(basis, axis, d_area, direction_sign)
     system = overlap.T
     cond = float(np.linalg.cond(system))
     if (
@@ -756,10 +614,7 @@ def _project_modal_coefficients_3d_group(field_components, projections):
         or not np.isfinite(cond)
     ):
         raise ValueError("Invalid grouped 3D modal overlap system.")
-    if cond < 1e8:
-        coeff = np.linalg.solve(system, rhs)
-    else:
-        coeff = np.linalg.pinv(system) @ rhs
+    coeff = _solve_overlap(system, rhs, cond)
 
     field_parts = [
         np.asarray(field_components[name], dtype=np.complex128).reshape(-1)
@@ -772,17 +627,7 @@ def _project_modal_coefficients_3d_group(field_components, projections):
         component_slices.append((name, offset, next_offset))
         offset = next_offset
     field_vec = np.concatenate(field_parts)
-    mode_matrix = np.column_stack(
-        [
-            np.concatenate(
-                [
-                    np.asarray(mode[name], dtype=np.complex128).reshape(-1)
-                    for name in components
-                ]
-            )
-            for mode in basis
-        ]
-    )
+    mode_matrix = _basis_matrix(basis, components)
     diagnostics = _modal_projection_reconstruction_diagnostics_from_matrix(
         field_vec,
         mode_matrix,

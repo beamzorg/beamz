@@ -239,226 +239,119 @@ def _extract_port_waves_dft(
         )
     single_freq = float(np.median(freqs))
 
-    monitor_by_name = {
-        name: data.monitor_geometry
-        for name, data in inputs.items()
-        if data.monitor_geometry is not None
-    }
+    # Each coupled basis is solved once. Scatter its modal pairs directly to
+    # their destination arrays so group size does not multiply the DFT cache.
+    groups = {}
+    waves = {}
+    diagnostics = (
+        "projection_residual_e",
+        "projection_residual_h",
+        "projection_residual_balanced",
+        "projected_signed_power",
+    )
+    scales = ("projection_e_scale", "projection_h_scale")
     for spec in port_map.values():
-        main = monitor_by_name.get(spec.monitor_name)
-        if main is None:
+        data = inputs.get(spec.monitor_name)
+        if data is None or data.monitor_geometry is None:
             raise ValueError(
                 f"Missing monitor '{spec.monitor_name}' for port '{spec.name}'."
             )
-        if not inputs[spec.monitor_name].frequencies.size:
+        if not data.frequencies.size:
             raise ValueError(f"Monitor '{spec.monitor_name}' must define frequencies.")
+        key = (
+            (spec.monitor_name, spec.axis, spec.polarization)
+            if context.is_3d
+            else spec.name
+        )
+        groups.setdefault(key, []).append(spec)
+        waves[spec.name] = {
+            "a_plus": np.zeros(freqs.size, dtype=np.complex128),
+            "a_minus": np.zeros(freqs.size, dtype=np.complex128),
+            "condition_number": np.zeros(freqs.size),
+            "mode_neff": np.full(freqs.size, np.nan),
+            "projection_residual": np.full(freqs.size, np.nan),
+            **{name: np.full(freqs.size, np.nan) for name in diagnostics},
+            **{name: np.full(freqs.size, np.nan + 0j) for name in scales},
+        }
 
     dft_cache = {}
     projection_cache = {}
-    grouped_waves = {}
-    waves = {}
-
-    def _matching_3d_group_specs(spec, monitor_name):
-        if not context.is_3d:
-            return (spec,)
-        candidates = [
-            candidate
-            for candidate in port_map.values()
-            if candidate.monitor_name == monitor_name
-        ]
-        group = [
-            candidate
-            for candidate in candidates
-            if candidate.axis == spec.axis
-            and candidate.polarization == spec.polarization
-        ]
-        if not group:
-            return (spec,)
-        return tuple(sorted(group, key=lambda item: (int(item.mode_index), item.name)))
-
-    def _project_3d_group_at_monitor(
-        spec,
-        monitor,
-        idx,
-        frequency,
-        f_mode,
-    ):
-        group_specs = _matching_3d_group_specs(spec, monitor.name)
-        names = tuple(item.name for item in group_specs)
-        key = (names, idx)
-        if key not in grouped_waves:
-            grouped_waves[key] = _project_3d_group(
-                group_specs, monitor, idx, frequency, f_mode
-            )
-        return grouped_waves[key][spec.name]
-
-    def _project_3d_group(group_specs, monitor, idx, frequency, f_mode):
-        data = inputs[monitor.name]
-        cache = {} if strategy == "per_frequency" else projection_cache
-        projections = [
-            _mp._build_port_projection(data, group_spec, monitor, f_mode, cache)
-            for group_spec in group_specs
-        ]
-        proj = projections[0]
-        proj_components = tuple(
-            proj.get("components", (proj["e_component"], proj["h_component"]))
-        )
-        raw_field_components = {
-            comp: _apply_modal_projection_spatial_phase(
-                comp,
-                dft_cache[(monitor.name, comp)][idx],
-                frequency,
-                proj,
-            )
-            for comp in proj_components
-        }
-        field_components = _colocate_field_components_to_projection_3d(
-            data,
-            monitor,
-            raw_field_components,
-            proj,
-        )
-        coeffs, residual, group_cond, projection_diag = (
-            _mp._project_modal_coefficients_3d_group(
-                field_components,
-                projections,
-            )
-        )
-        cond_values = [
-            float(projection.get("condition_number", np.nan))
-            for projection in projections
-        ]
-        finite_conds = [
-            value for value in [float(group_cond), *cond_values] if np.isfinite(value)
-        ]
-        cond = max(finite_conds) if finite_conds else np.nan
-        return {
-            group_spec.name: (
-                coeff,
-                residual,
-                cond,
-                float(item.get("mode_neff", np.nan)),
-                projection_diag,
-            )
-            for group_spec, coeff, item in zip(
-                group_specs, coeffs, projections, strict=True
-            )
-        }
-
-    def _project_monitor(spec, monitor, parts):
+    for group in groups.values():
+        group.sort(key=lambda port: (int(port.mode_index), port.name))
+        data = inputs[group[0].monitor_name]
+        monitor = data.monitor_geometry
+        assert monitor is not None
+        parts = _mp._mode_components_for_port(group[0])
+        pair = parts["e_component"], parts["h_component"]
         components = (
-            parts.get(
-                "projection_components_3d",
-                (parts["e_component"], parts["h_component"]),
-            )
-            if context.is_3d
-            else (parts["e_component"], parts["h_component"])
+            parts.get("projection_components_3d", pair) if context.is_3d else pair
         )
-        for component in components:
-            key = (monitor.name, component)
+        for c in components:
+            key = monitor.name, c
             if key not in dft_cache:
                 _, dft_cache[key] = _sample_monitor_component_dft(
-                    inputs[monitor.name], monitor, component, frequencies=freqs
+                    data, monitor, c, frequencies=freqs
                 )
 
-        values = {
-            "plus": np.zeros(freqs.size, dtype=np.complex128),
-            "minus": np.zeros(freqs.size, dtype=np.complex128),
-            "condition_number": np.zeros(freqs.size, dtype=float),
-            "mode_neff": np.full(freqs.size, np.nan),
-            "projection_residual": np.full(freqs.size, np.nan),
-            "projection_residual_e": np.full(freqs.size, np.nan),
-            "projection_residual_h": np.full(freqs.size, np.nan),
-            "projection_residual_balanced": np.full(freqs.size, np.nan),
-            "projected_signed_power": np.full(freqs.size, np.nan),
-            "projection_e_scale": np.full(
-                freqs.size, np.nan + 0.0j, dtype=np.complex128
-            ),
-            "projection_h_scale": np.full(
-                freqs.size, np.nan + 0.0j, dtype=np.complex128
-            ),
-        }
         for idx, frequency in enumerate(freqs):
-            f_mode = float(frequency if strategy == "per_frequency" else single_freq)
+            per_frequency = strategy == "per_frequency"
+            f_mode = float(frequency) if per_frequency else single_freq
+            cache = {} if context.is_3d and per_frequency else projection_cache
+            projections = [
+                _mp._build_port_projection(data, p, monitor, f_mode, cache)
+                for p in group
+            ]
+            first = projections[0]
+            names = first.get(
+                "components", (first["e_component"], first["h_component"])
+            )
+            raw = {
+                c: _apply_modal_projection_spatial_phase(
+                    c, dft_cache[monitor.name, c][idx], frequency, first
+                )
+                for c in names
+            }
             if context.is_3d:
-                coeff, residual, cond, neff, diag = _project_3d_group_at_monitor(
-                    spec,
-                    monitor,
-                    idx,
-                    frequency,
-                    f_mode,
+                fields = _colocate_field_components_to_projection_3d(
+                    data, monitor, raw, first
                 )
-                values["plus"][idx], values["minus"][idx] = coeff[:2]
-                values["projection_residual"][idx] = residual
-                values["condition_number"][idx] = cond
-                values["mode_neff"][idx] = neff
-                for key in (
-                    "projection_residual_e",
-                    "projection_residual_h",
-                    "projection_residual_balanced",
-                    "projected_signed_power",
-                ):
-                    values[key][idx] = float(
-                        diag.get(key.removeprefix("projection_"), np.nan)
-                    )
-                values["projection_e_scale"][idx] = np.complex128(
-                    diag.get("e_scale", np.nan + 0.0j)
+                pairs, residual, condition, diag = (
+                    _mp._project_modal_coefficients_3d_group(fields, projections)
                 )
-                values["projection_h_scale"][idx] = np.complex128(
-                    diag.get("h_scale", np.nan + 0.0j)
-                )
-                continue
-
-            proj = _mp._build_port_projection(
-                inputs[monitor.name], spec, monitor, f_mode, projection_cache
-            )
-            proj_components = tuple(
-                proj.get("components", (proj["e_component"], proj["h_component"]))
-            )
-            field_vec = np.concatenate(
-                [
-                    _apply_modal_projection_spatial_phase(
-                        component,
-                        dft_cache[(monitor.name, component)][idx],
-                        frequency,
-                        proj,
-                    )
-                    for component in proj_components
+                conditions = [
+                    float(condition),
+                    *(float(p.get("condition_number", np.nan)) for p in projections),
                 ]
-            )
-            projection_weights = np.asarray(
-                proj.get("projection_weights", np.ones(field_vec.size)),
-                dtype=float,
-            )
-            coeff = proj["pinv"] @ (projection_weights * field_vec)
-            values["plus"][idx], values["minus"][idx] = coeff[:2]
-            values["projection_residual"][idx] = (
-                _modal_projection_reconstruction_residual(field_vec, proj, coeff)
-            )
-            values["condition_number"][idx] = float(
-                proj.get("condition_number", np.nan)
-            )
-            values["mode_neff"][idx] = float(proj.get("mode_neff", np.nan))
-        return values
+                condition = max(
+                    (v for v in conditions if np.isfinite(v)), default=np.nan
+                )
+            else:
+                vector = np.concatenate([raw[c] for c in names])
+                weights = np.asarray(
+                    first.get("projection_weights", np.ones(vector.size)), dtype=float
+                )
+                coeff = first["pinv"] @ (weights * vector)
+                residual = _modal_projection_reconstruction_residual(
+                    vector, first, coeff
+                )
+                condition = float(first.get("condition_number", np.nan))
+                pairs = [coeff]
+                diag = {}
 
-    for spec in port_map.values():
-        parts = _mp._mode_components_for_port(spec)
-        main_monitor = monitor_by_name[spec.monitor_name]
-        main = _project_monitor(
-            spec,
-            main_monitor,
-            parts,
-        )
-        port_waves = {
-            "a_plus": main.pop("plus"),
-            "a_minus": main.pop("minus"),
-            **main,
-        }
-        if return_power:
-            port_waves["P_plus"] = np.abs(port_waves["a_plus"]) ** 2
-            port_waves["P_minus"] = np.abs(port_waves["a_minus"]) ** 2
-
-        waves[spec.name] = port_waves
+            for spec, proj, coeff in zip(group, projections, pairs, strict=True):
+                values = waves[spec.name]
+                values["a_plus"][idx], values["a_minus"][idx] = coeff[:2]
+                values["projection_residual"][idx] = residual
+                values["condition_number"][idx] = condition
+                values["mode_neff"][idx] = float(proj.get("mode_neff", np.nan))
+                for name in (*diagnostics, *scales):
+                    diagnostic = name.removeprefix("projection_")
+                    if diagnostic in diag:
+                        values[name][idx] = diag[diagnostic]
+    if return_power:
+        for values in waves.values():
+            for side in ("plus", "minus"):
+                values[f"P_{side}"] = np.abs(values[f"a_{side}"]) ** 2
     return waves
 
 

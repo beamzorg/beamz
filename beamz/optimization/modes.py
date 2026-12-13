@@ -8,11 +8,17 @@ from beamz.analysis.data import analysis_data
 from beamz.analysis.modal_projection.geometry import (
     _monitor_component_plane_coords_3d,
 )
-from beamz.analysis.mode_projection import _build_port_projection
-from beamz.devices.modes.fields import _modal_overlap
+from beamz.analysis.mode_projection import (
+    _build_port_projection,
+    _mode_basis,
+    _overlap_matrix,
+    _overlap_rows,
+    _solve_overlap,
+)
 from beamz.devices.modes.specs import ModeSpec
 from beamz.devices.monitors.monitors import ModeMonitor
 from beamz.devices.ports import Port
+from beamz.lattice import _FIELD_COMPONENTS
 
 
 def build_mode_projector(results, monitor):
@@ -36,7 +42,7 @@ def build_mode_projector(results, monitor):
     if not data.is_3d or not isinstance(geometry, ModeMonitor):
         raise ValueError("A fixed modal projector requires a 3D ModeMonitor")
     count = int(geometry.mode_spec.num_modes or 1)
-    components = ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
+    components = _FIELD_COMPONENTS
     points = data.field("Ex").shape[-1]
     matrices = []
     cache = {}
@@ -66,20 +72,10 @@ def build_mode_projector(results, monitor):
         projection = projections[0]
         axis = projection["axis"]
         measure = projection["integration_weights"]
-        basis = [
-            item[key]
-            for item in projections
-            for key in ("mode_components", "mode_components_bwd")
-        ]
-        overlap = np.array(
-            [[_modal_overlap(a, b, axis, measure) for b in basis] for a in basis]
-        ).T
-        rhs_weights = np.zeros((2 * count, 6, points), dtype=np.complex128)
-        paired = {
-            "x": (("Ey", "Hz", 1), ("Ez", "Hy", -1)),
-            "y": (("Ez", "Hx", 1), ("Ex", "Hz", -1)),
-            "z": (("Ex", "Hy", 1), ("Ey", "Hx", -1)),
-        }[axis]
+        basis = _mode_basis(projections, projection["components"])
+        overlap = _overlap_matrix(basis, axis, measure).T
+        rows = _overlap_rows(basis, axis, measure)
+        rhs_weights = np.zeros((len(basis), 6, points), dtype=np.complex128)
         dst0, dst1 = projection["analysis_coords0"], projection["analysis_coords1"]
         plane_shape = (len(dst0), len(dst1))
         for name in projection["components"]:
@@ -93,21 +89,12 @@ def build_mode_projector(results, monitor):
             interp1 = np.array(
                 [np.interp(dst1, src1, row) for row in np.eye(len(src1))]
             )
-            for index, mode in enumerate(basis):
-                for electric, magnetic, sign in paired:
-                    partner = magnetic if name == electric else electric
-                    if name not in (electric, magnetic):
-                        continue
-                    weights = (
-                        0.25 * sign * measure * np.conjugate(mode[partner]).reshape(-1)
-                    ).reshape(plane_shape)
-                    rhs_weights[index, components.index(name)] = (
-                        interp0 @ weights @ interp1.T
-                    ).reshape(-1)
-        if np.linalg.cond(overlap) < 1e8:
-            weights = np.linalg.solve(overlap, rhs_weights.reshape(2 * count, -1))
-        else:
-            weights = np.linalg.pinv(overlap) @ rhs_weights.reshape(2 * count, -1)
+            for index, row in enumerate(rows[name]):
+                target = interp0 @ row.reshape(plane_shape) @ interp1.T
+                rhs_weights[index, components.index(name)] = target.reshape(-1)
+        weights = _solve_overlap(
+            overlap, rhs_weights.reshape(len(basis), -1), float(np.linalg.cond(overlap))
+        )
         weights = weights.reshape(count, 2, 6, points)
         # The discrete x/y basis stores its +axis branch second.
         if axis in {"x", "y"}:
