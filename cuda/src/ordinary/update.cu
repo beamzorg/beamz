@@ -337,19 +337,11 @@ __device__ __forceinline__ float ForwardDifference(const BeamzBuffer& value,
                                                    int x,
                                                    const Launch& launch) {
   const int coordinate = axis == 0 ? z : (axis == 1 ? y : x);
-  int next_z = z, next_y = y, next_x = x;
-  if (axis == 0) {
-    if (z + 1 >= value.dims[0]) return 0.0f;
-    ++next_z;
-  } else if (axis == 1) {
-    if (y + 1 >= value.dims[1]) return 0.0f;
-    ++next_y;
-  } else {
-    if (x + 1 >= value.dims[2]) return 0.0f;
-    ++next_x;
-  }
+  if (coordinate + 1 >= value.dims[axis]) return 0.0f;
+  const float next = Read3D<Compact>(
+      value, z + (axis == 0), y + (axis == 1), x + (axis == 2));
   return beamz::cuda::yee::ScaleYeeDifference(
-      Read3D<Compact>(value, next_z, next_y, next_x) - Read3D<Compact>(value, z, y, x),
+      next - Read3D<Compact>(value, z, y, x),
       MetricScale<MetricKind>(launch, axis, coordinate));
 }
 
@@ -385,13 +377,15 @@ __device__ __forceinline__ float BoundaryDifference(const BeamzBuffer& value,
       Read3D<Compact>(value, z, y, x) - Read3D<Compact>(value, low_z, low_y, low_x), inv_dx);
 }
 
-template <int Term, bool UniformCpml = false>
+template <int Term, bool UniformCpml, int ActiveAxes>
 __device__ __forceinline__ float CorrectCpml(float derivative, int z, int y,
                                              int x, const BeamzLaunch& launch) {
   // The 3D compiler emits the six curl terms in this fixed derivative order.
   // CPML coefficient buffers are 1D profiles along their derivative axis.
   constexpr int axis = beamz::cuda::yee::CpmlAxis(Term);
   constexpr float sign = beamz::cuda::yee::CpmlSign(Term);
+  if constexpr (ActiveAxes >= 0 && !(ActiveAxes & (1 << axis)))
+    return sign * derivative;
   int low;
   int high;
   if constexpr (UniformCpml) {
@@ -493,25 +487,8 @@ UpdateComponent(const BeamzLaunch &launch, int z, int y, int x,
   }
   float curl;
   if constexpr (Cpml) {
-    if constexpr (ActiveAxes < 0) {
-      curl = CorrectCpml<2 * Component, UniformCpml>(
-                 derivative0, z, y, x, launch) +
-             CorrectCpml<2 * Component + 1, UniformCpml>(
-                 derivative1, z, y, x, launch);
-    } else {
-      float corrected0, corrected1;
-      if constexpr (ActiveAxes & (1 << first_term.derivative_axis))
-        corrected0 = CorrectCpml<2 * Component, UniformCpml>(
-            derivative0, z, y, x, launch);
-      else
-        corrected0 = beamz::cuda::yee::CpmlSign(2 * Component) * derivative0;
-      if constexpr (ActiveAxes & (1 << second_term.derivative_axis))
-        corrected1 = CorrectCpml<2 * Component + 1, UniformCpml>(
-            derivative1, z, y, x, launch);
-      else
-        corrected1 = beamz::cuda::yee::CpmlSign(2 * Component + 1) * derivative1;
-      curl = corrected0 + corrected1;
-    }
+    curl = CorrectCpml<2 * Component, UniformCpml, ActiveAxes>(derivative0, z, y, x, launch) +
+           CorrectCpml<2 * Component + 1, UniformCpml, ActiveAxes>(derivative1, z, y, x, launch);
   } else {
     curl = derivative0 - derivative1;
   }
@@ -663,16 +640,12 @@ __device__ __forceinline__ void UpdateFullPecScalarComponent(
     }
   }
 
-  constexpr int first_source[3] = {2, 0, 1};
-  constexpr int second_source[3] = {1, 2, 0};
-  constexpr int first_axis[3] = {1, 0, 2};
-  constexpr int second_axis[3] = {0, 2, 1};
+  constexpr auto a = beamz::cuda::yee::FirstCurlTerm(Component);
+  constexpr auto b = beamz::cuda::yee::SecondCurlTerm(Component);
   const float derivative0 = UncheckedDifference<Phase>(
-      launch.inputs[3 + first_source[Component]], first_axis[Component], z, y,
-      x, launch.inv_resolution);
+      launch.inputs[3 + a.source_component], a.derivative_axis, z, y, x, launch.inv_resolution);
   const float derivative1 = UncheckedDifference<Phase>(
-      launch.inputs[3 + second_source[Component]], second_axis[Component], z,
-      y, x, launch.inv_resolution);
+      launch.inputs[3 + b.source_component], b.derivative_axis, z, y, x, launch.inv_resolution);
   const float old_field =
       static_cast<const float*>(input.data)[BeamzOffset3D<false>(input, z, y, x)];
   const float decay =
@@ -760,6 +733,13 @@ CpmlGeometry MakeCpmlGeometry(const BeamzLaunch& launch) {
   return geometry;
 }
 
+template <bool Scalar, int Component>
+__device__ __forceinline__ float FusedMaterialValue(
+    const FusedYeePhase& launch, int index, int z, int y, int x) {
+  const auto& value = launch.inputs[index + Component];
+  return Scalar ? static_cast<const float*>(value.data)[0] : Read3D(value, z, y, x);
+}
+
 template <bool ScalarCoefficients, int MetricKind, int Component>
 __device__ __forceinline__ float FusedHValue(const FusedYeePhase& launch,
                                              int z, int y, int x) {
@@ -770,25 +750,15 @@ __device__ __forceinline__ float FusedHValue(const FusedYeePhase& launch,
   if (coordinate == 0 || coordinate == output.dims[normal_axis] - 1) {
     return 0.0f;
   }
-  constexpr int first_source[3] = {2, 0, 1};
-  constexpr int second_source[3] = {1, 2, 0};
-  constexpr int first_axis[3] = {1, 0, 2};
-  constexpr int second_axis[3] = {0, 2, 1};
+  constexpr auto a = beamz::cuda::yee::FirstCurlTerm(Component);
+  constexpr auto b = beamz::cuda::yee::SecondCurlTerm(Component);
   const float derivative0 = ForwardDifference<MetricKind>(
-      launch.inputs[3 + first_source[Component]], first_axis[Component], z, y,
-      x, launch);
+      launch.inputs[3 + a.source_component], a.derivative_axis, z, y, x, launch);
   const float derivative1 = ForwardDifference<MetricKind>(
-      launch.inputs[3 + second_source[Component]], second_axis[Component], z,
-      y, x, launch);
+      launch.inputs[3 + b.source_component], b.derivative_axis, z, y, x, launch);
   const float old_field = Read3D(launch.inputs[Component], z, y, x);
-  const float decay =
-      ScalarCoefficients
-          ? static_cast<const float*>(launch.inputs[6 + Component].data)[0]
-          : Read3D(launch.inputs[6 + Component], z, y, x);
-  const float source =
-      ScalarCoefficients
-          ? static_cast<const float*>(launch.inputs[9 + Component].data)[0]
-          : Read3D(launch.inputs[9 + Component], z, y, x);
+  const float decay = FusedMaterialValue<ScalarCoefficients, Component>(launch, 6, z, y, x);
+  const float source = FusedMaterialValue<ScalarCoefficients, Component>(launch, 9, z, y, x);
   return decay * old_field - source * (derivative0 - derivative1);
 }
 
@@ -808,10 +778,6 @@ __device__ __forceinline__ float FusedEValue(const FusedYeePhase& launch,
       return 0.0f;
     }
   }
-  constexpr int first_source[3] = {2, 0, 1};
-  constexpr int second_source[3] = {1, 2, 0};
-  constexpr int first_axis[3] = {1, 0, 2};
-  constexpr int second_axis[3] = {0, 2, 1};
   auto difference = [&](int source_component, int axis) {
     int neighbor_z = local_z;
     int neighbor_y = local_y;
@@ -828,18 +794,13 @@ __device__ __forceinline__ float FusedEValue(const FusedYeePhase& launch,
     return beamz::cuda::yee::ScaleYeeDifference(
         center - neighbor, MetricScale<MetricKind>(launch, axis, coordinate));
   };
-  const float curl = difference(first_source[Component], first_axis[Component]) -
-                     difference(second_source[Component],
-                                second_axis[Component]);
+  constexpr auto a = beamz::cuda::yee::FirstCurlTerm(Component);
+  constexpr auto b = beamz::cuda::yee::SecondCurlTerm(Component);
+  const float curl = difference(a.source_component, a.derivative_axis) -
+                     difference(b.source_component, b.derivative_axis);
   const float old_field = Read3D(launch.inputs[Component], z, y, x);
-  const float decay =
-      ScalarCoefficients
-          ? static_cast<const float*>(launch.inputs[6 + Component].data)[0]
-          : Read3D(launch.inputs[6 + Component], z, y, x);
-  const float source =
-      ScalarCoefficients
-          ? static_cast<const float*>(launch.inputs[9 + Component].data)[0]
-          : Read3D(launch.inputs[9 + Component], z, y, x);
+  const float decay = FusedMaterialValue<ScalarCoefficients, Component>(launch, 6, z, y, x);
+  const float source = FusedMaterialValue<ScalarCoefficients, Component>(launch, 9, z, y, x);
   return decay * old_field + source * curl;
 }
 
