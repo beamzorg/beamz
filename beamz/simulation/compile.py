@@ -683,13 +683,14 @@ def _compile_coefficients(
     request: SimulationRequest,
     fields: CompiledGrid,
     config: RunConfig,
-    *,
-    region_setup,
-    full_tensor,
-    coefficient_tensors,
+    tensors,
     periodic_axes,
+    *,
+    region_setup: bool,
 ):
-    """Build the named Yee inputs consumed by the selected update kernel."""
+    """Assemble and compact each Yee coefficient before freezing the program."""
+    media = request.materials
+    full_tensor = media.uses_full_permittivity
     dt = config.dt
     native = request._native_preparation
     cuda = config.backend in {"cuda_streamed", "cuda_mstep"}
@@ -697,10 +698,10 @@ def _compile_coefficients(
     empty = jnp.zeros((0, 0, 0), dtype=jnp.float32)
     compute_h = (
         not use_material_grids
-        or _region_array.uniform_value(request.materials.permeability) != 1
+        or _region_array.uniform_value(media.permeability) != 1
         or any(
             _region_array.uniform_value(value) != 1
-            for name, value in request.materials.yee_materials.items()
+            for name, value in media.yee_materials.items()
             if name.startswith("mu_h")
         )
     )
@@ -711,7 +712,7 @@ def _compile_coefficients(
     )
 
     data: dict[str, Any] = {}
-    permeability = _magnetic_kernel_permeability(request.materials, fields)
+    permeability = _magnetic_kernel_permeability(media, fields)
     for axis, mu in zip("xyz", permeability, strict=True):
         sigma = getattr(fields, "sigma_m_h" + axis)
         decay = source = empty
@@ -771,12 +772,9 @@ def _compile_coefficients(
         # on top of any vacuum box owned by the static tensor plan.
         support_tensors = (
             electric_kernel_tensors(
-                fields,
-                dt,
-                _seam_phases(fields, periodic_axes),
-                base=coefficient_tensors,
+                fields, dt, _seam_phases(fields, periodic_axes), base=tensors
             )
-            or coefficient_tensors
+            or tensors
         )
         components = tuple(
             "E" + axis for axis in "xyz" if "eps_" + axis in support_tensors
@@ -785,12 +783,51 @@ def _compile_coefficients(
         diagonal, cross = _tensor_inverse(
             fields, components, dt, support_tensors, lossy=lossy
         )
-        if support_tensors is request.materials.yee_tensors:
+        if support_tensors is media.yee_tensors:
             electric_inverse = diagonal, cross
         for name, value in diagonal.items():
             data["e_inverse_diagonal_" + name[-1]] = jnp.asarray(value)
         data["e_inverse_offdiagonal"] = jnp.asarray(cross)
+    if not config.sharding.enabled:
+        _compact_electric(data, config, media, periodic_axes)
     return UpdateCoefficients(**data), electric_inverse
+
+
+def _compact_electric(
+    data: dict[str, Any],
+    config: RunConfig,
+    media: MaterialGrid,
+    periodic_axes: frozenset[int],
+) -> None:
+    """Select storage once, before the coefficient tuple owns any arrays."""
+    diagonal = tuple("e_inverse_diagonal_" + a for a in "xyz")
+    cross = data["e_inverse_offdiagonal"]
+    # Periodic seams average across the domain and need full-span coefficients.
+    if config.backend in {"jax", "cuda_streamed"} and cross.size and not periodic_axes:
+        from .tensor_regions import compact_tensor_region
+
+        data["e_inverse_offdiagonal"] = compact_tensor_region(cross)
+        if config.backend == "cuda_streamed":
+            from .cuda.storage.material_blocks import pack_material_blocks
+
+            inverse = tuple(_elide_uniform_grid(data[key]) for key in diagonal)
+            packed = pack_material_blocks(
+                inverse, max_bytes=0.75 * sum(v.nbytes for v in inverse)
+            )
+            if packed:
+                inverse, sources = packed
+                data.update(zip(("e_source_" + a for a in "xyz"), sources, strict=True))
+            data.update(zip(diagonal, inverse, strict=True))
+    if (
+        config.backend == "jax"
+        and config.is_3d
+        and not media.dispersion
+        and not media.dispersion_interfaces
+    ):
+        from .material_blocks import compact_material
+
+        for key in (*diagonal, *("e_permittivity_" + a for a in "xyz")):
+            data[key] = compact_material(data[key])
 
 
 @trace_preparation("compile_plan")
@@ -798,132 +835,70 @@ def compile_simulation(request: SimulationRequest) -> CompiledProgram:
     """Build an immutable executable plan from a simulation request."""
     _check_magnetic_cfl(request)
     vector = _wavevector(request)
-    full_tensor = request.materials.uses_full_permittivity
-    _validate_media(request, bloch=any(vector), full_tensor=full_tensor)
+    media, domain, bloch = request.materials, request.domain, any(vector)
+    full_tensor = media.uses_full_permittivity
+    _validate_media(request, bloch=bloch, full_tensor=full_tensor)
     # Resolve the actual mesh using shape metadata before any volume allocation.
-    shapes = component_shapes(request.materials.shape, request.domain.polarization_2d)
+    shapes = component_shapes(media.shape, domain.polarization_2d)
     metadata = SimpleNamespace(
-        permittivity=SimpleNamespace(shape=request.materials.shape),
+        permittivity=SimpleNamespace(shape=media.shape),
         **{name: SimpleNamespace(shape=shape) for name, shape in shapes.items()},
     )
     sharding = build_sharding_plan(
         metadata,
         normalize_sharding_config(request.compiler_sharding),
-        is_3d=request.domain.is_3d,
+        is_3d=domain.is_3d,
         aligned_components=True,
     )
     region_setup = (
         (sharding.layout.enabled or request._native_preparation)
         and not jax.config.read("jax_enable_x64")
-        and request.domain.is_3d
+        and domain.is_3d
         and not full_tensor
         and all(getattr(b, "formulation", "cpml") == "cpml" for b in request.boundaries)
     )
     # 1. Lower all boundaries once, then collocate materials on the resulting lattice.
     with preparation_phase("boundaries"):
         boundary_data = lower_boundaries(
-            request.materials,
+            media,
             shapes,
             request.boundaries,
-            request.domain.size,
+            domain.size,
             request.run.dt,
-            polarization_2d=request.domain.polarization_2d,
+            polarization_2d=domain.polarization_2d,
             region_setup=region_setup,
-            plane_2d=request.domain.plane_2d,
+            plane_2d=domain.plane_2d,
         )
     logical_grid = _compile_grid(
         request,
         boundary_data,
         shapes=shapes,
-        complex_fields=any(vector),
+        complex_fields=bloch,
         region_setup=region_setup,
     )
     config, sources, monitors = _prepare_compilation(
         request, logical_grid, sharding, vector
     )
+    periodic = boundary_data.periodic_axes
     fields = logical_grid
-    coefficient_tensors = request.materials.yee_tensors
-    if request.materials.tensor_dispersion:
+    tensors = media.yee_tensors
+    if media.tensor_dispersion:
         from .anisotropic import vacuum_coefficient_grid
 
         # Full static tensors (non-symmetric or off-diagonal-conductive media)
         # are applied box-locally after a vacuum E update; the plan itself is
         # compiled from ``logical_grid``.
-        fields, coefficient_tensors = vacuum_coefficient_grid(
-            logical_grid, boundary_data.periodic_axes
-        )
-    sharding_layout = sharding.layout
-    update_coefficients, electric_inverse = _compile_coefficients(
-        request,
-        fields,
-        config,
-        region_setup=region_setup,
-        full_tensor=full_tensor,
-        coefficient_tensors=coefficient_tensors,
-        periodic_axes=boundary_data.periodic_axes,
+        fields, tensors = vacuum_coefficient_grid(logical_grid, periodic)
+    layout = sharding.layout
+    coefficients, electric_inverse = _compile_coefficients(
+        request, fields, config, tensors, periodic, region_setup=region_setup
     )
-    e_inverse_offdiagonal = update_coefficients.e_inverse_offdiagonal
     boundary = _compile_boundary(fields, config, boundary_data)
-    update_coefficients, boundary = lower_compiled_arrays(
-        update_coefficients, boundary, sharding_layout
-    )
-    if (
-        config.backend in {"jax", "cuda_streamed"}
-        and not sharding_layout.enabled
-        and e_inverse_offdiagonal.size
-        # Periodic seams average across the domain; keep full-span coefficients.
-        and not boundary_data.periodic_axes
-    ):
-        from .tensor_regions import compact_tensor_region
-
-        update_coefficients = update_coefficients._replace(
-            e_inverse_offdiagonal=compact_tensor_region(e_inverse_offdiagonal)
-        )
-        if config.backend == "cuda_streamed":
-            from .cuda.storage.material_blocks import pack_material_blocks
-
-            inverse = tuple(
-                _elide_uniform_grid(
-                    getattr(update_coefficients, "e_inverse_diagonal_" + a)
-                )
-                for a in "xyz"
-            )
-            packed = pack_material_blocks(
-                inverse, max_bytes=0.75 * sum(v.nbytes for v in inverse)
-            )
-            changes = dict(
-                zip(
-                    ("e_inverse_diagonal_" + a for a in "xyz"),
-                    packed[0] if packed else inverse,
-                    strict=True,
-                )
-            )
-            if packed:
-                changes.update(
-                    zip(("e_source_" + a for a in "xyz"), packed[1], strict=True)
-                )
-            update_coefficients = update_coefficients._replace(**changes)
-    if (
-        config.backend == "jax"
-        and request.domain.is_3d
-        and not sharding_layout.enabled
-        and not request.materials.dispersion
-        and not request.materials.dispersion_interfaces
-    ):
-        from .material_blocks import compact_material
-
-        update_coefficients = update_coefficients._replace(
-            **{
-                prefix + c: compact_material(getattr(update_coefficients, prefix + c))
-                for prefix in ("e_permittivity_", "e_inverse_diagonal_")
-                for c in "xyz"
-            }
-        )
+    coefficients, boundary = lower_compiled_arrays(coefficients, boundary, layout)
     metrics = lower_derivative_metrics(
-        _compile_derivative_metrics(request.materials, boundary_data.periodic_axes),
-        sharding_layout,
+        _compile_derivative_metrics(media, periodic), layout
     )
-    if config.backend != "jax" and sharding_layout.enabled:
+    if config.backend != "jax" and layout.enabled:
         from .cuda.runtime.sharding import validate_sharded_config
 
         validate_sharded_config(config, boundary, sharding)
@@ -932,14 +907,14 @@ def compile_simulation(request: SimulationRequest) -> CompiledProgram:
     dispersion = compile_dispersion(
         logical_grid,
         config.dt,
-        boundary_data.periodic_axes,
-        complex_fields=any(vector),
+        periodic,
+        complex_fields=bloch,
         electric_inverse=electric_inverse,
     )
     program = CompiledProgram(
         grid=logical_grid,
         config=config,
-        coefficients=update_coefficients,
+        coefficients=coefficients,
         dispersion=dispersion,
         metrics=metrics,
         boundary=boundary,
