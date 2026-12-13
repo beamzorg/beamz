@@ -272,60 +272,16 @@ def _solve_one_frequency(
         )
     target_neff = _shift_target_neff(float(target_neff))
 
-    if not material_grid.is_diagonal:
-        # User supplied a full tensor grid with no coordinate transform.
-        return _solve_one_frequency_scipy_tensorial(
-            eps_tensor=eps_tensor,
-            mu_tensor=mu_tensor,
-            dlf=dlf,
-            dlb=dlb,
-            freq=freq,
-            num_modes=num_modes,
-            target_neff=target_neff,
-            pml_spec=pml_spec,
-            direction=direction,
-            krylov_dim=krylov_dim,
-            boundary_spec=boundary_spec,
-        )
-    # Ordinary scalar/diagonal grids use the diagonal sparse formulation.
-    return _solve_one_frequency_scipy(
-        eps_tensor=eps_tensor,
-        mu_tensor=mu_tensor,
-        dlf=dlf,
-        dlb=dlb,
-        freq=freq,
-        num_modes=num_modes,
-        target_neff=target_neff,
-        pml_spec=pml_spec,
-        direction=direction,
-        krylov_dim=krylov_dim,
-        boundary_spec=boundary_spec,
+    # Reduced problems solve for Ex/Ey. The full tensor operator adds Hx/Hy.
+    diagonal = material_grid.is_diagonal
+    solve = (
+        solve_diagonal_scipy_reference if diagonal else solve_tensorial_scipy_reference
     )
-
-
-def _solve_one_frequency_scipy(
-    *,
-    eps_tensor: np.ndarray,
-    mu_tensor: np.ndarray,
-    dlf: tuple[np.ndarray, np.ndarray],
-    dlb: tuple[np.ndarray, np.ndarray],
-    freq: float,
-    num_modes: int,
-    target_neff: float,
-    pml_spec: PmlSpec,
-    direction: str,
-    krylov_dim: int | None,
-    boundary_spec: BoundarySpec,
-) -> tuple[np.ndarray, dict[str, np.ndarray], dict[str, object]]:
-    """Run the diagonal SciPy solver and reshape its fields."""
-    # The diagonal solver has two transverse unknowns per cell: Ex and Ey.
-    nx = len(dlf[0])
-    ny = len(dlf[1])
-    actual_krylov_dim = 32 if krylov_dim is None else int(krylov_dim)
-
-    # Convert frequency into the nondimensional derivative scale and angular
-    # frequency expected by the sparse reference implementation.
-    n_complex, fields, solver_info = solve_diagonal_scipy_reference(
+    shape = len(dlf[0]), len(dlf[1])
+    size = (2 if diagonal else 4) * shape[0] * shape[1]
+    krylov = 32 if krylov_dim is None else int(krylov_dim)
+    omega = 2 * np.pi * freq
+    neff, fields, info = solve(
         eps_tensor=eps_tensor,
         mu_tensor=mu_tensor,
         dlf=dlf,
@@ -333,83 +289,25 @@ def _solve_one_frequency_scipy(
         num_modes=num_modes,
         neff_guess=target_neff,
         direction=direction,
-        derivative_scale=C_0 / (2 * np.pi * freq),
-        omega=2 * np.pi * freq,
+        derivative_scale=C_0 / omega,
+        omega=omega,
         num_pml=pml_spec.num_cells,
         pml_profile=pml_spec.profile_dict(),
         dmin_pml=boundary_spec.dmin_pml,
         dmin_pmc=boundary_spec.dmin_pmc,
-        krylov_dim=actual_krylov_dim,
-        initial_vector=_default_initial_vector(2 * nx * ny, shape=(nx, ny)),
+        krylov_dim=krylov,
+        initial_vector=_default_initial_vector(size, shape=shape),
     )
-
-    # Solver fields are flattened by component; reshape them back to grid
-    # tensors and attach dispatch metadata for diagnostics.
-    return (
-        n_complex,
-        _fields_to_grid(fields, (nx, ny)),
-        _solver_info_with_context(
-            solver_info,
-            backend_kind="diagonal_scipy_reference",
-            shape=(nx, ny),
-            krylov_dim=actual_krylov_dim,
-        ),
+    kind = "diagonal" if diagonal else "tensorial"
+    report = dict(
+        info,
+        backend_kind=f"{kind}_scipy_reference",
+        shape=shape,
+        krylov_dim=krylov,
+        phase_convention="dominant_e_real_positive",
+        normalization="lorentz_orthogonal_unit_transverse_power",
     )
-
-
-def _solve_one_frequency_scipy_tensorial(
-    *,
-    eps_tensor: np.ndarray,
-    mu_tensor: np.ndarray,
-    dlf: tuple[np.ndarray, np.ndarray],
-    dlb: tuple[np.ndarray, np.ndarray],
-    freq: float,
-    num_modes: int,
-    target_neff: float,
-    pml_spec: PmlSpec,
-    direction: str,
-    krylov_dim: int | None,
-    boundary_spec: BoundarySpec,
-) -> tuple[np.ndarray, dict[str, np.ndarray], dict[str, object]]:
-    """Run the tensorial SciPy solver and reshape its fields."""
-    # The tensorial solver keeps four transverse unknowns per cell:
-    # Ex, Ey, Hx, and Hy.
-    nx = len(dlf[0])
-    ny = len(dlf[1])
-    actual_krylov_dim = 32 if krylov_dim is None else int(krylov_dim)
-
-    # Full tensor coupling uses the first-order operator and solves directly for
-    # effective index rather than n_eff squared.
-    n_complex, fields, solver_info = solve_tensorial_scipy_reference(
-        eps_tensor=eps_tensor,
-        mu_tensor=mu_tensor,
-        dlf=dlf,
-        dlb=dlb,
-        num_modes=num_modes,
-        neff_guess=target_neff,
-        direction=direction,
-        derivative_scale=C_0 / (2 * np.pi * freq),
-        omega=2 * np.pi * freq,
-        num_pml=pml_spec.num_cells,
-        pml_profile=pml_spec.profile_dict(),
-        dmin_pml=boundary_spec.dmin_pml,
-        dmin_pmc=boundary_spec.dmin_pmc,
-        krylov_dim=actual_krylov_dim,
-        initial_vector=_default_initial_vector(4 * nx * ny, shape=(nx, ny)),
-    )
-
-    # Keep return structure identical to the diagonal path so solve_modes does
-    # not need backend-specific field handling.
-    return (
-        n_complex,
-        _fields_to_grid(fields, (nx, ny)),
-        _solver_info_with_context(
-            solver_info,
-            backend_kind="tensorial_scipy_reference",
-            shape=(nx, ny),
-            krylov_dim=actual_krylov_dim,
-        ),
-    )
+    return neff, _fields_to_grid(fields, shape), report
 
 
 def _resolve_pml_spec(
@@ -435,25 +333,6 @@ def _resolve_boundary_spec(
     if isinstance(boundary, BoundarySpec):
         return boundary
     return BoundarySpec(low=cast(tuple[BoundaryCondition, BoundaryCondition], boundary))
-
-
-def _solver_info_with_context(
-    solver_info: dict[str, object],
-    *,
-    backend_kind: str,
-    shape: tuple[int, int],
-    krylov_dim: int,
-) -> dict[str, object]:
-    """Attach Python-side dispatch metadata to solver diagnostics."""
-    # Add enough Python-side context for saved Result files and benchmark
-    # reports to be self-describing.
-    out = dict(solver_info)
-    out["backend_kind"] = backend_kind
-    out["shape"] = shape
-    out["krylov_dim"] = krylov_dim
-    out["phase_convention"] = "dominant_e_real_positive"
-    out["normalization"] = "lorentz_orthogonal_unit_transverse_power"
-    return out
 
 
 def _shift_target_neff(target_neff: float) -> float:
@@ -561,64 +440,30 @@ def _field_data_arrays(
     normal_coordinate: float,
 ) -> dict[str, xr.DataArray]:
     """Wrap solved field arrays in coordinate-aware xarray objects."""
-    axis_names = ("x", "y", "z")
     if normal_axis not in {0, 1, 2}:
         raise ValueError("normal_axis must be 0, 1, or 2")
-
-    # Determine which two global coordinates correspond to the solver's local
-    # x/y plane.
-    tangential = tuple(axis for axis in range(3) if axis != normal_axis)
-    coord0 = (x_edges[:-1] + x_edges[1:]) / 2
-    coord1 = (y_edges[:-1] + y_edges[1:]) / 2
-
-    # Store width coordinates beside center coordinates so integrations can use
-    # physical cell areas without reconstructing the original edges.
-    coords = {
-        axis_names[tangential[0]]: coord0,
-        f"{axis_names[tangential[0]]}_width": (
-            axis_names[tangential[0]],
-            np.diff(x_edges),
-        ),
-        axis_names[tangential[1]]: coord1,
-        f"{axis_names[tangential[1]]}_width": (
-            axis_names[tangential[1]],
-            np.diff(y_edges),
-        ),
-        axis_names[normal_axis]: np.asarray([normal_coordinate]),
-        f"{axis_names[normal_axis]}_width": (axis_names[normal_axis], np.ones(1)),
-        "f": np.asarray(freqs),
-        "mode_index": None,
-    }
-    dims = (
-        axis_names[tangential[0]],
-        axis_names[tangential[1]],
-        axis_names[normal_axis],
-        "f",
-        "mode_index",
-    )
+    normal = "xyz"[normal_axis]
+    axes = tuple(axis for axis in "xyz" if axis != normal)
+    dims = (*axes, normal, "f", "mode_index")
+    edges = x_edges, y_edges
     out = {}
     for component, rows in fields_by_component.items():
-        # Stack frequencies on axis 2, then insert the singleton normal axis so
-        # every component has x/y/z/f/mode_index dimensions.
         values = np.stack(rows, axis=2)[:, :, None, :, :]
-        component_coords = dict(coords)
-        for axis, samples in zip(
-            tangential,
-            native_coordinates(
-                component, tuple(axis_names[a] for a in tangential), (x_edges, y_edges)
-            ),
-            strict=True,
+        coords = {}
+        for axis, edge, samples in zip(
+            axes, edges, native_coordinates(component, axes, edges), strict=True
         ):
-            component_coords[axis_names[axis]] = samples
-        component_coords["mode_index"] = np.arange(values.shape[-1])
+            coords[axis] = samples
+            coords[axis + "_width"] = (axis, np.diff(edge))
+        coords[normal] = np.asarray([normal_coordinate])
+        coords[normal + "_width"] = (normal, np.ones(1))
+        coords["f"] = np.asarray(freqs)
+        coords["mode_index"] = np.arange(values.shape[-1])
         out[component] = xr.DataArray(
             values,
             dims=dims,
-            coords=component_coords,
-            attrs={
-                "normal_dim": axis_names[normal_axis],
-                "grid_sampling": "native_yee",
-            },
+            coords=coords,
+            attrs={"normal_dim": normal, "grid_sampling": "native_yee"},
         )
     return out
 

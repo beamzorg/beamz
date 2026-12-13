@@ -453,8 +453,12 @@ def test_sparse_helpers_cover_degenerate_pml_and_eigen_paths():
             dmin_pmc=(False, False),
             scale=1.0,
         )
-    assert _scipy._make_dxf(sparse, np.ones(1), (1, 2), False).shape == (2, 2)
-    assert _scipy._make_dxb(sparse, np.ones(1), (1, 2), False).shape == (2, 2)
+    assert _scipy._plane_difference(
+        sparse, np.ones(1), (1, 2), False, axis=0, forward=True
+    ).shape == (2, 2)
+    assert _scipy._plane_difference(
+        sparse, np.ones(1), (1, 2), False, axis=0, forward=False
+    ).shape == (2, 2)
 
     empty = sparse.csc_matrix((2, 2), dtype=np.complex128)
     matrix, vector, guess = _scipy._real_arpack_problem_if_close(empty, None, 1.0)
@@ -481,7 +485,9 @@ def test_sparse_helpers_cover_degenerate_pml_and_eigen_paths():
     )
     with pytest.raises(ValueError, match="not recognized"):
         _scipy._create_sfactor("q", 1.0, np.ones(2), 2, 1, True, np.ones(2), None)
-    backward = _scipy._create_sfactor_b(1.0, np.ones(4), 4, 2, False, np.ones(2), None)
+    backward = _scipy._create_sfactor(
+        "b", 1.0, np.ones(4), 4, 2, False, np.ones(2), None
+    )
     assert backward[-1] != 1.0
 
 
