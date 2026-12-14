@@ -223,7 +223,7 @@ requires-dist = [
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.14.0" },
     { name = "ruff", marker = "extra == 'lint'", specifier = ">=0.14.0" },
     { name = "scikit-image", specifier = ">=0.21.0" },
-    { name = "scikit-rf", marker = "extra == 'test'", specifier = ">=1.6,<2" },
+    { name = "scikit-rf", marker = "extra == 'test'", specifier = ">=1.6,<3" },
     { name = "scipy", specifier = ">=1.10.1" },
     { name = "shapely", specifier = ">=2.0.6" },
     { name = "trimesh", marker = "extra == 'dev'", specifier = ">=4.5" },
@@ -4096,7 +4096,7 @@ wheels = [
 
 [[package]]
 name = "scikit-rf"
-version = "1.13.0"
+version = "2.3.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
@@ -4104,9 +4104,9 @@ dependencies = [
     { name = "scipy" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/dd/06/67e201385e2cbb778152b1ba0c47d4394cd8f7d3018caa656c200907e4ce/scikit_rf-1.13.0.tar.gz", hash = "sha256:75732bdc5bd43c7493a9c6e5c58601d9ac19a30e06f389d59baee3a4c6704b37", size = 584138, upload-time = "2026-06-28T20:47:16.598Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d9/fa/b74332ffb0fc16744e56467217cebd28020482e975ee0dabe841d45acc55/scikit_rf-2.3.0.tar.gz", hash = "sha256:3bae224a2eecfcae0bbc115dff1c99b569926d7ac6593aef96b6dd2ffcdbdcf5", size = 677643, upload-time = "2026-12-01T22:11:40.111Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e8/49/cffe8c461edcfd6f8a42d5648f13cd4c3c6aaf574670057959d92ca0ba2a/scikit_rf-1.13.0-py3-none-any.whl", hash = "sha256:e775c78c01d9edba4265db2fe27b98cf9c767711f348a8943fb68ec942932dfb", size = 633496, upload-time = "2026-06-28T20:47:15.368Z" },
+    { url = "https://files.pythonhosted.org/packages/b8/50/ffb990c0a1ffcb1a94bbedfc70b06917314bdbad8f0196ac33efc398bb13/scikit_rf-2.3.0-py3-none-any.whl", hash = "sha256:c94537ff37ed2e1070e632ef7520a7387645f2348b630845f6ff0647452ed4d7", size = 724246, upload-time = "2026-12-01T22:11:38.567Z" },
 ]
 
 [[package]]
