@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from itertools import combinations
+from math import prod
 from typing import Any
 
 import jax
@@ -12,7 +14,15 @@ import numpy as np
 
 from beamz.simulation import _cuda_abi as abi
 from beamz.simulation.backend import CUDA_ABI_VERSION
-from beamz.simulation.cuda.engine._contracts import _DFT, _E_PSI, _FIELDS, _H_PSI
+from beamz.simulation.cuda.engine._contracts import (
+    _DFT,
+    _FIELDS,
+    _fields,
+    _graph_updates,
+)
+from beamz.simulation.kernels import phase_inputs as _phase_inputs
+from beamz.simulation.kernels import phase_materials as _phase_materials
+from beamz.simulation.kernels import replace_phase as _replace_phase
 from beamz.simulation.model import SimulationState
 
 _PHASE_H = 0
@@ -34,10 +44,6 @@ _METRIC_KIND_CODE = {
 _FIELD_COUNT = abi.FIELD_COUNT
 _CPML_TERM_COUNT = abi.CPML_TERM_COUNT
 _SOURCE_GROUP_COUNT = abi.SOURCE_GROUP_COUNT
-_CPML_H_PSI_INPUT = abi.CPML_H_PSI_INPUT_OFFSET
-_CPML_E_PSI_INPUT = abi.CPML_E_PSI_INPUT_OFFSET
-_TEMPORAL_FIELD_WORKSPACE_INPUT = abi.TEMPORAL_FIELD_WORKSPACE_INPUT
-_TEMPORAL_PSI_WORKSPACE_INPUT = abi.TEMPORAL_PSI_WORKSPACE_INPUT
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,23 +74,23 @@ def _metallic_edge_mask(edges: frozenset[str]) -> int:
     return sum(1 << index for index, name in enumerate(order) if name in edges)
 
 
-def _boundary_code(edges: frozenset[str], terms=()) -> int:
-    """Pack PEC faces and a CPML thickness safe for every supplied phase.
+def _slab_thickness(terms) -> int:
+    """Only a shared symmetric thickness can bypass per-term slab descriptors."""
+    width = int(terms[0].slab.low) if terms else 0
+    if width > 0 and all(
+        int(term.slab.low) == width == int(term.slab.high) for term in terms
+    ):
+        return width
+    return 0
 
-    A non-zero CPML thickness selects a CUDA specialization which deliberately
-    skips the per-term packed-slab descriptor.  It is therefore valid only when
-    *all* supplied H and E recurrences have the same symmetric slab.  Phase-only
-    FFI calls pass one phase; native program calls pass both phases.
-    """
-    thickness = 0
-    if terms:
-        first = int(terms[0].slab.low)
-        if first > 0 and all(
-            int(term.slab.low) == first and int(term.slab.high) == first
-            for term in terms
-        ):
-            thickness = first
-    return _metallic_edge_mask(edges) | (thickness << 8)
+
+def _boundary_code(edges: frozenset[str], terms=()) -> int:
+    return _metallic_edge_mask(edges) | (_slab_thickness(terms) << 8)
+
+
+def _uniform_cpml_thickness(ctx) -> int:
+    cpml = ctx.boundary.cpml
+    return _slab_thickness((*cpml.h_terms, *cpml.e_terms))
 
 
 def _term_metadata(terms) -> jnp.ndarray:
@@ -103,12 +109,15 @@ def _term_metadata(terms) -> jnp.ndarray:
     ).reshape((len(terms), 5))
 
 
+def _cpml_parameters(terms):
+    return (
+        _term_metadata(terms),
+        *(value for term in terms for value in (term.a, term.b, term.inv_kappa)),
+    )
+
+
 def _shape(value):
     return jax.ShapeDtypeStruct(value.shape, value.dtype)
-
-
-def _fields(state):
-    return tuple(getattr(state, name) for name in _FIELDS)
 
 
 def _ffi_call(target, result_values, aliases):
@@ -267,16 +276,10 @@ def reverse_material_step(
     )
     sources = tuple(getattr(coeffs, f"e_source_{axis}") for axis in "xyz")
     arguments = (
-        *(
-            getattr(coeffs, f"{phase}_{kind}_{axis}")
-            for phase in ("h", "e")
-            for kind in ("decay", "source")
-            for axis in "xyz"
-        ),
-        _term_metadata(h_terms),
-        *(value for term in h_terms for value in (term.a, term.b, term.inv_kappa)),
-        _term_metadata(e_terms),
-        *(value for term in e_terms for value in (term.a, term.b, term.inv_kappa)),
+        *_phase_materials(coeffs, _PHASE_H),
+        *_phase_materials(coeffs, _PHASE_E),
+        *_cpml_parameters(h_terms),
+        *_cpml_parameters(e_terms),
         *_phase_metrics(ctx, _PHASE_H),
         *_phase_metrics(ctx, _PHASE_E),
         *known_h,
@@ -455,16 +458,11 @@ def _ffi_phase(
         )
     if terms and len(terms) != 6:
         raise ValueError("3D CUDA CPML requires exactly six derivative terms per phase")
-    metadata = _term_metadata(terms)
-    term_arrays = tuple(
-        value for term in terms for value in (term.a, term.b, term.inv_kappa)
-    )
     arguments = (
         *targets,
         *sources,
         *materials,
-        metadata,
-        *term_arrays,
+        *_cpml_parameters(terms),
         *psi_terms,
         *metrics,
         *((shard_geometry,) if shard_geometry is not None else ()),
@@ -497,69 +495,18 @@ def _ffi_phase(
     return tuple(outputs[: 3 + len(terms)])
 
 
-def update_h(state, ctx, coeffs) -> SimulationState:
-    """Advance the three magnetic fields and optional CPML memory on CUDA."""
-    target = abi.CUDA_STREAMED_TARGET
-    terms = ctx.boundary.cpml.h_terms
-    materials = (
-        coeffs.h_decay_x,
-        coeffs.h_decay_y,
-        coeffs.h_decay_z,
-        coeffs.h_source_x,
-        coeffs.h_source_y,
-        coeffs.h_source_z,
-    )
-    outputs = _ffi_phase(
-        target,
-        _PHASE_H,
-        (state.hx, state.hy, state.hz),
-        (state.ex, state.ey, state.ez),
-        materials,
-        terms,
-        state.cpml_psi_h_terms,
-        _phase_metrics(ctx, _PHASE_H),
-        metric_kind=_metric_kind_code(ctx),
-        dt=ctx.dt,
-        resolution=ctx.resolution,
-        cuda_flags=ctx.config.cuda_flags,
-        metallic_edges=ctx.boundary.cpml.metallic_edges,
-        differentiable=ctx.differentiable,
-    )
-    return state._replace(
-        hx=outputs[0],
-        hy=outputs[1],
-        hz=outputs[2],
-        cpml_psi_h_terms=outputs[3:],
-    )
-
-
-def update_e(state, ctx, coeffs) -> SimulationState:
-    """Advance the three electric fields and optional CPML memory on CUDA."""
-    target = abi.CUDA_STREAMED_TARGET
-    terms = ctx.boundary.cpml.e_terms
+def _update_phase(state, ctx, coeffs, phase):
     tensor_payload = None
-    if coeffs.e_inverse_offdiagonal.size:
+    if phase == _PHASE_E and coeffs.e_inverse_offdiagonal.size:
         from beamz.simulation.cuda.storage.tensor import coefficients, payload
 
         tensor_payload = payload(ctx, coeffs)
         coeffs = coefficients(ctx, coeffs)
-    materials = (
-        coeffs.e_decay_x,
-        coeffs.e_decay_y,
-        coeffs.e_decay_z,
-        coeffs.e_source_x,
-        coeffs.e_source_y,
-        coeffs.e_source_z,
-    )
     outputs = _ffi_phase(
-        target,
-        _PHASE_E,
-        (state.ex, state.ey, state.ez),
-        (state.hx, state.hy, state.hz),
-        materials,
-        terms,
-        state.cpml_psi_e_terms,
-        _phase_metrics(ctx, _PHASE_E),
+        abi.CUDA_STREAMED_TARGET,
+        phase,
+        *_phase_inputs(state, ctx, coeffs, phase),
+        _phase_metrics(ctx, phase),
         metric_kind=_metric_kind_code(ctx),
         dt=ctx.dt,
         resolution=ctx.resolution,
@@ -568,113 +515,65 @@ def update_e(state, ctx, coeffs) -> SimulationState:
         differentiable=ctx.differentiable,
         tensor_payload=tensor_payload,
     )
-    return state._replace(
-        ex=outputs[0],
-        ey=outputs[1],
-        ez=outputs[2],
-        cpml_psi_e_terms=outputs[3:],
-    )
+    return _replace_phase(state, phase, outputs[:3], outputs[3:])
 
 
-def _cpml_graph_io(state, ctx, coeffs):
+def update_h(state, ctx, coeffs) -> SimulationState:
+    """Advance the three magnetic fields and optional CPML memory on CUDA."""
+    return _update_phase(state, ctx, coeffs, _PHASE_H)
+
+
+def update_e(state, ctx, coeffs) -> SimulationState:
+    """Advance the three electric fields and optional CPML memory on CUDA."""
+    return _update_phase(state, ctx, coeffs, _PHASE_E)
+
+
+def _graph_io(state, ctx, coeffs, plan: NativeSchedulePlan | None = None):
+    """Pack Yee inputs and derive result shapes and aliases from their bank order."""
+    cpml = ctx.boundary.cpml
+    temporal_steps = plan.temporal_steps if plan and plan.uses_temporal_fields else 0
     fields = _fields(state)
-    h_terms = ctx.boundary.cpml.h_terms
-    e_terms = ctx.boundary.cpml.e_terms
-    h_materials = (
-        coeffs.h_decay_x,
-        coeffs.h_decay_y,
-        coeffs.h_decay_z,
-        coeffs.h_source_x,
-        coeffs.h_source_y,
-        coeffs.h_source_z,
-    )
-    e_materials = (
-        coeffs.e_decay_x,
-        coeffs.e_decay_y,
-        coeffs.e_decay_z,
-        coeffs.e_source_x,
-        coeffs.e_source_y,
-        coeffs.e_source_z,
-    )
-    h_payload = (
-        *h_materials,
-        _term_metadata(h_terms),
-        *(value for term in h_terms for value in (term.a, term.b, term.inv_kappa)),
-        *state.cpml_psi_h_terms,
-    )
-    e_payload = (
-        *e_materials,
-        _term_metadata(e_terms),
-        *(value for term in e_terms for value in (term.a, term.b, term.inv_kappa)),
-        *state.cpml_psi_e_terms,
-    )
-    arguments = (
-        *fields,
-        *h_payload,
-        *e_payload,
-        *_phase_metrics(ctx, _PHASE_H),
-        *_phase_metrics(ctx, _PHASE_E),
-    )
-    result_values = (*fields, *state.cpml_psi_h_terms, *state.cpml_psi_e_terms)
-    aliases = {index: index for index in range(_FIELD_COUNT)}
-    aliases.update(
-        {
-            _CPML_H_PSI_INPUT + index: _FIELD_COUNT + index
-            for index in range(_CPML_TERM_COUNT)
-        }
-    )
-    aliases.update(
-        {
-            _CPML_E_PSI_INPUT + index: _FIELD_COUNT + _CPML_TERM_COUNT + index
-            for index in range(_CPML_TERM_COUNT)
-        }
-    )
-    return arguments, result_values, aliases
+    if temporal_steps and cpml.enabled:
+        py, px = _field_padding(ctx)
+        if px > 1:
+            fields = tuple(
+                jnp.pad(
+                    value,
+                    ((0, 0), (0, -value.shape[1] % py), (0, -value.shape[2] % px)),
+                )
+                for value in fields
+            )
+    arguments: list[jax.Array | np.ndarray] = list(fields)
+    banks = list(range(_FIELD_COUNT))
 
+    def workspace(values):
+        banks.extend(range(len(arguments), len(arguments) + len(values)))
+        arguments.extend(jnp.empty_like(value) for value in values)
 
-def _yee_graph_io(state, ctx, coeffs):
-    fields = _fields(state)
-    materials = (
-        coeffs.h_decay_x,
-        coeffs.h_decay_y,
-        coeffs.h_decay_z,
-        coeffs.h_source_x,
-        coeffs.h_source_y,
-        coeffs.h_source_z,
-        coeffs.e_decay_x,
-        coeffs.e_decay_y,
-        coeffs.e_decay_z,
-        coeffs.e_source_x,
-        coeffs.e_source_y,
-        coeffs.e_source_z,
-    )
-    arguments = (
-        *fields,
-        *materials,
-        *_phase_metrics(ctx, _PHASE_H),
-        *_phase_metrics(ctx, _PHASE_E),
-    )
-    return arguments, fields, {index: index for index in range(_FIELD_COUNT)}
-
-
-def _graph_io(state, ctx, coeffs):
-    return (
-        _cpml_graph_io(state, ctx, coeffs)
-        if ctx.boundary.cpml.enabled
-        else _yee_graph_io(state, ctx, coeffs)
-    )
-
-
-def _replace_fields(state, outputs, start=0) -> SimulationState:
-    return state._replace(
-        **dict(zip(_FIELDS, outputs[start : start + len(_FIELDS)], strict=True))
-    )
-
-
-def _replace_graph_outputs(state, outputs) -> SimulationState:
-    return _replace_fields(state, outputs)._replace(
-        cpml_psi_h_terms=outputs[_H_PSI], cpml_psi_e_terms=outputs[_E_PSI]
-    )
+    if temporal_steps and not cpml.enabled:
+        workspace(fields)
+    arguments.extend(_phase_materials(coeffs, _PHASE_H))
+    if cpml.enabled:
+        arguments.extend(_cpml_parameters(cpml.h_terms))
+        arguments.extend(state.cpml_psi_h_terms)
+    arguments.extend(_phase_materials(coeffs, _PHASE_E))
+    if cpml.enabled:
+        arguments.extend(_cpml_parameters(cpml.e_terms))
+        arguments.extend(state.cpml_psi_e_terms)
+    arguments.extend(_phase_metrics(ctx, _PHASE_H))
+    arguments.extend(_phase_metrics(ctx, _PHASE_E))
+    if cpml.enabled:
+        if temporal_steps:
+            workspace(fields)
+        for start in (abi.CPML_H_PSI_INPUT_OFFSET, abi.CPML_E_PSI_INPUT_OFFSET):
+            banks.extend(range(start, start + _CPML_TERM_COUNT))
+        if temporal_steps:
+            workspace((*state.cpml_psi_h_terms, *state.cpml_psi_e_terms))
+            if temporal_steps == 2:
+                workspace(fields)
+    values = tuple(arguments[index] for index in banks)
+    aliases = {source: output for output, source in enumerate(banks)}
+    return tuple(arguments), values, aliases
 
 
 def _field_padding(ctx):
@@ -688,60 +587,6 @@ def _field_padding(ctx):
     )
     y = 8 if x > 1 and flags & abi.CUDA_FIELD_PAD_Y8 else 1
     return y, x
-
-
-def _temporal_cpml_graph_io(state, ctx, coeffs, temporal_steps=1):
-    arguments, _, _ = _cpml_graph_io(state, ctx, coeffs)
-    fields = _fields(state)
-    py, px = _field_padding(ctx)
-    if px > 1:
-        fields = tuple(
-            jnp.pad(
-                value, ((0, 0), (0, -value.shape[1] % py), (0, -value.shape[2] % px))
-            )
-            for value in fields
-        )
-        arguments = (*fields, *arguments[_FIELD_COUNT:])
-    workspace = tuple(jnp.empty_like(value) for value in fields)
-    psi = (*state.cpml_psi_h_terms, *state.cpml_psi_e_terms)
-    psi_workspace = tuple(jnp.empty_like(value) for value in psi)
-    result_values = (*fields, *workspace, *psi, *psi_workspace)
-    aliases = {index: index for index in range(_FIELD_COUNT)}
-    aliases.update(
-        {
-            _TEMPORAL_FIELD_WORKSPACE_INPUT + index: _FIELD_COUNT + index
-            for index in range(_FIELD_COUNT)
-        }
-    )
-    aliases.update(
-        {
-            _CPML_H_PSI_INPUT + index: 2 * _FIELD_COUNT + index
-            for index in range(_CPML_TERM_COUNT)
-        }
-    )
-    aliases.update(
-        {
-            _CPML_E_PSI_INPUT + index: 2 * _FIELD_COUNT + _CPML_TERM_COUNT + index
-            for index in range(_CPML_TERM_COUNT)
-        }
-    )
-    aliases.update(
-        {
-            _TEMPORAL_PSI_WORKSPACE_INPUT + index: 2 * _FIELD_COUNT
-            + 2 * _CPML_TERM_COUNT
-            + index
-            for index in range(2 * _CPML_TERM_COUNT)
-        }
-    )
-    arguments = (*arguments, *workspace, *psi_workspace)
-    if temporal_steps == 2:
-        pair_fields = tuple(jnp.empty_like(value) for value in fields)
-        aliases.update(
-            {len(arguments) + i: len(result_values) + i for i in range(_FIELD_COUNT)}
-        )
-        arguments = (*arguments, *pair_fields)
-        result_values = (*result_values, *pair_fields)
-    return arguments, result_values, aliases
 
 
 def _replace_temporal_cpml_outputs(
@@ -764,168 +609,107 @@ def _replace_temporal_cpml_outputs(
             strict=True,
         )
     )
-    return _replace_fields(state, fields)._replace(
-        cpml_psi_h_terms=outputs[psi_start : psi_start + _CPML_TERM_COUNT],
-        cpml_psi_e_terms=outputs[
-            psi_start + _CPML_TERM_COUNT : psi_start + 2 * _CPML_TERM_COUNT
-        ],
-    )
+    psi = outputs[psi_start : psi_start + 2 * _CPML_TERM_COUNT]
+    return state._replace(**_graph_updates((*fields, *psi)))
 
 
-def _source_group_arguments(groups):
+def _source_group_arguments(groups, *, clamp_source_tails=False):
     if len(groups) != _SOURCE_GROUP_COUNT:
         raise ValueError("CUDA source graph requires nine phase/component groups")
-    return tuple(
-        value
-        for group in groups
-        for value in (
-            _EMPTY_SOURCE_GROUP
-            if group is None
-            else (group.coeffs, group.waveforms, group.starts)
-        )
-    )
-
-
-def _coincident_source_group_mask(groups) -> int:
-    """Encode equal-shape source groups whose slabs share one origin."""
-    mask = 0
-    for index, group in enumerate(groups):
+    arguments = []
+    for group in groups:
         if group is None:
+            arguments.extend(_EMPTY_SOURCE_GROUP)
             continue
-        starts = getattr(group, "starts_tuple", ())
-        if starts and all(start == starts[0] for start in starts[1:]):
-            mask |= 1 << index
-    return mask
+        samples = group.waveforms
+        if clamp_source_tails and samples.size and samples.dtype == np.float32:
+            samples = np.ascontiguousarray(samples)
+            bits = samples.view(np.uint32)
+            changes = np.flatnonzero(np.any(bits != bits[:, -1:], axis=0))
+            length = int(changes[-1]) + 2 if changes.size else 1
+            samples = np.ascontiguousarray(samples[:, :length])
+        arguments.extend((group.coeffs, samples, group.starts))
+    return tuple(arguments)
 
 
-def _disjoint_source_group_mask(groups: tuple[Any, ...]) -> int:
-    """Encode groups whose static slabs cannot write the same cell.
-
-    The source starts are compiler-owned literals.  A group earns this flag only
-    when every pair of equal-shaped slabs is separated along at least one axis;
-    dynamic or unavailable origins deliberately retain the atomic implementation.
-    """
-    mask = 0
-    for index, group in enumerate(groups):
-        if group is None:
-            continue
-        raw_starts: Any = getattr(group, "starts_tuple", ())
-        starts: tuple[Any, ...] = tuple(raw_starts)
-        if len(starts) < 2 or any(len(start) != 3 for start in starts):
-            continue
-        extents = tuple(int(size) for size in group.coeffs.shape[1:])
-        if len(extents) != 3:
-            continue
-        if all(
-            any(
-                first[axis] + extents[axis] <= second[axis]
-                or second[axis] + extents[axis] <= first[axis]
-                for axis in range(3)
+def _slab_masks(boxes) -> tuple[int, int]:
+    """Prove coincident or pairwise disjoint writes using actual launch extents."""
+    coincident = disjoint = 0
+    for index, starts, shape in boxes:
+        if all(start == starts[0] for start in starts[1:]):
+            coincident |= 1 << index
+        elif (
+            len(shape) == 3
+            and all(len(start) == 3 for start in starts)
+            and all(
+                any(abs(left[axis] - right[axis]) >= shape[axis] for axis in range(3))
+                for left, right in combinations(starts, 2)
             )
-            for first_index, first in enumerate(starts)
-            for second in starts[first_index + 1 :]
         ):
-            mask |= 1 << index
-    return mask
+            disjoint |= 1 << index
+    return coincident, disjoint
 
 
-def _uniform_cpml_thickness(ctx) -> int:
-    """Return the one thickness shared by every H/E recurrence, or zero."""
-    return (
-        _boundary_code(
-            ctx.boundary.cpml.metallic_edges,
-            (*ctx.boundary.cpml.h_terms, *ctx.boundary.cpml.e_terms),
-        )
-        >> 8
+def _source_group_masks(groups) -> tuple[int, int]:
+    """Only compiler-owned origins can replace atomic writes in a traced graph."""
+    return _slab_masks(
+        (index, group.starts_tuple, group.coeffs.shape[1:])
+        for index, group in enumerate(groups)
+        if getattr(group, "starts_tuple", ())
     )
+
+
+def _packed_ids(value) -> bool:
+    return value.ndim in (1, 2) and value.dtype == jnp.int32
 
 
 def _packed_e_material(coeffs) -> bool:
-    values = (
-        coeffs.e_decay_x,
-        coeffs.e_decay_y,
-        coeffs.e_decay_z,
-        coeffs.e_source_x,
-        coeffs.e_source_y,
-        coeffs.e_source_z,
-    )
-    return all(value.ndim == 1 for value in values[:3]) and all(
-        value.ndim in (1, 2) and value.dtype == jnp.int32
+    pools = (coeffs.e_decay_x, coeffs.e_decay_y, coeffs.e_decay_z)
+    return all(pool.ndim == 1 for pool in pools) and all(
+        _packed_ids(value)
         for value in (coeffs.e_source_x, coeffs.e_source_y, coeffs.e_source_z)
     )
 
 
-def _combined_cpml_core_supported(state, ctx, coeffs) -> bool:
-    """Prove the combined CPML queue has a non-empty regular-grid core.
-
-    Material encoding is independent of the spatial partition: scalar, dense,
-    and codebook E coefficients all use the same disjoint core/shell boxes.
-    Dense H coefficients retain the general schedule until they benefit.
-    """
-    if (
-        not ctx.boundary.cpml.enabled
-        or ctx.config.metric_kind != "isotropic_uniform"
-        or _uniform_cpml_thickness(ctx) <= 0
-    ):
-        return False
-    # Dense H coefficients did not benefit from the combined queue or a
-    # second bank in the conductive benchmark; retain the general schedule.
-    if any(
-        getattr(coeffs, f"h_{kind}_{axis}").ndim != 0
-        for kind in ("decay", "source")
-        for axis in "xyz"
-    ):
-        return False
-    thickness = _uniform_cpml_thickness(ctx)
-    return all(
-        min(int(field.shape[axis]) for field in _fields(state)[:3]) > 2 * thickness
-        for axis in range(3)
+def _regular_cpml(ctx, coeffs, thickness: int) -> bool:
+    """Both the combined queue and alternate bank require scalar H materials."""
+    return (
+        ctx.boundary.cpml.enabled
+        and thickness > 0
+        and ctx.config.metric_kind == "isotropic_uniform"
+        and all(value.ndim == 0 for value in _phase_materials(coeffs, _PHASE_H))
     )
 
 
-def _temporal_cpml_fields_supported(ctx, coeffs, nsteps: int, state=None) -> bool:
+def _temporal_cpml_fields_supported(
+    ctx, coeffs, nsteps: int, state=None, *, regular=None
+) -> bool:
     """Prove that a second field bank can preserve the CPML timestep order."""
-    if (
-        getattr(ctx, "low_memory", False)
-        or nsteps < 2
-        or not ctx.boundary.cpml.enabled
-        or ctx.config.metric_kind != "isotropic_uniform"
-        or _uniform_cpml_thickness(ctx) <= 0
+    if getattr(ctx, "low_memory", False) or nsteps < 2:
+        return False
+    if regular is None:
+        regular = _regular_cpml(ctx, coeffs, _uniform_cpml_thickness(ctx))
+    if not regular or not all(
+        value.size > 0 and (value.ndim in (0, 3) or _packed_ids(value))
+        for value in (coeffs.e_source_x, coeffs.e_source_y, coeffs.e_source_z)
     ):
         return False
+    config = ctx.config
     if (
-        state is not None
-        and ctx.config.cuda_memory_policy == "auto"
-        and ctx.config.cuda_storage_axes == (0, 1, 2)
-        and not ctx.config.cuda_flags & (abi.CUDA_FIELD_PAD32 | abi.CUDA_FIELD_PAD64)
+        state is None
+        or config.cuda_memory_policy != "auto"
+        or config.cuda_storage_axes != (0, 1, 2)
+        or config.cuda_flags & abi.CUDA_TEMPORAL_PAIR
+        or _field_padding(ctx)[1] > 1
     ):
-        shape = tuple(min(f.shape[a] for f in _fields(state)[3:]) for a in range(3))
-        forced = os.environ.get("BEAMZ_CUDA_CPML_CORE_FUSION")
-        # Match the native fusion gate before reserving an alternate field bank.
-        # Explicit temporal experiments and speed policy retain their workspace.
-        if not ctx.config.cuda_flags & abi.CUDA_TEMPORAL_PAIR and (
-            forced == "0"
-            or (
-                forced != "1"
-                and (
-                    shape[2] < abi.CPML_FUSION_MIN_WIDTH
-                    or np.prod(shape) < abi.CPML_FUSION_MIN_CELLS
-                )
-            )
-        ):
-            return False
-    h_values = (
-        getattr(coeffs, f"h_{kind}_{axis}")
-        for kind in ("decay", "source")
-        for axis in "xyz"
-    )
-    e_sources = (coeffs.e_source_x, coeffs.e_source_y, coeffs.e_source_z)
-    return all(value.ndim == 0 for value in h_values) and all(
-        value.size > 0
-        and (
-            value.ndim in (0, 3) or (value.ndim in (1, 2) and value.dtype == jnp.int32)
-        )
-        for value in e_sources
+        return True
+    forced = os.environ.get("BEAMZ_CUDA_CPML_CORE_FUSION")
+    if forced in ("0", "1"):
+        return forced == "1"
+    shape = tuple(map(min, state.ex.shape, state.ey.shape, state.ez.shape))
+    return (
+        shape[2] >= abi.CPML_FUSION_MIN_WIDTH
+        and prod(shape) >= abi.CPML_FUSION_MIN_CELLS
     )
 
 
@@ -949,14 +733,23 @@ def _temporal_yee_supported(ctx, coeffs, nsteps: int) -> bool:
 
 
 def _native_schedule_flags(
-    ctx, coeffs, *, sources=False, monitors=0, temporal=False, combined=False
+    ctx,
+    coeffs,
+    *,
+    sources=False,
+    monitors=0,
+    temporal=False,
+    combined=False,
+    thickness=None,
 ):
+    if thickness is None:
+        thickness = _uniform_cpml_thickness(ctx)
     flags = 0
     if ctx.boundary.cpml.enabled:
         flags |= abi.NATIVE_SCHEDULE_CPML
     if temporal:
         flags |= abi.NATIVE_SCHEDULE_TEMPORAL
-    if _uniform_cpml_thickness(ctx) > 0:
+    if thickness > 0:
         flags |= abi.NATIVE_SCHEDULE_UNIFORM_CPML
     if _packed_e_material(coeffs):
         flags |= abi.NATIVE_SCHEDULE_PACKED_MATERIAL
@@ -971,6 +764,27 @@ def _native_schedule_flags(
     return flags
 
 
+def _mstep_attributes(
+    ctx, coeffs, steps, count, masks, *, ownership=True, packed_material=False
+):
+    """Use the same ownership packet for native sessions and traced mstep calls."""
+    flags = 0
+    if ownership:
+        flags = _native_schedule_flags(ctx, coeffs, sources=True, monitors=count)
+        if packed_material:
+            flags |= abi.NATIVE_SCHEDULE_PACKED_MATERIAL
+    coincident, disjoint = masks
+    plan = NativeSchedulePlan(
+        layout=abi.PROGRAM_LAYOUT_YEE_IN_PLACE,
+        flags=flags,
+        monitor_count=count,
+        coincident_source_group_mask=coincident,
+        disjoint_source_group_mask=disjoint,
+        temporal_steps=2 if ownership else 1,
+    )
+    return _program_attributes(ctx, steps, plan)
+
+
 def _native_schedule_plan(
     state,
     ctx,
@@ -982,25 +796,29 @@ def _native_schedule_plan(
     monitor_count: int = 0,
 ) -> NativeSchedulePlan:
     """Choose every native fast path once and serialize that proof through FFI."""
-    cpml = bool(ctx.boundary.cpml.enabled)
-    combined_cpml_core = _combined_cpml_core_supported(state, ctx, coeffs)
-    temporal_cpml = _temporal_cpml_fields_supported(ctx, coeffs, nsteps, state)
-    if kind == "steps":
-        if temporal_cpml:
-            layout = abi.PROGRAM_LAYOUT_SOURCE_TEMPORAL_CPML
-        elif cpml:
+    thickness = _uniform_cpml_thickness(ctx)
+    regular = kind != "tensor" and _regular_cpml(ctx, coeffs, thickness)
+    combined = (
+        regular
+        and min(*state.hx.shape, *state.hy.shape, *state.hz.shape) > 2 * thickness
+    )
+    temporal_cpml = _temporal_cpml_fields_supported(
+        ctx, coeffs, nsteps, state, regular=regular
+    )
+    if kind == "steps" and not temporal_cpml:
+        if ctx.boundary.cpml.enabled:
             layout = abi.PROGRAM_LAYOUT_CPML_IN_PLACE
         elif _temporal_yee_supported(ctx, coeffs, nsteps):
             layout = abi.PROGRAM_LAYOUT_YEE_TEMPORAL
         else:
             layout = abi.PROGRAM_LAYOUT_YEE_IN_PLACE
-    elif kind == "source":
+    elif kind in {"steps", "source"}:
         layout = (
             abi.PROGRAM_LAYOUT_SOURCE_TEMPORAL_CPML
             if temporal_cpml
             else abi.PROGRAM_LAYOUT_SOURCE_IN_PLACE
         )
-    elif kind == "monitor":
+    elif kind in {"monitor", "tensor"}:
         layout = (
             abi.PROGRAM_LAYOUT_MONITOR_TEMPORAL_CPML
             if temporal_cpml
@@ -1012,73 +830,44 @@ def _native_schedule_plan(
     flags = _native_schedule_flags(
         ctx,
         coeffs,
-        sources=(
-            kind in {"source", "monitor"}
-            or layout == abi.PROGRAM_LAYOUT_SOURCE_TEMPORAL_CPML
-        ),
+        sources=kind != "steps" or temporal_cpml,
         monitors=monitor_count,
-        temporal=layout
-        in {
-            abi.PROGRAM_LAYOUT_YEE_TEMPORAL,
-            abi.PROGRAM_LAYOUT_SOURCE_TEMPORAL_CPML,
-            abi.PROGRAM_LAYOUT_MONITOR_TEMPORAL_CPML,
-        },
-        combined=combined_cpml_core,
+        temporal=temporal_cpml or layout == abi.PROGRAM_LAYOUT_YEE_TEMPORAL,
+        combined=combined,
+        thickness=thickness,
     )
+    coincident, disjoint = _source_group_masks(groups)
+    logical_shape = (0, 0, 0)
+    paired = False
+    if temporal_cpml:
+        shape = (state.hx.shape[0], state.hx.shape[1], state.hy.shape[2])
+        if _field_padding(ctx)[1] > 1:
+            logical_shape = shape
+        paired = (
+            combined
+            and ctx.config.cuda_flags & abi.CUDA_TEMPORAL_PAIR
+            and all(group is None for group in groups[:3])
+            and min(shape) > 2 * (thickness + 2)
+        )
     return NativeSchedulePlan(
         layout=layout,
         flags=flags,
         monitor_count=monitor_count,
-        coincident_source_group_mask=_coincident_source_group_mask(groups),
-        disjoint_source_group_mask=_disjoint_source_group_mask(groups),
-        logical_shape=(state.hx.shape[0], state.hx.shape[1], state.hy.shape[2])
-        if temporal_cpml and _field_padding(ctx)[1] > 1
-        else (0, 0, 0),
-        temporal_steps=2
-        if (
-            temporal_cpml
-            and combined_cpml_core
-            and ctx.config.cuda_flags & abi.CUDA_TEMPORAL_PAIR
-            and all(group is None for group in groups[:3])
-            and min(state.hx.shape[0], state.hx.shape[1], state.hy.shape[2])
-            > 2 * (_uniform_cpml_thickness(ctx) + 2)
-        )
-        else 1,
+        coincident_source_group_mask=coincident,
+        disjoint_source_group_mask=disjoint,
+        logical_shape=logical_shape,
+        temporal_steps=2 if paired else 1,
     )
+
+
+def run_steps(state, ctx, coeffs, nsteps: int) -> SimulationState:
+    """Advance a source-free, monitor-free Yee run through one CUDA FFI call."""
+    return run_program_steps(state, ctx, coeffs, None, None, nsteps)
 
 
 def run_source_group_steps(state, ctx, coeffs, groups, nsteps: int) -> SimulationState:
     """Advance packed slab-source groups in every leapfrog phase on CUDA."""
-    if nsteps < 1:
-        raise ValueError("CUDA step count must be positive")
-    source_arguments = _source_group_arguments(groups)
-    plan = _native_schedule_plan(
-        state, ctx, coeffs, nsteps, kind="source", groups=groups
-    )
-    use_temporal_cpml = plan.uses_temporal_fields
-    arguments, result_values, aliases = (
-        _temporal_cpml_graph_io(state, ctx, coeffs, plan.temporal_steps)
-        if use_temporal_cpml
-        else _graph_io(state, ctx, coeffs)
-    )
-    call = _ffi_call(_program_target(ctx), result_values, aliases)
-    outputs = call(
-        *arguments,
-        *source_arguments,
-        state.current_step,
-        **_program_attributes(ctx, nsteps, plan),
-    )
-    if use_temporal_cpml:
-        return _replace_temporal_cpml_outputs(
-            state,
-            outputs,
-            nsteps,
-            plan.temporal_steps,
-            bool(ctx.config.cuda_flags & abi.CUDA_CPML_PAIR),
-        )
-    if ctx.boundary.cpml.enabled:
-        return _replace_graph_outputs(state, outputs)
-    return _replace_fields(state, outputs)
+    return run_program_steps(state, ctx, coeffs, groups, None, nsteps)
 
 
 def replay_source_group_steps(
@@ -1305,6 +1094,15 @@ def _pair_publication_mask(state, packed_monitors):
     return mask
 
 
+def _append_inout(arguments, values, aliases, buffers):
+    """Append a contiguous bank that is written back in place."""
+    aliases = dict(aliases)
+    aliases.update(
+        {len(arguments) + index: len(values) + index for index in range(len(buffers))}
+    )
+    return (*arguments, *buffers), (*values, *buffers), aliases
+
+
 def _monitor_io(
     state,
     packed,
@@ -1339,13 +1137,10 @@ def _monitor_io(
         xp.zeros((max(1, count) * phase_steps, frequencies), np.float32)
         for _ in range(3)
     )
-    arguments = (*arguments, *packed)
     monitor_start = len(values)
-    aliases = dict(aliases)
-    for value in (*dft, *phase):
-        aliases[len(arguments)] = len(values)
-        arguments = (*arguments, value)
-        values = (*values, value)
+    arguments, values, aliases = _append_inout(
+        (*arguments, *packed), values, aliases, (*dft, *phase)
+    )
     return (
         (
             *arguments,
@@ -1380,41 +1175,31 @@ def run_native_steps(
 ):
     """Dispatch shared CUDA execution, including wrapped storage layouts."""
     if coeffs.e_inverse_offdiagonal.size:
-        from beamz.simulation.cuda.storage.tensor import run_steps as run_tensor_steps
+        from beamz.simulation.cuda.storage.tensor import run_steps as program
+    else:
+        if native_calls is None:
+            from beamz.simulation import cuda
 
-        return run_tensor_steps(
-            state,
-            ctx,
-            coeffs,
-            groups,
-            packed_monitors,
-            nsteps,
-            observation_origin=observation_origin,
-            observation_step_offset=observation_step_offset,
-        )
-    if native_calls is None:
-        from beamz.simulation import cuda
-
-        native_calls = (
-            cuda.run_steps,
-            cuda.run_program_steps,
-            cuda.run_source_group_steps,
-        )
-    ordinary, observed, sourced = native_calls
-    if packed_monitors is not None:
-        return observed(
-            state,
-            ctx,
-            coeffs,
-            groups,
-            packed_monitors,
-            nsteps,
-            observation_origin=observation_origin,
-            observation_step_offset=observation_step_offset,
-        )
-    if any(group is not None for group in groups):
-        return sourced(state, ctx, coeffs, groups, nsteps)
-    return ordinary(state, ctx, coeffs, nsteps)
+            native_calls = (
+                cuda.run_steps,
+                cuda.run_program_steps,
+                cuda.run_source_group_steps,
+            )
+        ordinary, program, sourced = native_calls
+        if packed_monitors is None:
+            if any(group is not None for group in groups):
+                return sourced(state, ctx, coeffs, groups, nsteps)
+            return ordinary(state, ctx, coeffs, nsteps)
+    return program(
+        state,
+        ctx,
+        coeffs,
+        groups,
+        packed_monitors,
+        nsteps,
+        observation_origin=observation_origin,
+        observation_step_offset=observation_step_offset,
+    )
 
 
 def run_program_steps(
@@ -1428,144 +1213,82 @@ def run_program_steps(
     observation_origin=None,
     observation_step_offset: int | jax.Array = 0,
     batch_dft_phases=False,
+    tensor_payload=None,
 ) -> SimulationState:
-    """Advance arbitrary slab sources and packed vector DFTs in one CUDA graph."""
+    """Execute one CUDA graph with optional slab sources and vector DFTs."""
     if nsteps < 1:
         raise ValueError("CUDA step count must be positive")
-    if state.dft_vec_re.dtype != jnp.float32:
-        raise ValueError("CUDA program graph requires float32 DFT accumulators")
-    source_arguments = _source_group_arguments(groups)
+    if tensor_payload is not None:
+        kind = "tensor"
+    elif packed_monitors is not None:
+        kind = "monitor"
+    else:
+        kind = "source" if groups is not None else "steps"
+    count = 0 if packed_monitors is None else int(packed_monitors[2].shape[0])
     plan = _native_schedule_plan(
         state,
         ctx,
         coeffs,
         nsteps,
-        kind="monitor",
-        groups=groups,
-        monitor_count=int(packed_monitors[0].shape[0]),
+        kind=kind,
+        groups=() if groups is None else groups,
+        monitor_count=count,
     )
-    use_temporal_cpml = plan.uses_temporal_fields
-    arguments, result_values, aliases = (
-        _temporal_cpml_graph_io(state, ctx, coeffs, plan.temporal_steps)
-        if use_temporal_cpml
-        else _graph_io(state, ctx, coeffs)
-    )
-    arguments = (*arguments, *source_arguments)
-    phase_steps = plan.temporal_steps
-    # The CPML12 traced launcher and the temporal launcher manage their own
-    # monitor phase slots.
-    if (
-        batch_dft_phases
-        and not use_temporal_cpml
-        and _uniform_cpml_thickness(ctx) != 12
-    ):
-        phase_steps = _dft_phase_steps(packed_monitors, nsteps)
-    arguments, result_values, aliases, state_output_count, _ = _monitor_io(
-        state,
-        packed_monitors,
-        arguments,
-        result_values,
-        aliases,
-        observation_origin=state.t
-        if observation_origin is None
-        else observation_origin,
-        observation_step_offset=observation_step_offset,
-        phase_steps=phase_steps,
-    )
-    if plan.temporal_steps == 2:
-        result_values = (
-            *result_values,
-            jnp.empty(
-                (
-                    int(packed_monitors[0].shape[0]),
-                    6,
-                    int(packed_monitors[0].shape[2]),
-                    2,
-                ),
-                dtype=jnp.float32,
-            ),
+    arguments, values, aliases = _graph_io(state, ctx, coeffs, plan)
+    if plan.flags & abi.NATIVE_SCHEDULE_SOURCES:
+        if groups is None:
+            groups = (None,) * _SOURCE_GROUP_COUNT
+        arguments += _source_group_arguments(groups)
+        if kind in {"source", "steps"}:
+            arguments += (state.current_step,)
+    monitor_start = len(values)
+    if kind in {"monitor", "tensor"}:
+        phase_steps = plan.temporal_steps
+        # The CPML12 traced launcher and the temporal launcher manage their own
+        # monitor phase slots.
+        if (
+            batch_dft_phases
+            and not plan.uses_temporal_fields
+            and _uniform_cpml_thickness(ctx) != 12
+        ):
+            phase_steps = _dft_phase_steps(packed_monitors, nsteps)
+        arguments, values, aliases, _, _ = _monitor_io(
+            state,
+            packed_monitors,
+            arguments,
+            values,
+            aliases,
+            observation_origin=state.t
+            if observation_origin is None
+            else observation_origin,
+            observation_step_offset=observation_step_offset,
+            phase_steps=phase_steps,
         )
-        arguments = (*arguments, _pair_publication_mask(state, packed_monitors))
-    outputs = _ffi_call(_program_target(ctx), result_values, aliases)(
-        *arguments,
-        **_program_attributes(ctx, nsteps, plan),
+        if plan.temporal_steps == 2 and packed_monitors is not None:
+            points = int(packed_monitors[0].shape[2])
+            values += (jnp.empty((count, 6, points, 2), jnp.float32),)
+            arguments += (_pair_publication_mask(state, packed_monitors),)
+    if tensor_payload is not None:
+        from beamz.simulation.cuda.storage.tensor import append_io
+
+        arguments, values, aliases = append_io(
+            arguments, values, aliases, tensor_payload
+        )
+        target = abi.CUDA_PROGRAM_TARGET
+    else:
+        target = _program_target(ctx)
+    outputs = _ffi_call(target, values, aliases)(
+        *arguments, **_program_attributes(ctx, nsteps, plan)
     )
-    if use_temporal_cpml:
-        next_state = _replace_temporal_cpml_outputs(
+    cpml = ctx.boundary.cpml.enabled
+    if cpml and plan.uses_temporal_fields:
+        result = _replace_temporal_cpml_outputs(
             state,
             outputs,
             nsteps,
             plan.temporal_steps,
             bool(ctx.config.cuda_flags & abi.CUDA_CPML_PAIR),
         )
-    elif ctx.boundary.cpml.enabled:
-        next_state = _replace_graph_outputs(state, outputs)
     else:
-        next_state = _replace_fields(state, outputs)
-    return _replace_dft(next_state, outputs, state_output_count)
-
-
-def run_steps(state, ctx, coeffs, nsteps: int) -> SimulationState:
-    """Advance a source-free, monitor-free Yee run through one CUDA FFI call."""
-    if nsteps < 1:
-        raise ValueError("CUDA step count must be positive")
-    plan = _native_schedule_plan(state, ctx, coeffs, nsteps, kind="steps")
-    if plan.layout == abi.PROGRAM_LAYOUT_SOURCE_TEMPORAL_CPML:
-        # The source-group target's empty groups add no graph nodes. Reusing it
-        # gives plain CPML runs the same frozen-input field banks without
-        # maintaining a second native handler for an identical update graph.
-        return run_source_group_steps(
-            state, ctx, coeffs, (None,) * _SOURCE_GROUP_COUNT, nsteps
-        )
-    fields = _fields(state)
-    if ctx.boundary.cpml.enabled:
-        arguments, result_values, aliases = _cpml_graph_io(state, ctx, coeffs)
-        call = _ffi_call(_program_target(ctx), result_values, aliases)
-        outputs = call(
-            *arguments,
-            **_program_attributes(ctx, nsteps, plan),
-        )
-        return _replace_graph_outputs(state, outputs)
-    materials = (
-        coeffs.h_decay_x,
-        coeffs.h_decay_y,
-        coeffs.h_decay_z,
-        coeffs.h_source_x,
-        coeffs.h_source_y,
-        coeffs.h_source_z,
-        coeffs.e_decay_x,
-        coeffs.e_decay_y,
-        coeffs.e_decay_z,
-        coeffs.e_source_x,
-        coeffs.e_source_y,
-        coeffs.e_source_z,
-    )
-    if plan.layout == abi.PROGRAM_LAYOUT_YEE_TEMPORAL:
-        workspace = tuple(jnp.empty_like(value) for value in fields)
-        call = _ffi_call(
-            _program_target(ctx),
-            (*fields, *workspace),
-            {index: index for index in range(2 * _FIELD_COUNT)},
-        )
-        outputs = call(
-            *fields,
-            *workspace,
-            *materials,
-            *_phase_metrics(ctx, _PHASE_H),
-            *_phase_metrics(ctx, _PHASE_E),
-            **_program_attributes(ctx, nsteps, plan),
-        )
-        return _replace_fields(state, outputs)
-    call = _ffi_call(
-        _program_target(ctx),
-        fields,
-        {index: index for index in range(_FIELD_COUNT)},
-    )
-    outputs = call(
-        *fields,
-        *materials,
-        *_phase_metrics(ctx, _PHASE_H),
-        *_phase_metrics(ctx, _PHASE_E),
-        **_program_attributes(ctx, nsteps, plan),
-    )
-    return _replace_fields(state, outputs)
+        result = state._replace(**_graph_updates(outputs, cpml=cpml))
+    return _replace_dft(result, outputs, monitor_start) if count else result

@@ -335,14 +335,9 @@ class ModePower(ModalObjective):
         phases = jnp.asarray(phase_rows)[:, :, None]
         norm = jnp.asarray(norm)[:, None, None]
         selected = jnp.asarray(selected)
-        start = spec.dft_value_offset
-        count = 6 * spec.freq_count * spec.dft_point_count
 
         def amplitude_spectrum(state):
-            fields = (
-                state.dft_vec_re[start : start + count]
-                + 1j * state.dft_vec_im[start : start + count]
-            ).reshape(6, spec.freq_count, spec.dft_point_count)
+            fields = spec.complex_dft(state)
             window_sum = jnp.maximum(
                 state.dft_weight_sum[spec.dft_weight_offset + selected], 1e-18
             )

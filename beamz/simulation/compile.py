@@ -232,6 +232,17 @@ def _pack_cuda_coefficient_ids(value, *, max_values: int = 256):
     return jnp.asarray(table, dtype=jnp.float32), jnp.asarray(packed.view(np.int32))
 
 
+def _pack_below_byte_bound(sources):
+    from .cuda.storage.material_blocks import pack_material_blocks
+
+    # A byte encoding needs at least one four-byte table entry plus one
+    # byte per sample, rounded to int32 words. If blocks beat even this
+    # lower bound, their selection is already certain: avoid constructing
+    # and then discarding three domain-sized byte-ID buffers.
+    byte_lower_bound = sum(4 + 4 * ((value.size + 3) // 4) for value in sources)
+    return pack_material_blocks(sources, max_bytes=0.75 * byte_lower_bound)
+
+
 def _pack_cuda_lossless_e_coefficients(decays, sources, *, blocks=False):
     """Return table/ID material buffers for a lossless low-cardinality E update."""
 
@@ -242,14 +253,7 @@ def _pack_cuda_lossless_e_coefficients(decays, sources, *, blocks=False):
     ):
         return None
     if blocks:
-        from .cuda.storage.material_blocks import pack_material_blocks
-
-        # A byte encoding needs at least one four-byte table entry plus one
-        # byte per sample, rounded to int32 words. If blocks beat even this
-        # lower bound, their selection is already certain: avoid constructing
-        # and then discarding three domain-sized byte-ID buffers.
-        byte_lower_bound = sum(4 + 4 * ((value.size + 3) // 4) for value in sources)
-        tiled = pack_material_blocks(sources, max_bytes=0.75 * byte_lower_bound)
+        tiled = _pack_below_byte_bound(sources)
         if tiled is not None:
             return tiled
     packed = tuple(_pack_cuda_coefficient_ids(value) for value in sources)
@@ -344,7 +348,6 @@ def _compile_cpml_plan(
 class _CompileSetup:
     """Shape-defining values shared by all compilation phases."""
 
-    dt: float
     sharding: ShardingPlan
     source_specs: tuple[Any, ...]
     monitor_specs: tuple[Any, ...]
@@ -405,25 +408,11 @@ def _prepare_compilation(
         request.domain,
         grid=logical_fields.geometry,
     )
-    monitor_fields = SimpleNamespace(
-        **{
-            name: SimpleNamespace(shape=shape)
-            for name, shape in sharding_layout.padded_shapes.items()
-        },
-        permittivity=logical_fields.permittivity,
-        plane_2d=logical_fields.plane_2d,
-        polarization_2d=logical_fields.polarization_2d,
-        _logical_component_shapes=sharding_layout.logical_shapes,
-    )
-    monitor_specs, _ = compile_monitor_specs(
+    monitor_specs = compile_monitor_specs(
         request.monitors,
-        monitor_fields,
-        resolution,
-        num_steps,
-        dt,
+        logical_fields,
+        sharding_layout.padded_shapes,
         request.domain.plane_2d,
-        request.domain.polarization_2d,
-        grid=logical_fields.geometry,
         host=request._native_preparation,
     )
     config = RunConfig(
@@ -447,13 +436,7 @@ def _prepare_compilation(
         cuda_schedule=request.run.cuda_schedule,
         cuda_expected_runs=request.run.cuda_expected_runs,
     )
-    return _CompileSetup(
-        dt,
-        sharding,
-        source_specs,
-        monitor_specs,
-        config,
-    )
+    return _CompileSetup(sharding, source_specs, monitor_specs, config)
 
 
 @trace_preparation("yee_materials")
@@ -676,87 +659,61 @@ def _magnetic_kernel_permeability(materials, fields):
     return fields.mu_hx, fields.mu_hy, fields.mu_hz
 
 
-def _validate_tensor_media(request: SimulationRequest) -> None:
-    if not (
-        request.materials.tensor_dispersion or request.materials.uses_magnetic_tensors
-    ):
+def _validate_media(
+    request: SimulationRequest, *, bloch: bool, full_tensor: bool
+) -> None:
+    materials = request.materials
+    single_jax = request.run.backend == "jax" and not request.run.sharding[0]
+    if bloch and not single_jax:
+        raise ValueError(
+            "Nonzero Bloch wavevectors require single-device JAX execution."
+        )
+    tensor_media = materials.tensor_dispersion or materials.uses_magnetic_tensors
+    if not (bloch or full_tensor or tensor_media or materials.dispersion):
         return
 
     from beamz.devices.monitors.monitors import ModeMonitor
     from beamz.devices.sources.specs import ModeSource
 
-    from .anisotropic import validate_mode_ports
-
-    validate_mode_ports(
-        request.materials,
-        [s for s in request.sources if isinstance(s, ModeSource)],
-        [m for m in request.monitors if isinstance(m, ModeMonitor)],
+    sources = [source for source in request.sources if isinstance(source, ModeSource)]
+    monitors = [
+        monitor for monitor in request.monitors if isinstance(monitor, ModeMonitor)
+    ]
+    tensor_supported = (
+        request.run.backend in {"jax", "cuda_streamed"} and not request.run.sharding[0]
     )
-    if (
-        request.materials.tensor_dispersion
-        or request.materials.requires_magnetic_tensor_update
-    ) and (
-        request.run.backend not in {"jax", "cuda_streamed"} or request.run.sharding[0]
-    ):
-        raise ValueError(
-            "Tensor permeability and tensor-pole media require single-device "
-            "JAX or streamed CUDA execution."
-        )
-
-
-@trace_preparation("compile_plan")
-def compile_simulation(request: SimulationRequest) -> CompiledProgram:
-    """Build an immutable executable plan from a simulation request."""
-    _check_magnetic_cfl(request)
-    vector = bloch_wavevector(
-        request.boundaries, is_3d=request.domain.is_3d, plane_2d=request.domain.plane_2d
-    )
-    if any(vector) and (request.run.backend != "jax" or request.run.sharding[0]):
-        raise ValueError(
-            "Nonzero Bloch wavevectors require single-device JAX execution."
-        )
-    if any(vector):
-        from beamz.devices.monitors.monitors import ModeMonitor
-        from beamz.devices.sources.specs import ModeSource
-
-        if any(isinstance(s, ModeSource) for s in request.sources) or any(
-            isinstance(m, ModeMonitor) for m in request.monitors
-        ):
+    if sources or monitors:
+        if bloch:
             raise ValueError(
                 "Bloch mode sources/monitors are not supported; use field monitors."
             )
-    if request.materials.uses_full_permittivity:
-        from beamz.devices.monitors.monitors import ModeMonitor
-        from beamz.devices.sources.specs import ModeSource
-
-        if (
-            any(isinstance(s, ModeSource) for s in request.sources)
-            or any(isinstance(m, ModeMonitor) for m in request.monitors)
-        ) and (
-            request.run.backend not in {"jax", "cuda_streamed"}
-            or request.run.sharding[0]
-        ):
+        if full_tensor and not tensor_supported:
             raise ValueError(
                 "Tensor modal workflows require single-device JAX or streamed CUDA execution"
             )
-    _validate_tensor_media(request)
-    if request.materials.dispersion:
-        from beamz.devices.monitors.monitors import ModeMonitor
-        from beamz.devices.sources.specs import ModeSource
+    if tensor_media:
+        from .anisotropic import validate_mode_ports
 
-        if any(isinstance(source, ModeSource) for source in request.sources) or any(
-            isinstance(monitor, ModeMonitor) for monitor in request.monitors
+        validate_mode_ports(materials, sources, monitors)
+        if not tensor_supported and (
+            materials.tensor_dispersion or materials.requires_magnetic_tensor_update
         ):
+            raise ValueError(
+                "Tensor permeability and tensor-pole media require single-device "
+                "JAX or streamed CUDA execution."
+            )
+    if materials.dispersion:
+        if sources or monitors:
             raise ValueError(
                 "Dispersive mode sources and mode monitors are not yet supported; use plane-wave excitation and field/flux monitors."
             )
-        if request.run.backend != "jax" or request.run.sharding[0]:
+        if not single_jax:
             raise ValueError("Dispersive media require single-device JAX execution.")
-        if request.materials.uses_full_permittivity:
+        if full_tensor:
             raise ValueError(
                 "Dispersive media cannot yet be combined with full-tensor permittivity."
             )
-        material_geometry = request.materials.grid
+        material_geometry = materials.grid
         if material_geometry is None:
             raise ValueError("Dispersive media require physical grid metrics.")
         cfl_dt = material_geometry.cfl_time_step(
@@ -766,289 +723,137 @@ def compile_simulation(request: SimulationRequest) -> CompiledProgram:
             raise ValueError(
                 "Dispersive timestep exceeds the vacuum CFL stability bound."
             )
-    # Resolve the actual mesh using shape metadata before any volume allocation.
-    shapes = component_shapes(request.materials.shape, request.domain.polarization_2d)
-    metadata = SimpleNamespace(
-        permittivity=SimpleNamespace(shape=request.materials.shape),
-        **{name: SimpleNamespace(shape=shape) for name, shape in shapes.items()},
-    )
-    early_sharding = build_sharding_plan(
-        metadata,
-        normalize_sharding_config(request.compiler_sharding),
-        is_3d=request.domain.is_3d,
-        aligned_components=True,
-    )
-    region_setup = (
-        (early_sharding.layout.enabled or request._native_preparation)
-        and not jax.config.read("jax_enable_x64")
-        and request.domain.is_3d
-        and not request.materials.uses_full_permittivity
-        and all(getattr(b, "formulation", "cpml") == "cpml" for b in request.boundaries)
-    )
-    # 1. Lower all boundaries once, then collocate materials on the resulting lattice.
-    with preparation_phase("boundaries"):
-        boundary_data = lower_boundaries(
-            request.materials,
-            component_shapes(request.materials.shape, request.domain.polarization_2d),
-            request.boundaries,
-            request.domain.size,
-            request.run.dt,
-            polarization_2d=request.domain.polarization_2d,
-            region_setup=region_setup,
-            plane_2d=request.domain.plane_2d,
-        )
-    logical_grid = _compile_grid(request, boundary_data, region_setup=region_setup)
-    setup = _prepare_compilation(request, logical_grid)
-    fields = logical_grid
-    coefficient_tensors = request.materials.yee_tensors
-    if request.materials.tensor_dispersion:
-        from .anisotropic import vacuum_coefficient_grid
 
-        # Full static tensors (non-symmetric or off-diagonal-conductive media)
-        # are applied box-locally after a vacuum E update; the plan itself is
-        # compiled from ``logical_grid``.
-        fields, coefficient_tensors = vacuum_coefficient_grid(
-            logical_grid, boundary_data.periodic_axes
-        )
-    dt = setup.dt
-    sharding = setup.sharding
-    sharding_layout = sharding.layout
-    source_specs, monitor_specs, config = (
-        setup.source_specs,
-        setup.monitor_specs,
-        setup.config,
-    )
-    # 4. Precompute ordinary Yee update coefficients. Native 3D material kernels keep
-    # material arrays instead because they form coefficients at their exact stagger.
-    use_3d_material_coefficients = bool(request.domain.is_3d)
 
+def _electric_pairs(
+    fields: CompiledGrid, config: RunConfig, *, region_setup, native, full_tensor
+):
+    """Prepare one stagger at a time, then enforce a common CUDA encoding."""
+    compact = config.is_3d and not native
+    pack = compact and not config.sharding.enabled and not full_tensor
+    blocks = (
+        pack
+        and config.backend == "cuda_streamed"
+        and config.cuda_storage_axes == (0, 1, 2)
+    )
+
+    def component(shape, sigma, epsilon, region):
+        pair = (
+            electric_coefficients(shape, sigma, epsilon, config.dt)
+            if region_setup
+            else ops.precompute_e_update_coefficients(
+                shape, sigma, epsilon, config.dt, region
+            )
+        )
+        if not compact:
+            return pair
+        decay, source = map(_elide_uniform_grid, pair)
+        if (
+            blocks
+            and decay.ndim == 0
+            and float(np.asarray(decay)) == 1
+            and source.ndim == 3
+        ):
+            packed = _pack_below_byte_bound((source,))
+            if packed is not None:
+                return packed[0][0], packed[1][0]
+        return decay, source
+
+    pairs = [
+        component(fields.Ex.shape, fields.sig_x, fields.eps_x, fields.region_x),
+        component(fields.Ey.shape, fields.sig_y, fields.eps_y, fields.region_y),
+        component(fields.Ez.shape, fields.sig_z, fields.eps_z, fields.region_z),
+    ]
+    if not pack:
+        return pairs
+    blocked = [source.dtype == jnp.int32 and source.ndim == 2 for _, source in pairs]
+    if all(blocked):
+        return pairs
+    if any(blocked):
+        from .cuda.storage.material_blocks import unpack_material_blocks
+
+        for index, axis in enumerate("xyz"):
+            if blocked[index]:
+                shape = fields.component_shapes["E" + axis]
+                source = unpack_material_blocks(*pairs[index], shape)
+                pairs[index] = jnp.asarray(1, jnp.float32), jnp.asarray(source)
+    decays, sources = zip(*pairs, strict=True)
+    packed = _pack_cuda_lossless_e_coefficients(decays, sources, blocks=blocks)
+    return pairs if packed is None else list(zip(*packed, strict=True))
+
+
+def _compile_coefficients(
+    request: SimulationRequest,
+    fields: CompiledGrid,
+    config: RunConfig,
+    *,
+    region_setup,
+    full_tensor,
+    coefficient_tensors,
+    periodic_axes,
+):
+    """Build the named Yee inputs consumed by the selected update kernel."""
+    dt = config.dt
+    native = request._native_preparation
+    cuda = config.backend in {"cuda_streamed", "cuda_mstep"}
+    use_material_grids = config.is_3d and not cuda
+    empty = jnp.zeros((0, 0, 0), dtype=jnp.float32)
+    compute_h = (
+        not use_material_grids
+        or uniform_value(request.materials.permeability) != 1
+        or any(
+            uniform_value(value) != 1
+            for name, value in request.materials.yee_materials.items()
+            if name.startswith("mu_h")
+        )
+    )
     precompute_h = (
         magnetic_coefficients
-        if region_setup and not request._native_preparation
+        if region_setup and not native
         else ops.precompute_h_update_coefficients
     )
 
-    def precompute_e(*, shape, conductivity, permittivity, dt, region):
-        values = (
-            electric_coefficients(shape, conductivity, permittivity, dt)
-            if region_setup
-            else ops.precompute_e_update_coefficients(
-                shape, conductivity, permittivity, dt, region
-            )
+    def magnetic(sigma, mu):
+        decay = source = empty
+        if compute_h:
+            decay, source = _permeable_h_coefficients(sigma, mu, dt, precompute_h)
+            if config.is_3d:
+                decay = _elide_uniform_grid(decay, compact=native)
+                source = _elide_uniform_grid(source, compact=native)
+        loss = _elide_zero_conductivity_grid(sigma) if use_material_grids else empty
+        return decay, source, loss
+
+    mu_x, mu_y, mu_z = _magnetic_kernel_permeability(request.materials, fields)
+    h_decay_x, h_source_x, h_sigma_m_x = magnetic(fields.sigma_m_hx, mu_x)
+    h_decay_y, h_source_y, h_sigma_m_y = magnetic(fields.sigma_m_hy, mu_y)
+    h_decay_z, h_source_z, h_sigma_m_z = magnetic(fields.sigma_m_hz, mu_z)
+    pairs = (
+        ((empty, empty),) * 3
+        if use_material_grids
+        else _electric_pairs(
+            fields,
+            config,
+            region_setup=region_setup,
+            native=native,
+            full_tensor=full_tensor,
         )
-        if request._native_preparation:
-            return values
-        # Retire uniform component arrays before constructing the next pair.
-        # This preserves exact compaction while avoiding three live decay grids.
-        if use_3d_material_coefficients and request.run.backend in {
-            "cuda_streamed",
-            "cuda_mstep",
-        }:
-            values = tuple(_elide_uniform_grid(value) for value in values)
-            if (
-                request.run.backend == "cuda_streamed"
-                and request.run.cuda_storage_axes == (0, 1, 2)
-                and not sharding_layout.enabled
-                and not request.materials.uses_full_permittivity
-                and values[0].ndim == 0
-                and float(np.asarray(values[0])) == 1
-                and values[1].ndim == 3
-            ):
-                from .cuda.storage.material_blocks import pack_material_blocks
-
-                # Pack one component before computing the next. The same
-                # profitability bound still leaves incompressible grids dense.
-                byte_bound = 4 + 4 * ((values[1].size + 3) // 4)
-                packed = pack_material_blocks((values[1],), max_bytes=0.75 * byte_bound)
-                if packed is not None:
-                    return packed[0][0], packed[1][0]
-        return values
-
-    # The tensor plan maps a vacuum update through the inverse permeability.
-    # Ordinary diagonal material grids still use their direct Yee coefficients.
-    h_mu = _magnetic_kernel_permeability(request.materials, fields)
-    empty3 = jnp.zeros((0, 0, 0), dtype=jnp.float32)
-    if use_3d_material_coefficients:
-        if request.run.backend in {"cuda_streamed", "cuda_mstep"} or (
-            uniform_value(request.materials.permeability) != 1
-            or any(
-                uniform_value(v) != 1
-                for k, v in request.materials.yee_materials.items()
-                if k.startswith("mu_h")
-            )
-        ):
-            (
-                (h_decay_x, h_source_x),
-                (h_decay_y, h_source_y),
-                (h_decay_z, h_source_z),
-            ) = (
-                _permeable_h_coefficients(fields.sigma_m_hx, h_mu[0], dt, precompute_h),
-                _permeable_h_coefficients(fields.sigma_m_hy, h_mu[1], dt, precompute_h),
-                _permeable_h_coefficients(fields.sigma_m_hz, h_mu[2], dt, precompute_h),
-            )
-            h_decay_x, h_source_x, h_decay_y, h_source_y, h_decay_z, h_source_z = (
-                _elide_uniform_grid(value, compact=request._native_preparation)
-                for value in (
-                    h_decay_x,
-                    h_source_x,
-                    h_decay_y,
-                    h_source_y,
-                    h_decay_z,
-                    h_source_z,
-                )
-            )
-        else:
-            h_decay_x = h_source_x = h_decay_y = h_source_y = empty3
-            h_decay_z = h_source_z = empty3
-        h_sigma_m_x = _elide_zero_conductivity_grid(fields.sigma_m_hx)
-        h_sigma_m_y = _elide_zero_conductivity_grid(fields.sigma_m_hy)
-        h_sigma_m_z = _elide_zero_conductivity_grid(fields.sigma_m_hz)
-    else:
-        (
-            (h_decay_x, h_source_x),
-            (h_decay_y, h_source_y),
-            (h_decay_z, h_source_z),
-        ) = (
-            _permeable_h_coefficients(fields.sigma_m_hx, h_mu[0], dt, precompute_h),
-            _permeable_h_coefficients(fields.sigma_m_hy, h_mu[1], dt, precompute_h),
-            _permeable_h_coefficients(fields.sigma_m_hz, h_mu[2], dt, precompute_h),
-        )
-        h_sigma_m_x = h_sigma_m_y = h_sigma_m_z = empty3
-
-    if use_3d_material_coefficients:
-        if request.run.backend in {"cuda_streamed", "cuda_mstep"}:
-            (
-                (e_decay_x, e_source_x),
-                (e_decay_y, e_source_y),
-                (e_decay_z, e_source_z),
-            ) = (
-                precompute_e(
-                    shape=fields.Ex.shape,
-                    conductivity=fields.sig_x,
-                    permittivity=fields.eps_x,
-                    dt=dt,
-                    region=fields.region_x,
-                ),
-                precompute_e(
-                    shape=fields.Ey.shape,
-                    conductivity=fields.sig_y,
-                    permittivity=fields.eps_y,
-                    dt=dt,
-                    region=fields.region_y,
-                ),
-                precompute_e(
-                    shape=fields.Ez.shape,
-                    conductivity=fields.sig_z,
-                    permittivity=fields.eps_z,
-                    dt=dt,
-                    region=fields.region_z,
-                ),
-            )
-            component_pairs = [
-                (e_decay_x, e_source_x),
-                (e_decay_y, e_source_y),
-                (e_decay_z, e_source_z),
-            ]
-            already_packed = [
-                source.dtype == jnp.int32 and source.ndim == 2
-                for _, source in component_pairs
-            ]
-            if any(already_packed) and not all(already_packed):
-                from .cuda.storage.material_blocks import unpack_material_blocks
-
-                # Keep the established common encoding if just some of the
-                # independently prepared components meet the storage bound.
-                component_pairs = [
-                    (
-                        jnp.asarray(1, jnp.float32),
-                        jnp.asarray(unpack_material_blocks(decay, source, shape)),
-                    )
-                    if packed
-                    else (decay, source)
-                    for (decay, source), packed, shape in zip(
-                        component_pairs,
-                        already_packed,
-                        (fields.Ex.shape, fields.Ey.shape, fields.Ez.shape),
-                        strict=True,
-                    )
-                ]
-                (
-                    (e_decay_x, e_source_x),
-                    (e_decay_y, e_source_y),
-                    (e_decay_z, e_source_z),
-                ) = component_pairs
-            packed_e = (
-                None
-                if request._native_preparation
-                or all(already_packed)
-                or sharding_layout.enabled
-                or request.materials.uses_full_permittivity
-                else _pack_cuda_lossless_e_coefficients(
-                    (e_decay_x, e_decay_y, e_decay_z),
-                    (e_source_x, e_source_y, e_source_z),
-                    blocks=(
-                        request.run.backend == "cuda_streamed"
-                        and request.run.cuda_storage_axes == (0, 1, 2)
-                    ),
-                )
-            )
-            if packed_e is not None:
-                (
-                    (e_decay_x, e_decay_y, e_decay_z),
-                    (
-                        e_source_x,
-                        e_source_y,
-                        e_source_z,
-                    ),
-                ) = packed_e
-        else:
-            e_decay_x = e_source_x = e_decay_y = e_source_y = empty3
-            e_decay_z = e_source_z = empty3
-        e_conductivity_x = _elide_zero_conductivity_grid(fields.sig_x)
-        e_conductivity_y = _elide_zero_conductivity_grid(fields.sig_y)
-        e_conductivity_z = _elide_zero_conductivity_grid(fields.sig_z)
-        e_permittivity_x = fields.eps_x
-        e_permittivity_y = fields.eps_y
-        e_permittivity_z = fields.eps_z
-    else:
-        (
-            (e_decay_x, e_source_x),
-            (e_decay_y, e_source_y),
-            (e_decay_z, e_source_z),
-        ) = (
-            ops.precompute_e_update_coefficients(
-                shape=fields.Ex.shape,
-                conductivity=fields.sig_x,
-                permittivity=fields.eps_x,
-                dt=dt,
-                region=fields.region_x,
-            ),
-            ops.precompute_e_update_coefficients(
-                shape=fields.Ey.shape,
-                conductivity=fields.sig_y,
-                permittivity=fields.eps_y,
-                dt=dt,
-                region=fields.region_y,
-            ),
-            ops.precompute_e_update_coefficients(
-                shape=fields.Ez.shape,
-                conductivity=fields.sig_z,
-                permittivity=fields.eps_z,
-                dt=dt,
-                region=fields.region_z,
-            ),
-        )
-        e_conductivity_x = e_conductivity_y = e_conductivity_z = empty3
-        if request.materials.uses_full_permittivity:
-            # The coupled tensor update applies loss as an explicit sigma*E current.
-            e_conductivity_x, e_conductivity_y, e_conductivity_z = (
-                _elide_zero_conductivity_grid(getattr(fields, "sig_" + axis))
-                for axis in "xyz"
-            )
-        e_permittivity_x = e_permittivity_y = e_permittivity_z = empty3
+    )
+    (e_decay_x, e_source_x), (e_decay_y, e_source_y), (e_decay_z, e_source_z) = pairs
+    e_conductivity_x, e_conductivity_y, e_conductivity_z = (
+        map(_elide_zero_conductivity_grid, (fields.sig_x, fields.sig_y, fields.sig_z))
+        if use_material_grids or (full_tensor and not cuda)
+        else (empty,) * 3
+    )
+    e_permittivity_x, e_permittivity_y, e_permittivity_z = (
+        (fields.eps_x, fields.eps_y, fields.eps_z)
+        if use_material_grids
+        else (empty,) * 3
+    )
     empty_inverse = jnp.zeros((0,), dtype=jnp.float32)
+    e_inverse_diagonal_x = e_inverse_diagonal_y = e_inverse_diagonal_z = empty_inverse
+    e_inverse_offdiagonal = empty_inverse
     electric_inverse = None
-    if request.materials.uses_full_permittivity:
+    if full_tensor:
         lossy = any(
             np.any(np.asarray(value) != 0.0)
             for value in (fields.sig_x, fields.sig_y, fields.sig_z)
@@ -1067,7 +872,7 @@ def compile_simulation(request: SimulationRequest) -> CompiledProgram:
             electric_kernel_tensors(
                 fields,
                 dt,
-                _seam_phases(fields, boundary_data.periodic_axes),
+                _seam_phases(fields, periodic_axes),
                 base=coefficient_tensors,
             )
             or coefficient_tensors
@@ -1085,38 +890,11 @@ def compile_simulation(request: SimulationRequest) -> CompiledProgram:
         if support_tensors is request.materials.yee_tensors:
             electric_inverse = diagonal, cross
         e_inverse_diagonal_x, e_inverse_diagonal_y, e_inverse_diagonal_z = (
-            jnp.asarray(diagonal["E" + axis])
-            if "E" + axis in diagonal
-            else empty_inverse
-            for axis in "xyz"
+            jnp.asarray(diagonal[name]) if name in diagonal else empty_inverse
+            for name in ("Ex", "Ey", "Ez")
         )
         e_inverse_offdiagonal = jnp.asarray(cross)
-    else:
-        e_inverse_diagonal_x = e_inverse_diagonal_y = e_inverse_diagonal_z = (
-            empty_inverse
-        )
-        e_inverse_offdiagonal = empty_inverse
-    # 5. Precompute the same packed recurrence record for every 2D or 3D derivative.
-    cpml = _compile_cpml_plan(
-        fields,
-        dt=dt,
-        is_3d=bool(request.domain.is_3d),
-        metallic_edges=boundary_data.metallic_edges,
-        polarization_2d=request.domain.polarization_2d,
-    )
-
-    # Native CUDA consumes the precomputed decay/source coefficients, not the
-    # original constitutive grids used by JAX. Do not transfer a second material
-    # representation with every runtime invocation. The grid still owns setup
-    # materials, and coupled CUDA updates retain their explicit inverse tensors.
-    if request.run.backend in {"cuda_streamed", "cuda_mstep"}:
-        h_sigma_m_x = h_sigma_m_y = h_sigma_m_z = empty3
-        e_conductivity_x = e_conductivity_y = e_conductivity_z = empty3
-        e_permittivity_x = e_permittivity_y = e_permittivity_z = empty3
-
-    # Assemble coefficients explicitly so renaming a planning local cannot silently
-    # alter the compiled program through reflection.
-    update_coefficients = UpdateCoefficients(
+    coefficients = UpdateCoefficients(
         h_decay_x=h_decay_x,
         h_source_x=h_source_x,
         h_sigma_m_x=h_sigma_m_x,
@@ -1142,6 +920,81 @@ def compile_simulation(request: SimulationRequest) -> CompiledProgram:
         e_permittivity_z=e_permittivity_z,
         e_inverse_diagonal_z=e_inverse_diagonal_z,
         e_inverse_offdiagonal=e_inverse_offdiagonal,
+    )
+    return coefficients, electric_inverse
+
+
+@trace_preparation("compile_plan")
+def compile_simulation(request: SimulationRequest) -> CompiledProgram:
+    """Build an immutable executable plan from a simulation request."""
+    _check_magnetic_cfl(request)
+    vector = bloch_wavevector(
+        request.boundaries, is_3d=request.domain.is_3d, plane_2d=request.domain.plane_2d
+    )
+    full_tensor = request.materials.uses_full_permittivity
+    _validate_media(request, bloch=any(vector), full_tensor=full_tensor)
+    # Resolve the actual mesh using shape metadata before any volume allocation.
+    shapes = component_shapes(request.materials.shape, request.domain.polarization_2d)
+    metadata = SimpleNamespace(
+        permittivity=SimpleNamespace(shape=request.materials.shape),
+        **{name: SimpleNamespace(shape=shape) for name, shape in shapes.items()},
+    )
+    early_sharding = build_sharding_plan(
+        metadata,
+        normalize_sharding_config(request.compiler_sharding),
+        is_3d=request.domain.is_3d,
+        aligned_components=True,
+    )
+    region_setup = (
+        (early_sharding.layout.enabled or request._native_preparation)
+        and not jax.config.read("jax_enable_x64")
+        and request.domain.is_3d
+        and not full_tensor
+        and all(getattr(b, "formulation", "cpml") == "cpml" for b in request.boundaries)
+    )
+    # 1. Lower all boundaries once, then collocate materials on the resulting lattice.
+    with preparation_phase("boundaries"):
+        boundary_data = lower_boundaries(
+            request.materials,
+            shapes,
+            request.boundaries,
+            request.domain.size,
+            request.run.dt,
+            polarization_2d=request.domain.polarization_2d,
+            region_setup=region_setup,
+            plane_2d=request.domain.plane_2d,
+        )
+    logical_grid = _compile_grid(request, boundary_data, region_setup=region_setup)
+    setup = _prepare_compilation(request, logical_grid)
+    fields = logical_grid
+    coefficient_tensors = request.materials.yee_tensors
+    if request.materials.tensor_dispersion:
+        from .anisotropic import vacuum_coefficient_grid
+
+        # Full static tensors (non-symmetric or off-diagonal-conductive media)
+        # are applied box-locally after a vacuum E update; the plan itself is
+        # compiled from ``logical_grid``.
+        fields, coefficient_tensors = vacuum_coefficient_grid(
+            logical_grid, boundary_data.periodic_axes
+        )
+    config = setup.config
+    sharding_layout = setup.sharding.layout
+    update_coefficients, electric_inverse = _compile_coefficients(
+        request,
+        fields,
+        config,
+        region_setup=region_setup,
+        full_tensor=full_tensor,
+        coefficient_tensors=coefficient_tensors,
+        periodic_axes=boundary_data.periodic_axes,
+    )
+    e_inverse_offdiagonal = update_coefficients.e_inverse_offdiagonal
+    cpml = _compile_cpml_plan(
+        fields,
+        dt=config.dt,
+        is_3d=bool(request.domain.is_3d),
+        metallic_edges=boundary_data.metallic_edges,
+        polarization_2d=request.domain.polarization_2d,
     )
     boundary = _compile_boundary(
         fields,
@@ -1216,12 +1069,12 @@ def compile_simulation(request: SimulationRequest) -> CompiledProgram:
     if config.backend != "jax" and sharding_layout.enabled:
         from .cuda.runtime.sharding import validate_sharded_config
 
-        validate_sharded_config(config, boundary, sharding)
+        validate_sharded_config(config, boundary, setup.sharding)
     from beamz.simulation.dispersion import compile_dispersion
 
     dispersion = compile_dispersion(
         logical_grid,
-        dt,
+        config.dt,
         boundary_data.periodic_axes,
         complex_fields=any(vector),
         electric_inverse=electric_inverse,
@@ -1233,9 +1086,9 @@ def compile_simulation(request: SimulationRequest) -> CompiledProgram:
         dispersion=dispersion,
         metrics=metrics,
         boundary=boundary,
-        sources=source_specs,
-        monitors=monitor_specs,
-        sharding=sharding,
+        sources=setup.source_specs,
+        monitors=setup.monitor_specs,
+        sharding=setup.sharding,
     )
 
     if region_setup and not request._native_preparation:

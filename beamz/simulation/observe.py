@@ -13,12 +13,10 @@ import numpy as np
 
 from beamz.const import LIGHT_SPEED
 from beamz.devices._immutable import readonly_array
-from beamz.devices.monitors.compiler import (
-    CompiledMonitorSpec,
-)
+from beamz.devices.monitors.compiler import dft_sizes
 from beamz.devices.monitors.monitors import _line_integral_scale_2d, _line_normal_2d
 from beamz.devices.sources.specs import GaussianBeamSource, GaussianSource, ModeSource
-from beamz.lattice import sampling_coordinates, yee_flux
+from beamz.lattice import _FIELD_COMPONENTS, sampling_coordinates, yee_flux
 from beamz.simulation.model import SimulationState
 
 
@@ -443,24 +441,38 @@ def monitor_dft_sample_scale(
     return jnp.where(jnp.asarray(normalization_code) == 1, physical, native)
 
 
-def _sample_components(fields, indices, weights, *, active_mask=None):
-    """Apply one canonical weighted-gather plan to Ex, Ey, Ez, Hx, Hy, and Hz."""
-    # Retain the spatial axes so SPMD can gather sparse samples locally. Flattening
-    # a sharded field can instead all-gather the complete volume on every device.
-    return jnp.stack(
-        tuple(
-            jnp.zeros(flat_idx.shape[:-1], dtype=field.dtype)
-            if active_mask is not None and active_mask[component] == 0
-            else jnp.sum(
-                field[sampling_coordinates(flat_idx, field.shape)] * component_weights,
-                axis=-1,
+def _sample_components(
+    fields,
+    indices,
+    weights,
+    *,
+    active_mask=None,
+    global_shapes=None,
+    local_axis=None,
+    shard_index: int | jax.Array = 0,
+):
+    """Gather on spatial axes, masking neighbors owned by other shards."""
+    vectors = []
+    for component, (field, flat, weight) in enumerate(
+        zip(fields, indices, weights, strict=True)
+    ):
+        if active_mask is not None and not active_mask[component]:
+            vectors.append(jnp.zeros(flat.shape[:-1], dtype=field.dtype))
+            continue
+        shape = field.shape if global_shapes is None else global_shapes[component]
+        coordinates = sampling_coordinates(flat, shape)
+        if local_axis is None:
+            samples = field[coordinates]
+        else:
+            coordinates = list(coordinates)
+            width = field.shape[local_axis]
+            local = coordinates[local_axis] - shard_index * width
+            coordinates[local_axis] = jnp.clip(local, 0, width - 1)
+            samples = jnp.where(
+                (local >= 0) & (local < width), field[tuple(coordinates)], 0
             )
-            for component, (field, flat_idx, component_weights) in enumerate(
-                zip(fields, indices, weights, strict=True)
-            )
-        ),
-        axis=0,
-    )
+        vectors.append(jnp.sum(samples * weight, axis=-1))
+    return jnp.stack(vectors)
 
 
 def monitor_dft_accumulator_dtype():
@@ -468,44 +480,6 @@ def monitor_dft_accumulator_dtype():
 
     # Match global precision so long accumulations gain x64 accuracy when enabled.
     return jnp.float64 if bool(jax.config.read("jax_enable_x64")) else jnp.float32
-
-
-def monitor_state_size(specs: tuple[CompiledMonitorSpec, ...], num_steps: int) -> int:
-    """Return the time-record capacity required by compiled monitors."""
-    # FieldRecorder frames have dedicated shape-aware buffers and must not inflate the
-    # rectangular scalar-power history shared by ordinary monitors.
-    power_specs = tuple(spec for spec in specs if spec.accumulate_power)
-    if not power_specs:
-        return 0
-    return int(
-        max(
-            int(np.ceil(num_steps / max(1, int(spec.record_interval))))
-            for spec in power_specs
-        )
-    )
-
-
-def monitor_frequency_size(specs: tuple[CompiledMonitorSpec, ...]) -> int:
-    """Return the largest frequency count required by any monitor."""
-    # Frequency rows are rectangular to keep the scan-state shape static.
-    if not specs:
-        return 0
-    return int(max(int(spec.freq_count) for spec in specs))
-
-
-def monitor_dft_value_size(specs: tuple[CompiledMonitorSpec, ...]) -> int:
-    """Return the exact number of real values in one vector-DFT arena."""
-    return sum(
-        (6 if spec.dft_packed_components is None else len(spec.dft_packed_components))
-        * int(spec.freq_count)
-        * int(spec.dft_point_count)
-        for spec in specs
-    )
-
-
-def monitor_dft_weight_size(specs: tuple[CompiledMonitorSpec, ...]) -> int:
-    """Return the exact number of normalization weights in the DFT arena."""
-    return sum(int(spec.freq_count) for spec in specs)
 
 
 MONITOR_FIELDS = (
@@ -533,109 +507,118 @@ def empty_monitor_values(
     host_recorders: bool = False,
     virtual_dft: bool = False,
 ) -> dict[str, Any]:
-    # 1. Resolve monitor specs and accumulator precision; a no-monitor program receives
-    # concrete empty arrays of the same ranks as an enabled state.
     specs = program.monitors
+    value_count, weight_count = dft_sizes(specs)
     dft_dtype = monitor_dft_accumulator_dtype()
-    if not specs:
-        values = tuple(
-            np.zeros(shape, dtype=dtype)
-            for shape, dtype in (
-                ((0, 0), jnp.float32),
-                ((0, 0), jnp.float32),
-                ((0,), jnp.int32),
-                ((0, 0), jnp.float32),
-                ((0, 0), jnp.float32),
-                ((0, 0), jnp.float32),
-                ((0, 0), jnp.float32),
-                ((0,), dft_dtype),
-                ((0,), dft_dtype),
-                ((0,), dft_dtype),
-            )
-        ) + ((), (), (), ())
-        return dict(zip(MONITOR_FIELDS, values, strict=True))
-    # 2. Keep scalar histories rectangular, but size vector DFT arenas by the exact sum
-    # of monitor payloads. Offsets live in each immutable CompiledMonitorSpec.
-    n = len(specs)
-    max_records = max(
-        1,
-        monitor_state_size(
-            specs,
-            program.config.num_steps if num_steps is None else int(num_steps),
+    xp = np if virtual_dft or not specs else jnp
+    zeros = np.zeros if host_recorders else jnp.zeros
+    steps = (
+        max(1, int(program.config.num_steps if num_steps is None else num_steps))
+        if specs
+        else 1
+    )
+    frames = [
+        (spec, (steps + spec.record_interval - 1) // spec.record_interval)
+        for spec in specs
+        if spec.recorder_index >= 0
+    ]
+    records = max(
+        (
+            (steps + spec.record_interval - 1) // spec.record_interval
+            for spec in specs
+            if spec.accumulate_power
         ),
+        default=int(bool(specs)),
     )
-    max_freq = monitor_frequency_size(specs)
-    dft_value_count = monitor_dft_value_size(specs)
-    dft_weight_count = monitor_dft_weight_size(specs)
-    recorder_specs = tuple(spec for spec in specs if spec.recorder_index >= 0)
-    recorder_steps = max(
-        1, int(program.config.num_steps if num_steps is None else num_steps)
-    )
-    recorder_zeros = np.zeros if host_recorders else jnp.zeros
+    history = (len(specs), records)
+    spectral = (len(specs), max((spec.freq_count for spec in specs), default=0))
 
-    def dft_zeros(count):
+    def arena(count):
         if virtual_dft:
             return np.broadcast_to(np.asarray(0, dtype=dft_dtype), (count,))
-        return jnp.zeros((count,), dtype=dft_dtype)
+        return xp.zeros((count,), dtype=dft_dtype)
 
-    # 3. Initialize scalar phase recurrence at 1+0i and every accumulated quantity at zero.
-    xp = np if virtual_dft else jnp
     values = (
-        xp.zeros((n, max_records), dtype=np.float32),
-        xp.zeros((n, max_records), dtype=np.float32),
-        xp.zeros((n,), dtype=np.int32),
-        xp.zeros((n, max_freq), dtype=np.float32),
-        xp.zeros((n, max_freq), dtype=np.float32),
-        xp.ones((n, max_freq), dtype=np.float32),
-        xp.zeros((n, max_freq), dtype=np.float32),
-        dft_zeros(dft_value_count),
-        dft_zeros(dft_value_count),
-        dft_zeros(dft_weight_count),
+        xp.zeros(history, np.float32),
+        xp.zeros(history, np.float32),
+        xp.zeros(len(specs), np.int32),
+        xp.zeros(spectral, np.float32),
+        xp.zeros(spectral, np.float32),
+        xp.ones(spectral, np.float32),
+        xp.zeros(spectral, np.float32),
+        arena(value_count),
+        arena(value_count),
+        arena(weight_count),
         tuple(
-            recorder_zeros(
-                (
-                    int(np.ceil(recorder_steps / spec.record_interval)),
-                    *shape,
-                ),
-                dtype=program.grid.Ex.dtype,
-            )
-            for spec in recorder_specs
+            zeros((capacity, *shape), dtype=program.grid.Ex.dtype)
+            for spec, capacity in frames
             for shape in spec.field_shapes
         ),
-        tuple(
-            recorder_zeros(
-                (int(np.ceil(recorder_steps / spec.record_interval)),),
-                dtype=jnp.int32,
-            )
-            for spec in recorder_specs
-        ),
-        tuple(
-            recorder_zeros(
-                (int(np.ceil(recorder_steps / spec.record_interval)),),
-                dtype=jnp.float32,
-            )
-            for spec in recorder_specs
-        ),
-        tuple(recorder_zeros((), dtype=jnp.int32) for _ in recorder_specs),
+        tuple(zeros((capacity,), dtype=jnp.int32) for _, capacity in frames),
+        tuple(zeros((capacity,), dtype=jnp.float32) for _, capacity in frames),
+        tuple(zeros((), dtype=jnp.int32) for _ in frames),
     )
     return dict(zip(MONITOR_FIELDS, values, strict=True))
 
 
-def _reduce_power(samples: jnp.ndarray, spec: CompiledMonitorSpec):
-    """Reduce canonical colocated fields to signed normal flux or flux magnitude."""
-    return jnp.asarray(
-        yee_flux(
+def _update_scalar(state, mon, fields, step, time, dt):
+    """Support explicit scalar plans without tracing them for field monitors."""
+    row = mon.monitor_index
+    count = state.counts[row]
+    record = (
+        monitor_records_on_step(step, mon.record_interval)
+        & (count < state.powers.shape[1])
+        & mon.accumulate_power
+    )
+    frequency = (
+        step_hits_interval(step, mon.freq_record_interval) & mon.accumulate_frequency
+    )
+
+    def sample():
+        samples = _sample_components(fields, mon.sample_flat_idx, mon.sample_weights)
+        return yee_flux(
             samples,
-            spec.normal_axis,
-            normal_sign=spec.normal_sign,
-            measure=(
-                spec.integration_weights
-                if spec.integration_weights.size
-                else spec.power_scale
-            ),
+            mon.normal_axis,
+            normal_sign=mon.normal_sign,
+            measure=mon.integration_weights
+            if mon.integration_weights.size
+            else mon.power_scale,
             phasor=jnp.iscomplexobj(samples),
+        ).astype(jnp.float32)
+
+    flux = jax.lax.cond(record | frequency, sample, lambda: jnp.float32(0))
+    if mon.accumulate_power:
+        slot = jnp.minimum(count, state.powers.shape[1] - 1)
+
+        def write(array, value):
+            return array.at[row, slot].set(jnp.where(record, value, array[row, slot]))
+
+        state = state._replace(
+            powers=write(state.powers, flux),
+            timestamps=write(state.timestamps, time),
+            counts=state.counts.at[row].add(record.astype(jnp.int32)),
+        )
+    if not mon.accumulate_frequency or not mon.freq_count:
+        return state
+    key = (row, slice(0, mon.freq_count))
+    real, imag = state.freq_phase_re[key], state.freq_phase_im[key]
+    angle = jnp.float32(2 * np.pi) * jnp.asarray(mon.freq_hz, jnp.float32) * time
+
+    def integrate(array, factor):
+        return array.at[key].add(jnp.where(frequency, flux * dt * factor, 0.0))
+
+    def rotate(array, value):
+        return array.at[key].set(jnp.where(frequency, value, array[key]))
+
+    return state._replace(
+        freq_flux_re=integrate(state.freq_flux_re, jnp.cos(angle)),
+        freq_flux_im=integrate(state.freq_flux_im, jnp.sin(angle)),
+        freq_phase_re=rotate(
+            state.freq_phase_re, real * mon.freq_rot_re - imag * mon.freq_rot_im
         ),
-        dtype=jnp.float32,
+        freq_phase_im=rotate(
+            state.freq_phase_im, real * mon.freq_rot_im + imag * mon.freq_rot_re
+        ),
     )
 
 
@@ -716,20 +699,13 @@ def _accumulate_dft(
             + jnp.einsum("f,cp->cfp", phase_re, vector_im)
         )
     )
-    nf, npnt = mon.freq_count, mon.dft_point_count
-    value_offset = 0 if local_offsets else int(mon.dft_value_offset)
-    value_count = 6 * int(nf) * int(npnt)
-    weight_offset = 0 if local_offsets else int(mon.dft_weight_offset)
-    d_re = d_re.at[value_offset : value_offset + value_count].add(
-        delta_re[:, :nf, :npnt].reshape(-1)
+    values = slice(None) if local_offsets else mon.dft_value_slice
+    weights = slice(None) if local_offsets else mon.dft_weight_slice
+    return (
+        d_re.at[values].add(delta_re.reshape(-1)),
+        d_im.at[values].add(delta_im.reshape(-1)),
+        d_w.at[weights].add(jnp.full((mon.freq_count,), window, dtype=dtype)),
     )
-    d_im = d_im.at[value_offset : value_offset + value_count].add(
-        delta_im[:, :nf, :npnt].reshape(-1)
-    )
-    d_w = d_w.at[weight_offset : weight_offset + nf].add(
-        jnp.full((nf,), window, dtype=dtype)
-    )
-    return d_re, d_im, d_w
 
 
 def _record_fields(program, state, abs_step, t_phys, fields):
@@ -810,189 +786,72 @@ def update_monitors(
     hy: jnp.ndarray,
     hz: jnp.ndarray,
 ) -> SimulationState:
-    # 1. Return immediately when no monitor plan exists; touching empty buffers would add
-    # needless operations to every compiled timestep.
     if not program.monitors:
         return state
-
-    # 2. Unpack the immutable state into local arrays. Updates below remain functional and
-    # are repackaged only once at the end of the timestep.
-    powers = state.powers
-    timestamps = state.timestamps
-    counts = state.counts
-    freq_flux_re = state.freq_flux_re
-    freq_flux_im = state.freq_flux_im
-    freq_phase_re = state.freq_phase_re
-    freq_phase_im = state.freq_phase_im
-    dft_vec_re = state.dft_vec_re
-    dft_vec_im = state.dft_vec_im
-    dft_weight_sum = state.dft_weight_sum
-    # Differentiable scans keep monitors as independent pytree leaves, allowing
-    # AD to discard the transpose of a monitor unused by the objective. Ordinary
-    # execution and the public state retain the existing packed-array layout.
-    segmented_dft = isinstance(dft_vec_re, tuple)
-    if segmented_dft:
-        dft_vec_re, dft_vec_im, dft_weight_sum = (
-            list(dft_vec_re),
-            list(dft_vec_im),
-            list(dft_weight_sum),
-        )
-    max_records = powers.shape[1]
-    field_arrays = (ex, ey, ez, hx, hy, hz)
-
-    # 3. Every scalar and spectral monitor follows the same sampling and accumulator path;
-    # geometry and dimensional choices are already encoded in its weighted gathers.
-    for monitor_position, mon in enumerate(program.monitors):
+    fields = (ex, ey, ez, hx, hy, hz)
+    carry = state.dft_vec_re, state.dft_vec_im, state.dft_weight_sum
+    segments: list[tuple[Any, ...]] | None = (
+        list(zip(*carry, strict=True)) if isinstance(carry[0], tuple) else None
+    )
+    for position, mon in enumerate(program.monitors):
         if mon.recorder_index >= 0:
             continue
-        should_record = monitor_records_on_step(abs_step, mon.record_interval)
-        can_record = counts[mon.monitor_index] < max_records
-        do_record = should_record & can_record & mon.accumulate_power
-        do_freq = (
-            step_hits_interval(abs_step, mon.freq_record_interval)
-            if mon.accumulate_frequency and mon.freq_count > 0
-            else jnp.array(False)
+        if mon.accumulate_power or mon.accumulate_frequency:
+            state = _update_scalar(state, mon, fields, abs_step, t_phys, dt_scalar)
+        if not (mon.dft_enabled and mon.freq_count and mon.dft_point_count):
+            continue
+        enabled = monitor_dft_should_accumulate(
+            True,
+            abs_step,
+            t_phys,
+            mon.dft_t_start,
+            mon.dft_t_end,
+            mon.dft_record_interval,
         )
-        need_sample = do_record | do_freq
+        current = carry if segments is None else segments[position]
 
-        power_sample = jax.lax.cond(
-            need_sample,
-            lambda _, mon=mon: _reduce_power(
-                _sample_components(
-                    field_arrays, mon.sample_flat_idx, mon.sample_weights
-                ),
+        def accumulate(values, mon=mon):
+            if values[0].ndim == 2:
+                from .distributed_monitors import accumulate_dft
+
+                return accumulate_dft(program, mon, values, fields, t_phys, dt_scalar)
+            return _accumulate_dft(
                 mon,
-            ),
-            lambda _unused: jnp.array(0.0, dtype=jnp.float32),
-            operand=None,
-        )
-        power_val = jnp.where(
-            do_record, power_sample, jnp.array(0.0, dtype=jnp.float32)
-        )
-
-        # 4b. Record scalar power and timestamp conditionally while keeping the destination
-        # index in bounds for both branches of the compiled selection.
-        slot = jnp.minimum(counts[mon.monitor_index], max_records - 1)
-        old_power = powers[mon.monitor_index, slot]
-        old_ts = timestamps[mon.monitor_index, slot]
-
-        powers = powers.at[mon.monitor_index, slot].set(
-            jnp.where(do_record, jnp.asarray(power_val), jnp.asarray(old_power))
-        )
-        timestamps = timestamps.at[mon.monitor_index, slot].set(
-            jnp.where(do_record, t_phys, old_ts)
-        )
-        counts = counts.at[mon.monitor_index].set(
-            counts[mon.monitor_index] + jnp.where(do_record, 1, 0)
-        )
-        # 4c. Integrate scalar spectral flux with an explicit real/imaginary recurrence,
-        # avoiding complex carry types that vary in backend support.
-        if mon.accumulate_frequency and mon.freq_count > 0:
-            mi = mon.monitor_index
-            row_f_re = freq_flux_re[mi, : mon.freq_count]
-            row_f_im = freq_flux_im[mi, : mon.freq_count]
-            row_ph_re = freq_phase_re[mi, : mon.freq_count]
-            row_ph_im = freq_phase_im[mi, : mon.freq_count]
-            theta_now = (
-                jnp.asarray(2.0 * np.pi, dtype=jnp.float32)
-                * jnp.asarray(mon.freq_hz, dtype=jnp.float32)
-                * t_phys
-            )
-            cur_ph_re = jnp.cos(theta_now)
-            cur_ph_im = jnp.sin(theta_now)
-            delta_re = power_sample * dt_scalar * cur_ph_re
-            delta_im = power_sample * dt_scalar * cur_ph_im
-            zero_freq = jnp.asarray(0.0, dtype=row_f_re.dtype)
-            row_f_re = row_f_re + jnp.where(do_freq, delta_re, zero_freq)
-            row_f_im = row_f_im + jnp.where(do_freq, delta_im, zero_freq)
-            next_ph_re = row_ph_re * mon.freq_rot_re - row_ph_im * mon.freq_rot_im
-            next_ph_im = row_ph_re * mon.freq_rot_im + row_ph_im * mon.freq_rot_re
-            row_ph_re = jnp.where(do_freq, next_ph_re, row_ph_re)
-            row_ph_im = jnp.where(do_freq, next_ph_im, row_ph_im)
-            freq_flux_re = freq_flux_re.at[mi, : mon.freq_count].set(row_f_re)
-            freq_flux_im = freq_flux_im.at[mi, : mon.freq_count].set(row_f_im)
-            freq_phase_re = freq_phase_re.at[mi, : mon.freq_count].set(row_ph_re)
-            freq_phase_im = freq_phase_im.at[mi, : mon.freq_count].set(row_ph_im)
-        # 4d. Gate full vector DFT sampling by its time window and cadence because field
-        # interpolation is substantially more expensive than updating scalar flux.
-        if mon.dft_enabled and mon.freq_count > 0 and mon.dft_point_count > 0:
-            do_dft = monitor_dft_should_accumulate(
-                mon.dft_enabled and mon.freq_count > 0 and mon.dft_point_count > 0,
-                abs_step,
+                values,
+                fields,
                 t_phys,
-                mon.dft_t_start,
-                mon.dft_t_end,
-                mon.dft_record_interval,
+                dt_scalar,
+                local_offsets=segments is not None,
             )
 
-            carry = (
-                (
-                    dft_vec_re[monitor_position],
-                    dft_vec_im[monitor_position],
-                    dft_weight_sum[monitor_position],
-                )
-                if segmented_dft
-                else (dft_vec_re, dft_vec_im, dft_weight_sum)
+        if (
+            mon.dft_record_interval == 1
+            and mon.dft_t_start == 0.0
+            and np.isinf(mon.dft_t_end)
+        ):
+            updated = tuple(
+                jnp.where(enabled, cast(jax.Array, new), cast(jax.Array, old))
+                for new, old in zip(accumulate(current), current, strict=True)
             )
+        else:
+            updated = jax.lax.cond(enabled, accumulate, lambda values: values, current)
+        if segments is None:
+            carry = updated
+        else:
+            segments[position] = tuple(updated)
 
-            def accumulate(carry, mon=mon):
-                if carry[0].ndim == 2:
-                    from .distributed_monitors import accumulate_dft
-
-                    return accumulate_dft(
-                        program, mon, carry, field_arrays, t_phys, dt_scalar
-                    )
-                return _accumulate_dft(
-                    mon,
-                    carry,
-                    field_arrays,
-                    t_phys,
-                    dt_scalar,
-                    local_offsets=segmented_dft,
-                )
-
-            if (
-                mon.dft_record_interval == 1
-                and mon.dft_t_start == 0.0
-                and np.isinf(mon.dft_t_end)
-            ):
-                # Continuous monitors do not benefit from a CPU-controlled GPU
-                # conditional each timestep. Predicate the accumulator instead;
-                # this also preserves the gate for a negative initial clock.
-                updated_dft = tuple(
-                    jnp.where(do_dft, cast(jax.Array, new), cast(jax.Array, old))
-                    for new, old in zip(accumulate(carry), carry, strict=True)
-                )
-            else:
-                updated_dft = jax.lax.cond(
-                    do_dft, accumulate, lambda carry: carry, carry
-                )
-            if segmented_dft:
-                (
-                    dft_vec_re[monitor_position],
-                    dft_vec_im[monitor_position],
-                    dft_weight_sum[monitor_position],
-                ) = updated_dft
-            else:
-                dft_vec_re, dft_vec_im, dft_weight_sum = updated_dft
-
-    recorder_updates = _record_fields(
-        program,
-        state,
-        abs_step,
-        t_phys,
-        {"Ex": ex, "Ey": ey, "Ez": ez, "Hx": hx, "Hy": hy, "Hz": hz},
+    real, imag, weights = carry if segments is None else zip(*segments, strict=True)
+    recordings = (
+        _record_fields(
+            program,
+            state,
+            abs_step,
+            t_phys,
+            dict(zip(_FIELD_COMPONENTS, fields, strict=True)),
+        )
+        if state.recorded_counts
+        else {}
     )
     return state._replace(
-        powers=powers,
-        timestamps=timestamps,
-        counts=counts,
-        freq_flux_re=freq_flux_re,
-        freq_flux_im=freq_flux_im,
-        freq_phase_re=freq_phase_re,
-        freq_phase_im=freq_phase_im,
-        dft_vec_re=tuple(dft_vec_re) if segmented_dft else dft_vec_re,
-        dft_vec_im=tuple(dft_vec_im) if segmented_dft else dft_vec_im,
-        dft_weight_sum=tuple(dft_weight_sum) if segmented_dft else dft_weight_sum,
-        **recorder_updates,
+        dft_vec_re=real, dft_vec_im=imag, dft_weight_sum=weights, **recordings
     )

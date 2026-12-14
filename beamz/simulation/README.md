@@ -102,10 +102,12 @@ smooth, finite tail. Validate that the chosen end time preserves the spectrum.
   mathematics. Periodic, PML, sponge, and PEC profile lowering lives with the boundary
   specifications in `beamz.devices._boundary_compile`.
 - `sharding.py`: optional multi-device lowering, padding, placement, and cropping.
+- `distributed.py`: mesh layout, directional halo exchange, and scan-local CPML
+  and DFT ownership shared by JAX and streamed CUDA.
 - `cuda/engine`: native packet preparation, capability checks, a frozen ordinary
   or temporal plan, and resident ownership. See the [CUDA guide](../../cuda/README.md).
-- `cuda/runtime/sharding.py`: explicit neighbor exchange and packed CPML ownership for
-  sharded streamed CUDA phases; sources and monitors share the JAX timestep.
+- `jax_sharding.py` and `cuda/runtime/sharding.py`: local stencil arithmetic and
+  native phase calls respectively; both use the same source and monitor updates.
 - `observe.py`: monitor accumulation plus the numerical interpretation and
   source normalization of those acquisitions.
 - `results.py`: immutable execution-owned run outputs, decoding, and retained

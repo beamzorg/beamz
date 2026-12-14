@@ -1,5 +1,7 @@
 """End-to-end validation for bounded simulation execution."""
 
+from unittest.mock import patch
+
 import numpy as np
 import pytest
 
@@ -20,6 +22,7 @@ from beamz.design.discretization import MaterialGrid
 from beamz.design.raster import Grid as RasterGrid
 from beamz.design.raster import Material as RasterMaterial
 from beamz.design.raster import RasterOptions, Scene, rasterize
+from beamz.simulation import execute
 from beamz.simulation.execute import _energy_terms, _field_diagnostics
 from beamz.simulation.results import SimulationResults
 
@@ -60,7 +63,7 @@ def test_full_tensor_energy_includes_offdiagonal_coupling():
 @pytest.mark.parametrize("monitor_change", [None, 1e-3])
 @pytest.mark.parametrize("performance", [False, True])
 def test_pulse_convergence_preserves_frequency_domain_result(
-    monkeypatch, monitor_change, performance
+    monitor_change, performance
 ):
     """A radiated pulse may stop early without changing its converged DFT."""
     wavelength = 1.0 * um
@@ -113,23 +116,21 @@ def test_pulse_convergence_preserves_frequency_domain_result(
         monitor_names=("output",),
     )
 
-    result_constructions = []
-    from_run = SimulationResults.from_run
-
-    def record_from_run(*args, **kwargs):
-        result_constructions.append(True)
-        return from_run(*args, **kwargs)
-
-    monkeypatch.setattr(SimulationResults, "from_run", record_from_run)
-    bounded = simulation.run(
-        progress=False, termination=policy, performance=performance
-    )
-    # Source normalization and material metadata belong at the final boundary,
-    # even when raw DFT stability is checked after every continuation chunk.
-    assert len(result_constructions) == 1
+    with (
+        patch.object(
+            execute, "_decode_monitor_results", wraps=execute._decode_monitor_results
+        ) as decode,
+        patch.object(
+            SimulationResults, "from_run", wraps=SimulationResults.from_run
+        ) as finalize,
+    ):
+        bounded = simulation.run(
+            progress=False, termination=policy, performance=performance
+        )
+    decode.assert_called_once()
+    finalize.assert_called_once()
     assert bounded.termination.steps > policy.chunk_steps
     assert (bounded.performance is not None) == performance
-    monkeypatch.setattr(SimulationResults, "from_run", from_run)
     reference = simulation.run(progress=False)
 
     report = bounded.termination

@@ -3,7 +3,7 @@
 import runpy
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -659,11 +659,8 @@ def test_explicit_temporal_can_shorten_depth_to_fit_memory_budget():
 def test_progress_preserves_full_horizon_with_one_final_temporal_tail(
     monkeypatch, steps, depth, progress
 ):
-    import threading
-
     from beamz import _helpers
     from beamz.simulation import execute
-    from beamz.simulation.cuda.engine._contracts import _StateContract
     from beamz.simulation.cuda.engine._plan import _Plan
     from beamz.simulation.cuda.engine._runtime import _Session
     from beamz.simulation.results import SimulationResults
@@ -689,35 +686,26 @@ def test_progress_preserves_full_horizon_with_one_final_temporal_tail(
     monkeypatch.setattr(
         SimulationResults, "from_run", staticmethod(lambda *a, **k: SimpleNamespace())
     )
-    owner = SimpleNamespace(
-        lock=threading.RLock(),
-        native=native,
-        _completed=0,
-        state_contract=_StateContract(total_steps=steps, steps=steps),
-        plan=_Plan(schedule="temporal", depth=depth, raw_slots=6, macro_slab_count=16),
-        program=SimpleNamespace(grid=None),
-        packet=SimpleNamespace(
-            _layout=_CPML,
-            _buffer=lambda n: (
-                np.asarray(0, np.int32)
-                if n == "elapsed_steps"
-                else np.empty((0,), np.float32)
-            ),
+    owner = _Session.__new__(_Session)
+    owner.native = native
+    owner.plan = _Plan(
+        schedule="temporal", depth=depth, raw_slots=6, macro_slab_count=16
+    )
+    owner.program = SimpleNamespace(grid=None)
+    owner.packet = SimpleNamespace(
+        _layout=_CPML,
+        _buffer=lambda name: (
+            np.asarray(0, np.int32)
+            if name == "elapsed_steps"
+            else np.empty((0,), np.float32)
         ),
-        initial=SimpleNamespace(_replace=lambda **kw: None),
     )
-    owner._advance = MethodType(_Session._advance, owner)
-    owner._snapshot = MethodType(_Session._snapshot, owner)
-    owner._execute = MethodType(_Session._execute, owner)
-    owner._reset_recording_destination = MethodType(
-        _Session._reset_recording_destination, owner
-    )
-    owner._recording_result_options = MethodType(
-        _Session._recording_result_options, owner
-    )
+    owner.initial = SimpleNamespace(_replace=lambda **kw: None)
     owner._observation_report = lambda: {}
-    _Session._run(
-        owner, SimpleNamespace(sources=()), progress=progress, performance=False
+    owner._run(
+        SimpleNamespace(sources=(), num_steps=steps),
+        progress=progress,
+        performance=False,
     )
     chunks = [n for call in calls for n in call]
     assert sum(chunks) == native.elapsed == steps

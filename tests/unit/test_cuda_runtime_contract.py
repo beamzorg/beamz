@@ -18,6 +18,7 @@ from beamz.simulation.execute import (
     build_scan,
     initial_program_state,
 )
+from beamz.simulation.model import UpdateCoefficients
 from tests.performance.h100_workloads import H100Workload
 
 
@@ -428,8 +429,7 @@ def test_cuda_cpml_multi_step_ffi_aliases_fields_and_psi(monkeypatch):
     assert next_state.cpml_psi_e_terms == state.cpml_psi_e_terms
 
 
-def test_cuda_cpml_multi_step_reuses_temporal_empty_source_graph(monkeypatch):
-    program, state, context = _program_and_state(cpml=True)
+def _capture_temporal_cpml(monkeypatch, program):
     coefficients = program.coefficients._replace(
         h_decay_x=jnp.asarray(1.0, dtype=jnp.float32),
         h_decay_y=jnp.asarray(1.0, dtype=jnp.float32),
@@ -452,11 +452,18 @@ def test_cuda_cpml_multi_step_reuses_temporal_empty_source_graph(monkeypatch):
                 *arguments[31:37],
                 *arguments[62:68],
                 *arguments[80:92],
+                *arguments[126:132],
             )
 
         return call
 
     monkeypatch.setattr(cuda_runtime.jax.ffi, "ffi_call", fake_ffi_call)
+    return coefficients, captured
+
+
+def test_cuda_cpml_multi_step_reuses_temporal_empty_source_graph(monkeypatch):
+    program, state, context = _program_and_state(cpml=True)
+    coefficients, captured = _capture_temporal_cpml(monkeypatch, program)
 
     next_state = cuda_runtime.run_steps(state, context, coefficients, 3)
 
@@ -517,6 +524,18 @@ def test_cuda_source_group_graph_packs_all_phases_and_aliases_state(monkeypatch)
     assert next_state.cpml_psi_h_terms == state.cpml_psi_h_terms
 
 
+def test_native_source_tail_clamping_keeps_the_last_bitwise_transition():
+    samples = np.array([[1, 0, 0, 0, 0], [1, 1, 0, -0.0, -0.0]], np.float32)
+    group = SimpleNamespace(coeffs=object(), waveforms=samples, starts=object())
+    groups = (None,) * 8 + (group,)
+    assert cuda_runtime._source_group_arguments(groups)[-2] is samples
+    packed = cuda_runtime._source_group_arguments(groups, clamp_source_tails=True)
+    assert packed[-3] is group.coeffs and packed[-1] is group.starts
+    np.testing.assert_array_equal(
+        packed[-2].view(np.uint32), samples[:, :4].view(np.uint32)
+    )
+
+
 def test_cuda_source_schedule_proves_only_nonoverlapping_batches_are_disjoint():
     disjoint = SimpleNamespace(
         coeffs=jnp.ones((2, 3, 4, 5), dtype=jnp.float32),
@@ -527,8 +546,12 @@ def test_cuda_source_schedule_proves_only_nonoverlapping_batches_are_disjoint():
         starts_tuple=((0, 0, 0), (0, 0, 4)),
     )
 
-    assert cuda_runtime._disjoint_source_group_mask((disjoint,) + (None,) * 8) == 1
-    assert cuda_runtime._disjoint_source_group_mask((overlapping,) + (None,) * 8) == 0
+    dynamic = SimpleNamespace(coeffs=disjoint.coeffs, starts=disjoint.starts_tuple)
+    coincident = SimpleNamespace(
+        coeffs=disjoint.coeffs, starts_tuple=((0, 0, 0), (0, 0, 0))
+    )
+    groups = (overlapping, disjoint, dynamic, coincident) + (None,) * 5
+    assert cuda_runtime._source_group_masks(groups) == (1 << 3, 1 << 1)
 
 
 def test_cuda_schedule_plan_requires_all_combined_cpml_capabilities():
@@ -602,33 +625,7 @@ def test_cuda_cpml_core_schedule_does_not_require_material_codebooks(dense, dens
 
 def test_cuda_source_group_graph_uses_temporal_cpml_field_banks(monkeypatch):
     program, state, context = _program_and_state(cpml=True)
-    coefficients = program.coefficients._replace(
-        h_decay_x=jnp.asarray(1.0, dtype=jnp.float32),
-        h_decay_y=jnp.asarray(1.0, dtype=jnp.float32),
-        h_decay_z=jnp.asarray(1.0, dtype=jnp.float32),
-        h_source_x=jnp.asarray(1.0, dtype=jnp.float32),
-        h_source_y=jnp.asarray(1.0, dtype=jnp.float32),
-        h_source_z=jnp.asarray(1.0, dtype=jnp.float32),
-        e_source_x=jnp.zeros((1,), dtype=jnp.int32),
-        e_source_y=jnp.zeros((1,), dtype=jnp.int32),
-        e_source_z=jnp.zeros((1,), dtype=jnp.int32),
-    )
-    captured = []
-
-    def fake_ffi_call(target, result_metadata, **options):
-        def call(*arguments, **attributes):
-            captured.append((target, result_metadata, options, arguments, attributes))
-            return (
-                *arguments[:6],
-                *arguments[74:80],
-                *arguments[31:37],
-                *arguments[62:68],
-                *arguments[80:92],
-            )
-
-        return call
-
-    monkeypatch.setattr(cuda_runtime.jax.ffi, "ffi_call", fake_ffi_call)
+    coefficients, captured = _capture_temporal_cpml(monkeypatch, program)
 
     next_state = cuda_runtime.run_source_group_steps(
         state, context, coefficients, (None,) * 9, 3
@@ -763,34 +760,7 @@ def test_native_gathers_pack_active_monitor_rows_in_canonical_order():
 
 def test_cuda_program_graph_uses_temporal_cpml_field_banks(monkeypatch):
     program, state, context = _program_and_state(cpml=True, source=True, monitor=True)
-    coefficients = program.coefficients._replace(
-        h_decay_x=jnp.asarray(1.0, dtype=jnp.float32),
-        h_decay_y=jnp.asarray(1.0, dtype=jnp.float32),
-        h_decay_z=jnp.asarray(1.0, dtype=jnp.float32),
-        h_source_x=jnp.asarray(1.0, dtype=jnp.float32),
-        h_source_y=jnp.asarray(1.0, dtype=jnp.float32),
-        h_source_z=jnp.asarray(1.0, dtype=jnp.float32),
-        e_source_x=jnp.zeros((1,), dtype=jnp.int32),
-        e_source_y=jnp.zeros((1,), dtype=jnp.int32),
-        e_source_z=jnp.zeros((1,), dtype=jnp.int32),
-    )
-    captured = []
-
-    def fake_ffi_call(target, result_metadata, **options):
-        def call(*arguments, **attributes):
-            captured.append((target, result_metadata, options, arguments, attributes))
-            return (
-                *arguments[:6],
-                *arguments[74:80],
-                *arguments[31:37],
-                *arguments[62:68],
-                *arguments[80:92],
-                *arguments[126:129],
-            )
-
-        return call
-
-    monkeypatch.setattr(cuda_runtime.jax.ffi, "ffi_call", fake_ffi_call)
+    coefficients, captured = _capture_temporal_cpml(monkeypatch, program)
     source_group = SimpleNamespace(
         coeffs=jnp.ones((1, 2, 3, 4), dtype=jnp.float32),
         waveforms=jnp.ones((1, 8), dtype=jnp.float32),
@@ -830,6 +800,62 @@ def test_cuda_program_graph_uses_temporal_cpml_field_banks(monkeypatch):
     )
     assert next_state.hx is arguments[74]
     np.testing.assert_array_equal(next_state.dft_vec_re, state.dft_vec_re)
+
+
+@pytest.mark.parametrize(
+    ("steps", "field_start", "psi_start"),
+    [(2, 36, 24), (3, 6, 12), (4, 0, 12), (5, 6, 24)],
+)
+def test_paired_cpml_restores_unpadded_fields_and_monitor_banks(
+    monkeypatch, steps, field_start, psi_start
+):
+    program, state, context = _program_and_state(
+        cpml=True, monitor=True, shape=(12, 14, 16)
+    )
+    flags = abi.CUDA_TEMPORAL_PAIR | abi.CUDA_CPML_PAIR | abi.CUDA_FIELD_PAD32
+    context = replace(context, config=replace(context.config, cuda_flags=flags))
+    coefficients = program.coefficients._replace(
+        **{
+            f"{phase}_{kind}_{axis}": jnp.float32(1)
+            for phase in "he"
+            for kind in ("decay", "source")
+            for axis in "xyz"
+        }
+    )
+
+    def capture(target, metadata, **options):
+        def call(*arguments, **attributes):
+            assert attributes["temporal_steps"] == 2
+            assert attributes["logical_x"] == 16
+            assert arguments[0].shape[-1] == 32
+            assert len(metadata) == 49
+            aliases = options["input_output_aliases"]
+            assert [aliases[index] for index in range(92, 98)] == list(range(36, 42))
+            return tuple(
+                np.full(value.shape, index, value.dtype)
+                for index, value in enumerate(metadata)
+            )
+
+        return call
+
+    monkeypatch.setattr(jax.ffi, "ffi_call", capture)
+    result = cuda_runtime.run_program_steps(
+        state,
+        context,
+        coefficients,
+        (None,) * abi.SOURCE_GROUP_COUNT,
+        cuda_runtime.pack_dft_monitors(program.monitors),
+        steps,
+    )
+    for index, original in enumerate(cuda_runtime._fields(state)):
+        actual = cuda_runtime._fields(result)[index]
+        assert actual.shape == original.shape
+        np.testing.assert_array_equal(actual, field_start + index)
+    for index, psi in enumerate((*result.cpml_psi_h_terms, *result.cpml_psi_e_terms)):
+        np.testing.assert_array_equal(psi, psi_start + index)
+    np.testing.assert_array_equal(result.dft_vec_re, 42)
+    np.testing.assert_array_equal(result.dft_vec_im, 43)
+    np.testing.assert_array_equal(result.dft_weight_sum, 44)
 
 
 def test_cuda_backend_selects_hybrid_jax_orchestration_kernel():
@@ -928,7 +954,6 @@ def test_long_scan_observation_clock_uses_run_origin(monkeypatch, loop_kind):
 @pytest.mark.parametrize("cpml", [False, True])
 def test_capacity_context_disables_temporal_workspace(cpml):
     from beamz.const import EPS_0, MU_0
-    from beamz.simulation.model import UpdateCoefficients
 
     _, state, context = _program_and_state(cpml=cpml)
     coefficients = UpdateCoefficients(
@@ -1006,6 +1031,11 @@ def test_mstep_degenerate_runs_never_allocate_pair_workspace(monkeypatch, steps)
     assert scan.cuda_schedule_decision["selected"] == "streamed"
 
 
+@pytest.fixture
+def scalar_coefficients():
+    return UpdateCoefficients(*(jnp.float32(1) for _ in UpdateCoefficients._fields))
+
+
 @pytest.mark.parametrize(
     "shape,policy,override,temporal,expected",
     [
@@ -1019,18 +1049,13 @@ def test_mstep_degenerate_runs_never_allocate_pair_workspace(monkeypatch, steps)
     ],
 )
 def test_auto_cpml_bank_requires_usable_fusion(
-    monkeypatch, shape, policy, override, temporal, expected
+    monkeypatch, shape, policy, override, temporal, expected, scalar_coefficients
 ):
     _, state, ctx = _program_and_state(cpml=True)
     if override is None:
         monkeypatch.delenv("BEAMZ_CUDA_CPML_CORE_FUSION", raising=False)
     else:
         monkeypatch.setenv("BEAMZ_CUDA_CPML_CORE_FUSION", override)
-    from beamz.simulation.model import UpdateCoefficients
-
-    coefficients = UpdateCoefficients(
-        *(jnp.float32(1) for _ in UpdateCoefficients._fields)
-    )
     fields = {
         name: jax.ShapeDtypeStruct(shape, np.float32)
         for name in ("ex", "ey", "ez", "hx", "hy", "hz")
@@ -1044,20 +1069,45 @@ def test_auto_cpml_bank_requires_usable_fusion(
             cuda_flags=abi.CUDA_TEMPORAL_PAIR if temporal else 0,
         ),
     )
-    plan = cuda_runtime._native_schedule_plan(state, ctx, coefficients, 4, kind="steps")
+    plan = cuda_runtime._native_schedule_plan(
+        state, ctx, scalar_coefficients, 4, kind="steps"
+    )
     assert plan.uses_temporal_fields is expected
 
 
-@pytest.mark.parametrize("phase", ["h", "e"])
-def test_dense_damping_uses_general_yee_schedule(phase):
-    from beamz.simulation.model import UpdateCoefficients
+def test_cpml_bank_core_and_pair_use_distinct_extents(monkeypatch, scalar_coefficients):
+    monkeypatch.delenv("BEAMZ_CUDA_CPML_CORE_FUSION", raising=False)
+    _, state, ctx = _program_and_state(cpml=True)
+    config = replace(ctx.config, cuda_memory_policy="auto", cuda_flags=0)
+    large = jax.ShapeDtypeStruct((128, 256, 384), np.float32)
+    state = state._replace(ex=large, ey=large, ez=large, hx=large, hy=large, hz=large)
 
+    def choose(flags=0, **changes):
+        context = replace(ctx, config=replace(config, cuda_flags=flags))
+        return cuda_runtime._native_schedule_plan(
+            state._replace(**changes), context, scalar_coefficients, 4, kind="steps"
+        )
+
+    core = choose(ey=jax.ShapeDtypeStruct((128, 256, 383), np.float32))
+    assert core.flags & abi.NATIVE_SCHEDULE_COMBINED_CPML_CORE
+    assert not core.uses_temporal_fields
+    bank = choose(hz=jax.ShapeDtypeStruct((4, 256, 384), np.float32))
+    assert bank.uses_temporal_fields
+    assert not bank.flags & abi.NATIVE_SCHEDULE_COMBINED_CPML_CORE
+
+    padded_pair = abi.CUDA_FIELD_PAD32 | abi.CUDA_TEMPORAL_PAIR
+    pair = choose(padded_pair, hx=jax.ShapeDtypeStruct((9, 10, 7), np.float32))
+    assert pair.logical_shape == (9, 10, 384)
+    assert pair.temporal_steps == 2
+    edge = choose(padded_pair, hy=jax.ShapeDtypeStruct((128, 256, 8), np.float32))
+    assert edge.uses_temporal_fields and edge.temporal_steps == 1
+
+
+@pytest.mark.parametrize("phase", ["h", "e"])
+def test_dense_damping_uses_general_yee_schedule(phase, scalar_coefficients):
     _, _, ctx = _program_and_state(cpml=False)
-    coefficients = UpdateCoefficients(
-        *(jnp.float32(1) for _ in UpdateCoefficients._fields)
-    )
-    assert cuda_runtime._temporal_yee_supported(ctx, coefficients, 4)
-    coefficients = coefficients._replace(
+    assert cuda_runtime._temporal_yee_supported(ctx, scalar_coefficients, 4)
+    coefficients = scalar_coefficients._replace(
         **{f"{phase}_decay_x": jnp.ones((4, 5, 6), dtype=jnp.float32)}
     )
     assert not cuda_runtime._temporal_yee_supported(ctx, coefficients, 4)

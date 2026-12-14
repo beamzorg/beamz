@@ -12,6 +12,7 @@ from beamz.simulation.cuda.storage import (
     mstep_plan_inputs,
     wrap_native_calls,
     wrap_program_call,
+    wrap_sharded_phase,
 )
 from tests.unit.test_cuda_runtime_contract import _program_and_state
 
@@ -284,6 +285,54 @@ def test_plain_and_source_entries_restore_state_without_monitors(axes):
             jax.tree.leaves(output), jax.tree.leaves(state), strict=True
         ):
             np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "axes,components", [((1, 2, 0), (2, 0, 1)), ((2, 0, 1), (1, 2, 0))]
+)
+def test_shard_rotation_preserves_face_pairs_geometry_and_curl_mode(axes, components):
+    _, state, context = _program_and_state(cpml=True)
+    geometry = (
+        jnp.arange(21, dtype=jnp.int32).reshape(7, 3).at[0].set(jnp.array([2, 17, 1]))
+    )
+    fields = tuple(
+        getattr(state, name) for name in ("hx", "hy", "hz", "ex", "ey", "ez")
+    )
+    halos = tuple(jnp.full((2, 3, 1), index) for index in range(6))
+    psi = tuple(value + index for index, value in enumerate(state.cpml_psi_h_terms))
+
+    def native(
+        target, phase, targets, sources, materials, terms, buffers, metrics, **kwargs
+    ):
+        actual = np.asarray(kwargs["shard_geometry"])
+        np.testing.assert_array_equal(actual[0], [axes.index(2), 17, 1])
+        for new, old in enumerate(components):
+            for base in (1, 4):
+                np.testing.assert_array_equal(
+                    actual[base + new], geometry[base + old, axes]
+                )
+            for side in (0, 1):
+                expected = halos[2 * old + side].transpose(axes)
+                np.testing.assert_array_equal(
+                    kwargs["shard_halos"][2 * new + side], expected
+                )
+        return (*targets, *buffers)
+
+    outputs = wrap_sharded_phase(native, axes)(
+        "target",
+        0,
+        fields[:3],
+        fields[3:],
+        fields,
+        context.boundary.cpml.h_terms,
+        psi,
+        (1, 2, 3),
+        metallic_edges=frozenset(),
+        shard_geometry=geometry,
+        shard_halos=halos,
+    )
+    for actual, expected in zip(outputs, (*fields[:3], *psi), strict=True):
+        np.testing.assert_array_equal(actual, expected)
 
 
 def test_storage_rejects_reflections_and_unsupported_geometry():

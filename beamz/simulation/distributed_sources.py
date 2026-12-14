@@ -7,6 +7,8 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
+from beamz.simulation.distributed import MESH_AXIS, field_spec, shard_map
+
 
 def _clamped_starts(value, group):
     return tuple(
@@ -64,18 +66,14 @@ def sources_are_interior(state, batches, plan):
 
 def apply_batched_slabs(value, abs_step, group, plan):
     axis, count = plan.layout.axis, plan.layout.num_devices
-    spec = P(*("fdtd" if d == axis else None for d in range(value.ndim)))
+    spec = field_spec(axis, value.ndim)
     extent = value.shape[axis] // count
     starts = _clamped_starts(value, group)
-    try:
-        shard_map = jax.shard_map
-    except AttributeError:
-        from jax.experimental.shard_map import shard_map
 
     @partial(shard_map, mesh=plan.mesh, in_specs=(spec, P(), P(), P()), out_specs=spec)
     def inject(local, step, coefficients, waveforms):
         safe_step = jnp.clip(step, 0, waveforms.shape[1] - 1)
-        origin = jax.lax.axis_index("fdtd") * extent
+        origin = jax.lax.axis_index(MESH_AXIS) * extent
         width = min(group.max_sizes[axis], extent)
         patch_shape = list(group.max_sizes)
         patch_shape[axis] = width

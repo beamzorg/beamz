@@ -7,12 +7,11 @@ from typing import cast
 
 import jax
 import jax.numpy as jnp
-from jax.sharding import PartitionSpec as P
 
 from beamz.lattice import CURL_TERMS
-from beamz.simulation.distributed import exchange_halos
+from beamz.simulation import distributed
+from beamz.simulation.kernels import StepUpdateKernel, phase_inputs, replace_phase
 
-_AXIS = "fdtd"
 _EDGES = (("front", "back"), ("bottom", "top"), ("left", "right"))
 
 
@@ -29,62 +28,23 @@ def supported(program, *, differentiable=False):
 
 def _phase(state, ctx, coeffs, *, phase):
     plan = ctx.sharding_plan
-    axis, count = plan.layout.axis, plan.layout.num_devices
-    spec = P(*(_AXIS if d == axis else None for d in range(3)))
-    prefix, other = ("h", "e") if phase == 0 else ("e", "h")
-    targets = tuple(getattr(state, prefix + c) for c in "xyz")
-    sources = tuple(getattr(state, other + c) for c in "xyz")
+    axis = plan.layout.axis
+    shapes = distributed.phase_shapes(plan.layout, phase)
     native_coefficients = ctx.config.backend != "jax"
-    sigmas = tuple(
-        getattr(
-            coeffs,
-            f"{prefix}_{'decay' if native_coefficients else 'sigma_m' if phase == 0 else 'conductivity'}_{c}",
-        )
-        for c in "xyz"
+    loss = (
+        "decay"
+        if native_coefficients
+        else ("sigma_m" if phase == 0 else "conductivity")
     )
-    scales = tuple(getattr(coeffs, f"{prefix}_source_{c}") for c in "xyz")
-    materials = (*sigmas, *scales)
-    terms = ctx.boundary.cpml.h_terms if phase == 0 else ctx.boundary.cpml.e_terms
-    psi = getattr(state, f"cpml_psi_{prefix}_terms")
-    psi_specs = tuple(P(_AXIS) if term.axis == axis else spec for term in terms)
-    profiles = tuple(
-        value for term in terms for value in (term.a, term.b, term.inv_kappa)
-    )
-    logical = plan.layout.logical_shapes
+    inputs = phase_inputs(state, ctx, coeffs, phase, loss=loss)
     edges = ctx.boundary.cpml.metallic_edges
-    try:
-        shard_map = jax.shard_map
-    except AttributeError:
-        from jax.experimental.shard_map import shard_map
 
-    @partial(
-        shard_map,
-        mesh=plan.mesh,
-        in_specs=(
-            (spec,) * 3,
-            (spec,) * 3,
-            tuple(P() if v.ndim == 0 else spec for v in materials),
-            psi_specs,
-            (P(),) * len(profiles),
-        ),
-        out_specs=(*(spec,) * 3, *psi_specs),
-    )
-    def update(local_targets, local_sources, materials, memories, profiles):
-        origin = jax.lax.axis_index(_AXIS) * local_targets[0].shape[axis]
-        halos = tuple(
-            exchange_halos(
-                v,
-                axis=axis,
-                num_devices=count,
-                lower=phase == 1 and c != 2 - axis,
-                upper=phase == 0 and c != 2 - axis,
-            )
-            for c, v in enumerate(local_sources)
-        )
+    def update(origin, targets, sources, materials, terms, memories, _metrics):
+        halos = distributed.phase_halos(plan.layout, phase, sources, attach=True)
         fields, next_memories = [], []
-        for component, target in enumerate(local_targets):
+        for component, target in enumerate(targets):
             shape = target.shape
-            physical = logical[prefix.upper() + "xyz"[component]]
+            physical = shapes[component]
             coords = []
             valid = jnp.asarray(True)
             constrained = jnp.asarray(False)
@@ -126,9 +86,7 @@ def _phase(state, ctx, coeffs, *, phase):
                     adjacent - center if phase == 0 else center - adjacent
                 ) / ctx.resolution
                 coordinate = coords[derivative_axis]
-                source_stop = logical[other.upper() + "xyz"[source_component]][
-                    derivative_axis
-                ]
+                source_stop = shapes[3 + source_component][derivative_axis]
                 if phase == 0:
                     derivative = cast(
                         jax.Array,
@@ -146,11 +104,8 @@ def _phase(state, ctx, coeffs, *, phase):
                     curl = curl + (1 if which == 0 else -1) * derivative
                     continue
                 term = terms[term_index]
-                memory = (
-                    memories[term_index][0]
-                    if term.axis == axis
-                    else memories[term_index]
-                )
+                original = memories[term_index]
+                memory = distributed.unpack_psi(original)
                 packed = jnp.arange(term.slab.low + term.slab.high)
                 global_positions = cast(
                     jax.Array,
@@ -165,12 +120,13 @@ def _phase(state, ctx, coeffs, *, phase):
                 reshape = [1, 1, 1]
                 reshape[term.axis] = len(packed)
                 selected = jnp.take(derivative, indices, axis=term.axis, mode="clip")
-                a, b, inv_kappa = profiles[3 * term_index : 3 * term_index + 3]
                 next_memory = cast(
                     jax.Array,
-                    jnp.where(owned.reshape(reshape), b * memory + a * selected, 0),
+                    jnp.where(
+                        owned.reshape(reshape), term.b * memory + term.a * selected, 0
+                    ),
                 ).astype(memory.dtype)
-                correction = selected * (inv_kappa - 1) + next_memory
+                correction = selected * (term.inv_kappa - 1) + next_memory
                 # Positive out-of-range indices are dropped; negative indices must
                 # never wrap around and modify the opposite physical boundary.
                 indices = cast(jax.Array, jnp.where(owned, indices, shape[term.axis]))
@@ -179,7 +135,7 @@ def _phase(state, ctx, coeffs, *, phase):
                 derivative = derivative.at[tuple(index)].add(correction, mode="drop")
                 curl = curl + term.sign * derivative
                 next_memories.append(
-                    next_memory[None, ...] if term.axis == axis else next_memory
+                    distributed.pack_psi(original, next_memory, term, axis)
                 )
             signed_curl = -curl if phase == 0 else curl
             next_field = (
@@ -192,16 +148,11 @@ def _phase(state, ctx, coeffs, *, phase):
             fields.append(jnp.where(valid & ~constrained, next_field, 0))
         return (*fields, *next_memories)
 
-    outputs = update(targets, sources, materials, psi, profiles)
-    return state._replace(
-        **dict(zip((prefix + c for c in "xyz"), outputs[:3], strict=True)),
-        **{f"cpml_psi_{prefix}_terms": outputs[3:]},
-    )
+    outputs = distributed.map_phase(plan, inputs, update)
+    return replace_phase(state, phase, outputs[:3], outputs[3:])
 
 
 def select_kernel():
-    from beamz.simulation.kernels import StepUpdateKernel
-
     return StepUpdateKernel(
         "jax_local_cpml", partial(_phase, phase=0), partial(_phase, phase=1)
     )

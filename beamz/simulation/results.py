@@ -16,7 +16,7 @@ from beamz.devices._immutable import immutable_snapshot, readonly_array
 from beamz.devices._placement import SnappedRegion
 from beamz.devices.monitors.compiler import CompiledMonitorSpec
 from beamz.devices.monitors.monitors import _Monitor
-from beamz.lattice import canonical_component_2d
+from beamz.lattice import _FIELD_COMPONENTS, canonical_component_2d, public_component_2d
 
 from .model import CompiledGrid, SimulationState
 from .observe import (
@@ -364,58 +364,31 @@ def material_region_for_monitor(
 
     grid = runtime_fields.geometry
     if permittivity.ndim == 3:
-        from beamz.devices._placement import snap_plane_region_grid
+        from beamz.devices._placement import snap_rectilinear_cell_center
 
-        snapped_region = snap_plane_region_grid(
-            center=monitor.center,
-            size=monitor.size,
-            plane_normal=monitor.plane_normal,
-            grid=grid,
+        normal = "xyz".index(axis)
+        dim = 2 - normal
+        plane, _ = snap_rectilinear_cell_center(
+            monitor.center[normal], grid.axis_edges(normal)
         )
-        if snapped_region is None:
-            return None
-
-        def axis_index(axis):
-            if axis == snapped_region.normal_axis:
-                return snapped_region.plane_index
-            interval = snapped_region.axis_interval(axis)
-            if interval is None:
-                raise RuntimeError(f"Monitor region omits transverse axis {axis!r}.")
-            return interval.as_slice()
-
-        indices = tuple(axis_index(axis) for axis in ("z", "y", "x"))
-        dim = {"z": 0, "y": 1, "x": 2}[axis]
-        normal = indices[dim]
-        if isinstance(normal, slice):
-            start = 0 if normal.start is None else int(normal.start)
-            stop = full_shape[dim] if normal.stop is None else int(normal.stop)
-            plane = (start + max(start + 1, stop) - 1) // 2
-        else:
-            plane = int(normal)
     elif permittivity.ndim == 2:
-        from beamz.devices._placement import (
-            line_region_points,
-            snap_axis_aligned_line_region_grid,
-        )
+        from beamz.devices._placement import snap_axis_aligned_line_region_grid
 
-        snapped_region = snap_axis_aligned_line_region_grid(
-            monitor.start, monitor.end, grid
-        )
+        start, end = monitor.start, monitor.end
+        snapped_region = snap_axis_aligned_line_region_grid(start, end, grid)
         if snapped_region is None:
             return None
-        points = line_region_points(snapped_region)
-        if not points:
+        tangent = next(iter(snapped_region.intervals.values()))
+        if tangent.stop <= tangent.start:
             return None
         if axis not in {"x", "y"}:
-            start, end = np.asarray(monitor.start), np.asarray(monitor.end)
-            axis = (
-                "x"
-                if abs(float(end[0] - start[0])) <= abs(float(end[1] - start[1]))
-                else "y"
-            )
+            axis = "x" if abs(end[0] - start[0]) <= abs(end[1] - start[1]) else "y"
         dim = 1 if axis == "x" else 0
-        point_axis = 0 if axis == "x" else 1
-        plane = int(round(float(np.mean([point[point_axis] for point in points]))))
+        plane = (
+            snapped_region.plane_index
+            if axis == snapped_region.normal_axis
+            else round((tangent.start + tangent.stop - 1) / 2)
+        )
     else:
         return None
 
@@ -655,9 +628,8 @@ class SimulationMetadata:
         design = simulation.design
         offset = simulation.coordinate_offset
         grid_shape = tuple(int(v) for v in fields.permittivity.shape)
-        components = ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
         component_shapes = {}
-        for name in components:
+        for name in _FIELD_COMPONENTS:
             canonical = (
                 name
                 if simulation.is_3d
@@ -682,7 +654,7 @@ class SimulationMetadata:
             is_3d=bool(simulation.is_3d),
             plane_2d=str(simulation.plane_2d),
             coordinate_offset=(offset[0], offset[1], offset[2]),
-            time=_array_snapshot(simulation.time, dtype=float),
+            time=simulation.time,
             width=float(design.width),
             height=float(design.height),
             depth=float(design.depth),
@@ -696,6 +668,38 @@ class SimulationMetadata:
             # material grids may retain a nonzero public origin on ``simulation.grid``.
             grid=runtime_fields.geometry,
         )
+
+
+def _raw_dft_fields(
+    spec: CompiledMonitorSpec, state: _MonitorBuffers, config: _RunConfigLike
+) -> dict[str, np.ndarray]:
+    """Detach cumulative DFT vectors with public component names and signs."""
+    if not spec.dft_enabled or spec.freq_count <= 0 or spec.dft_point_count <= 0:
+        return {}
+    packed = spec.dft_packed_components
+    components = range(6) if packed is None else packed
+    mask = np.asarray(spec.dft_component_mask, dtype=np.float32)
+    region, shape = spec.dft_value_slice, spec.dft_shape
+    real = np.asarray(state.dft_vec_re[region]).reshape(shape)
+    imag = np.asarray(state.dft_vec_im[region]).reshape(shape)
+    fields = {}
+    for slot, component in enumerate(components):
+        if mask[component] <= 0.0:
+            continue
+        name = _FIELD_COMPONENTS[component]
+        values = np.empty(shape[1:], dtype=np.complex128)
+        values.real = real[slot]
+        values.imag = imag[slot]
+        if not config.is_3d and name in (
+            {"Ez", "Hx", "Hy"} if config.polarization_2d == "tm" else {"Ex", "Ey", "Hz"}
+        ):
+            name, sign = public_component_2d(
+                name, config.plane_2d, config.polarization_2d
+            )
+            if sign == -1:
+                values *= -1
+        fields[name] = values
+    return fields
 
 
 @dataclass(frozen=True)
@@ -1003,8 +1007,6 @@ class MonitorResults:
         """
         i = int(spec.monitor_index)
         fc = int(spec.freq_count)
-        pc = int(spec.dft_point_count)
-        count = int(np.asarray(state.counts[i]))
         if spec.recorder_index >= 0:
             recorder_count = int(np.asarray(state.recorded_counts[spec.recorder_index]))
             fields = {
@@ -1031,43 +1033,12 @@ class MonitorResults:
                 ),
                 sample_region=spec.sample_region,
             )
-        dft_fields: dict[str, np.ndarray] = {}
-        if spec.dft_enabled and fc > 0 and pc > 0:
-            from beamz.lattice import public_component_2d
+        count = int(np.asarray(state.counts)[i])
+        weights = np.asarray(state.dft_weight_sum)[spec.dft_weight_slice]
 
-            value_offset = int(spec.dft_value_offset)
-            components = spec.dft_packed_components
-            if components is None:
-                components = tuple(range(6))
-            value_count = len(components) * fc * pc
-            packed_re = np.asarray(
-                state.dft_vec_re[value_offset : value_offset + value_count],
-            ).reshape(len(components), fc, pc)
-            packed_im = np.asarray(
-                state.dft_vec_im[value_offset : value_offset + value_count],
-            ).reshape(len(components), fc, pc)
-            comp_mask_arr = np.asarray(spec.dft_component_mask, dtype=np.float32)
-            component_names = ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
-            for slot, comp_i in enumerate(components):
-                if comp_mask_arr[comp_i] <= 0.0:
-                    continue
-                comp_name = component_names[comp_i]
-                values = np.empty((fc, pc), dtype=np.complex128)
-                values.real = packed_re[slot]
-                values.imag = packed_im[slot]
-                if not bool(config.is_3d) and comp_name in (
-                    {"Ez", "Hx", "Hy"}
-                    if config.polarization_2d == "tm"
-                    else {"Ex", "Ey", "Hz"}
-                ):
-                    public_name, sign = public_component_2d(
-                        comp_name, config.plane_2d, config.polarization_2d
-                    )
-                    if sign == -1:
-                        values *= -1
-                    dft_fields[public_name] = values
-                else:
-                    dft_fields[comp_name] = values
+        def history(values):
+            return np.asarray(values[i, :count], dtype=float) if count else np.empty(0)
+
         power_spectrum = (
             np.asarray(state.freq_flux_re[i, :fc], dtype=np.float32)
             + 1j * np.asarray(state.freq_flux_im[i, :fc], dtype=np.float32)
@@ -1083,17 +1054,12 @@ class MonitorResults:
         return cls(
             monitor=monitor,
             fields={},
-            power_history=np.asarray(state.powers[i, :count], dtype=float),
-            power_timestamps=np.asarray(state.timestamps[i, :count], dtype=float),
+            power_history=history(state.powers),
+            power_timestamps=history(state.timestamps),
             power_spectrum=np.asarray(power_spectrum, dtype=np.complex64),
-            dft_fields=_OwnedFields(dft_fields),
+            dft_fields=_OwnedFields(_raw_dft_fields(spec, state, config)),
             dft_frequencies=dft_frequencies,
-            dft_weight_sum=np.asarray(
-                state.dft_weight_sum[
-                    spec.dft_weight_offset : spec.dft_weight_offset + fc
-                ],
-                dtype=np.float64,
-            ),
+            dft_weight_sum=weights.astype(float, copy=False),
             dft_base_dt=float(config.dt),
             dft_amplitude_scale=1.0
             if np.iscomplexobj(getattr(state, "ex", 0.0))
@@ -1574,13 +1540,8 @@ class SimulationResults:
             runtime_fields=runtime_fields,
             store_full_materials=store_full_materials,
         )
-        if completed_steps is not None:
-            metadata = replace(
-                metadata,
-                time=_array_snapshot(
-                    simulation.time[: int(completed_steps)], dtype=float
-                ),
-            )
+        if completed_steps is not None and completed_steps != simulation.num_steps:
+            metadata = replace(metadata, time=simulation.time[: int(completed_steps)])
         regions = {}
         for name, result in monitor_results_dict.items():
             region = material_region_for_monitor(

@@ -684,6 +684,35 @@ def _advance_component(component, field, curl, ctx, coeffs, *, permeable, unifor
     )
 
 
+def phase_materials(coeffs, phase, *, loss="decay"):
+    prefix = "he"[phase]
+    return tuple(
+        getattr(coeffs, f"{prefix}_{kind}_{axis}")
+        for kind in (loss, "source")
+        for axis in "xyz"
+    )
+
+
+def phase_inputs(state, ctx, coeffs, phase, *, loss="decay"):
+    """Pack the 3D H or E stencil in target, source, material and CPML order."""
+    target, source = ("he", "eh")[phase]
+    return (
+        tuple(getattr(state, target + axis) for axis in "xyz"),
+        tuple(getattr(state, source + axis) for axis in "xyz"),
+        phase_materials(coeffs, phase, loss=loss),
+        getattr(ctx.boundary.cpml, f"{target}_terms"),
+        getattr(state, f"cpml_psi_{target}_terms"),
+    )
+
+
+def replace_phase(state, phase, fields, psi):
+    prefix = "he"[phase]
+    return state._replace(
+        **dict(zip((prefix + axis for axis in "xyz"), fields, strict=True)),
+        **{f"cpml_psi_{prefix}_terms": psi},
+    )
+
+
 def _phase_update(ctx: CompiledStepContext, phase: Literal["H", "E"]):
     """Specialize a phase before tracing; only array operations enter the scan."""
     magnetic = phase == "H"

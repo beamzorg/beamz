@@ -86,32 +86,14 @@ def run_steps(
     from beamz.simulation.cuda import runtime as rt
 
     tensor = payload(ctx, coeffs)
-    coeffs = coefficients(ctx, coeffs)
-    args, results, aliases = rt._graph_io(state, ctx, coeffs)
-    args = (*args, *rt._source_group_arguments(groups))
-    args, results, aliases, dft_start, count = rt._monitor_io(
+    return rt.run_program_steps(
         state,
+        ctx,
+        coefficients(ctx, coeffs),
+        groups,
         monitors,
-        args,
-        results,
-        aliases,
+        nsteps,
         observation_origin=observation_origin,
         observation_step_offset=observation_step_offset,
+        tensor_payload=tensor,
     )
-    args, results, aliases = append_io(args, results, aliases, tensor)
-    plan = rt.NativeSchedulePlan(
-        layout=abi.PROGRAM_LAYOUT_MONITOR_IN_PLACE,
-        flags=rt._native_schedule_flags(ctx, coeffs, sources=True, monitors=count),
-        monitor_count=count,
-        coincident_source_group_mask=rt._coincident_source_group_mask(groups),
-        disjoint_source_group_mask=rt._disjoint_source_group_mask(groups),
-    )
-    outputs = rt._ffi_call(abi.CUDA_PROGRAM_TARGET, results, aliases)(
-        *args, **rt._program_attributes(ctx, nsteps, plan)
-    )
-    result = (
-        rt._replace_graph_outputs(state, outputs)
-        if ctx.boundary.cpml.enabled
-        else rt._replace_fields(state, outputs)
-    )
-    return rt._replace_dft(result, outputs, dft_start) if count else result

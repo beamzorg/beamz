@@ -4,6 +4,8 @@ from typing import Any
 
 import numpy as np
 
+from beamz.devices.monitors.compiler import vector_dft_only
+
 from ._contracts import _FIELDS
 
 
@@ -27,9 +29,7 @@ def _validate(program: Any = "", ctx: Any = "", *, native_effects: bool = False)
         raise _Unsupported("non-FP32 fields use the CUDA interoperability binding")
     if program.sharding.layout.enabled: raise _Unsupported("Shared traced compiler requires an unsharded simulation")
     if any(
-        (not native_effects and m.recorder_index >= 0)
-        or m.accumulate_power or m.accumulate_frequency
-        or (not native_effects and (not m.dft_enabled or m.freq_count <= 0 or m.dft_point_count <= 0))
+        (m.accumulate_power or m.accumulate_frequency) if native_effects else not vector_dft_only(m)
         for m in program.monitors
     ):
         raise _Unsupported("Shared traced compiler admits field/flux DFT monitors; time recorders require another lowering")

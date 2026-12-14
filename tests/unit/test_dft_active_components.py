@@ -5,8 +5,81 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+import beamz as bz
 from beamz.devices.monitors.compiler import CompiledMonitorSpec
 from beamz.simulation.observe import _accumulate_dft
+
+
+def test_compact_dft_layout_skips_interleaved_and_trailing_recorders():
+    from beamz.simulation.cuda.engine import _runtime
+    from beamz.simulation.observe import empty_monitor_values
+
+    first = bz.FieldMonitor(
+        center=(0, 0, 0),
+        size=(0.5, 0.5, 0),
+        freqs=np.array([1e9, 2e9]),
+        fields=("Ez",),
+        name="large",
+    )
+    plane = bz.FieldRecorder(
+        ("Ez",), center=first.center, size=first.size, interval=3, name="plane"
+    )
+    second = first.updated_copy(
+        name="small", fields=("Hy", "Ex"), freqs=(2e14,), size=(0.2, 0.2, 0)
+    )
+    program = bz.Simulation(
+        domain=(1.0, 1.0, 1.0),
+        resolution=0.05,
+        time=np.arange(11) * 1e-11,
+        monitors=(first, plane, second, bz.FieldRecorder(interval=5)),
+    ).compile(backend="jax")
+    compact = _runtime._Session._pack_monitor_components(program)
+    for layout, widths in ((program, (6, 6)), (compact, (1, 2))):
+        large, recorder, small, trailing = layout.monitors
+        assert large.dft_point_count > small.dft_point_count > 0
+        np.testing.assert_array_equal(
+            large.dft_flat_idx[2], recorder.field_interp_flat_idx[0]
+        )
+        np.testing.assert_array_equal(
+            large.dft_weights[2], recorder.field_interp_weights[0]
+        )
+        split = widths[0] * 2 * large.dft_point_count
+        total = split + widths[1] * small.dft_point_count
+        assert recorder.dft_value_offset == small.dft_value_offset == split
+        assert trailing.dft_value_offset == total
+        assert small.dft_weight_slice == slice(2, 3)
+        values = empty_monitor_values(layout, virtual_dft=True, host_recorders=True)
+        assert values["dft_vec_re"].shape == values["dft_vec_im"].shape == (total,)
+        assert values["dft_weight_sum"].shape == (3,)
+        assert [len(row) for row in values["recorded_steps"]] == [4, 3]
+        view = small.dft_view(np.arange(total))
+        assert view.shape == (widths[1], 1, small.dft_point_count)
+        np.testing.assert_array_equal(view.ravel(), np.arange(split, total))
+    assert compact.monitors[2].dft_packed_components == (0, 4)
+
+
+def test_inactive_point_preserves_dft_clock_and_neighboring_offsets():
+    inactive = bz.FieldMonitor(
+        name="inactive",
+        center=(0, 0, 0),
+        size=(0, 0, 0),
+        freqs=np.array([1e9]),
+        fields=("Ex",),
+    )
+    active = inactive.updated_copy(name="active", fields=("Ez",), interval=2)
+    sim = bz.Simulation(
+        domain=(1.0, 1.0),
+        resolution=0.1,
+        time=np.arange(4) * 1e-11,
+        monitors=(inactive, active),
+    )
+    first, second = sim.compile(backend="jax").monitors
+    assert first.dft_point_count == second.dft_point_count == 1
+    assert second.dft_value_offset == 6
+    result = sim.run(backend="jax", performance=False)
+    assert not result["inactive"].dft_fields
+    np.testing.assert_array_equal(result["inactive"].dft_weight_sum, [4])
+    np.testing.assert_array_equal(result["active"].dft_weight_sum, [2])
 
 
 @pytest.mark.parametrize("active", [(2,), (0, 1, 3, 4), tuple(range(6))])

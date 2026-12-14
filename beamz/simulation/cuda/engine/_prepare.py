@@ -6,6 +6,8 @@ from typing import Any
 
 import numpy as np
 
+from beamz.simulation import _cuda_abi as abi
+
 from ._capabilities import _METRICS, _Unsupported, _validate
 from ._contracts import _CPML, _FIELDS, _YEE
 
@@ -254,39 +256,116 @@ def _source_scatter(spec, shape, timing, component, *, index_dtype: type[np.int3
     )
 
 
-def _recorder_inputs(program, state, *, minimum_chunk=1):
-    recorders = []
-    for spec in program.monitors:
+def _host_sources(ctx, field_shape, *, index_dtype: type[np.int32] | type[np.int64] = np.int32):
+    """Keep the ABI's nine slab groups and lower the remaining sparse sources."""
+    from beamz.simulation.execute import SOURCE_PHASE_COMPONENTS
+
+    groups, scatters = [], []
+    for timing, (phase, components) in enumerate(SOURCE_PHASE_COMPONENTS.items()):
+        for component, name in enumerate(components):
+            group, rest = ctx.source_batches[(phase, name)]
+            groups.append(group)
+            for source in rest:
+                scatter = _source_scatter(
+                    source, field_shape(name.lower()), timing, component, index_dtype=index_dtype
+                )
+                if scatter is not None:
+                    scatters.append(scatter)
+    return tuple(groups), tuple(scatters)
+
+
+def _host_tensor(ctx, coeffs):
+    from beamz.simulation.cuda.storage.tensor import coefficients, payload
+
+    tensor = payload(
+        ctx, coeffs, scratch_factory=lambda shape, dtype: np.broadcast_to(np.zeros((), dtype), shape),
+    )
+    return coefficients(ctx, coeffs), tensor
+
+
+def _recorder_channels(monitors):
+    for spec in monitors:
         if spec.recorder_index < 0:
             continue
         for component, sign, index, indices, weights in zip(
             spec.canonical_components, spec.component_signs, spec.field_buffer_indices,
             spec.field_interp_flat_idx, spec.field_interp_weights, strict=True,
         ):
-            history = state.recorded_fields[index]
-            indices = np.asarray(indices)
-            if np.max(indices, initial=0) > np.iinfo(np.int32).max:
-                raise _Unsupported("Native recorder gather requires int32 field indices")
-            recorders.append((
-                _FIELDS.index(component.lower()), int(spec.record_interval), sign,
-                np.ascontiguousarray(indices, dtype=np.int32),
-                np.ascontiguousarray(weights, dtype=np.float32),
-                history.reshape(history.shape[0], prod(history.shape[1:])),
-            ))
+            yield component.lower(), int(spec.record_interval), sign, index, indices, weights
 
-    def scratch_bytes(steps):
-        return sum(
-            min(history.shape[0], (steps + interval - 1) // interval)
-            * history.shape[1] * history.itemsize
-            for _, interval, _, _, _, history in recorders
-        )
 
+def _recorder_packet(name, interval, sign, indices, weights, history):
+    indices = np.asarray(indices)
+    if np.max(indices, initial=0) > np.iinfo(np.int32).max:
+        raise _Unsupported("Native recorder gather requires int32 field indices")
+    return (
+        _FIELDS.index(name), interval, sign,
+        np.ascontiguousarray(indices, dtype=np.int32),
+        np.ascontiguousarray(weights, dtype=np.float32),
+        history.reshape(history.shape[0], prod(history.shape[1:])),
+    )
+
+
+def _recording_bytes(recorders, steps, *, scratch_only=False):
+    return sum(
+        min(history.shape[0], (steps + interval - 1) // interval) * history.shape[1] * history.itemsize
+        + (0 if scratch_only else indices.nbytes + weights.nbytes)
+        for _, interval, _, indices, weights, history in recorders
+    )
+
+
+def _recorder_inputs(program, state, *, minimum_chunk=1):
+    recorders = tuple(
+        _recorder_packet(name, interval, sign, indices, weights, state.recorded_fields[index])
+        for name, interval, sign, index, indices, weights in _recorder_channels(program.monitors)
+    )
     chunk = _CHUNK_STEPS
-    cap = max(_RECORDING_STAGING_BYTES, scratch_bytes(minimum_chunk))
-    while scratch_bytes(chunk) > cap:
+    cap = max(_RECORDING_STAGING_BYTES, _recording_bytes(recorders, minimum_chunk, scratch_only=True))
+    while _recording_bytes(recorders, chunk, scratch_only=True) > cap:
         chunk //= 2
-    bytes_ = scratch_bytes(chunk) + sum(i.nbytes + w.nbytes for _, _, _, i, w, _ in recorders)
-    return tuple(recorders), chunk, bytes_
+    return recorders, chunk, _recording_bytes(recorders, chunk)
+
+
+def _host_buffers(module, arguments, attributes, zeroable, *, known_zero=False):
+    """Use virtual zero storage without discarding signed zero or restored inputs."""
+    buffers = []
+    for index, value in enumerate(arguments):
+        host = np.asarray(value)
+        if host.ndim and index in zeroable:
+            if known_zero or not host.size:
+                empty = True
+            else:
+                data = host if any(host.strides) else np.asarray([host.flat[0]], dtype=host.dtype)
+                empty = not np.any(np.ascontiguousarray(data).view(np.uint8))
+            if empty:
+                buffers.append(module.ZeroBuffer(list(host.shape), host.dtype.name))
+                continue
+        buffers.append(np.ascontiguousarray(host) if host.ndim else host)
+    return tuple(buffers), {key: value.item() if hasattr(value, "item") else value for key, value in attributes.items()}
+
+
+def _host_program(state, ctx, coeffs, graph, sources, monitors, steps, *,
+                  ownership=True, packed_material=False):
+    """Complete the resident or halo-exchange packet after local graph lowering."""
+    from beamz.simulation.cuda import runtime as rt
+
+    arguments, values, aliases = graph
+    if ownership:
+        fields = rt._fields(state)
+        virtual = tuple(np.broadcast_to(np.zeros((), field.dtype), field.shape) for field in fields)
+        virtual += (np.empty(0, np.float32),) * abi.FIELD_COUNT
+        arguments, values, aliases = rt._append_inout(arguments, values, aliases, virtual)
+    slabs, *masks = sources
+    arguments, values, aliases, _, count = rt._monitor_io(
+        state, monitors, (*arguments, *slabs), values, aliases,
+        observation_origin=state.t, observation_step_offset=0, host=True,
+    )
+    if ownership:
+        arguments += (np.empty(0, np.int32),) * abi.MSTEP_PLAN_BUFFER_COUNT
+    attributes = rt._mstep_attributes(
+        ctx, coeffs, steps, count, masks, ownership=ownership, packed_material=packed_material,
+    )
+    return arguments, values, aliases, attributes
 
 
 def _capture(
@@ -294,83 +373,31 @@ def _capture(
     clamp_source_tails: bool = False, ragged_gather: bool = False,
     minimum_recorder_chunk: int = 1,
 ) -> dict[str, Any]:
-    from beamz.simulation import _cuda_abi as abi
-    from beamz.simulation.cuda import pack_dft_monitors
     from beamz.simulation.cuda import runtime as rt
-    from beamz.simulation.execute import SOURCE_PHASE_COMPONENTS, build_step_context
+    from beamz.simulation.execute import build_step_context
 
     ctx = build_step_context(program, low_memory=True)
     layout = _CPML if ctx.boundary.cpml.enabled else _YEE
     _validate(program, ctx, native_effects=native_effects)
     if state.polarization: raise _Unsupported("Native compiler does not support dispersive state")
-    groups, scatters = [], []
-    for timing, (phase, components) in enumerate(SOURCE_PHASE_COMPONENTS.items()):
-        for component, name in enumerate(components):
-            group, rest = ctx.source_batches[(phase, name)]
-            groups.append(group)
-            for source in rest:
-                scatter = _source_scatter(source, getattr(state, name.lower()).shape, timing, component)
-                if scatter is not None:
-                    scatters.append(scatter)
+    groups, scatters = _host_sources(ctx, lambda name: getattr(state, name).shape)
     spectral = tuple(
         m for m in program.monitors if m.dft_enabled and m.freq_count and m.dft_point_count
     )
     if spectral and state.dft_vec_re.dtype != np.float32:
         raise _Unsupported("Native vector DFT acquisition requires FP32 accumulators")
-    monitors = pack_dft_monitors(spectral, host=True, ragged=ragged_gather) if spectral else None
+    monitors = rt.pack_dft_monitors(spectral, host=True, ragged=ragged_gather) if spectral else None
     coeffs, tensor = program.coefficients, ()
     if coeffs.e_inverse_offdiagonal.size:
-        from beamz.simulation.cuda.storage.tensor import coefficients, payload
-
-        tensor = payload(
-            ctx, coeffs,
-            scratch_factory=lambda shape, dtype: np.broadcast_to(np.zeros((), dtype), shape),
-        )
-        coeffs = coefficients(ctx, coeffs)
+        coeffs, tensor = _host_tensor(ctx, coeffs)
     arguments, values, aliases = rt._graph_io(state, ctx, coeffs)
-    fields = rt._fields(state)
     if program.config.metric_kind != "isotropic_uniform" and not tensor:
-        arguments = _pack(arguments, fields, cpml=ctx.boundary.cpml.enabled)
-    virtual = tuple(np.broadcast_to(np.zeros((), f.dtype), f.shape) for f in fields)
-    virtual += tuple(np.empty((0,), np.float32) for _ in fields)
-    for value in virtual:
-        aliases[len(arguments)] = len(values)
-        arguments, values = (*arguments, value), (*values, value)
-    source_arguments = list(rt._source_group_arguments(groups))
-    if clamp_source_tails:
-        for index in range(1, len(source_arguments), 3):
-            waveforms = np.ascontiguousarray(source_arguments[index])
-            if waveforms.size and waveforms.dtype == np.float32:
-                bits = waveforms.view(np.uint32)
-                changes = np.flatnonzero(np.any(bits != bits[:, -1:], axis=0))
-                length = int(changes[-1]) + 2 if changes.size else 1
-                source_arguments[index] = np.ascontiguousarray(waveforms[:, :length])
-    arguments = (*arguments, *source_arguments)
-    arguments, values, aliases, _, count = rt._monitor_io(
-        state,
-        monitors,
-        arguments,
-        values,
-        aliases,
-        observation_origin=state.t,
-        observation_step_offset=np.int32(0),
-        host=True,
-    )
-    # Moving reconstructs its own ownership plan. Generated global execution
-    # needs no plan. The five reserved ABI inputs are never consumed by either.
-    arguments = (*arguments, *(np.empty((0,), np.int32) for _ in range(5)))
-    flags = rt._native_schedule_flags(
-        ctx, coeffs, sources=True, monitors=count
-    )
-    if np.asarray(arguments[layout.inputs["e_source_x"]]).dtype == np.int32:
-        flags |= abi.NATIVE_SCHEDULE_PACKED_MATERIAL
-    schedule = rt.NativeSchedulePlan(
-        layout=abi.PROGRAM_LAYOUT_YEE_IN_PLACE,
-        flags=flags,
-        monitor_count=count,
-        coincident_source_group_mask=rt._coincident_source_group_mask(groups),
-        disjoint_source_group_mask=rt._disjoint_source_group_mask(tuple(groups)),
-        temporal_steps=2,
+        arguments = _pack(arguments, rt._fields(state), cpml=ctx.boundary.cpml.enabled)
+    source_arguments = rt._source_group_arguments(groups, clamp_source_tails=clamp_source_tails)
+    sources = (source_arguments, *rt._source_group_masks(groups))
+    arguments, values, aliases, attributes = _host_program(
+        state, ctx, coeffs, (arguments, values, aliases), sources, monitors, steps,
+        packed_material=np.asarray(arguments[layout.inputs["e_source_x"]]).dtype == np.int32,
     )
     if len(arguments) != layout.input_count or len(values) != layout.output_count:
         raise ValueError("Unexpected shared native packet ABI")
@@ -381,7 +408,6 @@ def _capture(
         recording_bytes + sum(v.nbytes for v in tensor)
         + sum(a.nbytes for _, _, *parts in scatters for a in parts)
     )
-    attributes = rt._program_attributes(ctx, steps, schedule)
     if clamp_source_tails:
         attributes["clamp_source_tails"] = True
     return dict(
@@ -390,7 +416,7 @@ def _capture(
         aliases=aliases,
         attributes=attributes,
         legacy_mstep_plan=False,
-        effects=(tensor, tuple(scatters), recorders),
+        effects=(tensor, scatters, recorders),
         effects_bytes=effects_bytes,
         chunk_steps=chunk,
     )
