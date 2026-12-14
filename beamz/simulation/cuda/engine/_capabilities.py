@@ -13,7 +13,6 @@ class _Unsupported(ValueError):
     pass
 
 
-_METRICS = ("isotropic_uniform", "axis_uniform", "rectilinear")
 _STORAGE_AXES = (0, 1, 2)
 
 

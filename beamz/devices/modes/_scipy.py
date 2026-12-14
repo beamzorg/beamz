@@ -73,167 +73,7 @@ def solve_diagonal_scipy_reference(
     material tensors.
     """
 
-    sparse, spla, scipy_linalg = _import_scipy()
-
-    # The diagonal formulation has two transverse electric unknowns per cell.
-    nx = len(dlf[0])
-    ny = len(dlf[1])
-    n = nx * ny
-
-    # Validate flattened tensor layout before assembling sparse operators.
-    if (
-        eps_tensor.shape != mu_tensor.shape
-        or eps_tensor.shape[:2] != (3, 3)
-        or eps_tensor.shape[-1] != n
-    ):
-        raise ValueError(
-            "eps_tensor and mu_tensor must both have shape (3, 3, len(dlf[0]) * len(dlf[1]))"
-        )
-    if num_modes <= 0:
-        raise ValueError("num_modes must be positive")
-
-    # Build finite-difference derivative matrices, including optional PML
-    # complex-coordinate stretching.
-    derivatives = _create_derivative_matrices(
-        sparse,
-        eps_tensor=eps_tensor,
-        mu_tensor=mu_tensor,
-        shape=(nx, ny),
-        dlf=dlf,
-        dlb=dlb,
-        omega=omega,
-        num_pml=num_pml,
-        pml_profile=pml_profile,
-        dmin_pml=dmin_pml,
-        dmin_pmc=dmin_pmc,
-        scale=float(derivative_scale),
-    )
-
-    # Assemble the reduced Ex/Ey eigen-operator for diagonal material tensors.
-    operators = _assemble_diagonal_operators(sparse, eps_tensor, mu_tensor, derivatives)
-    operator = cast(Any, operators["mat"])
-    eig_guess = complex(-(neff_guess * neff_guess), 0.0)
-
-    # ARPACK can solve a real problem faster when the operator and shift are
-    # numerically real; otherwise it keeps the complex path.
-    operator, arpack_initial_vector, arpack_guess = _real_arpack_problem_if_close(
-        operator, initial_vector, eig_guess
-    )
-    values, vectors = _selected_eigenpairs(
-        operator,
-        num_modes=num_modes,
-        sigma=arpack_guess,
-        krylov_dim=krylov_dim,
-        initial_vector=arpack_initial_vector,
-        component_shapes=((nx, ny), (nx, ny)),
-        spla=spla,
-        scipy_linalg=scipy_linalg,
-    )
-
-    # Normalize residuals by eigenvector norm so diagnostics are comparable
-    # across modes.
-    residuals = np.asarray(
-        [
-            np.linalg.norm(
-                operator @ vectors[:, index] - values[index] * vectors[:, index]
-            )
-            for index in range(len(values))
-        ],
-        dtype=float,
-    )
-    vector_norms = np.maximum(np.linalg.norm(vectors, axis=0), np.finfo(float).eps)
-    residuals = residuals / vector_norms
-
-    # Convert eigenvalues of -n_eff^2 back to n_eff and sort by real index.
-    modes: list[tuple[complex, np.ndarray, float]] = []
-    for value, vector, residual in zip(values, vectors.T, residuals, strict=True):
-        modes.append(
-            (
-                complex(np.sqrt(-value + 0j)),
-                np.asarray(vector, dtype=np.complex128),
-                float(residual),
-            )
-        )
-    modes.sort(key=lambda item: item[0].real, reverse=True)
-
-    # Precompute z-component inverse material matrices used during field
-    # reconstruction.
-    inv_eps_zz = sparse.diags(1.0 / eps_tensor[2, 2, :], format="csc")
-    inv_mu_zz = sparse.diags(1.0 / mu_tensor[2, 2, :], format="csc")
-    dxf, dxb, dyf, dyb = derivatives
-    cell_areas = np.repeat(np.asarray(dlf[0], dtype=float), ny) * np.tile(
-        np.asarray(dlf[1], dtype=float), nx
-    )
-
-    # Reconstruct all six field components from the transverse eigenvectors.
-    n_complex: list[complex] = []
-    mode_fields: list[_ModeFields] = []
-    sorted_residuals: list[float] = []
-    for mode_n, vector, residual in modes:
-        # The eigenvector stores Ex then Ey in flattened cell order.
-        ex = vector[:n].copy()
-        ey = vector[n:].copy()
-        denom = complex(-mode_n.imag, mode_n.real)
-
-        # Magnetic transverse components come from the Q operator divided by the
-        # effective-index factor.
-        h_field = operators["qmat"] @ vector
-        hx = np.asarray(h_field[:n] / denom, dtype=np.complex128)
-        hy = np.asarray(h_field[n:] / denom, dtype=np.complex128)
-
-        # Longitudinal H follows from the curl of transverse E.
-        hz_source = dxf @ ey - dyf @ ex
-        hz = np.asarray(inv_mu_zz @ hz_source, dtype=np.complex128)
-
-        # Longitudinal E follows from the curl of the material electric block.
-        h_partial = np.asarray(
-            (operators["q_ep"] @ vector) / denom, dtype=np.complex128
-        )
-        ez_source = dxb @ h_partial[n:] - dyb @ h_partial[:n]
-        ez = np.asarray(inv_eps_zz @ ez_source, dtype=np.complex128)
-
-        # Convert magnetic fields to the same physical normalization convention
-        # used by Result overlap calculations.
-        h_scale = -1j / ETA0
-        hx *= h_scale
-        hy *= h_scale
-        hz *= h_scale
-
-        # Backward propagation flips transverse H and longitudinal E.
-        if direction == "-":
-            hx *= -1.0
-            hy *= -1.0
-            ez *= -1.0
-
-        # Accumulate raw modes first; normalization is applied to the full set
-        # so modes can be Lorentz-orthogonalized together.
-        n_complex.append(mode_n)
-        sorted_residuals.append(residual)
-        mode_fields.append(_ModeFields(ex=ex, ey=ey, ez=ez, hx=hx, hy=hy, hz=hz))
-
-    # Apply final normalization and package field components by component name.
-    orthogonalization = _lorentz_orthogonalize_and_normalize(mode_fields, cell_areas)
-    fields = [
-        np.asarray(
-            [getattr(mode, component) for mode in mode_fields], dtype=np.complex128
-        )
-        for component in ("ex", "ey", "ez", "hx", "hy", "hz")
-    ]
-    return (
-        np.asarray(n_complex, dtype=np.complex128),
-        fields,
-        {
-            "backend": "scipy_arpack_reference",
-            "operator_size": int(operator.shape[0]),
-            "operator_nnz": int(operator.nnz),
-            "residuals": np.asarray(sorted_residuals, dtype=float),
-            "power_norms": orthogonalization["power_norms"],
-            "lorentz_norms": orthogonalization["lorentz_norms"],
-            "lorentz_orthogonality_error": orthogonalization[
-                "lorentz_orthogonality_error"
-            ],
-        },
-    )
+    return _solve_reference(diagonal=True, **locals())
 
 
 def solve_tensorial_scipy_reference(
@@ -256,14 +96,26 @@ def solve_tensorial_scipy_reference(
 ) -> SparseSolveResult:
     """Solve the first-order tensorial sparse eigenproblem with SciPy/ARPACK."""
 
+    return _solve_reference(diagonal=False, **locals())
+
+
+def _solve_reference(
+    eps_tensor: np.ndarray,
+    mu_tensor: np.ndarray,
+    dlf: tuple[np.ndarray, np.ndarray],
+    *,
+    diagonal: bool,
+    num_modes: int,
+    neff_guess: float,
+    direction: str,
+    derivative_scale: float,
+    krylov_dim: int,
+    initial_vector: np.ndarray | None,
+    **stencil: Any,
+) -> SparseSolveResult:
     sparse, spla, scipy_linalg = _import_scipy()
-
-    # The tensorial formulation keeps Ex, Ey, Hx, and Hy as unknowns per cell.
-    nx = len(dlf[0])
-    ny = len(dlf[1])
+    nx, ny = len(dlf[0]), len(dlf[1])
     n = nx * ny
-
-    # Full tensors are already flattened by the raster layer.
     if (
         eps_tensor.shape != mu_tensor.shape
         or eps_tensor.shape[:2] != (3, 3)
@@ -275,125 +127,104 @@ def solve_tensorial_scipy_reference(
     if num_modes <= 0:
         raise ValueError("num_modes must be positive")
 
-    # Reuse the same Yee derivative matrices as the diagonal solver.
     derivatives = _create_derivative_matrices(
         sparse,
         eps_tensor=eps_tensor,
         mu_tensor=mu_tensor,
         shape=(nx, ny),
         dlf=dlf,
-        dlb=dlb,
-        omega=omega,
-        num_pml=num_pml,
-        pml_profile=pml_profile,
-        dmin_pml=dmin_pml,
-        dmin_pmc=dmin_pmc,
+        **stencil,
         scale=float(derivative_scale),
     )
-
-    # Assemble the first-order operator that directly returns n_eff eigenvalues.
-    operator = _assemble_tensorial_operator(sparse, eps_tensor, mu_tensor, derivatives)
+    # Only the reduced Ex/Ey operator has eigenvalue -n_eff². The tensor
+    # operator keeps transverse H as two additional unknowns per cell.
+    blocks = None
+    if diagonal:
+        blocks = _assemble_diagonal_operators(
+            sparse, eps_tensor, mu_tensor, derivatives
+        )
+        operator, initial_vector, shift = _real_arpack_problem_if_close(
+            cast(Any, blocks["mat"]),
+            initial_vector,
+            complex(-(neff_guess * neff_guess), 0.0),
+        )
+    else:
+        operator = _assemble_tensorial_operator(
+            sparse, eps_tensor, mu_tensor, derivatives
+        )
+        shift = complex(neff_guess, 0.0)
     values, vectors = _selected_eigenpairs(
         operator,
         num_modes=num_modes,
-        sigma=complex(neff_guess, 0.0),
+        sigma=shift,
         krylov_dim=krylov_dim,
         initial_vector=initial_vector,
+        component_shapes=((nx, ny), (nx, ny)) if diagonal else (),
         spla=spla,
         scipy_linalg=scipy_linalg,
     )
-
-    # Record normalized ARPACK residuals for solver diagnostics.
     residuals = np.asarray(
         [
-            np.linalg.norm(
-                operator @ vectors[:, index] - values[index] * vectors[:, index]
-            )
-            for index in range(len(values))
+            np.linalg.norm(operator @ v - value * v)
+            for value, v in zip(values, vectors.T, strict=True)
         ],
-        dtype=float,
+        float,
     )
-    residuals = residuals / np.maximum(
-        np.linalg.norm(vectors, axis=0), np.finfo(float).eps
+    residuals /= np.maximum(np.linalg.norm(vectors, axis=0), np.finfo(float).eps)
+    neff = np.asarray(
+        [np.sqrt(-value + 0j) if diagonal else value for value in values], np.complex128
     )
+    order = np.argsort(-neff.real, kind="stable")
 
-    # Sort modes in descending real effective index, matching diagonal behavior.
-    modes = [
-        (complex(value), np.asarray(vector, dtype=np.complex128), float(residual))
-        for value, vector, residual in zip(values, vectors.T, residuals, strict=True)
-    ]
-    modes.sort(key=lambda item: item[0].real, reverse=True)
-
-    # z-component inverses reconstruct Ez and Hz after the transverse solve.
-    inv_eps_zz = sparse.diags(1.0 / eps_tensor[2, 2, :], format="csc")
-    inv_mu_zz = sparse.diags(1.0 / mu_tensor[2, 2, :], format="csc")
+    inv_eps = sparse.diags(1.0 / eps_tensor[2, 2, :], format="csc")
+    inv_mu = sparse.diags(1.0 / mu_tensor[2, 2, :], format="csc")
     dxf, dxb, dyf, dyb = derivatives
-    cell_areas = np.repeat(np.asarray(dlf[0], dtype=float), ny) * np.tile(
-        np.asarray(dlf[1], dtype=float), nx
-    )
-
-    n_complex: list[complex] = []
-    mode_fields: list[_ModeFields] = []
-    sorted_residuals: list[float] = []
-    for mode_n, vector, residual in modes:
-        # The first-order eigenvector stores transverse E followed by transverse H.
-        ex = vector[:n].copy()
-        ey = vector[n : 2 * n].copy()
-        hx = vector[2 * n : 3 * n].copy()
-        hy = vector[3 * n : 4 * n].copy()
-
-        # Longitudinal fields include off-diagonal material coupling through the
-        # z-row of the tensor.
-        hz_source = (
-            dxf @ ey - dyf @ ex - mu_tensor[2, 0, :] * hx - mu_tensor[2, 1, :] * hy
-        )
-        hz = np.asarray(inv_mu_zz @ hz_source, dtype=np.complex128)
-
-        ez_source = (
-            dxb @ hy - dyb @ hx - eps_tensor[2, 0, :] * ex - eps_tensor[2, 1, :] * ey
-        )
-        ez = np.asarray(inv_eps_zz @ ez_source, dtype=np.complex128)
-
-        # Match the magnetic-field convention used by the diagonal solver.
-        h_scale = -1j / ETA0
-        hx *= h_scale
-        hy *= h_scale
-        hz *= h_scale
-
-        # Backward propagation uses the same sign convention in both solvers.
+    modes = []
+    for i in order:
+        vector = np.asarray(vectors[:, i], dtype=np.complex128)
+        ex, ey = vector[:n].copy(), vector[n : 2 * n].copy()
+        hz_source = dxf @ ey - dyf @ ex
+        if blocks is not None:
+            denom = complex(-neff[i].imag, neff[i].real)
+            h_field = cast(Any, blocks["qmat"]) @ vector
+            hx = np.asarray(h_field[:n] / denom, dtype=np.complex128)
+            hy = np.asarray(h_field[n:] / denom, dtype=np.complex128)
+            # Only the electric block contributes to the longitudinal E curl.
+            partial = np.asarray(
+                (cast(Any, blocks["q_ep"]) @ vector) / denom, np.complex128
+            )
+            ez_source = dxb @ partial[n:] - dyb @ partial[:n]
+        else:
+            hx, hy = vector[2 * n : 3 * n].copy(), vector[3 * n : 4 * n].copy()
+            hz_source = hz_source - mu_tensor[2, 0, :] * hx - mu_tensor[2, 1, :] * hy
+            ez_source = (
+                dxb @ hy
+                - dyb @ hx
+                - eps_tensor[2, 0, :] * ex
+                - eps_tensor[2, 1, :] * ey
+            )
+        hz = np.asarray(inv_mu @ hz_source, dtype=np.complex128)
+        ez = np.asarray(inv_eps @ ez_source, dtype=np.complex128)
+        for h in (hx, hy, hz):
+            h *= -1j / ETA0
         if direction == "-":
-            hx *= -1.0
-            hy *= -1.0
-            ez *= -1.0
+            for value in (hx, hy, ez):
+                value *= -1.0
+        modes.append(_ModeFields(ex, ey, ez, hx, hy, hz))
 
-        # Store modes for the shared Lorentz orthogonalization pass.
-        n_complex.append(mode_n)
-        sorted_residuals.append(residual)
-        mode_fields.append(_ModeFields(ex=ex, ey=ey, ez=ez, hx=hx, hy=hy, hz=hz))
-
-    # Normalize the full set, then return component-major field arrays.
-    orthogonalization = _lorentz_orthogonalize_and_normalize(mode_fields, cell_areas)
+    areas = np.outer(*[np.asarray(d, float) for d in dlf]).ravel()
+    info = {
+        "backend": "scipy_arpack_reference",
+        "operator_size": int(operator.shape[0]),
+        "operator_nnz": int(operator.nnz),
+        "residuals": residuals[order],
+        **_lorentz_orthogonalize_and_normalize(modes, areas),
+    }
     fields = [
-        np.asarray(
-            [getattr(mode, component) for mode in mode_fields], dtype=np.complex128
-        )
+        np.asarray([getattr(m, component) for m in modes], dtype=np.complex128)
         for component in ("ex", "ey", "ez", "hx", "hy", "hz")
     ]
-    return (
-        np.asarray(n_complex, dtype=np.complex128),
-        fields,
-        {
-            "backend": "scipy_arpack_reference",
-            "operator_size": int(operator.shape[0]),
-            "operator_nnz": int(operator.nnz),
-            "residuals": np.asarray(sorted_residuals, dtype=float),
-            "power_norms": orthogonalization["power_norms"],
-            "lorentz_norms": orthogonalization["lorentz_norms"],
-            "lorentz_orthogonality_error": orthogonalization[
-                "lorentz_orthogonality_error"
-            ],
-        },
-    )
+    return neff[order], fields, info
 
 
 def _import_scipy():
@@ -425,36 +256,47 @@ def _create_derivative_matrices(
     scale: float,
 ):
     """Assemble scaled Yee derivative matrices with optional PML stretching."""
-    # Build raw finite-difference stencils first; optional PML scaling is a
-    # diagonal pre-multiplication applied afterward.
-    matrices = (
-        _make_dxf(sparse, np.asarray(dlf[0], dtype=float), shape, dmin_pmc[0]),
-        _make_dxb(sparse, np.asarray(dlb[0], dtype=float), shape, dmin_pmc[0]),
-        _make_dyf(sparse, np.asarray(dlf[1], dtype=float), shape, dmin_pmc[1]),
-        _make_dyb(sparse, np.asarray(dlb[1], dtype=float), shape, dmin_pmc[1]),
-    )
-    if num_pml[0] > 0 or num_pml[1] > 0:
-        # Complex stretch factors require angular frequency to scale sigma.
+    speeds = None
+    if max(num_pml) > 0:
         if omega is None:
             raise ValueError("omega is required when num_pml is nonzero")
-        pml_values = _create_s_diagonal_values(
-            shape=shape,
-            num_pml=num_pml,
-            dlf=dlf,
-            dlb=dlb,
-            eps_tensor=eps_tensor,
-            mu_tensor=mu_tensor,
-            dmin_pml=dmin_pml,
-            omega=float(omega),
-            profile=pml_profile,
-        )
-        matrices = tuple(
-            sparse.diags(values, format="csc") @ matrix
-            for values, matrix in zip(pml_values, matrices, strict=True)
-        )
+        # Estimate relative speed in each side slab once for both stencils.
+        eps = _pml_average_all_sides(shape, num_pml, eps_tensor)
+        mu = _pml_average_all_sides(shape, num_pml, mu_tensor)
+        speeds = (1.0 / np.sqrt(eps * mu)).reshape(2, 2)
 
-    # derivative_scale nondimensionalizes spatial derivatives by wavelength.
-    return tuple(matrix * complex(scale, 0.0) for matrix in matrices)
+    matrices = []
+    for axis, size in enumerate(shape):
+        for direction, steps in (("f", dlf), ("b", dlb)):
+            matrix = _plane_difference(
+                sparse,
+                steps[axis],
+                shape,
+                dmin_pmc[axis],
+                axis=axis,
+                forward=direction == "f",
+            )
+            if speeds is not None and omega is not None:
+                stretch = _create_sfactor(
+                    direction,
+                    float(omega),
+                    np.asarray(steps[axis], dtype=float),
+                    size,
+                    num_pml[axis],
+                    dmin_pml[axis],
+                    speeds[axis],
+                    pml_profile,
+                )
+                # C-order flattening runs y fastest. Scale each stencil as built.
+                factors = np.asarray([1.0 / value for value in stretch], np.complex128)
+                values = (
+                    np.repeat(factors, shape[1])
+                    if axis == 0
+                    else np.tile(factors, shape[0])
+                )
+                matrix = sparse.diags(values, format="csc") @ matrix
+            matrices.append(matrix * complex(scale, 0.0))
+    return tuple(matrices)
 
 
 def _plane_difference(sparse, dls, shape, pmc, *, axis, forward):
@@ -484,72 +326,35 @@ def _plane_difference(sparse, dls, shape, pmc, *, axis, forward):
     return sparse.kron(*factors, format="csc")
 
 
-def _make_dxf(sparse, dls, shape, pmc):
-    return _plane_difference(sparse, dls, shape, pmc, axis=0, forward=True)
-
-
-def _make_dxb(sparse, dls, shape, pmc):
-    return _plane_difference(sparse, dls, shape, pmc, axis=0, forward=False)
-
-
-def _make_dyf(sparse, dls, shape, pmc):
-    return _plane_difference(sparse, dls, shape, pmc, axis=1, forward=True)
-
-
-def _make_dyb(sparse, dls, shape, pmc):
-    return _plane_difference(sparse, dls, shape, pmc, axis=1, forward=False)
+def _longitudinal_coupling(
+    sparse: Any, material: np.ndarray, derivatives: tuple, dual: tuple
+) -> list:
+    """Eliminate the normal field to get the transverse derivative block."""
+    inverse = sparse.diags(1.0 / material[2, 2], format="csc")
+    dx, dy = dual
+    return [[-(row @ dy), row @ dx] for row in (d @ inverse for d in derivatives)]
 
 
 def _assemble_diagonal_operators(
     sparse, eps: np.ndarray, mu: np.ndarray, der_mats
 ) -> dict[str, object]:
     """Assemble the reduced diagonal-material eigen-operator blocks."""
-    # All blocks operate on flattened cell vectors.
-    n = eps.shape[-1]
-    zero = sparse.csc_matrix((n, n), dtype=np.complex128)
+    # Q = Q_epsilon + Q_partial. The reduced operator acts on [Ex, Ey].
     dxf, dxb, dyf, dyb = der_mats
+    forward, backward = (dxf, dyf), (dxb, dyb)
 
-    # Longitudinal component elimination requires inverse zz material terms.
-    inv_eps_zz = sparse.diags(1.0 / eps[2, 2, :], format="csc")
-    inv_mu_zz = sparse.diags(1.0 / mu[2, 2, :], format="csc")
+    def material_block(tensor: np.ndarray):
+        xx, yy = (sparse.diags(tensor[i, i], format="csc") for i in range(2))
+        return sparse.bmat([[None, yy], [-xx, None]], format="csc", dtype=np.complex128)
 
-    # The block names mirror docs/physics-model.md:
-    # A_diag = P_mu Q + P_partial Q_epsilon, with Q = Q_epsilon + Q_partial.
-    p_mu = sparse.bmat(
-        [
-            [zero, sparse.diags(mu[1, 1, :], format="csc")],
-            [-sparse.diags(mu[0, 0, :], format="csc"), zero],
-        ],
-        format="csc",
-    )
-
-    # P_partial captures derivative coupling introduced by eliminating Ez.
+    p_mu, q_ep = material_block(mu), material_block(eps)
     p_partial = sparse.bmat(
-        [
-            [-(dxf @ inv_eps_zz @ dyb), dxf @ inv_eps_zz @ dxb],
-            [-(dyf @ inv_eps_zz @ dyb), dyf @ inv_eps_zz @ dxb],
-        ],
-        format="csc",
+        _longitudinal_coupling(sparse, eps, forward, backward), format="csc"
     )
-    q_ep = sparse.bmat(
-        [
-            [zero, sparse.diags(eps[1, 1, :], format="csc")],
-            [-sparse.diags(eps[0, 0, :], format="csc"), zero],
-        ],
-        format="csc",
-    )
-
-    # Q_partial captures derivative coupling introduced by eliminating Hz.
     q_partial = sparse.bmat(
-        [
-            [-(dxb @ inv_mu_zz @ dyf), dxb @ inv_mu_zz @ dxf],
-            [-(dyb @ inv_mu_zz @ dyf), dyb @ inv_mu_zz @ dxf],
-        ],
-        format="csc",
+        _longitudinal_coupling(sparse, mu, backward, forward), format="csc"
     )
     qmat = q_ep + q_partial
-
-    # The final reduced operator acts on [Ex, Ey].
     mat = p_mu @ qmat + p_partial @ q_ep
     return {
         "q_ep": _canonical_sparse(q_ep),
@@ -560,75 +365,39 @@ def _assemble_diagonal_operators(
 
 def _assemble_tensorial_operator(sparse, eps: np.ndarray, mu: np.ndarray, der_mats):
     """Assemble the full tensorial first-order eigen-operator."""
-    # The tensorial operator acts on [Ex, Ey, Hx, Hy] and leaves Ez/Hz implicit.
     dxf, dxb, dyf, dyb = der_mats
-    inv_eps_22 = sparse.diags(1.0 / eps[2, 2, :], format="csc")
-    inv_mu_22 = sparse.diags(1.0 / mu[2, 2, :], format="csc")
+    forward, backward = (dxf, dyf), (dxb, dyb)
 
-    def diag(values):
-        """Return a sparse diagonal matrix for one flattened tensor component."""
+    def diag(values: np.ndarray):
         return sparse.diags(values, format="csc")
 
-    # Precompute tensor ratios that appear repeatedly after eliminating z fields.
-    eps_20_over_22 = eps[2, 0, :] / eps[2, 2, :]
-    eps_21_over_22 = eps[2, 1, :] / eps[2, 2, :]
-    eps_02_over_22 = eps[0, 2, :] / eps[2, 2, :]
-    eps_12_over_22 = eps[1, 2, :] / eps[2, 2, :]
-    mu_20_over_22 = mu[2, 0, :] / mu[2, 2, :]
-    mu_21_over_22 = mu[2, 1, :] / mu[2, 2, :]
-    mu_02_over_22 = mu[0, 2, :] / mu[2, 2, :]
-    mu_12_over_22 = mu[1, 2, :] / mu[2, 2, :]
-
-    # Schur-complement terms eliminate Ez and Hz before solving the first-order
-    # transverse system [Ex, Ey, Hx, Hy]. Suffix "_s" means the component has
-    # been corrected by its coupling through the local z component.
-    mu_10_s = mu[1, 0, :] - mu[1, 2, :] * mu_20_over_22
-    mu_11_s = mu[1, 1, :] - mu[1, 2, :] * mu_21_over_22
-    mu_00_s = mu[0, 0, :] - mu[0, 2, :] * mu_20_over_22
-    mu_01_s = mu[0, 1, :] - mu[0, 2, :] * mu_21_over_22
-    eps_10_s = eps[1, 0, :] - eps[1, 2, :] * eps_20_over_22
-    eps_11_s = eps[1, 1, :] - eps[1, 2, :] * eps_21_over_22
-    eps_00_s = eps[0, 0, :] - eps[0, 2, :] * eps_20_over_22
-    eps_01_s = eps[0, 1, :] - eps[0, 2, :] * eps_21_over_22
-
-    # Block names encode output row and input column:
-    # a = electric transverse rows, b = magnetic transverse rows, x/y = local
-    # transverse components. For example, axby maps Hy into the Ex equation.
-    # Electric rows include derivative terms and magnetic tensor corrections.
-    axax = -(dxf @ diag(eps_20_over_22)) - diag(mu_12_over_22) @ dyf
-    axay = -(dxf @ diag(eps_21_over_22)) + diag(mu_12_over_22) @ dxf
-    axbx = -(dxf @ inv_eps_22 @ dyb) + diag(mu_10_s)
-    axby = dxf @ inv_eps_22 @ dxb + diag(mu_11_s)
-
-    ayax = -(dyf @ diag(eps_20_over_22)) + diag(mu_02_over_22) @ dyf
-    ayay = -(dyf @ diag(eps_21_over_22)) - diag(mu_02_over_22) @ dxf
-    aybx = -(dyf @ inv_eps_22 @ dyb) - diag(mu_00_s)
-    ayby = dyf @ inv_eps_22 @ dxb - diag(mu_01_s)
-
-    # Magnetic rows mirror the electric rows with eps/mu roles swapped.
-    bxax = -(dxb @ inv_mu_22 @ dyf) + diag(eps_10_s)
-    bxay = dxb @ inv_mu_22 @ dxf + diag(eps_11_s)
-    bxbx = -(dxb @ diag(mu_20_over_22)) - diag(eps_12_over_22) @ dyb
-    bxby = -(dxb @ diag(mu_21_over_22)) + diag(eps_12_over_22) @ dxb
-
-    byax = -(dyb @ inv_mu_22 @ dyf) - diag(eps_00_s)
-    byay = dyb @ inv_mu_22 @ dxf - diag(eps_01_s)
-    bybx = -(dyb @ diag(mu_20_over_22)) + diag(eps_02_over_22) @ dyb
-    byby = -(dyb @ diag(mu_21_over_22)) - diag(eps_02_over_22) @ dxb
-
-    # The leading -i matches the chosen time-harmonic convention.
-    return _canonical_sparse(
-        -1j
-        * sparse.bmat(
-            [
-                [axax, axay, axbx, axby],
-                [ayax, ayay, aybx, ayby],
-                [bxax, bxay, bxbx, bxby],
-                [byax, byay, bybx, byby],
-            ],
-            format="csc",
+    def blocks(
+        material: np.ndarray, dual: np.ndarray, derivatives: tuple, opposite: tuple
+    ):
+        # Eliminating Ez or Hz contributes a Schur complement of the dual tensor.
+        ratio = dual[2, :2] / dual[2, 2]
+        schur = dual[:2, :2] - dual[:2, 2, None] * ratio
+        (xx, xy), (yx, yy) = _longitudinal_coupling(
+            sparse, material, derivatives, opposite
         )
-    )
+        coupled = [
+            [xx + diag(schur[1, 0]), xy + diag(schur[1, 1])],
+            [yx - diag(schur[0, 0]), yy - diag(schur[0, 1])],
+        ]
+        dx, dy = derivatives
+        zx, zy = map(diag, material[2, :2] / material[2, 2])
+        xz, yz = map(diag, dual[:2, 2] / dual[2, 2])
+        direct = [
+            [-(dx @ zx) - yz @ dy, -(dx @ zy) + yz @ dx],
+            [-(dy @ zx) + xz @ dy, -(dy @ zy) - xz @ dx],
+        ]
+        return direct, coupled
+
+    # The magnetic rows exchange the materials and reverse the Yee derivatives.
+    ee, eh = blocks(eps, mu, forward, backward)
+    hh, he = blocks(mu, eps, backward, forward)
+    rows = [a + b for a, b in zip(ee + he, eh + hh, strict=True)]
+    return _canonical_sparse(-1j * sparse.bmat(rows, format="csc"))
 
 
 def _canonical_sparse(matrix):
@@ -705,130 +474,22 @@ def _selected_eigenpairs(
             **shift_inverse(spla, mat, sigma, component_shapes),
             tol=1e-10,
         )
-    return np.asarray(values, dtype=np.complex128), np.asarray(
-        vectors, dtype=np.complex128
-    )
-
-
-def _create_s_diagonal_values(
-    *,
-    shape: tuple[int, int],
-    num_pml: tuple[int, int],
-    dlf: tuple[np.ndarray, np.ndarray],
-    dlb: tuple[np.ndarray, np.ndarray],
-    eps_tensor: np.ndarray,
-    mu_tensor: np.ndarray,
-    dmin_pml: tuple[bool, bool],
-    omega: float,
-    profile: dict[str, float | int] | None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Build inverse PML stretch vectors for every derivative stencil."""
-    nx, ny = shape
-
-    # Estimate boundary-relative speed so PML sigma scales with local material.
-    avg_speed = _average_relative_speed(shape, num_pml, eps_tensor, mu_tensor)
-
-    # Forward and backward derivative stencils sample stretch factors at
-    # different Yee locations.
-    sx_f = _create_sfactor(
-        "f",
-        omega,
-        np.asarray(dlf[0], dtype=float),
-        nx,
-        num_pml[0],
-        dmin_pml[0],
-        avg_speed[:2],
-        profile,
-    )
-    sx_b = _create_sfactor(
-        "b",
-        omega,
-        np.asarray(dlb[0], dtype=float),
-        nx,
-        num_pml[0],
-        dmin_pml[0],
-        avg_speed[:2],
-        profile,
-    )
-    sy_f = _create_sfactor(
-        "f",
-        omega,
-        np.asarray(dlf[1], dtype=float),
-        ny,
-        num_pml[1],
-        dmin_pml[1],
-        avg_speed[2:],
-        profile,
-    )
-    sy_b = _create_sfactor(
-        "b",
-        omega,
-        np.asarray(dlb[1], dtype=float),
-        ny,
-        num_pml[1],
-        dmin_pml[1],
-        avg_speed[2:],
-        profile,
-    )
-
-    # Expand one-dimensional stretch factors into flattened cell vectors.
-    sx_f_vec = np.empty(nx * ny, dtype=np.complex128)
-    sx_b_vec = np.empty(nx * ny, dtype=np.complex128)
-    sy_f_vec = np.empty(nx * ny, dtype=np.complex128)
-    sy_b_vec = np.empty(nx * ny, dtype=np.complex128)
-    for ix in range(nx):
-        for iy in range(ny):
-            index = ix * ny + iy
-            sx_f_vec[index] = 1.0 / sx_f[ix]
-            sx_b_vec[index] = 1.0 / sx_b[ix]
-            sy_f_vec[index] = 1.0 / sy_f[iy]
-            sy_b_vec[index] = 1.0 / sy_b[iy]
-    return sx_f_vec, sx_b_vec, sy_f_vec, sy_b_vec
-
-
-def _average_relative_speed(
-    shape: tuple[int, int],
-    num_pml: tuple[int, int],
-    eps_tensor: np.ndarray,
-    mu_tensor: np.ndarray,
-) -> np.ndarray:
-    """Estimate relative wave speed near PML boundaries."""
-    # Average diagonal epsilon and mu on each side, then convert to relative
-    # speed for damping-strength scaling.
-    eps_avg = _pml_average_all_sides(shape, num_pml, eps_tensor)
-    mu_avg = _pml_average_all_sides(shape, num_pml, mu_tensor)
-    return 1.0 / np.sqrt(eps_avg * mu_avg)
+    return np.asarray(values, dtype=np.complex128), np.asarray(vectors, np.complex128)
 
 
 def _pml_average_all_sides(
     shape: tuple[int, int], num_pml: tuple[int, int], tensor: np.ndarray
 ) -> np.ndarray:
     """Average diagonal material components on each boundary side."""
-    nx, ny = shape
-
-    # Region order is xmin, xmax, ymin, ymax.
-    regions: list[list[complex]] = [[], [], [], []]
-    for comp in range(3):
-        for ix in range(nx):
-            for iy in range(ny):
-                value = complex(tensor[comp, comp, ix * ny + iy])
-
-                # Collect only cells that lie inside the requested PML thickness.
-                if ix < num_pml[0]:
-                    regions[0].append(value)
-                if ix >= max(nx - num_pml[0], 0):
-                    regions[1].append(value)
-                if iy < num_pml[1]:
-                    regions[2].append(value)
-                if iy >= max(ny - num_pml[1], 0):
-                    regions[3].append(value)
+    diagonal = np.asarray([tensor[c, c, :] for c in range(3)]).reshape(3, *shape)
     out = np.ones(4, dtype=np.complex128)
-
-    # If a side has no PML cells, leave its average at one so it does not affect
-    # unused stretch factors.
-    for index, values in enumerate(regions):
-        if values:
-            out[index] = sum(values) / len(values)
+    for axis, count in enumerate(num_pml):
+        if count <= 0:
+            continue
+        for side, span in enumerate((slice(None, count), slice(-count, None))):
+            slab = diagonal[:, span, :] if axis == 0 else diagonal[:, :, span]
+            if slab.size:
+                out[2 * axis + side] = sum(map(complex, slab.flat)) / slab.size
     return out
 
 
@@ -844,64 +505,20 @@ def _create_sfactor(
 ) -> np.ndarray:
     """Dispatch PML stretch-factor construction for a derivative direction."""
     # No PML means identity stretching along this axis.
+    factors = np.ones(n, dtype=np.complex128)
     if n_pml == 0:
-        return np.ones(n, dtype=np.complex128)
-
-    # Forward and backward stencils use half-cell-shifted PML depths.
-    if direction == "f":
-        return _create_sfactor_f(omega, dls, n, n_pml, dmin_pml, avg_speed, profile)
-    if direction == "b":
-        return _create_sfactor_b(omega, dls, n, n_pml, dmin_pml, avg_speed, profile)
-    raise ValueError(f"direction value {direction} not recognized")
-
-
-def _create_sfactor_f(
-    omega: float,
-    dls: np.ndarray,
-    n: int,
-    n_pml: int,
-    dmin_pml: bool,
-    avg_speed: np.ndarray,
-    profile: dict[str, float | int] | None,
-) -> np.ndarray:
-    """Build forward-grid PML stretch factors."""
-    # Start with identity stretch and overwrite only PML cells.
-    sfactor = np.ones(n, dtype=np.complex128)
-    for i in range(n):
-        # Low-edge PML can be disabled by symmetry walls.
-        if i < n_pml and dmin_pml:
-            sfactor[i] = _s_value(
-                dls[0], (n_pml - i - 0.5) / n_pml, omega, avg_speed[0], profile
-            )
-        elif i >= n - n_pml:
-            sfactor[i] = _s_value(
-                dls[-1], (i - (n - n_pml) + 0.5) / n_pml, omega, avg_speed[1], profile
-            )
-    return sfactor
-
-
-def _create_sfactor_b(
-    omega: float,
-    dls: np.ndarray,
-    n: int,
-    n_pml: int,
-    dmin_pml: bool,
-    avg_speed: np.ndarray,
-    profile: dict[str, float | int] | None,
-) -> np.ndarray:
-    """Build backward-grid PML stretch factors."""
-    # Backward stencils sample exactly on the low edge, not half a cell inward.
-    sfactor = np.ones(n, dtype=np.complex128)
+        return factors
+    if direction not in ("f", "b"):
+        raise ValueError(f"direction value {direction} not recognized")
+    offset = 0.5 if direction == "f" else 0.0
     for i in range(n):
         if i < n_pml and dmin_pml:
-            sfactor[i] = _s_value(
-                dls[0], (n_pml - i) / n_pml, omega, avg_speed[0], profile
-            )
-        elif i > n - n_pml:
-            sfactor[i] = _s_value(
-                dls[-1], (i - (n - n_pml)) / n_pml, omega, avg_speed[1], profile
-            )
-    return sfactor
+            depth = n_pml - i - offset
+            factors[i] = _s_value(dls[0], depth / n_pml, omega, avg_speed[0], profile)
+        elif i + offset > n - n_pml:
+            depth = i - (n - n_pml) + offset
+            factors[i] = _s_value(dls[-1], depth / n_pml, omega, avg_speed[1], profile)
+    return factors
 
 
 def _s_value(
@@ -955,11 +572,10 @@ def _lorentz_orthogonalize_and_normalize(
 
     # Diagnostics expose both power normalization and residual Lorentz coupling.
     power_norms = np.asarray(
-        [abs(_transverse_power(mode, cell_areas)) for mode in modes], dtype=float
+        [abs(_transverse_power(mode, cell_areas)) for mode in modes], float
     )
     lorentz_norms = np.asarray(
-        [_lorentz_overlap(mode, mode, cell_areas) for mode in modes],
-        dtype=np.complex128,
+        [_lorentz_overlap(mode, mode, cell_areas) for mode in modes], np.complex128
     )
     error = 0.0
     for left_index, left in enumerate(modes):

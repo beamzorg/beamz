@@ -7,15 +7,9 @@ import numpy as np
 
 from beamz.analysis import mode_projection as _mp
 from beamz.analysis.data import analysis_inputs
-from beamz.analysis.modal_projection.colocation import (
-    _colocate_field_components_to_projection_3d,
-)
+from beamz.analysis.modal_projection import colocation, geometry
 from beamz.analysis.modal_projection.diagnostics import (
     _modal_projection_reconstruction_residual,
-)
-from beamz.analysis.modal_projection.geometry import (
-    _apply_modal_projection_spatial_phase,
-    _monitor_projection_phase,
 )
 from beamz.devices._immutable import immutable_snapshot, readonly_array
 from beamz.devices.ports import Port
@@ -122,22 +116,12 @@ def _normalize_output_port_names(output_ports, port_map):
     return names
 
 
-def _safe_ratio(num, den, eps=1e-18):
-    out = np.zeros_like(num, dtype=np.complex128)
-    valid = np.abs(den) > eps
-    out[valid] = num[valid] / den[valid]
-    return out
-
-
 def _wave_selectors(port: Port, *, is_3d: bool) -> tuple[str, str]:
     """Return incident and scattered modal branches for one canonical port."""
-    positive_axis_wave = "minus" if is_3d and port.axis in {"x", "y"} else "plus"
-    incident = (
-        positive_axis_wave
-        if port.direction == "+"
-        else ("minus" if positive_axis_wave == "plus" else "plus")
+    reverse = is_3d and port.axis in {"x", "y"}
+    return (
+        ("plus", "minus") if (port.direction == "+") != reverse else ("minus", "plus")
     )
-    return incident, "minus" if incident == "plus" else "plus"
 
 
 def _resample_complex_matrix(freq_src, values_src, freq_dst):
@@ -148,31 +132,28 @@ def _resample_complex_matrix(freq_src, values_src, freq_dst):
     to reason about monitor geometry rank.
     """
     freq_src = np.atleast_1d(np.asarray(freq_src, dtype=float))
-    src = np.asarray(values_src, dtype=np.complex128)
-    if src.ndim == 0:
-        src = src.reshape(1, 1)
+    src = np.asarray(values_src)
+    if src.ndim == 0 or (src.ndim == 1 and freq_src.size == 1):
+        src = src.reshape(1, -1)
     elif src.ndim == 1:
-        if src.shape[0] == freq_src.size:
-            src = src[:, None]
-        elif freq_src.size == 1:
-            src = src.reshape(1, -1)
-        else:
+        if src.size != freq_src.size:
             raise ValueError(
                 "Cannot infer DFT frequency axis for 1D component array: "
-                f"len(values)={src.shape[0]}, nfreq={freq_src.size}"
+                f"len(values)={src.size}, nfreq={freq_src.size}"
             )
+        src = src[:, None]
     else:
-        if src.shape[0] != freq_src.size:
+        if len(src) != freq_src.size:
             raise ValueError(
                 "DFT component matrix must use frequency on axis 0: "
                 f"got shape={src.shape}, nfreq={freq_src.size}"
             )
-        src = src.reshape(src.shape[0], -1)
+        src = src.reshape(len(src), -1)
 
     if src.shape[0] == len(freq_dst) and np.allclose(
         freq_src, freq_dst, rtol=1e-9, atol=0.0
     ):
-        return src
+        return np.asarray(src, dtype=np.complex128)
 
     # Wavelength sweeps commonly record bins in descending frequency order.
     # Gather exact subsets without interpolating or copying the entire field.
@@ -185,8 +166,8 @@ def _resample_complex_matrix(freq_src, values_src, freq_dst):
             ordered_freqs.size - 1,
         )
         if np.array_equal(ordered_freqs[exact], freq_dst):
-            return src[order[exact]]
-    ordered_values = src[order]
+            return np.asarray(src[order[exact]], dtype=np.complex128)
+    ordered_values = np.asarray(src[order], dtype=np.complex128)
     out = np.empty((len(freq_dst), src.shape[1]), dtype=np.complex128)
     for col in range(src.shape[1]):
         out[:, col] = np.interp(
@@ -197,15 +178,12 @@ def _resample_complex_matrix(freq_src, values_src, freq_dst):
 
 def _sample_monitor_component_dft(data, monitor, component, frequencies):
     freq_src = np.asarray(data.frequencies, dtype=float)
-    values_src = np.asarray(data.field(component), dtype=np.complex128)
-    if freq_src.size == 0:
+    if not freq_src.size:
         raise ValueError(f"Monitor '{monitor.name}' has no configured DFT frequencies.")
-    values_src = _resample_complex_matrix(freq_src, values_src, freq_src)
     freq_dst = np.atleast_1d(np.asarray(frequencies, dtype=float))
-    sampled = _resample_complex_matrix(freq_src, values_src, freq_dst)
-    phase = _monitor_projection_phase(component, freq_dst, data.dt)
-    sampled = sampled * phase[:, None]
-    return freq_dst, sampled
+    sampled = _resample_complex_matrix(freq_src, data.field(component), freq_dst)
+    phase = geometry._monitor_projection_phase(component, freq_dst, data.dt)
+    return freq_dst, sampled * phase[:, None]
 
 
 def _extract_port_waves_dft(
@@ -239,226 +217,109 @@ def _extract_port_waves_dft(
         )
     single_freq = float(np.median(freqs))
 
-    monitor_by_name = {
-        name: data.monitor_geometry
-        for name, data in inputs.items()
-        if data.monitor_geometry is not None
-    }
+    # Each coupled basis is solved once. Scatter its modal pairs directly to
+    # their destination arrays so group size does not multiply the DFT cache.
+    groups = {}
+    waves = {}
+    diagnostics = (
+        "projection_residual_e",
+        "projection_residual_h",
+        "projection_residual_balanced",
+        "projected_signed_power",
+    )
+    scales = ("projection_e_scale", "projection_h_scale")
     for spec in port_map.values():
-        main = monitor_by_name.get(spec.monitor_name)
-        if main is None:
+        data = inputs.get(spec.monitor_name)
+        if data is None or data.monitor_geometry is None:
             raise ValueError(
                 f"Missing monitor '{spec.monitor_name}' for port '{spec.name}'."
             )
-        if not inputs[spec.monitor_name].frequencies.size:
+        if not data.frequencies.size:
             raise ValueError(f"Monitor '{spec.monitor_name}' must define frequencies.")
+        key = (
+            (spec.monitor_name, spec.axis, spec.polarization)
+            if context.is_3d
+            else spec.name
+        )
+        groups.setdefault(key, []).append(spec)
+        waves[spec.name] = {
+            "a_plus": np.zeros(freqs.size, dtype=np.complex128),
+            "a_minus": np.zeros(freqs.size, dtype=np.complex128),
+            "condition_number": np.zeros(freqs.size),
+            "mode_neff": np.full(freqs.size, np.nan),
+            "projection_residual": np.full(freqs.size, np.nan),
+            **{name: np.full(freqs.size, np.nan) for name in diagnostics},
+            **{name: np.full(freqs.size, np.nan + 0j) for name in scales},
+        }
 
     dft_cache = {}
     projection_cache = {}
-    grouped_waves = {}
-    waves = {}
-
-    def _matching_3d_group_specs(spec, monitor_name):
-        if not context.is_3d:
-            return (spec,)
-        candidates = [
-            candidate
-            for candidate in port_map.values()
-            if candidate.monitor_name == monitor_name
-        ]
-        group = [
-            candidate
-            for candidate in candidates
-            if candidate.axis == spec.axis
-            and candidate.polarization == spec.polarization
-        ]
-        if not group:
-            return (spec,)
-        return tuple(sorted(group, key=lambda item: (int(item.mode_index), item.name)))
-
-    def _project_3d_group_at_monitor(
-        spec,
-        monitor,
-        idx,
-        frequency,
-        f_mode,
-    ):
-        group_specs = _matching_3d_group_specs(spec, monitor.name)
-        names = tuple(item.name for item in group_specs)
-        key = (names, idx)
-        if key not in grouped_waves:
-            grouped_waves[key] = _project_3d_group(
-                group_specs, monitor, idx, frequency, f_mode
-            )
-        return grouped_waves[key][spec.name]
-
-    def _project_3d_group(group_specs, monitor, idx, frequency, f_mode):
-        data = inputs[monitor.name]
-        cache = {} if strategy == "per_frequency" else projection_cache
-        projections = [
-            _mp._build_port_projection(data, group_spec, monitor, f_mode, cache)
-            for group_spec in group_specs
-        ]
-        proj = projections[0]
-        proj_components = tuple(
-            proj.get("components", (proj["e_component"], proj["h_component"]))
-        )
-        raw_field_components = {
-            comp: _apply_modal_projection_spatial_phase(
-                comp,
-                dft_cache[(monitor.name, comp)][idx],
-                frequency,
-                proj,
-            )
-            for comp in proj_components
-        }
-        field_components = _colocate_field_components_to_projection_3d(
-            data,
-            monitor,
-            raw_field_components,
-            proj,
-        )
-        coeffs, residual, group_cond, projection_diag = (
-            _mp._project_modal_coefficients_3d_group(
-                field_components,
-                projections,
-            )
-        )
-        cond_values = [
-            float(projection.get("condition_number", np.nan))
-            for projection in projections
-        ]
-        finite_conds = [
-            value for value in [float(group_cond), *cond_values] if np.isfinite(value)
-        ]
-        cond = max(finite_conds) if finite_conds else np.nan
-        return {
-            group_spec.name: (
-                coeff,
-                residual,
-                cond,
-                float(item.get("mode_neff", np.nan)),
-                projection_diag,
-            )
-            for group_spec, coeff, item in zip(
-                group_specs, coeffs, projections, strict=True
-            )
-        }
-
-    def _project_monitor(spec, monitor, parts):
-        components = (
-            parts.get(
-                "projection_components_3d",
-                (parts["e_component"], parts["h_component"]),
-            )
-            if context.is_3d
-            else (parts["e_component"], parts["h_component"])
-        )
-        for component in components:
-            key = (monitor.name, component)
-            if key not in dft_cache:
-                _, dft_cache[key] = _sample_monitor_component_dft(
-                    inputs[monitor.name], monitor, component, frequencies=freqs
-                )
-
-        values = {
-            "plus": np.zeros(freqs.size, dtype=np.complex128),
-            "minus": np.zeros(freqs.size, dtype=np.complex128),
-            "condition_number": np.zeros(freqs.size, dtype=float),
-            "mode_neff": np.full(freqs.size, np.nan),
-            "projection_residual": np.full(freqs.size, np.nan),
-            "projection_residual_e": np.full(freqs.size, np.nan),
-            "projection_residual_h": np.full(freqs.size, np.nan),
-            "projection_residual_balanced": np.full(freqs.size, np.nan),
-            "projected_signed_power": np.full(freqs.size, np.nan),
-            "projection_e_scale": np.full(
-                freqs.size, np.nan + 0.0j, dtype=np.complex128
-            ),
-            "projection_h_scale": np.full(
-                freqs.size, np.nan + 0.0j, dtype=np.complex128
-            ),
-        }
+    for group in groups.values():
+        group.sort(key=lambda port: (int(port.mode_index), port.name))
+        data = inputs[group[0].monitor_name]
+        monitor = data.monitor_geometry
+        assert monitor is not None
+        sampled = dft_cache.setdefault(group[0].monitor_name, {})
         for idx, frequency in enumerate(freqs):
-            f_mode = float(frequency if strategy == "per_frequency" else single_freq)
+            per_frequency = strategy == "per_frequency"
+            f_mode = float(frequency) if per_frequency else single_freq
+            cache = {} if context.is_3d and per_frequency else projection_cache
+            projections = [
+                _mp._build_port_projection(data, p, monitor, f_mode, cache)
+                for p in group
+            ]
+            first = projections[0]
+            names = first.get(
+                "components", (first["e_component"], first["h_component"])
+            )
+            raw = {}
+            for c in names:
+                if c not in sampled:
+                    _, sampled[c] = _sample_monitor_component_dft(
+                        data, monitor, c, freqs
+                    )
+                raw[c] = geometry._apply_modal_projection_spatial_phase(
+                    c, sampled[c][idx], frequency, first
+                )
             if context.is_3d:
-                coeff, residual, cond, neff, diag = _project_3d_group_at_monitor(
-                    spec,
-                    monitor,
-                    idx,
-                    frequency,
-                    f_mode,
+                fields = colocation._colocate_field_components_to_projection_3d(
+                    data, monitor, raw, first
                 )
-                values["plus"][idx], values["minus"][idx] = coeff[:2]
-                values["projection_residual"][idx] = residual
-                values["condition_number"][idx] = cond
-                values["mode_neff"][idx] = neff
-                for key in (
-                    "projection_residual_e",
-                    "projection_residual_h",
-                    "projection_residual_balanced",
-                    "projected_signed_power",
-                ):
-                    values[key][idx] = float(
-                        diag.get(key.removeprefix("projection_"), np.nan)
-                    )
-                values["projection_e_scale"][idx] = np.complex128(
-                    diag.get("e_scale", np.nan + 0.0j)
+                pairs, residual, condition, diag = (
+                    _mp._project_modal_coefficients_3d_group(fields, projections)
                 )
-                values["projection_h_scale"][idx] = np.complex128(
-                    diag.get("h_scale", np.nan + 0.0j)
-                )
-                continue
-
-            proj = _mp._build_port_projection(
-                inputs[monitor.name], spec, monitor, f_mode, projection_cache
-            )
-            proj_components = tuple(
-                proj.get("components", (proj["e_component"], proj["h_component"]))
-            )
-            field_vec = np.concatenate(
-                [
-                    _apply_modal_projection_spatial_phase(
-                        component,
-                        dft_cache[(monitor.name, component)][idx],
-                        frequency,
-                        proj,
-                    )
-                    for component in proj_components
+                conditions = [
+                    float(condition),
+                    *(float(p.get("condition_number", np.nan)) for p in projections),
                 ]
-            )
-            projection_weights = np.asarray(
-                proj.get("projection_weights", np.ones(field_vec.size)),
-                dtype=float,
-            )
-            coeff = proj["pinv"] @ (projection_weights * field_vec)
-            values["plus"][idx], values["minus"][idx] = coeff[:2]
-            values["projection_residual"][idx] = (
-                _modal_projection_reconstruction_residual(field_vec, proj, coeff)
-            )
-            values["condition_number"][idx] = float(
-                proj.get("condition_number", np.nan)
-            )
-            values["mode_neff"][idx] = float(proj.get("mode_neff", np.nan))
-        return values
+                condition = max(
+                    (v for v in conditions if np.isfinite(v)), default=np.nan
+                )
+            else:
+                vector = np.concatenate([raw[c] for c in names])
+                weights = np.asarray(first.get("projection_weights", 1.0), dtype=float)
+                coeff = first["pinv"] @ (weights * vector)
+                residual = _modal_projection_reconstruction_residual(
+                    vector, first, coeff
+                )
+                condition = float(first.get("condition_number", np.nan))
+                pairs = [coeff]
+                diag = {}
 
-    for spec in port_map.values():
-        parts = _mp._mode_components_for_port(spec)
-        main_monitor = monitor_by_name[spec.monitor_name]
-        main = _project_monitor(
-            spec,
-            main_monitor,
-            parts,
-        )
-        port_waves = {
-            "a_plus": main.pop("plus"),
-            "a_minus": main.pop("minus"),
-            **main,
-        }
-        if return_power:
-            port_waves["P_plus"] = np.abs(port_waves["a_plus"]) ** 2
-            port_waves["P_minus"] = np.abs(port_waves["a_minus"]) ** 2
-
-        waves[spec.name] = port_waves
+            for spec, proj, coeff in zip(group, projections, pairs, strict=True):
+                values = waves[spec.name]
+                values["a_plus"][idx], values["a_minus"][idx] = coeff[:2]
+                values["projection_residual"][idx] = residual
+                values["condition_number"][idx] = condition
+                values["mode_neff"][idx] = float(proj.get("mode_neff", np.nan))
+                for name in (*diagnostics, *scales):
+                    diagnostic = name.removeprefix("projection_")
+                    if diagnostic in diag:
+                        values[name][idx] = diag[diagnostic]
+    if return_power:
+        for values in waves.values():
+            for side in ("plus", "minus"):
+                values[f"P_{side}"] = np.abs(values[f"a_{side}"]) ** 2
     return waves
 
 
@@ -532,52 +393,37 @@ def s_parameters(
     frequencies = np.atleast_1d(np.asarray(frequencies, dtype=float))
 
     waves = _extract_port_waves_dft(
-        results_or_sim,
-        ports=port_map.values(),
-        frequencies=frequencies,
+        inputs,
+        port_map.values(),
+        frequencies,
         min_incident_db=min_incident_db,
-        return_power=True,
         mode_strategy=mode_strategy,
     )
-
     output_ports = _normalize_output_port_names(output_ports, port_map)
+    flux_checks = _modal_dft_flux_diagnostics(inputs, port_map, waves, frequencies)
 
-    source_spec = port_map[source_port]
-    source_incident, _ = _wave_selectors(source_spec, is_3d=context.is_3d)
-    a_incident = np.asarray(
-        waves[source_port][f"a_{source_incident}"],
-        dtype=np.complex128,
-    )
-    max_incident = float(np.max(np.abs(a_incident))) if a_incident.size else 0.0
-    rel_floor = max_incident * (10.0 ** (float(min_incident_db) / 20.0))
-    abs_floor = max(1e-18, rel_floor)
-    valid_mask = np.abs(a_incident) >= abs_floor
+    incident, _ = _wave_selectors(port_map[source_port], is_3d=context.is_3d)
+    a_in = np.asarray(waves[source_port]["a_" + incident], dtype=np.complex128)
+    magnitude = np.abs(a_in)
+    peak = float(magnitude.max(initial=0.0))
+    floor = max(1e-18, peak * 10.0 ** (float(min_incident_db) / 20.0))
+    valid_mask = magnitude >= floor
+    divide = valid_mask & (magnitude > 1e-18)
 
-    scattered_waves = {}
-    s_matrix = {}
-    for out_port in output_ports:
-        out_spec = port_map[out_port]
-        _, scattered = _wave_selectors(out_spec, is_3d=context.is_3d)
-        b_out = np.asarray(
-            waves[out_port][f"a_{scattered}"],
-            dtype=np.complex128,
-        )
-        scattered_waves[out_port] = b_out
-        ratio = _safe_ratio(b_out, a_incident)
-        ratio = np.where(valid_mask, ratio, 0.0 + 0.0j)
-        s_matrix[(out_port, source_port)] = ratio
-
-    p_in = np.abs(a_incident) ** 2
+    p_in = magnitude**2
     p_guided_out = np.zeros_like(p_in, dtype=float)
-    for out_port in output_ports:
-        p_guided_out += np.abs(scattered_waves[out_port]) ** 2
-    power_sum = p_guided_out / np.maximum(p_in, 1e-18)
-    loss_est = 1.0 - power_sum
-    power_sum = np.where(valid_mask, power_sum, np.nan)
-    loss_est = np.where(valid_mask, loss_est, np.nan)
-
+    scattered_waves, s_matrix = {}, {}
+    for name in output_ports:
+        _, side = _wave_selectors(port_map[name], is_3d=context.is_3d)
+        wave = np.asarray(waves[name]["a_" + side], dtype=np.complex128)
+        scattered_waves[name] = wave
+        p_guided_out += flux_checks[name]["P_" + side]
+        s_matrix[name, source_port] = np.divide(
+            wave, a_in, out=np.zeros_like(wave), where=divide
+        )
+    power_sum = np.where(valid_mask, p_guided_out / np.maximum(p_in, 1e-18), np.nan)
     diagnostics = {
-        "frequencies": np.asarray(frequencies, dtype=float),
+        "frequencies": frequencies,
         "source_port": source_port,
         "output_ports": output_ports,
         "mode_strategy": str(mode_strategy).lower(),
@@ -585,7 +431,7 @@ def s_parameters(
         "P_in": p_in,
         "P_guided_out": p_guided_out,
         "power_sum": power_sum,
-        "loss_est": loss_est,
+        "loss_est": 1.0 - power_sum,
         "valid_mask": valid_mask,
         "condition_numbers": {
             name: {
@@ -593,16 +439,10 @@ def s_parameters(
             }
             for name, data in waves.items()
         },
-        "monitor_flux_checks": _modal_dft_flux_diagnostics(
-            inputs, port_map, waves, frequencies
-        ),
+        "monitor_flux_checks": flux_checks,
         "scattered_waves": scattered_waves,
     }
-    return SParameterResult(
-        s_matrix=s_matrix,
-        frequencies=np.asarray(frequencies, dtype=float),
-        diagnostics=diagnostics,
-    )
+    return SParameterResult(s_matrix, frequencies, diagnostics)
 
 
 def _resample_real_vector(freq_src, values_src, freq_dst):
@@ -627,59 +467,38 @@ def _modal_dft_flux_diagnostics(inputs, port_map, waves, frequencies):
     for name, spec in port_map.items():
         wave = waves.get(name, {})
 
-        def _wave_power(power_key, amplitude_key, wave=wave):
-            if power_key in wave:
-                power = np.asarray(wave[power_key], dtype=float)
-            elif amplitude_key in wave:
-                amplitude = np.asarray(wave[amplitude_key], dtype=np.complex128)
-                power = np.abs(amplitude) ** 2
-            else:
-                power = np.asarray([], dtype=float)
-            if power.size != freqs.size:
-                return np.full(freqs.shape, np.nan, dtype=float)
-            return power
-
-        p_plus = _wave_power("P_plus", "a_plus")
-        p_minus = _wave_power("P_minus", "a_minus")
-        modal_sum = p_plus + p_minus
-        modal_net = p_plus - p_minus
-
+        powers = {}
+        for side in ("plus", "minus"):
+            power = wave.get("P_" + side)
+            if power is None:
+                power = (
+                    np.abs(np.asarray(wave.get("a_" + side, ()), dtype=complex)) ** 2
+                )
+            powers[side] = np.asarray(power, dtype=float)
+        p_plus, p_minus = powers["plus"], powers["minus"]
+        modal_sum, modal_net = p_plus + p_minus, p_plus - p_minus
         data = inputs.get(spec.monitor_name)
-        incident_selector, scattered_selector = _wave_selectors(
-            spec, is_3d=bool(data and data.is_3d)
+        incident, scattered = _wave_selectors(spec, is_3d=bool(data and data.is_3d))
+        selected_modal_net = powers[scattered] - powers[incident]
+        monitor_flux = (
+            _resample_real_vector(data.frequencies, data.fields["flux"], freqs)
+            if data is not None and "flux" in data.fields
+            else np.full(freqs.shape, np.nan)
         )
-        if scattered_selector == "plus":
-            selected_power = p_plus
-            rejected_power = p_minus
-        else:
-            selected_power = p_minus
-            rejected_power = p_plus
-        selected_modal_net = selected_power - rejected_power
-
-        def _flux_for_monitor(monitor_name):
-            monitor_data = inputs.get(monitor_name)
-            if monitor_data is None or "flux" not in monitor_data.fields:
-                return np.full(freqs.shape, np.nan, dtype=float)
-            return _resample_real_vector(
-                monitor_data.frequencies, monitor_data.fields["flux"], freqs
-            )
-
-        monitor_flux = _flux_for_monitor(spec.monitor_name)
-        entry = {
+        diagnostics[name] = {
             "monitor": spec.monitor_name,
             "monitor_flux": monitor_flux,
-            "incident_wave": incident_selector,
-            "scattered_wave": scattered_selector,
+            "incident_wave": incident,
+            "scattered_wave": scattered,
             "P_plus": p_plus,
             "P_minus": p_minus,
             "P_modal_sum": modal_sum,
             "P_modal_net": modal_net,
-            "P_selected": selected_power,
-            "P_rejected": rejected_power,
+            "P_selected": powers[scattered],
+            "P_rejected": powers[incident],
             "P_selected_modal_net": selected_modal_net,
             "flux_minus_modal_net": monitor_flux - modal_net,
             "flux_minus_selected_modal_net": monitor_flux - selected_modal_net,
             "abs_flux_minus_modal_sum": np.abs(monitor_flux) - modal_sum,
         }
-        diagnostics[name] = entry
     return diagnostics

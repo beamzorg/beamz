@@ -199,8 +199,21 @@ def test_native_tensor_media_match_jax(kind, grid_kind, monkeypatch):
     actual = sim.advance(
         state=state, num_steps=40, backend="cuda_streamed", performance=False
     ).state
-    # One pole region; the other medium is a static tensor (inverse only).
-    assert calls["advance_poles"] >= 1 and calls["apply_inverse"] >= 2, calls
+    assert calls["advance_poles"] >= 1, calls
+    if kind == "diagonal":
+        # Diagonal permeability belongs in the Yee coefficients. Applying
+        # another inverse after the H step would account for it twice.
+        assert program.dispersion.anisotropic.magnetic is None
+        assert calls["apply_inverse"] == calls["advance_poles"], calls
+        for axis in "xyz":
+            mu = np.asarray(getattr(program.grid, "mu_h" + axis))
+            source = np.asarray(getattr(program.coefficients, "h_source_" + axis))
+            assert mu.max() > 1.0
+            np.testing.assert_allclose(
+                source * mu, program.config.dt / bz.MU_0, rtol=2e-6
+            )
+    else:
+        assert calls["apply_inverse"] >= 2, calls
     for name in (*FIELDS, "polarization"):
         expected = _flat(getattr(reference, name))
         result = _flat(getattr(actual, name))

@@ -18,6 +18,37 @@ from beamz._region_array import TILE_BYTES, RegionArray, broadcast_base, flat_ti
 BLOCK_SIZE = 32
 
 
+def _with_electric(coeffs: Any, decays: Sequence, sources: Sequence) -> Any:
+    return coeffs._replace(**{
+        f"e_{kind}_{axis}": value
+        for kind, values in (("decay", decays), ("source", sources))
+        for axis, value in zip("xyz", values, strict=True)
+    })
+
+
+def _pack_epsilon(epsilon: tuple, dt: float, coefficient_table: Any, max_bytes: int):
+    """Lower the single shared permittivity pool once, even for multiple supports."""
+    from beamz.const import EPS_0
+
+    packed = pack_material_blocks(epsilon, max_bytes=max_bytes, host=True)
+    if packed is None:
+        return None
+    pools, headers = packed
+    table = coefficient_table(
+        np.ascontiguousarray(pools[0], dtype=np.float32), np.float32(dt), np.float32(EPS_0)
+    )
+    return table, headers
+
+
+def _pool_indices(codes: Any, size: int):
+    """Expand headers or unpack little-endian IDs in the original flat cell order."""
+    if codes.ndim == 1:
+        return jnp.asarray(codes).view(jnp.uint8)[:size]
+    linear = jnp.arange(size, dtype=jnp.int32)
+    header = codes.reshape(-1)[linear // BLOCK_SIZE]
+    return jnp.where(header < 0, ~header, header + linear % BLOCK_SIZE)
+
+
 def differentiable_coefficients(coeffs, state):
     """Expand native lossless encodings before the existing material adjoint.
 
@@ -30,13 +61,7 @@ def differentiable_coefficients(coeffs, state):
         if codes.dtype != jnp.int32 or codes.ndim not in (1, 2):
             continue
         field = getattr(state, "e" + c)
-        linear = jnp.arange(field.size, dtype=jnp.int32)
-        if codes.ndim == 2:
-            header = codes.reshape(-1)[linear >> 5]
-            index = jnp.where(header < 0, ~header, header + (linear & 31))
-        else:
-            word = codes.astype(jnp.uint32)[linear >> 2]
-            index = (word >> (8 * (linear & 3))) & 255
+        index = _pool_indices(codes, field.size)
         pool = getattr(coeffs, "e_decay_" + c)
         changes["e_source_" + c] = pool[index].reshape(field.shape)
         changes["e_decay_" + c] = jnp.float32(1)

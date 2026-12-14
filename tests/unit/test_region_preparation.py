@@ -28,6 +28,20 @@ def test_sample_matches_global_at_boundaries_and_regions(component):
     )
 
 
+def test_high_padding_reads_the_last_cell_without_a_spurious_lower_neighbor():
+    shape = (5, 4, 3)
+    reads = []
+
+    def read(index):
+        reads.append(index)
+        return np.full((1, 1, 1), 12, dtype=np.float32)
+
+    grid = RegionArray(shape, np.dtype(np.float32), read)
+    recipe = sample_material(grid, "Ex", (8, 7, 3))
+    np.testing.assert_array_equal(recipe[-2:, -2:, -1], np.full((2, 2), 12))
+    assert reads == [(slice(4, 5), slice(3, 4), slice(2, 3))]
+
+
 @pytest.mark.parametrize("lossy", [False, True])
 def test_coefficient_recipe_matches_eager(lossy):
     rng = np.random.default_rng(9)
@@ -173,6 +187,21 @@ with native_cpu_backend():
                 final = sim.advance(state=first.state, num_steps=6, backend=backend, sharding=cfg, performance=False)
             assert_state_close(reference, final.state)
 print("public mode source/monitor preparation and continuation passed")
+
+# With PEC even the zero loss is a lazy sample recipe. Neither validating
+# reverse mode nor placing its fixed electric coefficients may expand it.
+from tests.integration.test_differentiable_simulation import make_simulation, _with_conductivity
+sim, eps = make_simulation(cpml=False, monitors=True, sources=True)
+sim = _with_conductivity(sim, 0)
+cfg = dict(axis="x", num_devices=2, backend="cpu")
+with patch.object(RegionArray, "__array__", side_effect=AssertionError("global materialization")):
+    solver = sim.differentiable(backend="jax", checkpoint_interval=3, sharding=cfg)
+    assert isinstance(solver.program.grid.sig_x, RegionArray)
+    fixed = solver.coefficients()
+    bound = solver.coefficients(solver.prepare_permittivity(eps))
+    for axis in "xyz":
+        key = "e_permittivity_" + axis
+        np.testing.assert_array_equal(getattr(fixed, key), getattr(bound, key))
 """,
         ],
         env=dict(
@@ -245,6 +274,27 @@ def test_native_energy_material_runs_join_across_bounded_reads(monkeypatch):
     np.testing.assert_array_equal(packed["values"], [1, 3, 5])
     np.testing.assert_array_equal(packed["ends"], [23, 36, 60])
     assert packed["ends"].dtype == np.int32
+
+
+def test_material_comparisons_keep_scalar_precision_and_bound_recipe_reads(monkeypatch):
+    from beamz.design.discretization import _allclose_bounded, _has_cross_terms
+
+    monkeypatch.setattr("beamz._region_array.TILE_BYTES", 64)
+    values = np.ones((5, 6, 8), np.float32)
+
+    def read(index):
+        block = values[index]
+        assert block.nbytes <= 64
+        return block
+
+    samples = RegionArray(values.shape, values.dtype, read)
+    for target in (1.00001, np.float32(1.00001), 1.01):
+        expected = np.allclose(values, np.asarray(target))
+        assert _allclose_bounded(samples, target) == expected
+    tensor = np.zeros((6, *values.shape), np.float32)
+    tensor[-1, -1, -1, -1] = 1e-10
+    assert not _has_cross_terms((tensor,))
+    assert _has_cross_terms((tensor,), dtype=np.float64)
 
 
 def test_region_basic_negative_and_strided_slices():

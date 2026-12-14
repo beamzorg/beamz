@@ -247,7 +247,6 @@ struct MstepCoreField {
   float *data;
   int row, plane;
 };
-#if BEAMZ_CUDA_MSTEP_INPLACE_EDGES || BEAMZ_CUDA_MSTEP_FULL_INTERMEDIATES
 struct MstepPublicationView {
   float *fields[6];
   const int *slots;
@@ -255,6 +254,7 @@ struct MstepPublicationView {
   const int *bounds;
   int qy, qx, mask_x, spare;
 };
+#if BEAMZ_CUDA_MSTEP_INPLACE_EDGES
 MstepPublicationView MakeMstepPublicationView(
     const BeamzBuffer *fields, const BeamzBuffer &slots,
     const BeamzBuffer &masks, const BeamzBuffer &bounds) {
@@ -271,6 +271,8 @@ MstepPublicationView MakeMstepPublicationView(
   return result;
 }
 
+#endif
+
 __device__ __forceinline__ bool MstepOwnsCoreCell(
     const MstepPublicationView &publication, int z, int y, int x) {
   if (z < publication.bounds[0] || z >= publication.bounds[1]) return false;
@@ -278,7 +280,7 @@ __device__ __forceinline__ bool MstepOwnsCoreCell(
   const int quadrant = ((y & 15) >= 8 ? 2 : 0) + ((x & 31) >= 16 ? 1 : 0);
   return (mask & (1 << quadrant)) != 0;
 }
-#endif
+
 struct MstepPackedCoreView {
   MstepCoreField input[6], output[6];
   const uint32_t *codes[3];
@@ -537,18 +539,6 @@ __global__ __launch_bounds__(MstepTile<X,Y>::threads, 1) void MstepPackedColumnC
 #include "mstep_register.cuh"
 #endif
 
-template <int Phase, bool Packed, bool HasMetallicEdges,
-          int ActiveAxes>
-__device__ __forceinline__ void MstepUniformEdgeComponents(
-    const BeamzLaunch &launch, int z, int y, int x) {
-  UpdateComponent<Phase, 0, true, 0, HasMetallicEdges, true,
-                  Packed, true, false, ActiveAxes>(launch, z, y, x);
-  UpdateComponent<Phase, 1, true, 0, HasMetallicEdges, true,
-                  Packed, true, false, ActiveAxes>(launch, z, y, x);
-  UpdateComponent<Phase, 2, true, 0, HasMetallicEdges, true,
-                  Packed, true, false, ActiveAxes>(launch, z, y, x);
-}
-
 template <int Phase, bool Cpml, bool Packed, bool UniformCpml = false,
           bool HasMetallicEdges = true>
 __global__ void MstepEdgePhase(const __grid_constant__ BeamzLaunch launch,
@@ -581,7 +571,10 @@ __global__ void MstepEdgePhase(const __grid_constant__ BeamzLaunch launch,
     // Only proven-inactive axes bypass the recurrence. Included axes retain
     // CorrectCpml's own staggered-extent, precision and packed-index checks.
 #define BEAMZ_MSTEP_AXIS_CASE(mask) \
-    case mask: MstepUniformEdgeComponents<Phase, Packed, HasMetallicEdges, mask>(launch, z, y, x); break
+    case mask: \
+      YeeUpdate<Phase, true, 0, Packed, HasMetallicEdges, true, true, mask>::Apply( \
+          launch, z, y, x); \
+      break
     switch (axes) {
       BEAMZ_MSTEP_AXIS_CASE(0);
       BEAMZ_MSTEP_AXIS_CASE(1);
@@ -611,22 +604,15 @@ __global__ void MstepEdgePhase(const __grid_constant__ BeamzLaunch launch,
                            launch.outputs[2].dims[2]) - low;
     if (z >= low && y >= low && x >= low &&
         z < high_z && y < high_y && x < high_x) {
-      UpdateComponent<Phase, 0, false, 0, false, false, Packed, true>(launch, z, y, x);
-      UpdateComponent<Phase, 1, false, 0, false, false, Packed, true>(launch, z, y, x);
-      UpdateComponent<Phase, 2, false, 0, false, false, Packed, true>(launch, z, y, x);
+      YeeUpdate<Phase, false, 0, Packed, false, false, true>::Apply(launch, z, y, x);
       return;
     }
   }
 #endif
-  UpdateComponent<Phase, 0, Cpml, 0, HasMetallicEdges, UniformCpml, Packed, true>(launch, z,
-                                                                    y, x);
-  UpdateComponent<Phase, 1, Cpml, 0, HasMetallicEdges, UniformCpml, Packed, true>(launch, z,
-                                                                    y, x);
-  UpdateComponent<Phase, 2, Cpml, 0, HasMetallicEdges, UniformCpml, Packed, true>(launch, z,
-                                                                    y, x);
+  YeeUpdate<Phase, Cpml, 0, Packed, HasMetallicEdges, UniformCpml, true>::Apply(
+      launch, z, y, x);
 }
 
-#if BEAMZ_CUDA_MSTEP_INPLACE_EDGES || BEAMZ_CUDA_MSTEP_FULL_INTERMEDIATES
 template <int Phase, bool Cpml, bool Packed, bool UniformCpml, bool CopyCore, bool HasMetallicEdges = true, int CoefficientLayout = 0>
 __global__ void MstepFullEdgePhase(
     const __grid_constant__ BeamzLaunch launch,
@@ -660,137 +646,80 @@ __global__ void MstepFullEdgePhase(
   // The core kernel has already finished all reads of the frozen input bank.
   // During each edge phase only this family is written; every neighbour read
   // is from the opposite family and therefore cannot race another row here.
-  UpdateComponent<Phase, 0, Cpml, 0, HasMetallicEdges, UniformCpml, Packed, false, false, -1, CoefficientLayout>(launch, z, y, x);
-  UpdateComponent<Phase, 1, Cpml, 0, HasMetallicEdges, UniformCpml, Packed, false, false, -1, CoefficientLayout>(launch, z, y, x);
-  UpdateComponent<Phase, 2, Cpml, 0, HasMetallicEdges, UniformCpml, Packed, false, false, -1, CoefficientLayout>(launch, z, y, x);
+  YeeUpdate<Phase, Cpml, 0, Packed, HasMetallicEdges, UniformCpml, false, -1,
+            CoefficientLayout>::Apply(launch, z, y, x);
 }
 
-#if BEAMZ_CUDA_MSTEP_FULL_EDGE_TYPED
-template <bool CopyCore, bool HasMetallicEdges>
-void LaunchMstepTypedFullEdge(
-    cudaStream_t stream, const BeamzLaunch &launch, const BeamzBuffer &cells,
-    int ny, int nx, int blocks, const MstepIndexDecode &decode,
-    const MstepPublicationView &publication) {
-#if BEAMZ_CUDA_MSTEP_FULL_EDGE_COEFFICIENTS
-  if (launch.phase == 0) {
-    bool scalar = true;
-    for (int material = 6; material < 12; ++material)
-      scalar &= launch.inputs[material].rank == 0 &&
-                launch.inputs[material].element_type == kBeamzF32;
-    if (scalar) {
-      MstepFullEdgePhase<0, true, false, true, CopyCore, HasMetallicEdges, -1>
-          <<<blocks, 256, 0, stream>>>(launch, cells, ny, nx, decode, publication);
-      return;
-    }
-  } else if (launch.inputs[9].element_type == kBeamzS32) {
-    const int layout = launch.inputs[9].rank;
-    bool homogeneous = layout == 1 || layout == 2;
-    for (int c = 0; c < 3; ++c)
-      homogeneous &= launch.inputs[9 + c].rank == layout &&
-          launch.inputs[9 + c].element_type == kBeamzS32 &&
-          launch.inputs[6 + c].rank == 1 &&
-          launch.inputs[6 + c].element_type == kBeamzF32 &&
-          launch.inputs[6 + c].dims[0] > 0 &&
-          launch.inputs[6 + c].dims[0] <= INT32_MAX;
-    if (homogeneous && layout == 1) {
-      MstepFullEdgePhase<1, true, true, true, CopyCore, HasMetallicEdges, 1>
-          <<<blocks, 256, 0, stream>>>(launch, cells, ny, nx, decode, publication);
-      return;
-    }
-    if (homogeneous && layout == 2) {
-      MstepFullEdgePhase<1, true, true, true, CopyCore, HasMetallicEdges, 2>
-          <<<blocks, 256, 0, stream>>>(launch, cells, ny, nx, decode, publication);
-      return;
-    }
-  }
-#endif
-  if (launch.phase == 0)
-    MstepFullEdgePhase<0, true, false, true, CopyCore, HasMetallicEdges>
-        <<<blocks, 256, 0, stream>>>(launch, cells, ny, nx, decode, publication);
-  else if (launch.inputs[9].element_type == kBeamzS32)
-    MstepFullEdgePhase<1, true, true, true, CopyCore, HasMetallicEdges>
-        <<<blocks, 256, 0, stream>>>(launch, cells, ny, nx, decode, publication);
-  else
-    MstepFullEdgePhase<1, true, false, true, CopyCore, HasMetallicEdges>
-        <<<blocks, 256, 0, stream>>>(launch, cells, ny, nx, decode, publication);
-}
+// All queues select exactly one phase, material representation and CPML
+// specialization. Compact and full kernels keep distinct parameter lists.
+enum class MstepEdgeMode { Compact, Full, Publish };
 
-template <bool CopyCore, bool HasMetallicEdges>
-void LaunchMstepUniformFullEdge(
-    cudaStream_t stream, const BeamzLaunch &launch, const BeamzBuffer &cells,
-    int ny, int nx, int blocks, const MstepIndexDecode &decode,
-    const MstepPublicationView &publication) {
-  LaunchMstepTypedFullEdge<CopyCore, HasMetallicEdges>(
-      stream, launch, cells, ny, nx, blocks, decode, publication);
-}
-#endif
+template <MstepEdgeMode Mode>
+struct MstepEdgeQueue {
+  cudaStream_t stream;
+  const BeamzLaunch &launch;
+  const BeamzBuffer &cells;
+  int ny, nx;
+  MstepPublicationView publication{};
+  static constexpr bool compact = Mode == MstepEdgeMode::Compact;
+  static constexpr bool typed = compact ? BEAMZ_CUDA_MSTEP_EDGE_SPECIALIZE
+                                        : BEAMZ_CUDA_MSTEP_FULL_EDGE_TYPED;
 
-template <bool CopyCore>
-cudaError_t LaunchMstepFullEdge(
-    cudaStream_t stream, const BeamzLaunch &launch, const BeamzBuffer &cells,
-    int ny, int nx, const MstepPublicationView &publication) {
-  if (!cells.dims[0]) return cudaSuccess;
-  const int blocks = (cells.dims[0] + 255) / 256;
-  const auto decode = MakeMstepIndexDecode(ny, nx);
-  if (launch.uniform_cpml_thickness > 0) {
-#if BEAMZ_CUDA_MSTEP_FULL_EDGE_TYPED
-    if (launch.metallic_edges)
-      LaunchMstepUniformFullEdge<CopyCore, true>(
-          stream, launch, cells, ny, nx, blocks, decode, publication);
+  template <int Phase, bool Packed, bool Cpml, bool Uniform = false,
+            bool Metallic = true, int Layout = 0>
+  void Submit() const {
+    const int blocks = (cells.dims[0] + 255) / 256;
+    const auto decode = MakeMstepIndexDecode(ny, nx);
+    if constexpr (compact)
+      MstepEdgePhase<Phase, Cpml, Packed, Uniform, Metallic>
+          <<<blocks, 256, 0, stream>>>(launch, cells, ny, nx, decode);
     else
-      LaunchMstepUniformFullEdge<CopyCore, false>(
-          stream, launch, cells, ny, nx, blocks, decode, publication);
-#else
-    if (launch.phase == 0)
-      MstepFullEdgePhase<0, true, false, true, CopyCore>
-          <<<blocks, 256, 0, stream>>>(launch, cells, ny, nx, decode, publication);
-    else if (launch.inputs[9].element_type == kBeamzS32)
-      MstepFullEdgePhase<1, true, true, true, CopyCore>
-          <<<blocks, 256, 0, stream>>>(launch, cells, ny, nx, decode, publication);
-    else
-      MstepFullEdgePhase<1, true, false, true, CopyCore>
-          <<<blocks, 256, 0, stream>>>(launch, cells, ny, nx, decode, publication);
-#endif
-  } else if (launch.phase == 0) {
-    if (launch.nterms)
-      MstepFullEdgePhase<0, true, false, false, CopyCore>
-          <<<blocks, 256, 0, stream>>>(launch, cells, ny, nx, decode, publication);
-    else
-      MstepFullEdgePhase<0, false, false, false, CopyCore>
-          <<<blocks, 256, 0, stream>>>(launch, cells, ny, nx, decode, publication);
-  } else if (launch.inputs[9].element_type == kBeamzS32) {
-    if (launch.nterms)
-      MstepFullEdgePhase<1, true, true, false, CopyCore>
-          <<<blocks, 256, 0, stream>>>(launch, cells, ny, nx, decode, publication);
-    else
-      MstepFullEdgePhase<1, false, true, false, CopyCore>
-          <<<blocks, 256, 0, stream>>>(launch, cells, ny, nx, decode, publication);
-  } else {
-    if (launch.nterms)
-      MstepFullEdgePhase<1, true, false, false, CopyCore>
-          <<<blocks, 256, 0, stream>>>(launch, cells, ny, nx, decode, publication);
-    else
-      MstepFullEdgePhase<1, false, false, false, CopyCore>
+      MstepFullEdgePhase<Phase, Cpml, Packed, Uniform,
+                         Mode == MstepEdgeMode::Publish, Metallic, Layout>
           <<<blocks, 256, 0, stream>>>(launch, cells, ny, nx, decode, publication);
   }
-  return cudaGetLastError();
-}
-#endif
 
-#if BEAMZ_CUDA_MSTEP_EDGE_SPECIALIZE
-template <int Phase, bool Packed, bool HasMetallicEdges>
-void LaunchMstepUniformEdge(cudaStream_t stream, const BeamzLaunch &launch,
-                           const BeamzBuffer &cells, int ny, int nx, int blocks) {
-  MstepEdgePhase<Phase, true, Packed, true, HasMetallicEdges>
-      <<<blocks, 256, 0, stream>>>(launch, cells, ny, nx, MakeMstepIndexDecode(ny, nx));
-}
+  template <int Phase, bool Packed, bool Metallic>
+  void Uniform() const {
+    if constexpr (!compact && typed && BEAMZ_CUDA_MSTEP_FULL_EDGE_COEFFICIENTS) {
+      if constexpr (Phase == 0) {
+        bool scalar = true;
+        for (int i = 6; i < 12; ++i)
+          scalar &= launch.inputs[i].rank == 0 && launch.inputs[i].element_type == kBeamzF32;
+        if (scalar) return Submit<Phase, Packed, true, true, Metallic, -1>();
+      } else if constexpr (Packed) {
+        const int layout = launch.inputs[9].rank;
+        bool homogeneous = true;
+        for (int c = 0; c < 3; ++c) {
+          const auto &codes = launch.inputs[9 + c];
+          const auto &table = launch.inputs[6 + c];
+          homogeneous &= codes.rank == layout && codes.element_type == kBeamzS32 &&
+              table.rank == 1 && table.element_type == kBeamzF32 &&
+              table.dims[0] > 0 && table.dims[0] <= INT32_MAX;
+        }
+        if (homogeneous && layout == 1) return Submit<Phase, Packed, true, true, Metallic, 1>();
+        if (homogeneous && layout == 2) return Submit<Phase, Packed, true, true, Metallic, 2>();
+      }
+    }
+    Submit<Phase, Packed, true, true, Metallic>();
+  }
 
-template <int Phase, bool Packed>
-void LaunchMstepUniformEdge(cudaStream_t stream, const BeamzLaunch &launch,
-                           const BeamzBuffer &cells, int ny, int nx, int blocks) {
-  if (launch.metallic_edges)
-    LaunchMstepUniformEdge<Phase, Packed, true>(stream, launch, cells, ny, nx, blocks);
-  else
-    LaunchMstepUniformEdge<Phase, Packed, false>(stream, launch, cells, ny, nx, blocks);
-}
-#endif
+  template <int Phase, bool Packed>
+  void Dispatch() const {
+    if (launch.uniform_cpml_thickness > 0) {
+      if constexpr (typed)
+        if (!launch.metallic_edges) return Uniform<Phase, Packed, false>();
+      return Uniform<Phase, Packed, true>();
+    }
+    if (launch.nterms) return Submit<Phase, Packed, true>();
+    Submit<Phase, Packed, false>();
+  }
+
+  cudaError_t Enqueue() const {
+    if (!cells.dims[0]) return cudaSuccess;
+    if (launch.phase == 0) Dispatch<0, false>();
+    else if (launch.inputs[9].element_type == kBeamzS32) Dispatch<1, true>();
+    else Dispatch<1, false>();
+    return cudaGetLastError();
+  }
+};

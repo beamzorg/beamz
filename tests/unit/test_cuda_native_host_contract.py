@@ -391,7 +391,10 @@ def test_virtual_zero_storage_preserves_negative_zero_and_aliases():
 
 @pytest.mark.parametrize("axis", [0, 1, 2])
 def test_shard_recorder_rows_use_local_stride_and_exclude_halo(axis):
-    from beamz.simulation.cuda.runtime.native_sharding import _local_recorders
+    from beamz.simulation.cuda.runtime.native_sharding import (
+        _local_recorders,
+        _Partition,
+    )
 
     shape = (7, 8, 9)
     local = list(shape)
@@ -411,9 +414,8 @@ def test_shard_recorder_rows_use_local_stride_and_exclude_halo(axis):
         field_interp_weights=(np.empty(0, np.float32), np.ones_like(raw)),
     )
     state = SimpleNamespace(recorded_fields=(np.empty(3), np.empty(3)))
-    plans, outputs, _ = _local_recorders(
-        (recorder,), state, {"ez": shape}, {"ez": local}, axis, 1, 2, 5, 8
-    )
+    part = _Partition({"ez": shape}, axis, shape[axis], 2, 5, 1)
+    plans, outputs, _ = _local_recorders((recorder,), state, part, 8)
     np.testing.assert_array_equal(outputs[0][1], rows)
     np.testing.assert_array_equal(outputs[1][1], np.arange(rows.size))
     np.testing.assert_array_equal(plans[0][3][:, 0], expected.ravel())

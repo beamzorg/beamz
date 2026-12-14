@@ -7,16 +7,10 @@ from typing import Any
 
 import numpy as np
 
-from beamz.analysis.data import AnalysisData, static_fields
-from beamz.const import µm
+from beamz import lattice
 from beamz.devices.modes.fields import _normalize_profiles
-from beamz.lattice import (
-    component_coordinates_3d_um,
-    component_coordinates_rectilinear,
-    normal_plane_wave_transfer,
-)
 
-from .geometry import _monitor_component_plane_coords_3d, _plane_axes_for_port_axis
+from . import geometry
 
 
 def _interpolate_plane_matrix_2d(
@@ -57,11 +51,8 @@ def _colocate_monitor_component_matrix_3d(
     target0: np.ndarray,
     target1: np.ndarray,
 ) -> np.ndarray:
-    src0, src1 = _monitor_component_plane_coords_3d(
-        sim,
-        monitor,
-        component,
-        axis,
+    src0, src1 = geometry._monitor_component_plane_coords_3d(
+        sim, monitor, component, axis
     )
     data = np.asarray(values, dtype=np.complex128)
     if data.ndim == 1:
@@ -75,19 +66,14 @@ def _colocate_monitor_component_matrix_3d(
         raise ValueError(
             f"Component '{component}' has {data.shape[1]} samples but expected {n_src} from monitor geometry."
         )
-    out = np.empty(
-        (data.shape[0], int(len(target0) * len(target1))), dtype=np.complex128
-    )
-    for idx in range(data.shape[0]):
-        plane = data[idx].reshape(src0.size, src1.size)
-        interp = _interpolate_plane_matrix_2d(
-            plane,
-            src0,
-            src1,
-            target0,
-            target1,
-        )
-        out[idx, :] = interp.reshape(-1)
+    if np.array_equal(src0, target0) and np.array_equal(src1, target1):
+        return data.copy()
+    out = np.empty((len(data), len(target0) * len(target1)), dtype=np.complex128)
+    for result, samples in zip(out, data, strict=True):
+        plane = samples.reshape(src0.size, src1.size)
+        result[:] = _interpolate_plane_matrix_2d(
+            plane, src0, src1, target0, target1
+        ).ravel()
     return out
 
 
@@ -105,91 +91,45 @@ def _colocate_field_components_to_projection_3d(
             name: np.asarray(value, dtype=np.complex128)
             for name, value in field_components.items()
         }
+    target0, target1 = (
+        np.asarray(target0, dtype=float),
+        np.asarray(target1, dtype=float),
+    )
     colocated = {}
     for name, value in field_components.items():
-        arr = np.asarray(value, dtype=np.complex128)
-        was_vector = arr.ndim == 1
-        if was_vector:
-            arr = arr[None, :]
         interp = _colocate_monitor_component_matrix_3d(
-            sim,
-            monitor,
-            name,
-            arr,
-            axis=str(axis),
-            target0=np.asarray(target0, dtype=np.float64),
-            target1=np.asarray(target1, dtype=np.float64),
+            sim, monitor, name, value, axis=str(axis), target0=target0, target1=target1
         )
-        colocated[name] = interp[0] if was_vector else interp
+        colocated[name] = interp[0] if np.ndim(value) == 1 else interp
     return colocated
 
 
-def _component_index_plane_coords_3d(sim, component, index, axis):
-    if isinstance(sim, AnalysisData):
-        grid_shape = sim.coordinates.fields.grid_shape
-        grid = sim.coordinates.grid
-    else:
-        fields = static_fields(sim)
-        grid = getattr(fields, "geometry", None)
-        grid_shape = getattr(fields, "grid_shape", None)
-        if grid_shape is None:
-            grid_shape = np.asarray(fields.permittivity).shape
-    if grid is None or grid.metric_kind == "isotropic_uniform":
-        coords = {
-            name: values * float(µm)
-            for name, values in component_coordinates_3d_um(
-                component,
-                tuple(int(v) for v in grid_shape),
-                float(sim.resolution / µm),
-            ).items()
-        }
-    else:
-        coords = component_coordinates_rectilinear(component, grid)
-    axis0, axis1 = _plane_axes_for_port_axis(axis)
-    axis_indices = {"z": index[0], "y": index[1], "x": index[2]}
-    coord0 = np.asarray(coords[axis0][axis_indices[axis0]], dtype=np.float64)
-    coord1 = np.asarray(coords[axis1][axis_indices[axis1]], dtype=np.float64)
-    return coord0.reshape(-1), coord1.reshape(-1)
-
-
-def _discrete_mode_projection_grids_3d(
-    sim,
-    discrete_mode,
-    profiles,
-    *,
-    monitor,
-    axis,
-    components,
-    analysis_coords0,
-    analysis_coords1,
-):
-    del monitor
-    grids = {}
+def _discrete_mode_samples(
+    sim: Any, mode: Any, profiles: Mapping, axis: str, components: tuple, targets: tuple
+) -> dict[str, np.ndarray]:
+    grid = geometry._analysis_grid(sim)
+    if grid is not None and grid.metric_kind == "isotropic_uniform":
+        grid = None
     samples = {}
     for name in components:
-        if name not in profiles:
+        index = mode.component_indices.get(name)
+        if name not in profiles or index is None:
             continue
         arr = np.asarray(profiles[name], dtype=np.complex128)
         if arr.ndim == 1:
             arr = arr[:, None]
-        index = discrete_mode.component_indices.get(name)
-        if index is None:
-            continue
-        src0, src1 = _component_index_plane_coords_3d(sim, name, index, axis)
-        rows = min(int(arr.shape[0]), int(src0.size))
-        cols = min(int(arr.shape[1]), int(src1.size))
-        if rows <= 0 or cols <= 0:
-            continue
-        grid = _interpolate_plane_matrix_2d(
-            arr[:rows, :cols],
-            src0[:rows],
-            src1[:cols],
-            np.asarray(analysis_coords0, dtype=np.float64),
-            np.asarray(analysis_coords1, dtype=np.float64),
+        first, second = geometry._indexed_coordinates(sim, name, index, axis, grid)
+        rows, cols = min(len(arr), len(first)), min(arr.shape[1], len(second))
+        if rows and cols:
+            samples[name] = _interpolate_plane_matrix_2d(
+                arr[:rows, :cols], first[:rows], second[:cols], *targets
+            ).ravel()
+    missing = [name for name in components if name not in samples]
+    if missing:
+        raise RuntimeError(
+            "Discrete mode is missing projection components: " + ", ".join(missing)
         )
-        grids[name] = grid
-        samples[name] = grid.reshape(-1)
-    return grids, samples
+    return samples
 
 
 def _sample_modal_basis_normal_3d(
@@ -214,7 +154,7 @@ def _sample_modal_basis_normal_3d(
     """
     sampled = {}
     for name, values in profiles.items():
-        transfer = normal_plane_wave_transfer(
+        transfer = lattice.normal_plane_wave_transfer(
             name,
             axis=axis,
             plane_position=plane_position,

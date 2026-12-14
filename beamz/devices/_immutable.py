@@ -85,6 +85,13 @@ def canonical_tuple(value: Any, *, dtype=float) -> tuple:
     return tuple(dtype(v) for v in value)
 
 
+def _wavevector(value: Any, name: str) -> tuple[float, ...]:
+    vector = tuple(map(float, value))
+    if len(vector) != 3 or not all(np.isfinite(vector)):
+        raise ValueError(f"{name} must contain three finite values in rad/m.")
+    return vector
+
+
 def finite_tuple(value: Any, *, name: str) -> tuple[float, ...]:
     values = tuple(float(item) for item in value)
     if any(not np.isfinite(item) for item in values):
@@ -97,6 +104,41 @@ def nonnegative_finite_extents(value: Any, *, name: str) -> tuple[float, ...]:
     if any(item < 0.0 for item in values):
         raise ValueError(f"{name} must contain non-negative finite extents.")
     return values
+
+
+def normalize_mode_plane(device: Any, name: str) -> None:
+    """Normalize the signed plane shared by ports and modal sources."""
+    center = finite_tuple(device.center, name=f"{name} center")
+    size = nonnegative_finite_extents(device.size, name=f"{name} size")
+    if len(center) != 3 or len(size) != 3:
+        raise ValueError(f"{name} center and size must contain three values.")
+    direction = str(device.direction)
+    if direction not in {"+", "-"}:
+        raise ValueError(f"{name} direction must be '+' or '-'.")
+    if sum(s <= 1e-15 for s in size) != 1:
+        label = "Port" if name == "Port" else "A modal plane"
+        raise ValueError(f"{label} size must contain exactly one zero extent.")
+    object.__setattr__(device, "center", center)
+    object.__setattr__(device, "size", size)
+    object.__setattr__(device, "direction", direction)
+
+
+def normalize_mode_spec(device: Any, name: str) -> None:
+    from beamz.devices.modes.specs import ModeSpec
+
+    spec = immutable_snapshot(device.mode_spec)
+    if not isinstance(spec, ModeSpec):
+        raise TypeError(f"{name} mode_spec must be a ModeSpec.")
+    object.__setattr__(device, "mode_spec", spec)
+
+
+def shifted_center(
+    center: tuple[float, ...], offset: Any, name: str
+) -> tuple[float, ...]:
+    delta = tuple(map(float, offset))
+    if len(delta) != 3:
+        raise ValueError(f"{name} offsets must contain three values.")
+    return tuple(value + shift for value, shift in zip(center, delta, strict=True))
 
 
 def normalize_source_signal(signal: Any, *, name: str = "signal") -> Any:

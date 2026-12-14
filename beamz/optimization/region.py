@@ -23,7 +23,7 @@ class UniformInitializationSpec(Specification):
     value: float = 0.5
 
     def __post_init__(self):
-        if not np.isfinite(self.value) or not 0 <= self.value <= 1:
+        if not 0 <= self.value <= 1:
             raise ValueError("Initialization value must be finite and in [0, 1].")
 
     def create_parameters(self, shape):
@@ -66,11 +66,8 @@ class FilterProject(Specification):
     padding: str = "reflect"
 
     def __post_init__(self):
-        if (
-            not np.isfinite([self.radius, self.beta, self.eta]).all()
-            or self.radius < 0
-            or self.beta <= 0
-            or not 0 < self.eta < 1
+        if not (
+            0 <= self.radius < np.inf and 0 < self.beta < np.inf and 0 < self.eta < 1
         ):
             raise ValueError(
                 "Require radius >= 0, beta > 0, and 0 < eta < 1, all finite."
@@ -84,10 +81,9 @@ class FilterProject(Specification):
             pad = int(np.ceil(radius))
             if spatial_data.ndim not in (2, 3):
                 raise ValueError("FilterProject requires a 2D or 3D density array.")
-            coordinates = np.meshgrid(
-                *([np.arange(-pad, pad + 1)] * spatial_data.ndim), indexing="ij"
-            )
-            distance = np.sqrt(sum(axis**2 for axis in coordinates))
+            # Sum sparse axes so a 3D filter only materializes the final distance grid.
+            axes = np.ogrid[(slice(-pad, pad + 1),) * spatial_data.ndim]
+            distance = np.sqrt(sum(axis**2 for axis in axes))
             kernel = np.maximum(0, 1 - distance / pad)
             kernel /= kernel.sum()
             spatial_data = convolve(
@@ -98,13 +94,8 @@ class FilterProject(Specification):
             )
         # Convolution/projection can overshoot by one float32 ulp at a constant
         # zero/one region. Preserve the transformation's declared density range.
-        return jnp.clip(
-            smoothed_heaviside(
-                spatial_data, self.beta if beta is None else beta, self.eta
-            ),
-            0,
-            1,
-        )
+        beta = self.beta if beta is None else beta
+        return jnp.clip(smoothed_heaviside(spatial_data, beta, self.eta), 0, 1)
 
     __call__ = evaluate
 
@@ -140,14 +131,11 @@ class ErosionDilationPenalty(Specification):
     delta_eta: float = 0.01
 
     def __post_init__(self):
-        if (
-            not np.isfinite(
-                [self.length_scale, self.weight, self.beta, self.delta_eta]
-            ).all()
-            or self.length_scale <= 0
-            or self.weight < 0
-            or self.beta <= 0
-            or not 0 < self.delta_eta < 0.5
+        if not (
+            0 < self.length_scale < np.inf
+            and 0 <= self.weight < np.inf
+            and 0 < self.beta < np.inf
+            and 0 < self.delta_eta < 0.5
         ):
             raise ValueError(
                 "Invalid erosion/dilation length, weight, beta, or threshold."
@@ -204,32 +192,23 @@ class TopologyDesignRegion(Specification):
             or not np.isfinite(self.center).all()
         ):
             raise ValueError("size and center must be xyz triples, with finite center.")
-        if (
-            not np.isfinite(self.size[:2]).all()
-            or min(self.size[:2]) <= 0
-            or np.isnan(self.size[2])
-            or self.size[2] < 0
-        ):
+        x, y, z = self.size
+        if not (0 < x < np.inf and 0 < y < np.inf and z >= 0):
             raise ValueError(
                 "Require finite positive x/y sizes and nonnegative z size."
             )
-        if not np.isfinite(self.pixel_size) or self.pixel_size <= 0:
+        if not 0 < self.pixel_size < np.inf:
             raise ValueError("pixel_size must be finite and positive.")
         if (
             len(self.eps_bounds) != 2
-            or not np.isfinite(self.eps_bounds).all()
-            or not 0 < self.eps_bounds[0] < self.eps_bounds[1]
+            or not 0 < self.eps_bounds[0] < self.eps_bounds[1] < np.inf
         ):
             raise ValueError("Require finite 0 < eps_bounds[0] < eps_bounds[1].")
-        if self.parameterization == "volumetric" and (
-            not np.isfinite(self.size[2]) or self.size[2] <= 0
-        ):
+        if self.parameterization == "volumetric" and not 0 < z < np.inf:
             raise ValueError("Volumetric regions require finite positive z size.")
-        sizes = self.size if self.parameterization == "volumetric" else self.size[:2]
-        cells = np.asarray(sizes) / self.pixel_size
-        if np.any(np.round(cells) < 1) or not np.allclose(
-            cells, np.round(cells), rtol=0, atol=1e-6
-        ):
+        shape = self.params_shape
+        cells = np.asarray(self.size[: len(shape)]) / self.pixel_size
+        if min(shape) < 1 or not np.allclose(cells, shape[::-1], rtol=0, atol=1e-6):
             raise ValueError(
                 "Design-region sizes must be integer multiples of pixel_size."
             )
@@ -240,9 +219,7 @@ class TopologyDesignRegion(Specification):
         if any(not callable(t) for t in self.transformations + self.penalties):
             raise TypeError("Transformations and penalties must be callable.")
 
-        solid, void = fixed_density_masks(
-            self.fixed_solid, self.fixed_void, self.params_shape
-        )
+        solid, void = fixed_density_masks(self.fixed_solid, self.fixed_void, shape)
         object.__setattr__(self, "fixed_solid", solid)
         object.__setattr__(self, "fixed_void", void)
 
@@ -293,4 +270,11 @@ class TopologyDesignRegion(Specification):
             if self.penalty_input == "parameters"
             else self.material_density(params, beta=beta)
         )
-        return sum(penalty(density, self.pixel_size) for penalty in self.penalties)
+        return self._penalty(density)
+
+    def _penalty(self, density: Any) -> Any:
+        return (
+            sum(p(density, self.pixel_size) for p in self.penalties)
+            if self.penalties
+            else 0.0
+        )

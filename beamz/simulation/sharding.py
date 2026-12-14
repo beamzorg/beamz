@@ -14,6 +14,7 @@ import numpy as np
 from jax.core import Tracer
 
 from beamz._region_array import RegionArray, place_region_array
+from beamz.constitutive import _fit_shape
 from beamz.lattice import _FIELD_COMPONENTS
 from beamz.simulation.distributed import MESH_AXIS, field_spec
 from beamz.simulation.model import (
@@ -65,22 +66,16 @@ def _select_sharding_axis(axis: str, grid_shape: tuple[int, int, int]) -> str:
 
 
 def _jax_devices_for_config(cfg: ShardingConfig) -> tuple[object, ...]:
-    # Choose devices deterministically to keep cache keys and array placement
-    # reproducible.
     if not cfg.enabled:
         return ()
+    backend = cfg.backend or "default"
+    unavailable = f"No JAX devices are available for backend {backend!r}"
     try:
-        devices = (
-            tuple(jax.devices(cfg.backend)) if cfg.backend else tuple(jax.devices())
-        )
+        devices = tuple(jax.devices(cfg.backend) if cfg.backend else jax.devices())
     except Exception as exc:
-        backend = cfg.backend or "default"
-        raise ValueError(
-            f"No JAX devices are available for backend {backend!r}"
-        ) from exc
+        raise ValueError(unavailable) from exc
     if not devices:
-        backend = cfg.backend or "default"
-        raise ValueError(f"No JAX devices are available for backend {backend!r}")
+        raise ValueError(unavailable)
     num_devices = len(devices) if cfg.num_devices is None else int(cfg.num_devices)
     if num_devices <= 1:
         return ()
@@ -93,11 +88,7 @@ def _jax_devices_for_config(cfg: ShardingConfig) -> tuple[object, ...]:
 
 
 def build_sharding_plan(
-    fields,
-    cfg: ShardingConfig,
-    *,
-    is_3d: bool,
-    aligned_components: bool = False,
+    fields, cfg: ShardingConfig, *, is_3d: bool, aligned_components: bool = False
 ) -> ShardingPlan:
     """Resolve one logical layout, padding only the selected partition axis."""
     shape = tuple(map(int, fields.permittivity.shape))
@@ -140,32 +131,10 @@ def build_sharding_plan(
 
 def _pad_high_to_shape(arr, shape: tuple[int, ...], *, pad_value=0.0):
     # Preserve NumPy setup arrays on the host and use the same crop/pad recipe for JAX.
-    target_shape = tuple(int(v) for v in shape)
     if isinstance(arr, RegionArray):
-        return arr.padded(target_shape, pad_value)
+        return arr.padded(tuple(map(int, shape)), pad_value)
     xp = np if _is_host_array(arr) else jnp
-    arr = xp.asarray(arr)
-    if tuple(arr.shape) == target_shape:
-        return arr
-    if arr.ndim != len(target_shape):
-        raise ValueError(
-            f"Cannot fit rank-{arr.ndim} array to rank-{len(target_shape)} shape"
-        )
-    out = arr[
-        tuple(
-            slice(0, min(int(size), target))
-            for size, target in zip(arr.shape, target_shape, strict=True)
-        )
-    ]
-    padding = tuple(
-        (0, max(0, target - int(size)))
-        for size, target in zip(out.shape, target_shape, strict=True)
-    )
-    return (
-        xp.pad(out, padding, mode="constant", constant_values=pad_value)
-        if any(high for _, high in padding)
-        else out
-    )
+    return _fit_shape(xp.asarray(arr), shape, xp, pad_value)
 
 
 def _crop_high_to_shape(arr, shape: tuple[int, ...]) -> jnp.ndarray:
@@ -175,42 +144,22 @@ def _crop_high_to_shape(arr, shape: tuple[int, ...]) -> jnp.ndarray:
     return jnp.asarray(arr)[slices]
 
 
-_COEFFICIENT_COMPONENTS = {
-    **{
-        f"h_{kind}_{axis}": f"H{axis}"
-        for axis in "xyz"
-        for kind in ("decay", "source", "sigma_m")
-    },
-    **{
-        f"e_{kind}_{axis}": f"E{axis}"
-        for axis in "xyz"
-        for kind in (
-            "decay",
-            "source",
-            "conductivity",
-            "permittivity",
-            "inverse_diagonal",
-        )
-    },
-    "e_inverse_offdiagonal": "Node",
-}
-
-
 def _lower_coefficients(coefficients, layout: ShardingLayout):
     """Pad compiled material coefficients without recreating a fields object."""
     if not layout.enabled:
         return coefficients
     updates = {}
-    for name, component in _COEFFICIENT_COMPONENTS.items():
-        value = getattr(coefficients, name)
+    for name, value in coefficients._asdict().items():
         shape = np.shape(value)
         if not shape or 0 in shape:
             continue
         neutral = 1.0 if "_decay_" in name or "_permittivity_" in name else 0.0
-        if component == "Node":
+        if name == "e_inverse_offdiagonal":
             axes = zip(*layout.padded_shapes.values(), strict=True)
             target_shape = (*map(max, axes), shape[-1])
         else:
+            # Component coefficients are named <phase>_<quantity>_<axis>.
+            component = name[0].upper() + name[-1]
             target_shape = layout.padded_shapes[component]
         updates[name] = _pad_high_to_shape(value, target_shape, pad_value=neutral)
     return coefficients._replace(**updates)
@@ -253,29 +202,21 @@ def lower_compiled_arrays(coefficients, boundary, layout: ShardingLayout):
         h_terms=tuple(_lower_cpml_term(term, layout) for term in boundary.cpml.h_terms),
         e_terms=tuple(_lower_cpml_term(term, layout) for term in boundary.cpml.e_terms),
     )
-    masks = {
-        f"{component.lower()}_mask": _pad_high_to_shape(
-            getattr(boundary.metallic, f"{component.lower()}_mask"),
-            layout.padded_shapes[component],
-            # Storage-only cells behave like PEC cells and remain identically zero.
-            pad_value=True,
-        )
-        for component in _FIELD_COMPONENTS
-    }
-    return coefficients, replace(
-        boundary,
-        cpml=cpml,
-        metallic=replace(boundary.metallic, **masks),
-    )
+    # Storage-only cells behave like PEC cells and remain identically zero.
+    masks = {}
+    for component in _FIELD_COMPONENTS:
+        key = component.lower() + "_mask"
+        mask = getattr(boundary.metallic, key)
+        shape = layout.padded_shapes[component]
+        masks[key] = _pad_high_to_shape(mask, shape, pad_value=True)
+    metallic = replace(boundary.metallic, **masks)
+    return coefficients, replace(boundary, cpml=cpml, metallic=metallic)
 
 
 _METRIC_SOURCE_COMPONENTS = {
-    "e_to_h_x": "Ey",
-    "e_to_h_y": "Ex",
-    "e_to_h_z": "Ex",
-    "h_to_e_x": "Hy",
-    "h_to_e_y": "Hx",
-    "h_to_e_z": "Hx",
+    f"{source}_to_{target}_{axis}": source.upper() + ("y" if axis == "x" else "x")
+    for source, target in ("eh", "he")
+    for axis in "xyz"
 }
 
 
@@ -379,7 +320,7 @@ def _trace_placement(path, value, target, operation):
     return placed
 
 
-def _place_padded_host_array(value, shape, target):
+def _place_padded_host_array(value, shape, target, *, fill: float = 0):
     """Crop/pad only destination shards, never a full global field copy."""
     host = np.asarray(value)
 
@@ -387,36 +328,38 @@ def _place_padded_host_array(value, shape, target):
         bounds = [part.indices(size) for part, size in zip(index, shape, strict=True)]
         if any(step != 1 for _, _, step in bounds):
             raise ValueError("Host padding requires contiguous shard indices")
-        slices = tuple(
-            slice(min(lo, size), min(hi, size))
-            for (lo, hi, _), size in zip(bounds, host.shape, strict=True)
-        )
-        local = host[slices]
-        padding = tuple(
-            (0, hi - lo - size)
-            for (lo, hi, _), size in zip(bounds, local.shape, strict=True)
-        )
-        return np.pad(local, padding) if any(high for _, high in padding) else local
+        # Normal NumPy slicing clips to the available host data. Only the
+        # destination shard needs padding, including a wholly empty tail.
+        local_shape = tuple(hi - lo for lo, hi, _ in bounds)
+        return _fit_shape(host[index], local_shape, np, fill)
 
     return jax.make_array_from_callback(shape, target, shard)
 
 
-def _prepare_component(program, component, value):
+def _prepare_component(program, component, value, *, fill: float = 0):
     layout = program.sharding.layout
+    shape = layout.padded_shapes[component]
     if layout.enabled and _is_host_array(value):
-        shape = layout.padded_shapes[component]
-        target = _array_sharding(
-            program,
-            jax.ShapeDtypeStruct(shape, value.dtype),
-            program.sharding.mesh,
-        )
+        padded = jax.ShapeDtypeStruct(shape, value.dtype)
+        target = _array_sharding(program, padded, program.sharding.mesh)
         return _trace_placement(
             f"padded.{component}",
             value,
             target,
-            lambda: _place_padded_host_array(value, shape, target),
+            lambda: _place_padded_host_array(value, shape, target, fill=fill),
         )
+    if fill:
+        return _pad_high_to_shape(value, shape, pad_value=fill)
     return pad_component(program, component, value)
+
+
+def _place_electric(program, values: tuple, *, fill: float = 0) -> tuple:
+    """Place all three Yee supports directly in their padded layouts."""
+    padded = tuple(
+        _prepare_component(program, "E" + a, value, fill=fill)
+        for a, value in zip("xyz", values, strict=True)
+    )
+    return place_tree(program, padded)
 
 
 @lru_cache(maxsize=128)
@@ -464,11 +407,7 @@ def _place_array(value, target):
 
 def pad_component(program, component: str, value):
     """Pad one logical component to its optional device-partition shape."""
-    return _pad_high_to_shape(
-        value,
-        program.sharding.layout.padded_shapes[component],
-        pad_value=0.0,
-    )
+    return _pad_high_to_shape(value, program.sharding.layout.padded_shapes[component])
 
 
 def crop_component(program, component: str, value):

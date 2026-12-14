@@ -600,7 +600,8 @@ def test_launch_diagnostics_fall_back_to_mode_profile_power_contract():
         fields,
         resolution=1.0,
         dt=0.1,
-        requested_power=2.0,
+        context=None,
+        masked_state={},
     )
 
     assert power == pytest.approx(2.0)
@@ -633,15 +634,13 @@ def test_launch_diagnostics_prefer_reconstructed_yee_plane_power(monkeypatch):
     )
     state = {"Ey": np.ones_like(fields.Ey)}
 
+    def deembed(profile, masked, fields, *, residuals, **kwargs):
+        assert masked is state
+        assert residuals == (residual,)
+        return field_profile.components
+
     monkeypatch.setattr(
-        mode_launch_module,
-        "_reconstructed_3d_launch_phasor_state",
-        lambda *args, **kwargs: state,
-    )
-    monkeypatch.setattr(
-        mode_launch_module.planar_tfsf,
-        "deembed_3d_phasor_profiles",
-        lambda *args, **kwargs: field_profile.components,
+        mode_launch_module.planar_tfsf, "deembed_3d_phasor_profiles", deembed
     )
     monkeypatch.setattr(
         mode_launch_module,
@@ -656,7 +655,8 @@ def test_launch_diagnostics_prefer_reconstructed_yee_plane_power(monkeypatch):
         fields,
         resolution=1.0,
         dt=0.1,
-        requested_power=2.0,
+        context=None,
+        masked_state=state,
     )
 
     assert power == pytest.approx(2.5)
@@ -960,18 +960,12 @@ def test_local_launch_power_matches_dense_yee_diagnostic(
     )
     planar = mode_launch_module.planar_tfsf
     dt = 1e-10
-    context = planar.local_3d_phasor_context(
-        profile, fields, resolution=1.0, max_shift=12
+    masked = {}
+    residuals, context = planar._incident_residuals(
+        profile, fields, resolution=1.0, max_shift=12, dt=dt, masked_state=masked
     )
     assert context is not None
     assert np.prod(context[1].Ex.shape) < np.prod(fields.Ex.shape) / 2
-    residuals = planar.compute_discrete_3d_phasor_residuals(
-        profile,
-        fields,
-        resolution=1.0,
-        max_shift=12,
-        dt=dt,
-    )
     powers = []
     measure = mode_launch_module._yee_plane_power_3d
 
@@ -982,11 +976,19 @@ def test_local_launch_power_matches_dense_yee_diagnostic(
 
     monkeypatch.setattr(mode_launch_module, "_yee_plane_power_3d", record)
     local = _launch_power_diagnostics_3d(
-        source, profile, residuals, fields, resolution=1.0, dt=dt, requested_power=1.0
+        source,
+        profile,
+        residuals,
+        fields,
+        resolution=1.0,
+        dt=dt,
+        context=context,
+        masked_state=masked,
     )
     monkeypatch.setattr(planar, "local_3d_phasor_context", lambda *a, **kw: None)
+    dense_state = {}
     dense_residuals = planar.compute_discrete_3d_phasor_residuals(
-        profile, fields, resolution=1.0, max_shift=12, dt=dt
+        profile, fields, resolution=1.0, max_shift=12, dt=dt, masked_state=dense_state
     )
     assert len(residuals) == len(dense_residuals)
     for local_residual, dense_residual in zip(residuals, dense_residuals, strict=True):
@@ -999,7 +1001,14 @@ def test_local_launch_power_matches_dense_yee_diagnostic(
             local_residual.residual, dense_residual.residual, rtol=2e-6, atol=1e-10
         )
     dense = _launch_power_diagnostics_3d(
-        source, profile, residuals, fields, resolution=1.0, dt=dt, requested_power=1.0
+        source,
+        profile,
+        residuals,
+        fields,
+        resolution=1.0,
+        dt=dt,
+        context=None,
+        masked_state=dense_state,
     )
     assert len(powers) == 2  # Neither path may silently fall back to modal weights.
     np.testing.assert_allclose(powers[0], powers[1], rtol=2e-6, atol=1e-10)
@@ -1097,18 +1106,18 @@ def test_rectilinear_launch_is_source_local_and_matches_dense_residuals(
     TF/SF residuals exactly.
     """
     planar = mode_launch_module.planar_tfsf
-    residuals_3d = planar.compute_discrete_3d_phasor_residuals
+    residuals_3d = planar._incident_residuals
     compared = []
 
-    def checked(profile, fields, **kw):
+    def checked(field_profile, fields, **kw):
+        profile = field_profile
         assert fields.geometry.metric_kind == "rectilinear"
-        assert planar.local_3d_phasor_context(
-            profile, fields, resolution=kw["resolution"], max_shift=kw["max_shift"]
-        )
-        residuals = residuals_3d(profile, fields, **kw)
+        residuals, window = residuals_3d(profile, fields, **kw)
+        assert window is not None
         with monkeypatch.context() as dense:
             dense.setattr(planar, "local_3d_phasor_context", lambda *a, **k: None)
-            reference = residuals_3d(
+            dense.setattr(planar, "_incident_residuals", residuals_3d)
+            reference = planar.compute_discrete_3d_phasor_residuals(
                 profile, fields, **{k: v for k, v in kw.items() if k != "masked_state"}
             )
         actual = _expanded_residuals(residuals, fields)
@@ -1117,9 +1126,9 @@ def test_rectilinear_launch_is_source_local_and_matches_dense_residuals(
         for component, values in expected.items():
             np.testing.assert_array_equal(actual[component], values)
         compared.extend({residual.timing for residual in residuals})
-        return residuals
+        return residuals, window
 
-    monkeypatch.setattr(planar, "compute_discrete_3d_phasor_residuals", checked)
+    monkeypatch.setattr(planar, "_incident_residuals", checked)
     _graded_waveguide_simulation(axis, direction, full_plane=full_plane).compile(
         num_steps=1
     )

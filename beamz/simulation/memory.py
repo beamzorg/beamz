@@ -141,7 +141,7 @@ def _cuda_working_set(
         return 0
     if isinstance(low_memory, str):
         low_memory = program.config.cuda_memory_policy != "speed"
-    from .observe import empty_monitor_values
+    from .observe import _monitor_layout
 
     plans = (
         *program.sources,
@@ -157,9 +157,7 @@ def _cuda_working_set(
     )
     unique = {id(v): v for v in values if hasattr(v, "dtype") and hasattr(v, "size")}
     static = sum(int(v.size) * int(v.dtype.itemsize) for v in unique.values())
-    monitors = jax.eval_shape(
-        lambda: empty_monitor_values(program, num_steps=program.config.num_steps)
-    )
+    monitors = _monitor_layout(program)
     output = sum(
         math.prod(v.shape) * int(v.dtype.itemsize)
         for v in jax.tree_util.tree_leaves(monitors)

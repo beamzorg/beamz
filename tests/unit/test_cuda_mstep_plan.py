@@ -88,6 +88,13 @@ def test_monitor_planes_deduplicate_components_and_ignore_invalid_indices():
     assert set(plan.first_cells.tolist()) == expected
 
 
+def test_monitor_without_valid_samples_preserves_base_queues():
+    base, _ = _plan()
+    padded, _ = _plan(indices=np.full((2, 6, 1, 8), -1, np.int32))
+    for name in ("first_cells", "edge_cells", "slots"):
+        np.testing.assert_array_equal(getattr(padded, name), getattr(base, name))
+
+
 def test_small_case_has_an_explicit_edge_only_plan():
     plan, _ = _plan((3, 4, 5))
     assert plan.core_cells == 0

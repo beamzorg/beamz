@@ -8,9 +8,9 @@ from typing import TYPE_CHECKING, Any, Iterable, Literal, Sequence
 import numpy as np
 
 from beamz.devices._immutable import (
-    finite_tuple,
-    immutable_snapshot,
-    nonnegative_finite_extents,
+    normalize_mode_plane,
+    normalize_mode_spec,
+    shifted_center,
 )
 from beamz.devices.modes.specs import ModeSpec
 
@@ -67,31 +67,16 @@ class Port:
     monitor_name: str | None = None
 
     def __post_init__(self) -> None:
-        center = finite_tuple(self.center, name="Port center")
-        size = nonnegative_finite_extents(self.size, name="Port size")
-        if len(center) != 3 or len(size) != 3:
-            raise ValueError("Port center and size must contain three values.")
-        zero_axes = [index for index, value in enumerate(size) if abs(value) <= 1e-15]
-        if len(zero_axes) != 1:
-            raise ValueError("Port size must contain exactly one zero extent.")
+        normalize_mode_plane(self, "Port")
         name = str(self.name)
         if not name:
             raise ValueError("Port name cannot be empty.")
-        direction = str(self.direction)
-        if direction not in {"+", "-"}:
-            raise ValueError("Port direction must be '+' or '-'.")
-        object.__setattr__(self, "center", center)
-        object.__setattr__(self, "size", size)
         object.__setattr__(self, "name", name)
-        object.__setattr__(self, "direction", direction)
         monitor_name = name if self.monitor_name is None else str(self.monitor_name)
         if not monitor_name:
             raise ValueError("Port monitor_name cannot be empty.")
         object.__setattr__(self, "monitor_name", monitor_name)
-        mode_spec = immutable_snapshot(self.mode_spec)
-        if not isinstance(mode_spec, ModeSpec):
-            raise TypeError("Port mode_spec must be a ModeSpec.")
-        object.__setattr__(self, "mode_spec", mode_spec)
+        normalize_mode_spec(self, "Port")
 
     @property
     def axis(self) -> str:
@@ -102,8 +87,7 @@ class Port:
         {"x", "y", "z"}
             Axis selected by the zero extent in :attr:`size`.
         """
-        index = min(range(3), key=lambda index: abs(self.size[index]))
-        return ("x", "y", "z")[index]
+        return "xyz"[self.size.index(min(self.size))]
 
     @property
     def signed_direction(self) -> str:
@@ -204,15 +188,7 @@ class Port:
         ValueError
             If ``offset`` does not contain exactly three values.
         """
-        delta = tuple(float(value) for value in offset)
-        if len(delta) != 3:
-            raise ValueError("Port offsets must contain three values.")
-        return replace(
-            self,
-            center=tuple(
-                value + shift for value, shift in zip(self.center, delta, strict=True)
-            ),
-        )
+        return replace(self, center=shifted_center(self.center, offset, "Port"))
 
     def to_monitor(self, freqs: Sequence[float] | np.ndarray) -> ModeMonitor:
         """Create a mode monitor matching this port.

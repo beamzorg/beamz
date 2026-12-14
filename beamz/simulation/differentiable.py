@@ -6,8 +6,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from beamz.lattice import canonical_component_2d, component_axis_offsets_3d
+from beamz.constitutive import collocate_yee_component
+from beamz.lattice import component_shapes
 from beamz.simulation.kernels import precompute_e_update_coefficients
+from beamz.simulation.model import CompiledProgram
 
 # Histories created before the material/source/projection and observation-clock
 # corrections, physical-thickness CPML default, or frequency-aligned reference
@@ -18,22 +20,21 @@ TOPOLOGY_NUMERICS_VERSION = 6
 def _cell_centers_to_yee(values, component, polarization):
     """Interpolate cell centers onto Yee supports without a preferred side."""
     values = jnp.asarray(values)
-    if values.ndim == 3:
-        offsets = component_axis_offsets_3d(component)
-        node_axes = tuple(i for i, axis in enumerate("zyx") if offsets[axis] == 0)
-    else:
-        canonical = canonical_component_2d(component, "xy", polarization)
-        if canonical is None:
-            return values[:1, :1]
-        node_axes = {"Ex": (0,), "Ey": (1,), "Ez": (0, 1)}[canonical]
-    for axis in node_axes:
-        padding = [(0, 0)] * values.ndim
-        padding[axis] = (1, 1)
-        padded = jnp.pad(values, padding, mode="edge")
-        lower, upper = [slice(None)] * values.ndim, [slice(None)] * values.ndim
-        lower[axis], upper[axis] = slice(None, -1), slice(1, None)
-        values = 0.5 * (padded[tuple(lower)] + padded[tuple(upper)])
-    return values
+    shape = component_shapes(values.shape, polarization)[component]
+    if values.ndim == 2 and shape == (1, 1):
+        return values[:1, :1]
+    return collocate_yee_component(values, "Cell", component, shape)
+
+
+def _fixed_electric(program: CompiledProgram, prefix: str = "eps") -> tuple:
+    """Place fixed Yee samples once, even while tracing a density transform."""
+    from beamz.simulation import sharding
+
+    fixed = tuple(getattr(program.grid, f"{prefix}_{a}") for a in "xyz")
+    if not program.sharding.layout.enabled:
+        return fixed
+    with jax.ensure_compile_time_eval():
+        return sharding._place_electric(program, fixed, fill=int(prefix == "eps"))
 
 
 def topology_yee_permittivity(program, permittivity, mask):
@@ -44,67 +45,53 @@ def topology_yee_permittivity(program, permittivity, mask):
     preserves reflection symmetry and positive material bounds; JAX applies its
     exact transpose when returning gradients to design cells.
     """
-    values = []
-    density_dtype = jnp.asarray(permittivity).dtype
-    selected = jnp.asarray(mask, dtype=density_dtype)
-    for component, axis in zip(("Ex", "Ey", "Ez"), "xyz", strict=True):
-        if program.sharding.layout.enabled:
-            from beamz.simulation import sharding
-            from beamz.simulation.distributed_differentiation import sample_material
+    from beamz.simulation.distributed_differentiation import sample_material
 
-            fraction = sample_material(program, selected, component)
-            sampled = sample_material(program, selected * permittivity, component)
-            # Fixed host recipes must be placed eagerly even when the topology
-            # map is traced; region placement performs bounded device transfers.
-            with jax.ensure_compile_time_eval():
-                fixed = sharding.place_tree(
-                    program,
-                    sharding._pad_high_to_shape(
-                        getattr(program.grid, f"eps_{axis}"),
-                        program.sharding.layout.padded_shapes[component],
-                        pad_value=1,
-                    ),
-                )
-            values.append(sampled + (1.0 - fraction) * fixed)
-            continue
-        fraction = _cell_centers_to_yee(
-            selected,
-            component,
-            program.config.polarization_2d,
-        )
-        sampled = _cell_centers_to_yee(
-            selected * permittivity,
-            component,
-            program.config.polarization_2d,
-        )
-        values.append(sampled + (1.0 - fraction) * getattr(program.grid, f"eps_{axis}"))
+    layout = program.sharding.layout
+    selected = jnp.asarray(mask, dtype=jnp.asarray(permittivity).dtype)
+    weighted = selected * permittivity
+
+    def sample(values, component: str):
+        if layout.enabled:
+            return sample_material(program, values, component)
+        return _cell_centers_to_yee(values, component, program.config.polarization_2d)
+
+    values = []
+    for axis, fixed in zip("xyz", _fixed_electric(program), strict=True):
+        component = "E" + axis
+        fraction = sample(selected, component)
+        values.append(sample(weighted, component) + (1.0 - fraction) * fixed)
     return tuple(values)
 
 
 def topology_coefficients(program, permittivity, mask):
     """Bind scalar design permittivity to an existing execution plan."""
+    values = topology_yee_permittivity(program, permittivity, mask)
+    components = zip(("Ex", "Ey", "Ez"), values, strict=True)
+    return _bind_permittivity(
+        program, components, lossless=program.config.backend != "jax"
+    )
+
+
+def _bind_permittivity(program, components, *, lossless: bool = False):
+    """Update active E sites only, preserving every other compiled coefficient."""
+    grid, cfg = program.grid, program.config
     updates = {}
-    for axis, component, eps in zip(
-        "xyz",
-        ("Ex", "Ey", "Ez"),
-        topology_yee_permittivity(program, permittivity, mask),
-        strict=True,
-    ):
-        if program.config.is_3d:
-            updates[f"e_permittivity_{axis}"] = eps
-            if program.config.backend == "jax":
+    for component, eps in components:
+        axis = component[-1]
+        if cfg.is_3d:
+            updates["e_permittivity_" + axis] = eps
+            if not lossless:
                 continue
         decay, source = precompute_e_update_coefficients(
-            shape=program.grid.component_shapes[component],
-            conductivity=getattr(program.grid, f"sig_{axis}"),
-            permittivity=eps,
-            dt=program.config.dt,
-            region=getattr(program.grid, f"region_{axis}"),
+            grid.component_shapes[component],
+            getattr(grid, "sig_" + axis),
+            eps,
+            cfg.dt,
+            getattr(grid, "region_" + axis),
         )
-        updates[f"e_decay_{axis}"] = (
-            decay if program.config.backend == "jax" else jnp.float32(1.0)
-        )
-        updates[f"e_source_{axis}"] = source
+        updates["e_decay_" + axis] = jnp.float32(1.0) if lossless else decay
+        updates["e_source_" + axis] = source
     return program.coefficients._replace(**updates)
 
 
@@ -114,21 +101,11 @@ def topology_material_grid(program, permittivity, mask):
 
     original = program.grid.material_grid
     yee = dict(original.yee_materials)
-    yee.update(
-        {
-            f"eps_{axis}": np.asarray(value)[
-                tuple(
-                    slice(0, n)
-                    for n in program.sharding.layout.logical_shapes[f"E{axis}"]
-                )
-            ]
-            for axis, value in zip(
-                "xyz",
-                topology_yee_permittivity(program, permittivity, mask),
-                strict=True,
-            )
-        }
-    )
+    shapes = program.sharding.layout.logical_shapes
+    values = topology_yee_permittivity(program, permittivity, mask)
+    for axis, value in zip("xyz", values, strict=True):
+        crop = tuple(slice(0, n) for n in shapes["E" + axis])
+        yee["eps_" + axis] = np.asarray(value)[crop]
     # Cell tensors are metadata for the old geometry. This route is scalar only;
     # keep all electric metadata consistent with the new design cells.
     return replace(

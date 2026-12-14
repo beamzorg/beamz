@@ -52,15 +52,16 @@ def compiled_grid(
         (),
         (),
     )
+    shapes = component_shapes(shape, polarization)
     boundary_data = lower_boundaries(
         material_grid,
-        component_shapes(shape, polarization),
+        shapes,
         (),
         size,
         1.0,
         polarization_2d=polarization,
     )
-    grid = _compile_grid(request, boundary_data)
+    grid = _compile_grid(request, boundary_data, shapes=shapes, complex_fields=False)
     # Boundary-lowering unit tests need a mutable setup object; production compilation
     # publishes the frozen CompiledGrid only after this setup phase is complete.
     return SimpleNamespace(

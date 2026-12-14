@@ -37,17 +37,9 @@ def positive_integer(value, *, name: str) -> int:
 def env_bool(name: str, default: bool = False) -> bool:
     """Read a conventional truthy environment flag with an explicit default."""
     value = os.getenv(name)
-    return (
-        bool(default)
-        if value is None
-        else value.strip().lower()
-        in {
-            "1",
-            "true",
-            "yes",
-            "on",
-        }
-    )
+    if value is None:
+        return bool(default)
+    return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def get_si_scale_and_label(value):
@@ -155,12 +147,7 @@ def dxdt(
         Spatial resolution in metres and time step in seconds.
     """
     return calc_optimal_fdtd_params(
-        wavelength=wavelength,
-        n_max=n_max,
-        dims=dims,
-        safety_factor=safety_factor,
-        points_per_wavelength=points_per_wavelength,
-        **kwargs,
+        wavelength, n_max, dims, safety_factor, points_per_wavelength, **kwargs
     )
 
 
@@ -223,7 +210,7 @@ class PlainProgress:
         if normalized_total is None:
             self._write_line(description)
         else:
-            self._write_progress(description, completed=0, total=normalized_total)
+            self.update(task_id)
         return task_id
 
     def update(
@@ -249,23 +236,21 @@ class PlainProgress:
         if not self._enabled:
             return
         if self._can_inline():
-            self._output.write(f"\r{_STATUS_MARKER}{message}\n")
-            self._output.flush()
+            _print_inline_status(message + "\n", file=self._output)
         else:
             self._output.write(f"{_STATUS_MARKER}{message}\n")
 
     def _write_progress(self, description: str, *, completed: int, total: int) -> None:
         if not self._enabled:
             return
-        message = _format_progress_message(
-            completed,
-            total,
-            label=description.rstrip("."),
-            unit="items",
-        )
         if self._can_inline():
-            self._output.write(f"\r{_STATUS_MARKER}{message}")
-            self._output.flush()
+            _print_inline_progress(
+                completed,
+                total,
+                label=description.rstrip("."),
+                unit="items",
+                file=self._output,
+            )
         elif completed == 0:
             self._output.write(f"{_STATUS_MARKER}{description}\n")
 
@@ -303,12 +288,8 @@ def _print_inline_progress(
     unit: str = "steps",
     file: TextIO | None = None,
 ) -> None:
-    import sys
-
-    output = file if file is not None else sys.stdout
     message = _format_progress_message(completed, total, label=label, unit=unit)
-    output.write(f"\r{_STATUS_MARKER}{message}")
-    output.flush()
+    _print_inline_status(message, file=file)
 
 
 def _finish_inline_progress(*, file: TextIO | None = None) -> None:

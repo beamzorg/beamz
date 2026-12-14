@@ -4,26 +4,24 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import replace
-from typing import Literal, cast, overload
+from dataclasses import dataclass, replace
+from typing import Any, Literal, cast, overload
 
 import numpy as np
 
 from beamz._plane_array import physical_crop
 from beamz.constitutive import expand_packed
 from beamz.design.grid import RectilinearGrid
-from beamz.devices._placement import (
-    snap_centered_extent,
-    snap_rectilinear_edge_interval,
-)
+from beamz.devices import _placement
 from beamz.lattice import (
-    component_shape_3d,
+    _TENSOR,
+    component_shapes,
+    plane_axes_3d,
     sample_voxel_grid_at_component_3d,
-    sample_voxel_grid_at_e_component_3d_centered,
 )
 
-from ._sampling import cell_material_samples, collocate_result
-from ._symmetry import project_mode_symmetry
+from ._sampling import _mode_planes, cell_material_samples, collocate_result
+from ._symmetry import _symmetry_report, project_mode_symmetry
 from .constitutive import crop_tensor_support, has_cross_terms, require_diagonal_support
 from .discrete import (
     AxisName,
@@ -37,11 +35,6 @@ from .policy import solve_interval
 from .solver import solve_grid
 
 _AXIS_POS_3D = {"z": 0, "y": 1, "x": 2}
-_TRANSVERSE_AXES_3D: dict[str, tuple[AxisName, AxisName]] = {
-    "x": ("z", "y"),
-    "y": ("z", "x"),
-    "z": ("y", "x"),
-}
 MODE_PLANE_APERTURE_PAD_CELLS = 2
 TENSOR_MODE_NORMAL_HALO = 2
 MODE_PLANE_APERTURE_WINDOW_ALPHA = 0.0
@@ -217,73 +210,54 @@ def solve_modes(
     result = collocate_result(
         result,
         solver_axes[: eps_array.ndim],
-        tuple(np.asarray(e) for e in edges[: eps_array.ndim]),
+        tuple(map(np.asarray, edges[: eps_array.ndim])),
     )
-    fields = {
-        name: _mode_planes(data, axis) for name, data in result.field_components.items()
-    }
-    if is_plane:
-        fields = {name: values.swapaxes(-2, -1) for name, values in fields.items()}
+    axes = solver_axes[::-1] if is_plane else solver_axes
+    fields = _mode_planes(result, axis, axes)
     order = _mode_order(result.n_complex.values[0], fields, axis, filter_pol)[: int(m)]
-    neffs = np.asarray(result.n_complex.values[0, order], dtype=np.complex128)
-    electric = np.stack([fields[name][order] for name in ("Ex", "Ey", "Ez")], axis=1)
-    magnetic = np.stack([fields[name][order] for name in ("Hx", "Hy", "Hz")], axis=1)
-    profile_edges = tuple(np.asarray(edge) * 1e-6 for edge in edges)
-    profile_edges = profile_edges[::-1] if is_plane else profile_edges[:1]
-    profile_axes = tuple(name for name in ("z", "y", "x") if name != axis)
-    if not is_plane:
-        profile_axes = (profile_axes[-1] if axis != "z" else "x",)
-    centers = mirror_center or tuple(
-        0.5 * (edge[0] + edge[-1]) for edge in profile_edges
-    )
-    supports = {
-        name: tuple(np.asarray(data.coords[a]) * 1e-6 for a in profile_axes)
-        for name, data in result.field_components.items()
-        if all(a in data.coords for a in profile_axes)
-    }
+    neffs = np.asarray(result.n_complex.values[0, order], dtype=complex)
+    # Advanced indexing gives each selected family private storage. Mirror
+    # projection may update these planes without mutating solver results.
+    selected = {name: values[order] for name, values in fields.items()}
     symmetry_diagnostics = {}
-    for mode_index in range(electric.shape[0]):
-        component_map = dict(
-            zip(
-                ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz"),
-                (*electric[mode_index], *magnetic[mode_index]),
-                strict=True,
+    if len(order) and force_symmetry and is_plane:
+        profile_edges = tuple(np.asarray(edge) * 1e-6 for edge in edges[::-1])
+        centers = mirror_center or tuple(
+            0.5 * (edge[0] + edge[-1]) for edge in profile_edges
+        )
+        supports = {
+            name: tuple(np.asarray(data.coords[a]) * 1e-6 for a in axes)
+            for name, data in result.field_components.items()
+            if all(a in data.coords for a in axes)
+        }
+        materials = [
+            eps_array,
+            *(v for v in (eps_yy, eps_zz, mu_xx, mu_yy, mu_zz) if v is not None),
+        ]
+        for i in range(len(order)):
+            projected, symmetry_diagnostics = project_mode_symmetry(
+                {name: value[i] for name, value in selected.items()},
+                requested=True,
+                edges=profile_edges,
+                axes=axes,
+                center=centers,
+                materials=materials,
+                supports=supports,
             )
-        )
-        if not is_plane:
-            component_map = {
-                name: value[..., 0] for name, value in component_map.items()
-            }
-        component_map, symmetry_diagnostics = project_mode_symmetry(
-            component_map,
-            requested=force_symmetry and is_plane,
-            edges=profile_edges,
-            axes=profile_axes,
-            center=centers,
-            materials=[
-                eps_array,
-                *(v for v in (eps_yy, eps_zz, mu_xx, mu_yy, mu_zz) if v is not None),
-            ],
-            supports=supports,
-        )
-        if not is_plane:
-            component_map = {
-                name: value[..., None] for name, value in component_map.items()
-            }
-        electric[mode_index] = np.stack(
-            [component_map[name] for name in ("Ex", "Ey", "Ez")]
-        )
-        magnetic[mode_index] = np.stack(
-            [component_map[name] for name in ("Hx", "Hy", "Hz")]
-        )
+            for name, plane in projected.items():
+                selected[name][i] = plane
+    elif len(order) and diagnostics is not None:
+        symmetry_diagnostics = _symmetry_report(False, (), {})
     if force_symmetry and not is_plane:
         symmetry_diagnostics.update(
             force_symmetry_requested=True,
             force_symmetry_skipped={
-                a: "line-profile symmetry projection is unsupported"
-                for a in profile_axes
+                axes[0]: "line-profile symmetry projection is unsupported"
             },
         )
+    electric, magnetic = (
+        np.stack([selected[kind + a] for a in "xyz"], axis=1) for kind in "EH"
+    )
     if diagnostics is not None:
         diagnostics.update(symmetry_diagnostics)
         diagnostics["processing_stage"] = (
@@ -309,25 +283,11 @@ def solve_modes(
     return neffs, np.column_stack(vectors)
 
 
-def _mode_planes(data_array, normal_axis: str) -> np.ndarray:
-    selected = data_array.isel(f=0)
-    values = np.take(
-        np.asarray(selected.values),
-        0,
-        axis=selected.dims.index(normal_axis),
-    )
-    return np.moveaxis(values, -1, 0)
-
-
 def _mode_order(neffs, fields, axis, polarization):
     descending = np.argsort(np.real(neffs))[::-1]
     if polarization is None:
         return descending
-    first, second = {
-        "x": ("Ey", "Ez"),
-        "y": ("Ex", "Ez"),
-        "z": ("Ex", "Ey"),
-    }[axis]
+    first, second = ("E" + a for a in "xyz" if a != axis)
     axes = tuple(range(1, fields[first].ndim))
     first_power = np.sum(np.abs(fields[first]) ** 2, axis=axes)
     second_power = np.sum(np.abs(fields[second]) ** 2, axis=axes)
@@ -338,35 +298,14 @@ def _mode_order(neffs, fields, axis, polarization):
     )
 
 
-def _axis_counts_from_grid_shape(grid_shape):
-    nz, ny, nx = (int(v) for v in grid_shape)
-    return {"z": nz, "y": ny, "x": nx}
-
-
-def _center_by_axis(center, grid_shape, resolution):
-    counts = _axis_counts_from_grid_shape(grid_shape)
-    values = tuple(float(v) for v in center)
-    return {
-        "x": values[0] if len(values) > 0 else 0.5 * counts["x"] * float(resolution),
-        "y": values[1] if len(values) > 1 else 0.5 * counts["y"] * float(resolution),
-        "z": values[2] if len(values) > 2 else 0.5 * counts["z"] * float(resolution),
-    }
-
-
 def _plane_extent_by_axis(axis, width, height):
-    height = float(width if height is None else height)
-    width = float(width)
-    if axis == "x":
-        return {"y": width, "z": height}
-    if axis == "y":
-        return {"x": width, "z": height}
-    if axis == "z":
-        return {"x": width, "y": height}
-    raise ValueError(f"Unsupported mode-plane axis {axis!r}")
-
-
-def _ensure_min_interval(start, stop, limit, min_cells=2):
-    return solve_interval(start, stop, limit, min_cells=min_cells)
+    if axis not in _AXIS_POS_3D:
+        raise ValueError(f"Unsupported mode-plane axis {axis!r}")
+    horizontal, vertical = plane_axes_3d(axis)[::-1]
+    return {
+        horizontal: float(width),
+        vertical: float(width if height is None else height),
+    }
 
 
 def mode_plane_normal_bounds(plane_index, offset_index, count, halo):
@@ -376,8 +315,22 @@ def mode_plane_normal_bounds(plane_index, offset_index, count, halo):
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _PlaneWindow:
+    # Index origins use array order. Physical positions use Cartesian order.
+    origin_zyx: tuple[int, ...]
+    material_start: tuple[int, ...]
+    crop_slices: tuple[slice, ...]
+    grid_shape: tuple[int, int, int]
+    grid: RectilinearGrid | None
+    center: tuple[float, float, float]
+    plane_index: int
+    offset_index: int
+    axis_origins: dict[str, float]
+    solver_bounds: dict[str, tuple[float, float]]
+
+
 def _local_mode_plane_spec(
-    eps_profile,
     *,
     axis,
     grid_shape,
@@ -392,123 +345,81 @@ def _local_mode_plane_spec(
     normal_halo_cells=0,
     material_origin_zyx=(0, 0, 0),
     grid=None,
-):
+) -> _PlaneWindow:
     """Build a compact local mode plane and metadata to shift it globally."""
     axis = str(axis).lower()
-    counts = _axis_counts_from_grid_shape(grid_shape)
-    centers = _center_by_axis(center, grid_shape, resolution)
+    counts = dict(zip("zyx", map(int, grid_shape), strict=True))
+    values = tuple(map(float, center))
+    centers = {
+        a: values[i] if i < len(values) else 0.5 * counts[a] * float(resolution)
+        for i, a in enumerate("xyz")
+    }
     if snapped_region is not None:
         for name in ("x", "y", "z"):
             with suppress(Exception):
                 centers[name] = float(snapped_region.axis_coord(name))
 
-    origin = {"z": 0, "y": 0, "x": 0}
-    material_origin: dict[str, int] = dict(
-        zip(("z", "y", "x"), (int(value) for value in material_origin_zyx), strict=True)
-    )
-    local_counts = dict(counts)
-    crop_slices = []
-    padding = (
-        aperture_pad_cells
-        if isinstance(aperture_pad_cells, tuple)
-        else (aperture_pad_cells, aperture_pad_cells)
-    )
+    padding = aperture_pad_cells
+    if not isinstance(padding, tuple):
+        padding = (padding, padding)
     pads = _plane_extent_by_axis(axis, *padding)
     extents = _plane_extent_by_axis(axis, width, height)
-
-    for transverse_axis in _TRANSVERSE_AXES_3D[axis]:
+    spans = {
+        axis: mode_plane_normal_bounds(
+            plane_index, offset_index, counts[axis], normal_halo_cells
+        )
+    }
+    transverse = plane_axes_3d(axis)
+    for name in transverse:
         interval = None
         if snapped_region is not None:
-            try:
-                interval = snapped_region.axis_interval(transverse_axis)
-            except Exception:
-                interval = None
+            with suppress(Exception):
+                interval = snapped_region.axis_interval(name)
         if interval is None:
+            mid, extent = centers[name], extents[name]
             if grid is None:
-                interval = snap_centered_extent(
-                    centers[transverse_axis],
-                    extents[transverse_axis],
-                    float(resolution),
-                    counts[transverse_axis],
-                    min_cells=2,
+                interval = _placement.snap_centered_extent(
+                    mid, extent, float(resolution), counts[name], min_cells=2
                 )
             else:
-                midpoint = centers[transverse_axis]
-                half = 0.5 * extents[transverse_axis]
-                interval = snap_rectilinear_edge_interval(
-                    midpoint - half,
-                    midpoint + half,
-                    grid.axis_edges(transverse_axis),
-                    min_cells=2,
+                half = 0.5 * extent
+                interval = _placement.snap_rectilinear_edge_interval(
+                    mid - half, mid + half, grid.axis_edges(name), min_cells=2
                 )
-        pad = max(0, int(pads[transverse_axis]))
-        start = int(interval.start) - pad
-        stop = int(interval.stop) + pad
-        start, stop = _ensure_min_interval(start, stop, counts[transverse_axis])
-        origin[transverse_axis] = int(start)
-        local_counts[transverse_axis] = int(stop) - int(start)
-        crop_slices.append(
-            slice(
-                int(start) - material_origin[transverse_axis],
-                int(stop) - material_origin[transverse_axis],
-            )
+        spans[name] = solve_interval(
+            interval.start, interval.stop, counts[name], max(0, int(pads[name]))
         )
 
-    normal_origin, normal_stop = mode_plane_normal_bounds(
-        plane_index, offset_index, counts[axis], normal_halo_cells
-    )
-    origin[axis] = int(normal_origin)
-    local_counts[axis] = int(normal_stop) - int(normal_origin)
-    local_plane_index = int(plane_index) - int(normal_origin)
-    local_offset_index = int(offset_index) - int(normal_origin)
-
-    eps_local = physical_crop(np.asarray(eps_profile)[tuple(crop_slices)])
-    local_grid_shape = (
-        int(local_counts["z"]),
-        int(local_counts["y"]),
-        int(local_counts["x"]),
-    )
+    origin = {a: start for a, (start, _) in spans.items()}
+    sizes = {a: stop - start for a, (start, stop) in spans.items()}
+    relative = {
+        a: origin[a] - int(offset)
+        for a, offset in zip("zyx", material_origin_zyx, strict=True)
+    }
+    crop = tuple(slice(relative[a], relative[a] + sizes[a]) for a in transverse)
     if grid is None:
-        axis_origins = {
-            name: float(origin[name]) * float(resolution) for name in ("x", "y", "z")
-        }
-        local_grid = None
+        offsets = {a: origin[a] * float(resolution) for a in "xyz"}
+        lengths = {a: sizes[a] * resolution for a in transverse}
     else:
-        axis_origins = {
-            name: float(grid.axis_edges(name)[origin[name]]) for name in ("x", "y", "z")
-        }
-        local_grid = RectilinearGrid(
-            *(
-                np.asarray(grid.axis_edges(name))[
-                    origin[name] : origin[name] + local_counts[name] + 1
-                ]
-                - axis_origins[name]
-                for name in ("x", "y", "z")
-            )
-        )
-    local_center = tuple(
-        float(centers[name]) - axis_origins[name] for name in ("x", "y", "z")
+        edges = {a: grid.axis_edges(a)[origin[a] : spans[a][1] + 1] for a in "xyz"}
+        offsets = {a: float(x[0]) for a, x in edges.items()}
+        grid = RectilinearGrid(*(x - x[0] for x in edges.values()))
+        lengths = {a: grid.axis_edges(cast(AxisName, a))[-1] for a in transverse}
+    x, y, z = (centers[a] - offsets[a] for a in "xyz")
+    return _PlaneWindow(
+        origin_zyx=tuple(origin[a] for a in "zyx"),
+        material_start=tuple(relative.values()),
+        crop_slices=crop,
+        grid_shape=(sizes["z"], sizes["y"], sizes["x"]),
+        grid=grid,
+        center=(x, y, z),
+        plane_index=int(plane_index) - origin[axis],
+        offset_index=int(offset_index) - origin[axis],
+        axis_origins=offsets,
+        solver_bounds={
+            a: (offsets[a], float(offsets[a] + lengths[a])) for a in transverse
+        },
     )
-    component_shapes = {
-        component: component_shape_3d(component, local_grid_shape)
-        for component in ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
-    }
-    return {
-        "scalar_permittivity": eps_local,
-        "crop_slices": tuple(crop_slices),
-        "grid_shape": local_grid_shape,
-        "component_shapes": component_shapes,
-        "center": local_center,
-        "plane_index": int(local_plane_index),
-        "offset_index": int(local_offset_index),
-        "grid": local_grid,
-        "axis_origins": axis_origins,
-        "origin_zyx": (
-            int(origin["z"]),
-            int(origin["y"]),
-            int(origin["x"]),
-        ),
-    }
 
 
 def solve_mode_plane_3d(
@@ -548,89 +459,58 @@ def _solve_mode_plane_3d(
     yee_tensors=None,
     magnetic_tensors=None,
     frequency,
-    resolution,
     dt,
     axis,
     direction,
-    grid_shape,
-    center,
     width,
     height,
-    plane_index,
-    offset_index,
+    resolution,
+    snapped_region,
     mode_index,
     polarization,
     target_neff,
     num_modes,
-    snapped_region,
     solver_direction=None,
     material_origin_zyx=(0, 0, 0),
     solver=solve_beamz_mode,
-    grid=None,
     force_symmetry=False,
     min_aperture_fraction: float | None = None,
     solver_padding_cells: int | tuple[int, int] | None = None,
+    **geometry: Any,
 ) -> DiscreteMode | _SolverMode:
     """Solve one finite 3D mode plane and return globally indexed fields."""
     axis_index = _AXIS_POS_3D[axis]
-    profile_index = int(plane_index) - int(material_origin_zyx[axis_index])
-    eps_profile = np.moveaxis(permittivity, axis_index, 0)[profile_index]
-    local_plane = _local_mode_plane_spec(
-        eps_profile,
+    window = _local_mode_plane_spec(
         axis=axis,
-        grid_shape=grid_shape,
-        center=center,
         width=width,
         height=height,
-        plane_index=plane_index,
-        offset_index=offset_index,
         resolution=resolution,
         snapped_region=snapped_region,
-        aperture_pad_cells=(
-            0 if solver_padding_cells is None else solver_padding_cells
-        ),
-        normal_halo_cells=(
-            TENSOR_MODE_NORMAL_HALO if yee_tensors or magnetic_tensors else 0
-        ),
+        aperture_pad_cells=solver_padding_cells or 0,
+        normal_halo_cells=TENSOR_MODE_NORMAL_HALO
+        if yee_tensors or magnetic_tensors
+        else 0,
         material_origin_zyx=material_origin_zyx,
-        grid=grid,
+        **geometry,
     )
-    sampling_plane = dict(local_plane)
-    sampling_plane["origin_zyx"] = tuple(
-        int(global_offset) - int(region_offset)
-        for global_offset, region_offset in zip(
-            local_plane["origin_zyx"], material_origin_zyx, strict=True
+    profile_index = window.material_start[axis_index] + window.plane_index
+    profile = np.moveaxis(permittivity, axis_index, 0)[profile_index]
+    eps = physical_crop(np.asarray(profile)[window.crop_slices])
+
+    def crop(tensors: Any) -> dict:
+        return crop_tensor_support(
+            tensors, origin=window.material_start, shape=window.grid_shape
         )
+
+    cells = material_tensors or {}
+    electric_support = yee_tensors or (
+        {"epsilon": cells["epsilon"]} if "epsilon" in cells else {}
     )
-    electric_support = yee_tensors or {
-        name: values
-        for name, values in (material_tensors or {}).items()
-        if name == "epsilon"
-    }
-    local_tensors = crop_tensor_support(
-        electric_support,
-        origin=sampling_plane["origin_zyx"],
-        shape=local_plane["grid_shape"],
+    local_tensors = crop(electric_support)
+    local_magnetic = crop(magnetic_tensors)
+    epsilon, mu = _local_component_materials(
+        permittivity, permeability, window, yee_materials, local_magnetic
     )
-    local_magnetic = crop_tensor_support(
-        magnetic_tensors,
-        origin=sampling_plane["origin_zyx"],
-        shape=local_plane["grid_shape"],
-    )
-    component_permittivity, component_permeability = _local_component_materials(
-        permittivity,
-        permeability,
-        sampling_plane,
-        yee_materials=yee_materials,
-    )
-    if local_magnetic:
-        # Propagation applies the packed support tensors, not the scalar mean.
-        component_permeability = {
-            component: expand_packed(local_magnetic["mu_h" + component[-1].lower()])[
-                "xyz".index(component[-1].lower())
-            ]
-            for component in ("Hx", "Hy", "Hz")
-        }
     electric_coupled = has_cross_terms(local_tensors)
     coupled = electric_coupled or has_cross_terms(local_magnetic)
     if coupled:
@@ -645,148 +525,86 @@ def _solve_mode_plane_3d(
                 "Full-tensor mixed-polarization ports require polarization=None and force_symmetry=False"
             )
         if not electric_coupled:
-            local_tensors = _diagonal_electric_support(
-                component_permittivity, local_plane["grid_shape"]
-            )
-        local_magnetic = (
-            {name: expand_packed(values) for name, values in local_magnetic.items()}
-            if _differs_from_identity(local_magnetic)
-            else {}
-        )
-        for values in (*local_tensors.values(), *local_magnetic.values()):
-            if np.iscomplexobj(values) and np.any(np.imag(values)):
-                raise ValueError(
-                    "Full-tensor ports require real lossless constitutive tensors"
-                )
-            if not np.allclose(
-                values, np.take(values, [0], axis=axis_index + 1), rtol=1e-6, atol=1e-12
-            ):
-                raise ValueError(
-                    "Full-tensor ports require longitudinally invariant constitutive support"
-                )
+            local_tensors = _diagonal_electric_support(epsilon, window.grid_shape)
+        local_magnetic = {
+            name: expand_packed(value) for name, value in local_magnetic.items()
+        }
+        identity = np.array([1.0, 1.0, 1.0, 0.0, 0.0, 0.0])[:, None, None, None]
+        if not any(
+            np.any(np.abs(value - identity) > 1e-10)
+            for value in local_magnetic.values()
+        ):
+            local_magnetic = {}
     else:
         local_tensors = {}
         local_magnetic = {}
 
     diagonal_permittivity, diagonal_permeability = _local_diagonal_materials(
-        material_tensors, axis_index, profile_index, local_plane["crop_slices"]
+        material_tensors, axis_index, profile_index, window.crop_slices
     )
-    target = target_neff
-    if target is None:
+    if target_neff is None:
         # The highest local index sqrt(eps mu); mu=1 leaves the permittivity.
-        index_squared = np.real(local_plane["scalar_permittivity"])
+        index_squared = np.real(eps)
         if diagonal_permeability:
-            index_squared = index_squared * np.max(
-                np.real(np.stack(list(diagonal_permeability.values()))), axis=0
-            )
-        target = 0.98 * np.sqrt(max(float(np.max(index_squared)), 1e-12))
+            mu_max = np.maximum.reduce([v.real for v in diagonal_permeability.values()])
+            index_squared = index_squared * mu_max
+        target_neff = 0.98 * np.sqrt(max(float(np.max(index_squared)), 1e-12))
 
-    def cross_profiles(name):
-        values = np.asarray((material_tensors or {}).get(name, np.zeros((1,))))
-        if not coupled or values.shape[0] != 6:
+    def cross_profiles(name: str) -> dict[str, np.ndarray]:
+        if not coupled or name not in cells or np.shape(cells[name])[0] != 6:
             return {}
-        local_values = crop_tensor_support(
-            {name: values},
-            origin=sampling_plane["origin_zyx"],
-            shape=local_plane["grid_shape"],
-        )[name]
-        profiles = {}
-        for i, pair in enumerate(("xy", "xz", "yz"), start=3):
-            profile = np.take(
-                local_values[i], local_plane["plane_index"], axis=axis_index
-            )
-            profiles[pair] = profile[
-                tuple(slice(0, n) for n in local_plane["scalar_permittivity"].shape)
-            ]
-        return profiles
+        packed = crop({name: cells[name]})[name]
+        # Select the normal plane before reading any tangential tensor data.
+        section = np.moveaxis(packed[3:], axis_index + 1, 0)[window.plane_index]
+        return dict(zip(("xy", "xz", "yz"), section, strict=True))
 
     mode = solver(
         ModePlaneSpec(
-            scalar_permittivity=np.asarray(
-                local_plane["scalar_permittivity"], dtype=np.complex128
-            ),
-            frequency=float(frequency),
-            resolution=float(resolution),
-            dt=None if dt is None else float(dt),
+            scalar_permittivity=eps,
+            frequency=frequency,
+            resolution=resolution,
+            dt=dt,
             axis=axis,
             direction=direction,
             solver_direction=solver_direction or direction,
-            transverse_axes=_TRANSVERSE_AXES_3D[axis],
-            grid_shape=local_plane["grid_shape"],
-            component_permittivity=component_permittivity,
-            component_permeability=component_permeability,
+            transverse_axes=cast(tuple[AxisName, AxisName], plane_axes_3d(axis)),
+            grid_shape=window.grid_shape,
+            component_permittivity=epsilon,
+            component_permeability=mu,
             diagonal_permittivity=diagonal_permittivity,
             yee_tensors=local_tensors,
             offdiagonal_permittivity=cross_profiles("epsilon"),
             diagonal_permeability=diagonal_permeability,
             magnetic_tensors=local_magnetic,
             offdiagonal_permeability=(cross_profiles("mu") if local_magnetic else {}),
-            center=local_plane["center"],
+            center=window.center,
             width=float(width),
             height=float(height),
-            plane_index=int(local_plane["plane_index"]),
-            offset_index=int(local_plane["offset_index"]),
+            plane_index=window.plane_index,
+            offset_index=window.offset_index,
             mode_index=int(mode_index),
             polarization=polarization,
-            target_neff=target,
+            target_neff=target_neff,
             num_modes=int(num_modes),
             force_symmetry=force_symmetry,
             min_aperture_fraction=min_aperture_fraction,
             aperture_pad_cells=MODE_PLANE_APERTURE_PAD_CELLS,
             aperture_window_alpha=MODE_PLANE_APERTURE_WINDOW_ALPHA,
-            grid=local_plane["grid"],
+            grid=window.grid,
         )
     )
-    bounds = {}
-    counts = _axis_counts_from_grid_shape(local_plane["grid_shape"])
-    for transverse_axis in _TRANSVERSE_AXES_3D[axis]:
-        lower = local_plane["axis_origins"][transverse_axis]
-        local_grid = local_plane["grid"]
-        extent = (
-            counts[transverse_axis] * resolution
-            if local_grid is None
-            else local_grid.axis_edges(transverse_axis)[-1]
-        )
-        bounds[transverse_axis] = (float(lower), float(lower + extent))
-    mode = replace(
-        mode,
-        diagnostics={
-            **mode.diagnostics,
-            "solver_padding_cells": solver_padding_cells,
-            "solver_bounds": bounds,
-        },
+    origins = window.axis_origins
+    diagnostics = dict(
+        mode.diagnostics,
+        solver_padding_cells=solver_padding_cells,
+        solver_bounds=window.solver_bounds,
     )
     if isinstance(mode, _SolverMode):
-        return replace(
-            mode,
-            grid_edges=tuple(
-                edges + local_plane["axis_origins"][name]
-                for name, edges in zip(
-                    mode.transverse_axes, mode.grid_edges, strict=True
-                )
-            ),
-        )
+        axes = zip(mode.transverse_axes, mode.grid_edges, strict=True)
+        edges = tuple(values + origins[name] for name, values in axes)
+        return replace(mode, grid_edges=edges, diagnostics=diagnostics)
     return _shift_discrete_mode_to_global(
-        mode,
-        origin_zyx=local_plane["origin_zyx"],
-        axis=axis,
-        resolution=resolution,
-        axis_offset=local_plane["axis_origins"][axis],
-    )
-
-
-def _differs_from_identity(tensors) -> bool:
-    """Whether any packed tensor differs from the identity."""
-    identity = np.array([1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
-    return any(
-        np.any(
-            np.abs(
-                expand_packed(values)
-                - identity.reshape((6,) + (1,) * (np.ndim(values) - 1))
-            )
-            > 1e-10
-        )
-        for values in tensors.values()
+        mode, window=window, axis=axis, diagnostics=diagnostics
     )
 
 
@@ -809,102 +627,74 @@ def _diagonal_electric_support(component_permittivity, grid_shape):
     return supports
 
 
-def _local_diagonal_materials(tensors, normal_axis, profile_index, crop):
+def _local_diagonal_materials(tensors, normal_axis, profile_index, crop, *, shape=None):
     def profiles(property_name):
         if not tensors or property_name not in tensors:
             return {}
         tensor = np.asarray(tensors[property_name])
-        if tensor.ndim != 4 or tensor.shape[0] not in (1, 3, 6):
+        if shape is not None:
+            if tensor.shape[1:] != shape or tensor.shape[0] not in (1, 3, 6):
+                raise ValueError(
+                    f"{property_name} tensor has invalid compact shape {tensor.shape}"
+                )
+        elif tensor.ndim != 4 or tensor.shape[0] not in (1, 3, 6):
             raise ValueError(
                 f"{property_name} tensor must have compact shape (1|3|6, z, y, x)"
             )
+        section = np.moveaxis(tensor, normal_axis + 1, 1)[:, profile_index]
         return {
-            component: np.moveaxis(
-                tensor[0 if tensor.shape[0] == 1 else index], normal_axis, 0
-            )[profile_index][crop]
-            for index, component in enumerate(("xx", "yy", "zz"))
+            a + a: section[0 if len(section) == 1 else i][crop]
+            for i, a in enumerate("xyz")
         }
 
     return profiles("epsilon"), profiles("mu")
 
 
 def _local_component_materials(
-    permittivity, permeability, local_plane, *, yee_materials=None
+    permittivity, permeability, window: _PlaneWindow, yee_materials=None, magnetic=None
 ):
     """Sample local voxel materials on the six Yee component lattices."""
-    origin = tuple(int(value) for value in local_plane["origin_zyx"])
-    grid_shape = tuple(int(value) for value in local_plane["grid_shape"])
-    shapes = local_plane["component_shapes"]
+
+    def crop(values: Any, shape: tuple) -> np.ndarray:
+        starts = zip(window.material_start, shape, strict=True)
+        return np.asarray(values)[tuple(slice(i, i + n) for i, n in starts)]
+
+    shape = window.grid_shape
+    samples: dict[str, dict[str, np.ndarray]] = {"E": {}, "H": {}}
+    shapes = component_shapes(shape)
+    cells = {}
     if yee_materials:
-
-        def crop(name, component):
-            values = np.asarray(yee_materials[name])
-            selection = tuple(
-                slice(start, start + count)
-                for start, count in zip(origin, shapes[component], strict=True)
-            )
-            result = values[selection]
-            if result.shape != shapes[component]:
-                raise ValueError(
-                    f"Local {name} crop has shape {result.shape}, expected "
-                    f"{shapes[component]}."
-                )
-            return result
-
-        required = {"eps_x", "eps_y", "eps_z", "mu_hx", "mu_hy", "mu_hz"}
-        missing = required - set(yee_materials)
+        missing = {_TENSOR[c] for c in shapes} - yee_materials.keys()
         if missing:
             raise ValueError(
                 f"Mode plane is missing Yee materials: {', '.join(sorted(missing))}."
             )
-        return (
-            {
-                component: crop(name, component)
-                for component, name in zip(
-                    ("Ex", "Ey", "Ez"),
-                    ("eps_x", "eps_y", "eps_z"),
-                    strict=True,
-                )
-            },
-            {
-                component: crop(name, component)
-                for component, name in zip(
-                    ("Hx", "Hy", "Hz"),
-                    ("mu_hx", "mu_hy", "mu_hz"),
-                    strict=True,
-                )
-            },
-        )
-    region = tuple(
-        slice(start, start + count)
-        for start, count in zip(origin, grid_shape, strict=True)
-    )
+    else:
+        cells["E"] = crop(permittivity, shape)
+        if not magnetic:
+            mu = np.broadcast_to(permeability, np.shape(permittivity))
+            cells["H"] = crop(mu, shape)
 
-    eps_grid = np.asarray(permittivity)
-    mu_grid = np.broadcast_to(permeability, eps_grid.shape)
-    eps_local = eps_grid[region]
-    mu_local = mu_grid[region]
-    component_permittivity = {
-        component: np.asarray(
-            sample_voxel_grid_at_e_component_3d_centered(
-                eps_local,
-                component,
-                stored_shape=shapes[component],
+    for c, extent in shapes.items():
+        name, family = _TENSOR[c], c[0]
+        if yee_materials:
+            value = crop(yee_materials[name], extent)
+            if value.shape != extent:
+                raise ValueError(
+                    f"Local {name} crop has shape {value.shape}, expected {extent}."
+                )
+            samples[family][c] = value
+        elif family in cells:
+            value = sample_voxel_grid_at_component_3d(
+                cells[family], c, stored_shape=extent
             )
-        )
-        for component in ("Ex", "Ey", "Ez")
-    }
-    component_permeability = {
-        component: np.asarray(
-            sample_voxel_grid_at_component_3d(
-                mu_local,
-                component,
-                stored_shape=shapes[component],
-            )
-        )
-        for component in ("Hx", "Hy", "Hz")
-    }
-    return component_permittivity, component_permeability
+            samples[family][c] = np.asarray(value)
+        # Packed H tensors supersede scalar permeability at every magnetic site.
+        if family == "H" and magnetic:
+            packed = magnetic[name]
+            i = 0 if len(packed) == 1 else "xyz".index(c[1])
+            samples[family][c] = np.asarray(packed[i], float)
+    return samples["E"], samples["H"]
 
 
 def _shift_3d_index(index, origin_zyx):
@@ -921,20 +711,18 @@ def _shift_3d_index(index, origin_zyx):
 
 
 def _shift_discrete_mode_to_global(
-    discrete_mode: DiscreteMode, *, origin_zyx, axis, resolution, axis_offset=None
+    mode: DiscreteMode, *, window: _PlaneWindow, axis: str, diagnostics: dict
 ) -> DiscreteMode:
     """Shift a mode result solved on a local crop back to global indices."""
-    component_indices = {
-        name: _shift_3d_index(index, origin_zyx)
-        for name, index in discrete_mode.component_indices.items()
+    offset = window.axis_origins[axis]
+    indices = {
+        k: _shift_3d_index(i, window.origin_zyx)
+        for k, i in mode.component_indices.items()
     }
-    if axis_offset is None:
-        axis_offset = float(origin_zyx[_AXIS_POS_3D[str(axis).lower()]]) * float(
-            resolution
-        )
     return replace(
-        discrete_mode,
-        component_indices=component_indices,
-        phase_reference_coord=float(discrete_mode.phase_reference_coord) + axis_offset,
-        phase_plane_coord=float(discrete_mode.phase_plane_coord) + axis_offset,
+        mode,
+        diagnostics=diagnostics,
+        component_indices=indices,
+        phase_reference_coord=float(mode.phase_reference_coord) + offset,
+        phase_plane_coord=float(mode.phase_plane_coord) + offset,
     )

@@ -105,6 +105,7 @@ def test_temporal_shard_remaps_global_64_bit_dft_before_narrowing():
     from beamz.simulation.cuda.runtime.native_sharding import (
         _FIELD_ORDER,
         _local_monitors,
+        _Partition,
     )
 
     global_shape = (8192, 512, 1024)
@@ -133,17 +134,15 @@ def test_temporal_shard_remaps_global_64_bit_dft_before_narrowing():
     )
     logical = dict.fromkeys(_FIELD_ORDER, global_shape)
     local_shape = (2048 + 78, 512, 1024)
-    local = dict.fromkeys(_FIELD_ORDER, local_shape)
-    (part,), _ = _local_monitors(
-        (spec,), logical, local, 0, 6144, 8192, origin=6144 - 78
-    )
+    last = _Partition(logical, 0, 8192, 6144, 8192, 78)
+    (part,), _ = _local_monitors((spec,), last)
     expected = np.ravel_multi_index((79, 256, 512), local_shape)
     for flat in part.dft_flat_idx:
         assert flat.dtype == np.int32
         np.testing.assert_array_equal(flat, [[expected, -1]])
-    (clock,), _ = _local_monitors((spec,), logical, local, 0, 0, 2048)
+    (clock,), _ = _local_monitors((spec,), _Partition(logical, 0, 8192, 0, 2048, 78))
     for flat, weights in zip(clock.dft_flat_idx, clock.dft_weights, strict=True):
         np.testing.assert_array_equal(flat, [[0, -1]])
         np.testing.assert_array_equal(weights, [[0.0, 0.0]])
     with pytest.raises(_Unsupported, match="local CUDA monitor index"):
-        _local_monitors((spec,), logical, logical, 0, 0, 8192)
+        _local_monitors((spec,), _Partition(logical, 0, 8192, 0, 8192))

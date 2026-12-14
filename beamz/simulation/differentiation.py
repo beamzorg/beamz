@@ -10,33 +10,32 @@ from __future__ import annotations
 import math
 import operator
 from dataclasses import replace
+from functools import partial
 from types import MappingProxyType
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
+from beamz._region_array import any_nonzero
 from beamz.const import EPS_0, MU_0
 from beamz.lattice import (
     _material_conductivities,
     sample_voxel_grid_at_component_2d,
     sample_voxel_grid_at_component_3d,
 )
-from beamz.simulation import distributed_monitors, jax_sharding, kernels, sharding
-from beamz.simulation._cuda_abi import (
-    CUDA_CPML_PAIR,
-    CUDA_FIELD_PAD32,
-    CUDA_FIELD_PAD64,
-    CUDA_FIELD_PAD_Y8,
-    CUDA_TEMPORAL_PAIR,
-)
+from beamz.simulation import _cuda_abi as abi
+from beamz.simulation import jax_sharding, kernels, sharding
 from beamz.simulation.backend import (
+    _FIELD_PADDING,
     cuda_storage_axes_from_env,
     resolve_backend,
 )
+from beamz.simulation.differentiable import _fixed_electric
 from beamz.simulation.execute import (
     CUDA_GRAPH_MAX_STEPS,
-    build_step_context,
+    _scan_layout,
+    _step_context,
     compiled_source_batches,
     forward_step,
     initial_program_state,
@@ -66,17 +65,16 @@ def _checkpoint_interval(value, program):
             return max(1, math.isqrt(num_steps))
         # The material VJP replays H and electric CPML history. A boundary
         # checkpoint keeps both field phases and both sets of CPML memories.
-        fields = program.grid
-        h_values = sum(math.prod(getattr(fields, f"H{axis}").shape) for axis in "xyz")
-        e_values = sum(math.prod(getattr(fields, f"E{axis}").shape) for axis in "xyz")
-        h_cpml = sum(
-            math.prod(term.slab.shape) for term in program.boundary.cpml.h_terms
-        )
-        e_cpml = sum(
-            math.prod(term.slab.shape) for term in program.boundary.cpml.e_terms
-        )
-        boundary_values = h_values + e_values + h_cpml + e_cpml
-        replay_values = h_values + e_cpml
+        cpml = program.boundary.cpml
+
+        def size(phase: str, terms: tuple) -> int:
+            fields = sum(
+                math.prod(getattr(program.grid, phase + a).shape) for a in "xyz"
+            )
+            return fields + sum(math.prod(term.slab.shape) for term in terms)
+
+        replay_values = size("H", cpml.e_terms)
+        boundary_values = replay_values + size("E", cpml.h_terms)
         return min(
             range(1, min(num_steps, CUDA_GRAPH_MAX_STEPS) + 1),
             key=lambda interval: (
@@ -112,7 +110,9 @@ def build_differentiable_scan(program: CompiledProgram, *, checkpoint_interval=N
 
 def _build_differentiable_scan(program: CompiledProgram, checkpoint_interval):
     cfg = program.config
-    if cfg.backend != "jax" and program.coefficients.e_inverse_offdiagonal.size:
+    cuda = cfg.backend != "jax"
+    dispersion = program.dispersion
+    if cuda and program.coefficients.e_inverse_offdiagonal.size:
         raise ValueError("Full-tensor CUDA autodiff requires backend='jax'.")
     distributed = program.sharding.layout.enabled
     if distributed:
@@ -121,11 +121,7 @@ def _build_differentiable_scan(program: CompiledProgram, checkpoint_interval):
         validate(program)
         if checkpoint_interval == 0:
             raise ValueError("Sharded autodiff requires checkpointing")
-    if (
-        cfg.backend != "jax"
-        and program.dispersion is not None
-        and program.dispersion.anisotropic is not None
-    ):
+    if cuda and dispersion is not None and dispersion.anisotropic is not None:
         raise ValueError(
             "Differentiating tensor permeability or tensor-pole media requires "
             "backend='jax'."
@@ -133,48 +129,18 @@ def _build_differentiable_scan(program: CompiledProgram, checkpoint_interval):
     if cfg.num_steps < 1:
         raise ValueError("Differentiable execution requires at least one timestep")
     interval = _checkpoint_interval(checkpoint_interval, program)
-    if program.dispersion is not None and (
-        program.dispersion.regions or program.dispersion.interfaces
-    ):
+    if dispersion is not None and (dispersion.regions or dispersion.interfaces):
         raise ValueError(
             "Differentiable material binding requires nondispersive materials"
         )
-    if cfg.backend != "jax" and cfg.cuda_storage_axes != (0, 1, 2) and not distributed:
+    native = cuda and not distributed
+    if native and cfg.cuda_storage_axes != (0, 1, 2):
         raise ValueError("CUDA autodiff requires BEAMZ_CUDA_STORAGE_AXES=012")
-    # Differentiable fields use contiguous logical Yee supports. Forward-only
-    # padding and temporal schedules do not define native adjoint layouts.
-    forward_only_flags = (
-        CUDA_FIELD_PAD32
-        | CUDA_FIELD_PAD64
-        | CUDA_FIELD_PAD_Y8
-        | CUDA_TEMPORAL_PAIR
-        | CUDA_CPML_PAIR
-    )
-    config = (
-        replace(cfg, cuda_flags=cfg.cuda_flags & ~forward_only_flags)
-        if cfg.backend != "jax"
-        else cfg
-    )
-    context = (
-        replace(
-            build_step_context(program),
-            config=config,
-            source_batches=None,
-            differentiable=True,
-        )
-        if distributed
-        else kernels.CompiledStepContext(
-            config=config,
-            boundary=program.boundary,
-            source_batches=None,
-            metrics=program.metrics,
-            resolution=float(cfg.resolution),
-            dt=float(cfg.dt),
-            dt_scalar=jnp.asarray(cfg.dt, dtype=jnp.float32),
-            is_3d=cfg.is_3d,
-            differentiable=True,
-        )
-    )
+    # Adjoint layouts use logical Yee supports without forward-only padding or pairing.
+    if cuda:
+        forward_only = _FIELD_PADDING | abi.CUDA_TEMPORAL_PAIR | abi.CUDA_CPML_PAIR
+        cfg = replace(cfg, cuda_flags=cfg.cuda_flags & ~forward_only)
+    context = _step_context(program, cfg, differentiable=True)
     update_kernel = (
         jax_sharding.select_kernel()
         if jax_sharding.supported(program, differentiable=True)
@@ -182,18 +148,18 @@ def _build_differentiable_scan(program: CompiledProgram, checkpoint_interval):
     )
     source_count = max((spec.source_index for spec in program.sources), default=-1) + 1
 
+    monitors = program.monitors
+    split = not distributed and any(mon.dft_enabled for mon in monitors)
+    values = tuple(mon.dft_value_slice for mon in monitors) if split else ()
+    weights = tuple(mon.dft_weight_slice for mon in monitors) if split else ()
+
     def split_dft(state):
-        if distributed:
+        if not split:
             return state
-        if not any(mon.dft_enabled for mon in program.monitors):
-            return state
-        values = tuple(mon.dft_value_slice for mon in program.monitors)
         return state._replace(
             dft_vec_re=tuple(state.dft_vec_re[key] for key in values),
             dft_vec_im=tuple(state.dft_vec_im[key] for key in values),
-            dft_weight_sum=tuple(
-                state.dft_weight_sum[mon.dft_weight_slice] for mon in program.monitors
-            ),
+            dft_weight_sum=tuple(state.dft_weight_sum[key] for key in weights),
         )
 
     def pack_dft(state):
@@ -206,7 +172,7 @@ def _build_differentiable_scan(program: CompiledProgram, checkpoint_interval):
         )
 
     native_step = None
-    if cfg.backend != "jax" and not distributed:
+    if native:
         from beamz.simulation.cuda.differentiation import build_native_step
 
         native_step = build_native_step(
@@ -214,26 +180,21 @@ def _build_differentiable_scan(program: CompiledProgram, checkpoint_interval):
         )
 
     def run(state, coefficients, source_amplitudes=None):
-        if cfg.backend != "jax" and not distributed:
+        if native:
             from beamz.simulation.cuda.storage.material_blocks import (
                 differentiable_coefficients,
             )
 
             coefficients = differentiable_coefficients(coefficients, state)
         if distributed:
-            from beamz.simulation.distributed import scan_local_cpml
-
             coefficients = sharding.place_tree(
                 program,
                 sharding._lower_coefficients(coefficients, program.sharding.layout),
             )
-            state = scan_local_cpml(state, program)
-            if program.monitors:
-                state = distributed_monitors.scan_local_dft(state, program)
+            state = _scan_layout(state, program, cpml=True, dft=bool(program.monitors))
         state = split_dft(state)
-        if source_amplitudes is None:
-            sources = program.sources
-        else:
+        sources = program.sources
+        if source_amplitudes is not None:
             amplitudes = jnp.asarray(source_amplitudes)
             if amplitudes.shape != (source_count,):
                 raise ValueError(f"source_amplitudes must have shape {(source_count,)}")
@@ -245,14 +206,7 @@ def _build_differentiable_scan(program: CompiledProgram, checkpoint_interval):
         observation_origin, initial_step = state.t, state.current_step
 
         def step(carry, _unused):
-            if native_step is not None:
-                return native_step(
-                    carry,
-                    coefficients,
-                    ctx,
-                    observation_origin,
-                    carry.current_step - initial_step,
-                ), None
+            elapsed = carry.current_step - initial_step
             return forward_step(
                 carry,
                 ctx=ctx,
@@ -260,58 +214,35 @@ def _build_differentiable_scan(program: CompiledProgram, checkpoint_interval):
                 program=program,
                 update_kernel=update_kernel,
                 observation_time=observation_origin
-                + (carry.current_step - initial_step + 1).astype(jnp.float32)
-                * ctx.dt_scalar,
+                + (elapsed + 1).astype(jnp.float32) * ctx.dt_scalar,
             ), None
 
-        if interval == 0:
-            return pack_dft(jax.lax.scan(step, state, xs=None, length=cfg.num_steps)[0])
+        def block(length: int):
+            # Scans and native graphs use the same (carry, None) block interface,
+            # including the shortened final block.
+            if native_step is None:
+                scan = partial(jax.lax.scan, step, length=length)
+                return jax.checkpoint(scan, prevent_cse=False)
+            advance = native_step.for_steps(length) if interval else native_step
 
-        if native_step is not None:
-            # One native forward graph per checkpoint. Its custom VJP retains
-            # the boundary state, replays the local trajectory, and applies the
-            # same complete discrete timestep transposes as the phase path.
-            native_chunk = native_step.for_steps(interval)
-
-            def chunk(carry, _unused):
-                return native_chunk(
-                    carry,
-                    coefficients,
-                    ctx,
-                    observation_origin,
-                    carry.current_step - initial_step,
+            def run_native(carry, _):
+                offset = carry.current_step - initial_step
+                return advance(
+                    carry, coefficients, ctx, observation_origin, offset
                 ), None
 
-            chunks, tail = divmod(cfg.num_steps, interval)
-            out = jax.lax.scan(chunk, state, xs=None, length=chunks)[0]
-            if tail:
-                out = native_step.for_steps(tail)(
-                    out,
-                    coefficients,
-                    ctx,
-                    observation_origin,
-                    out.current_step - initial_step,
-                )
-            return pack_dft(out)
+            return run_native
 
-        def chunk(carry, _unused):
-            return jax.lax.scan(step, carry, xs=None, length=interval)[0], None
-
-        # Only chunk boundary states survive the forward pass. The backward pass
-        # replays a chunk and retains its local trajectory, then releases it.
-        chunks, tail = divmod(cfg.num_steps, interval)
-        out = jax.lax.scan(
-            jax.checkpoint(chunk, prevent_cse=False), state, xs=None, length=chunks
-        )[0]
+        if not interval and native_step is None:
+            return pack_dft(jax.lax.scan(step, state, None, length=cfg.num_steps)[0])
+        chunks, tail = divmod(cfg.num_steps, interval or 1)
+        out, _ = jax.lax.scan(block(interval or 1), state, None, length=chunks)
         if tail:
-            out = jax.checkpoint(
-                lambda carry: jax.lax.scan(step, carry, xs=None, length=tail)[0],
-                prevent_cse=False,
-            )(out)
+            out, _ = block(tail)(out, None)
         if distributed:
-            out = scan_local_cpml(out, program, assemble=True)
-            if program.monitors:
-                out = distributed_monitors.scan_local_dft(out, program, assemble=True)
+            out = _scan_layout(
+                out, program, cpml=True, dft=bool(program.monitors), assemble=True
+            )
         return pack_dft(out)
 
     return jax.jit(run), _execution_plan(cfg, interval, distributed, native_step)
@@ -380,7 +311,8 @@ class DifferentiableSimulation:
     def __init__(self, program: CompiledProgram, *, t0=0.0, checkpoint_interval=None):
         self.program = program
         self._fixed_lossless_e = tuple(
-            bool(np.all(np.asarray(getattr(program.grid, f"sig_{axis}")) == 0))
+            program.sharding.layout.enabled
+            or not any_nonzero(getattr(program.grid, f"sig_{axis}"))
             for axis in "xyz"
         )
         self.run_coefficients, self._execution_plan = _build_differentiable_scan(
@@ -406,90 +338,73 @@ class DifferentiableSimulation:
         Distributed arrays include storage padding; returned material gradients
         use the same placement and have zero sensitivity in that padding.
         """
+        program = self.program
+        distributed = program.sharding.layout.enabled
         if isinstance(values, tuple):
             if len(values) != 3:
                 raise ValueError("Yee materials require three component arrays")
-            return tuple(
-                sharding.place_tree(
-                    self.program,
-                    sharding._prepare_component(self.program, f"E{a}", value),
-                )
-                if self.program.sharding.layout.enabled
-                else jnp.asarray(value, dtype=jnp.float32)
-                for a, value in zip("xyz", values, strict=True)
-            )
-        if self.program.sharding.layout.enabled:
-            from beamz.simulation.distributed_differentiation import place_parameter
+            if distributed:
+                return sharding._place_electric(program, values)
+            return tuple(jnp.asarray(v, dtype=jnp.float32) for v in values)
+        if not distributed:
+            return jnp.asarray(values, dtype=jnp.float32)
+        from beamz.simulation.distributed_differentiation import place_parameter
 
-            if not isinstance(values, jax.Array):
-                values = np.asarray(values, dtype=np.float32)
-            return place_parameter(self.program, values)
-        return jnp.asarray(values, dtype=jnp.float32)
+        if not isinstance(values, jax.Array):
+            values = np.asarray(values, dtype=np.float32)
+        return place_parameter(program, values)
 
     def _sample(self, values, components):
-        grid = self.program.grid
-        if self.program.sharding.layout.enabled:
+        program = self.program
+        if program.sharding.layout.enabled:
             from beamz.simulation.distributed_differentiation import sample_material
 
-            return tuple(sample_material(self.program, values, c) for c in components)
-        if self.program.config.is_3d:
+            return tuple(sample_material(program, values, c) for c in components)
+        if program.config.is_3d:
             return tuple(
-                sample_voxel_grid_at_component_3d(values, component)
-                for component in components
+                sample_voxel_grid_at_component_3d(values, c) for c in components
             )
+        pol = program.grid.polarization_2d
         return tuple(
-            sample_voxel_grid_at_component_2d(
-                values, component, "xy", grid.polarization_2d
-            )
-            for component in components
+            sample_voxel_grid_at_component_2d(values, c, "xy", pol) for c in components
         )
 
+    def _cells(self, value):
+        shape = self.program.grid.permittivity.shape
+        cells = jnp.asarray(value, dtype=jnp.float32)
+        if cells.ndim and cells.shape != shape:
+            raise ValueError(f"Cell material shape must be {shape}")
+        return jnp.broadcast_to(cells, shape)
+
     def _electric_material(self, value, prefix):
-        grid = self.program.grid
+        grid, layout = self.program.grid, self.program.sharding.layout
         if value is None:
-            if self.program.sharding.layout.enabled:
-                return sharding.place_tree(
-                    self.program,
-                    tuple(
-                        sharding._pad_high_to_shape(
-                            getattr(grid, f"{prefix}_{a}"),
-                            self.program.sharding.layout.padded_shapes[f"E{a}"],
-                            pad_value=1 if prefix == "eps" else 0,
-                        )
-                        for a in "xyz"
-                    ),
-                )
-            return tuple(jnp.asarray(getattr(grid, f"{prefix}_{a}")) for a in "xyz")
+            return tuple(map(jnp.asarray, _fixed_electric(self.program, prefix)))
         if isinstance(value, tuple):
             if len(value) != 3:
                 raise ValueError(
                     "Yee materials require a tuple of three component arrays"
                 )
-            values = tuple(
-                jnp.asarray(component, dtype=jnp.float32) for component in value
-            )
-            expected = tuple(
-                self.program.sharding.layout.padded_shapes[f"E{a}"]
-                if self.program.sharding.layout.enabled
+            values = tuple(jnp.asarray(x, dtype=jnp.float32) for x in value)
+            shapes = tuple(
+                layout.padded_shapes["E" + a]
+                if layout.enabled
                 else getattr(grid, f"{prefix}_{a}").shape
                 for a in "xyz"
             )
-            if tuple(component.shape for component in values) != expected:
-                raise ValueError(f"Yee material component shapes must be {expected}")
+            if tuple(x.shape for x in values) != shapes:
+                raise ValueError(f"Yee material component shapes must be {shapes}")
             return values
         if prefix == "eps" and grid.material_grid.uses_direct_yee_materials:
             raise ValueError(
-                "This grid has directly rasterized Yee materials; supply an Ex/Ey/Ez "
-                "tuple to preserve its material sampling"
+                "This grid has directly rasterized Yee materials; supply an Ex/Ey/Ez tuple to preserve its material sampling"
             )
-        values = jnp.asarray(value, dtype=jnp.float32)
-        if self.program.sharding.layout.enabled:
-            return self._sample(values, ("Ex", "Ey", "Ez"))
-        if values.ndim == 0:
-            values = jnp.broadcast_to(values, grid.permittivity.shape)
-        if values.shape != grid.permittivity.shape:
-            raise ValueError(f"Cell material shape must be {grid.permittivity.shape}")
-        return self._sample(values, ("Ex", "Ey", "Ez"))
+        cells = (
+            jnp.asarray(value, dtype=jnp.float32)
+            if layout.enabled
+            else self._cells(value)
+        )
+        return self._sample(cells, ("Ex", "Ey", "Ez"))
 
     def coefficients(
         self, permittivity=None, *, conductivity=None
@@ -504,7 +419,8 @@ class DifferentiableSimulation:
         """
         program, grid = self.program, self.program.grid
         base, dt = program.coefficients, program.config.dt
-        if program.sharding.layout.enabled and conductivity is not None:
+        layout = program.sharding.layout
+        if layout.enabled and conductivity is not None:
             raise ValueError("Sharded autodiff supports fixed zero conductivity only")
         if (
             permittivity is not None or conductivity is not None
@@ -514,33 +430,25 @@ class DifferentiableSimulation:
                 "coefficients through run_coefficients"
             )
         eps = self._electric_material(permittivity, "eps")
-        if program.sharding.layout.enabled:
-            updates = {}
+        updates = {}
+        if layout.enabled:
+            # Only the partition axis has padding. Keep the validity mask 1-D.
+            d = layout.axis
             for axis, epsilon in zip("xyz", eps, strict=True):
-                valid = jnp.asarray(True)
-                for d, size in enumerate(
-                    program.sharding.layout.logical_shapes[f"E{axis}"]
-                ):
+                size = layout.logical_shapes[f"E{axis}"][d]
+                if size < epsilon.shape[d]:
                     shape = [1, 1, 1]
                     shape[d] = epsilon.shape[d]
-                    valid = valid & (jnp.arange(epsilon.shape[d]).reshape(shape) < size)
-                epsilon = jnp.where(valid, epsilon, 1)
-                updates.update(
-                    {
-                        f"e_decay_{axis}": jnp.float32(1),
-                        f"e_source_{axis}": dt / (EPS_0 * epsilon),
-                        f"e_permittivity_{axis}": epsilon,
-                        f"h_decay_{axis}": jnp.float32(1),
-                        f"h_source_{axis}": jnp.float32(dt / MU_0),
-                    }
-                )
+                    valid = jnp.arange(epsilon.shape[d]).reshape(shape) < size
+                    epsilon = jnp.where(valid, epsilon, 1)
+                updates[f"e_decay_{axis}"] = updates[f"h_decay_{axis}"] = jnp.float32(1)
+                updates[f"e_source_{axis}"] = dt / (EPS_0 * epsilon)
+                updates[f"e_permittivity_{axis}"] = epsilon
+                updates[f"h_source_{axis}"] = jnp.float32(dt / MU_0)
             return base._replace(**updates)
-        sig = self._electric_material(conductivity, "sig")
         h_sigma = tuple(getattr(grid, f"sigma_m_h{axis}") for axis in "xyz")
         if conductivity is not None and not isinstance(conductivity, tuple):
-            cell_sigma = jnp.broadcast_to(
-                jnp.asarray(conductivity, dtype=jnp.float32), grid.permittivity.shape
-            )
+            cell_sigma = self._cells(conductivity)
             total_sigma, sponge_sigma = _material_conductivities(
                 replace(grid, conductivity=cell_sigma)
             )
@@ -548,10 +456,9 @@ class DifferentiableSimulation:
             if grid.has_pml and not grid.has_cpml:
                 sigma_m = sponge_sigma * grid.permeability * (MU_0 / EPS_0)
                 h_sigma = self._sample(sigma_m, ("Hx", "Hy", "Hz"))
-        updates = {}
-        anisotropic = (
-            None if program.dispersion is None else program.dispersion.anisotropic
-        )
+        else:
+            sig = self._electric_material(conductivity, "sig")
+        anisotropic = getattr(program.dispersion, "anisotropic", None)
         diagonal_mu = grid.material_grid.uses_magnetic_tensors and (
             anisotropic is None or anisotropic.magnetic is None
         )
@@ -574,17 +481,13 @@ class DifferentiableSimulation:
             h_decay, h_source = kernels.precompute_h_update_coefficients(
                 magnetic_sigma / mu, dt
             )
-            updates.update(
-                {
-                    f"e_decay_{axis}": e_decay,
-                    f"e_source_{axis}": e_source,
-                    f"e_conductivity_{axis}": sigma,
-                    f"e_permittivity_{axis}": epsilon,
-                    f"h_decay_{axis}": h_decay,
-                    f"h_source_{axis}": h_source / mu,
-                    f"h_sigma_m_{axis}": magnetic_sigma,
-                }
-            )
+            updates[f"e_decay_{axis}"] = e_decay
+            updates[f"e_source_{axis}"] = e_source
+            updates[f"e_conductivity_{axis}"] = sigma
+            updates[f"e_permittivity_{axis}"] = epsilon
+            updates[f"h_decay_{axis}"] = h_decay
+            updates[f"h_source_{axis}"] = h_source / mu
+            updates[f"h_sigma_m_{axis}"] = magnetic_sigma
         return base._replace(**updates)
 
     def _advance(self, permittivity, conductivity, state, source_amplitudes):

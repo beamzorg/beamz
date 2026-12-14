@@ -96,10 +96,14 @@ def project_mode_symmetry(
                 for name, value in out.items()
             }
             applied.append(axis)
-    return out, {
+    return out, _symmetry_report(requested, tuple(applied), skipped)
+
+
+def _symmetry_report(requested: bool, applied: tuple, skipped: dict) -> dict:
+    return {
         "force_symmetry_requested": bool(requested),
         "force_symmetry_applied": bool(applied),
-        "force_symmetry_axes": tuple(applied),
+        "force_symmetry_axes": applied,
         "force_symmetry_skipped": skipped,
         "symmetry_stage": "collocated_solver_fields_before_yee_interpolation",
     }

@@ -130,3 +130,23 @@ def test_run_sparameters_assembles_named_columns_and_physics_checks(monkeypatch)
     assert result.check_reciprocity()["max_abs_error"] == pytest.approx(0.0)
     assert result.check_passivity()["o1"].tolist() == pytest.approx([0.81, 0.81])
     assert result.provenance["component_name"] == prepared.component_name
+
+
+def test_simple_component_preparation_extends_ports_in_one_render(monkeypatch):
+    from beamz.design import gds
+
+    layout = _vertical_straight()
+    settings = Settings(xy_padding=2e-6, z_padding=1e-6, port_overlap=0.1e-6)
+    cached = prepare(gds.import_component(layout), settings=settings)
+    calls = []
+    render = gds._import_simple
+
+    def track(*args, **kwargs):
+        calls.append(kwargs["extend_ports"])
+        return render(*args, **kwargs)
+
+    monkeypatch.setattr(gds, "_import_simple", track)
+    direct = prepare(layout, settings=settings)
+    assert calls == [True]
+    assert direct.design == cached.design
+    assert direct.ports == cached.ports

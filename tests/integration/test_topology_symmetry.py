@@ -103,17 +103,14 @@ def test_symmetric_forward_field_and_mode_basis(problem):
     )
     assert relative_mirror_error(ez) < 2e-5
     from beamz.analysis.data import analysis_inputs
-    from beamz.analysis.mode_projection import _monitor_profile_slice
+    from beamz.analysis.mode_projection import _monitor_line
 
+    inputs = analysis_inputs(data)
     for name in ["input", "output"]:
-        eps, _, _, _ = _monitor_profile_slice(
-            analysis_inputs(data)[name], data[name].monitor, "x", 6
-        )
+        m = data[name].monitor
+        eps = _monitor_line(inputs[name], m, "x", m.mode_spec).eps
         np.testing.assert_allclose(eps, eps[::-1], rtol=0, atol=1e-10)
-    profiles = [
-        _monitor_profile_slice(analysis_inputs(data)[m.name], m, "x", 6)[0]
-        for m in paired
-    ]
+    profiles = [_monitor_line(inputs[m.name], m, "x", m.mode_spec).eps for m in paired]
     np.testing.assert_allclose(profiles[0], profiles[1][::-1], rtol=0, atol=1e-10)
     powers = [
         abs(data.mode(m.name).amps.sel(direction="+", mode_index=0).item()) ** 2

@@ -6,18 +6,19 @@ Consequently the unused forward phase launches disappear from the backward HLO.
 """
 
 from dataclasses import dataclass, replace
-from typing import Any, Callable, cast
+from typing import Any, Callable
 
 import jax
 import jax.numpy as jnp
-from jax.core import ShapedArray
-from jax.typing import DTypeLike
 
 from beamz.devices.monitors.compiler import vector_dft_only
 from beamz.devices.sources.compiler import BatchedSlabGroup
 from beamz.simulation.backend import _env_enabled, _load_extension
 from beamz.simulation.cuda.runtime import (
+    _DFT,
     _EMPTY,
+    _FIELDS,
+    _materialize_cotangents,
     _uniform_cpml_thickness,
     pack_dft_monitors,
     replay_source_group_steps,
@@ -58,7 +59,7 @@ def _native_primals(primals):
 class _Columns:
     flags: tuple[bool, ...]
 
-    def pullback(self, replay, inputs, output, cotangents):
+    def pullback(self, replay, inputs, cotangents):
         """Replay with active leaves only and scatter gradients into the input tree."""
         leaves, tree = jax.tree.flatten(inputs)
         active = tuple(
@@ -76,7 +77,7 @@ class _Columns:
             return replay(*arguments)
 
         _, transpose = jax.vjp(linearize, active)
-        gradients = iter(transpose(_materialize_cotangents(cotangents, output))[0])
+        gradients = iter(transpose(_materialize_cotangents(cotangents))[0])
         return tree.unflatten(
             [next(gradients) if flag else None for flag in self.flags]
         )
@@ -100,21 +101,6 @@ class _NativeStepper:
         return self.chunk_factory(nsteps)
 
 
-def _materialize_cotangents(cotangents, values):
-    return jax.tree.map(
-        lambda gradient, _value: (
-            jnp.zeros(
-                cast(ShapedArray, gradient.aval).shape,
-                cast(DTypeLike, cast(ShapedArray, gradient.aval).dtype),
-            )
-            if isinstance(gradient, jax.custom_derivatives.SymbolicZero)
-            else gradient
-        ),
-        cotangents,
-        values,
-    )
-
-
 def _supports_native_graph(program, context, batches):
     return (
         context.config.backend == "cuda_streamed"
@@ -132,31 +118,20 @@ def build_native_step(program, context, update_kernel, split_dft, pack_dft):
     keys = tuple(batches)
     templates = tuple(batches[key][0] for key in keys)
     packed_monitors = pack_dft_monitors(program.monitors) if program.monitors else None
-    base_context = replace(context, source_batches=None)
-    module = _load_extension()
-    native_replay = (
-        context.config.cuda_program_target is None
-        and getattr(module, "compiled_adjoint_replay", False)
-        and (
-            getattr(module, "compiled_adjoint_general_replay", False)
-            or not context.boundary.cpml.enabled
-            or _uniform_cpml_thickness(context) > 0
-        )
+    module = _load_extension() if context.config.cuda_program_target is None else None
+    native_replay = getattr(module, "compiled_adjoint_replay", False) and (
+        getattr(module, "compiled_adjoint_general_replay", False)
+        or not context.boundary.cpml.enabled
+        or _uniform_cpml_thickness(context) > 0
     )
-    batch_dft_phases = context.config.cuda_program_target is None and getattr(
-        module, "compiled_adjoint_batched_dft", False
-    )
-    native_transpose = context.config.cuda_program_target is None and getattr(
-        module, "compiled_adjoint_chunk", False
-    )
-
+    batch_dft_phases = getattr(module, "compiled_adjoint_batched_dft", False)
+    native_transpose = getattr(module, "compiled_adjoint_chunk", False)
     curl_replay = (
         native_replay
         and native_transpose
         and getattr(module, "compiled_adjoint_curl_replay", False)
         and _env_enabled("BEAMZ_CUDA_ADJOINT_CURL_REPLAY", default=True)
     )
-
     decay_replay = curl_replay and getattr(
         module, "compiled_adjoint_decay_replay", False
     )
@@ -176,38 +151,28 @@ def build_native_step(program, context, update_kernel, split_dft, pack_dft):
             if (group := ctx.source_batches[key][0]) is not None
         )
 
-    def restore_context(values):
+    def restore_context(values: tuple[tuple[Any, Any, Any], ...]):
         iterator = iter(values)
-        groups = []
-        for template in templates:
-            if template is None:
-                groups.append(None)
-            else:
-                waveforms, coeffs, starts = next(iterator)
-                groups.append(
-                    BatchedSlabGroup(
-                        waveforms=waveforms,
-                        coeffs=coeffs,
-                        starts=starts,
-                        n=template.n,
-                        max_sizes=template.max_sizes,
-                        starts_tuple=template.starts_tuple,
-                    )
-                )
-        ctx = replace(
-            base_context,
-            source_batches=dict(
-                zip(keys, ((group, ()) for group in groups), strict=True)
-            ),
+        groups = tuple(
+            None
+            if t is None
+            else BatchedSlabGroup(*next(iterator), t.starts_tuple, t.max_sizes, t.n)
+            for t in templates
         )
-        return ctx, tuple(groups)
+        batches = {key: (group, ()) for key, group in zip(keys, groups, strict=True)}
+        ctx = replace(context, source_batches=batches)
+        return ctx, groups
+
+    def timestamp(clock: tuple, steps):
+        origin, offset = clock
+        return origin + (offset + steps).astype(jnp.float32) * context.dt_scalar
 
     def native_forward(inputs, nsteps=1, *, observe=True):
         state, coeffs, sources, clock = inputs
         ctx, groups = restore_context(sources)
         packed = pack_dft(state) if observe else state
-        out = (
-            run_program_steps(
+        if observe and packed_monitors is not None:
+            out = run_program_steps(
                 packed,
                 ctx,
                 coeffs,
@@ -218,11 +183,10 @@ def build_native_step(program, context, update_kernel, split_dft, pack_dft):
                 observation_step_offset=clock[1],
                 batch_dft_phases=batch_dft_phases,
             )
-            if observe and packed_monitors is not None
-            else run_source_group_steps(packed, ctx, coeffs, groups, nsteps)
-        )
+        else:
+            out = run_source_group_steps(packed, ctx, coeffs, groups, nsteps)
         out = out._replace(
-            t=clock[0] + (clock[1] + nsteps).astype(jnp.float32) * ctx.dt_scalar,
+            t=timestamp(clock, nsteps),
             current_step=state.current_step + jnp.int32(nsteps),
         )
         return split_dft(out) if observe else out
@@ -241,60 +205,30 @@ def build_native_step(program, context, update_kernel, split_dft, pack_dft):
         out = native_forward(values, observe=False)
         old, coeffs, sources, clock = values
         out = update_monitors(
-            program,
-            out,
-            old.current_step,
-            out.t,
-            context.dt_scalar,
-            out.ex,
-            out.ey,
-            out.ez,
-            out.hx,
-            out.hy,
-            out.hz,
+            program, out, old.current_step, out.t, context.dt_scalar, *out[:6]
         )
         h_source = any(getattr(coeff_flags, f"h_source_{axis}") for axis in "xyz")
         e_source = any(getattr(coeff_flags, name) for name in _E_SOURCE)
         e_decay = any(getattr(coeff_flags, name) for name in _E_DECAY)
-        saved_old = old._replace(
-            **{
-                f"e{axis}": getattr(old, f"e{axis}")
-                if h_source or e_decay
-                else jnp.zeros_like(getattr(old, f"e{axis}"))
-                for axis in "xyz"
-            },
-            **{
-                f"h{axis}": getattr(old, f"h{axis}")
-                if getattr(coeff_flags, f"h_decay_{axis}")
-                else jnp.zeros_like(getattr(old, f"h{axis}"))
-                for axis in "xyz"
-            },
-            cpml_psi_h_terms=old.cpml_psi_h_terms
-            if h_source
-            else jax.tree.map(jnp.zeros_like, old.cpml_psi_h_terms),
-            cpml_psi_e_terms=old.cpml_psi_e_terms
-            if e_source
-            else jax.tree.map(jnp.zeros_like, old.cpml_psi_e_terms),
-            dft_vec_re=jax.tree.map(jnp.zeros_like, old.dft_vec_re),
-            dft_vec_im=jax.tree.map(jnp.zeros_like, old.dft_vec_im),
-            dft_weight_sum=jax.tree.map(jnp.zeros_like, old.dft_weight_sum),
+        # Save only the nonlinear primal factors needed by an active column.
+        # DFT state enters linearly. Coefficient gradients use old fields and
+        # corresponding CPML state. Only clock derivatives require post-E.
+        discard: set[str] = set(_DFT)
+        if not h_source:
+            discard.add("cpml_psi_h_terms")
+            if not e_decay:
+                discard.update(_FIELDS[3:])
+        if not e_source:
+            discard.add("cpml_psi_e_terms")
+        discard.update(
+            "h" + a for a in "xyz" if not getattr(coeff_flags, f"h_decay_{a}")
         )
-        # Only material-source VJPs and clock derivatives need post-H values;
-        # only clock derivatives need post-E values. Field/DFT Jacobians are
-        # linear in these fields and do not need their numeric primals.
+        saved_old = old._replace(
+            **{k: jax.tree.map(jnp.zeros_like, getattr(old, k)) for k in discard}
+        )
+        post = _FIELDS if clock_active else _FIELDS[:3] if e_source else ()
         known = jax.tree.map(jnp.zeros_like, out)._replace(
-            **{
-                f"h{axis}": getattr(out, f"h{axis}")
-                if e_source or clock_active
-                else jnp.zeros_like(getattr(out, f"h{axis}"))
-                for axis in "xyz"
-            },
-            **{
-                f"e{axis}": getattr(out, f"e{axis}")
-                if clock_active
-                else jnp.zeros_like(getattr(out, f"e{axis}"))
-                for axis in "xyz"
-            },
+            **{k: getattr(out, k) for k in post}
         )
         return out, (
             (saved_old, coeffs, sources, clock),
@@ -314,11 +248,10 @@ def build_native_step(program, context, update_kernel, split_dft, pack_dft):
                 program=program,
                 update_kernel=update_kernel,
                 known_fields=known,
-                observation_time=clock[0]
-                + (clock[1] + 1).astype(jnp.float32) * ctx.dt_scalar,
+                observation_time=timestamp(clock, 1),
             )
 
-        return (columns.pullback(replay, inputs, known, cotangents),)
+        return (columns.pullback(replay, inputs, cotangents),)
 
     native_step.defvjp(step_forward, step_backward, symbolic_zeros=True)
 
@@ -336,8 +269,8 @@ def build_native_step(program, context, update_kernel, split_dft, pack_dft):
         train_material = any(axes)
         # A curl frame displaces an H/psi frame. H/psi still need a scratch
         # frame while the electric update records the curl.
-        field_values = sum(getattr(state, f"e{axis}").size for axis in "xyz")
-        replay_values = sum(getattr(state, f"h{axis}").size for axis in "xyz") + sum(
+        field_values = sum(getattr(state, k).size for k in _FIELDS[3:])
+        replay_values = sum(getattr(state, k).size for k in _FIELDS[:3]) + sum(
             psi.size for psi in state.cpml_psi_e_terms
         )
         record_curl = record_decay or (
@@ -346,7 +279,8 @@ def build_native_step(program, context, update_kernel, split_dft, pack_dft):
             and dense_coefficients(state, coeffs, ("source",))
             and nsteps * field_values + replay_values < nsteps * replay_values
         )
-        old_e = ()
+        old_e, tape = (), None
+        empty_tape = (_EMPTY,) * 3, (_EMPTY,) * len(state.cpml_psi_e_terms)
         initial_step = state.current_step
 
         def replay(carry, index):
@@ -354,61 +288,43 @@ def build_native_step(program, context, update_kernel, split_dft, pack_dft):
             next_state = native_forward(
                 (carry, coeffs, sources, (clock[0], clock[1] + index)), observe=False
             )
-            tape = (tuple(getattr(next_state, f"h{axis}") for axis in "xyz"), old_psi)
+            tape = (tuple(getattr(next_state, k) for k in _FIELDS[:3]), old_psi)
             return next_state, tape
 
         indices = jnp.arange(nsteps, dtype=jnp.int32)
-        if train_material and native_replay:
-            known_h, old_psi_e, old_e = replay_source_group_steps(
-                state,
-                ctx,
-                coeffs,
-                groups,
-                nsteps,
-                record_curl=record_curl,
-                record_decay=record_decay,
-            )
-            records = (indices, known_h, old_psi_e)
-        elif train_material:
-            _final, tape = jax.lax.scan(replay, state, indices)
-            records = (indices, *tape)
-        else:
-            # Fixed-coefficient state Jacobians are linear: no field/psi
-            # trajectory is needed at all.
-            records = indices
+        # A fixed-coefficient Jacobian is linear and needs no trajectory.
+        if train_material:
+            if native_replay:
+                h, psi, old_e = replay_source_group_steps(
+                    state,
+                    ctx,
+                    coeffs,
+                    groups,
+                    nsteps,
+                    record_curl=record_curl,
+                    record_decay=record_decay,
+                )
+                tape = h, psi
+            else:
+                _, tape = jax.lax.scan(replay, state, indices)
         material_columns = _E_SOURCE + _E_DECAY if record_decay else _E_SOURCE
         gradients = tuple(
             jnp.zeros_like(getattr(coeffs, name)) if getattr(flags[1], name) else _EMPTY
             for name in material_columns
         )
-        initial_cotangents = _materialize_cotangents(cotangents, state)
-        psi_banks = tuple(
-            jnp.stack((value, jnp.zeros_like(value)))
-            for value in (
-                *initial_cotangents.cpml_psi_h_terms,
-                *initial_cotangents.cpml_psi_e_terms,
-            )
-        )
-        # Observations do not depend on CPML state. Keep these cotangent leaves
-        # out of their transpose; native ping-pong banks carry the real values.
-        initial_cotangents = initial_cotangents._replace(
+        dy = _materialize_cotangents(cotangents)
+        # Native ping-pong banks carry CPML adjoints outside the observation VJP.
+        psi = (*dy.cpml_psi_h_terms, *dy.cpml_psi_e_terms)
+        banks = tuple(jnp.stack((v, jnp.zeros_like(v))) for v in psi)
+        dy = dy._replace(
             cpml_psi_h_terms=jax.tree.map(jnp.zeros_like, state.cpml_psi_h_terms),
             cpml_psi_e_terms=jax.tree.map(jnp.zeros_like, state.cpml_psi_e_terms),
         )
 
         def transpose(carry, record):
             dy, accumulated, banks = carry
-            if train_material:
-                index, known_h, old_psi_e = record
-            else:
-                index = record
-                known_h, old_psi_e = (
-                    (_EMPTY,) * 3,
-                    (_EMPTY,) * len(state.cpml_psi_e_terms),
-                )
-            observation_time = (
-                clock[0] + (clock[1] + index + 1).astype(jnp.float32) * ctx.dt_scalar
-            )
+            index, frame = record
+            observation_time = timestamp(clock, index + 1)
 
             def observe(primal):
                 return update_monitors(
@@ -417,47 +333,38 @@ def build_native_step(program, context, update_kernel, split_dft, pack_dft):
                     initial_step + index,
                     observation_time,
                     ctx.dt_scalar,
-                    primal.ex,
-                    primal.ey,
-                    primal.ez,
-                    primal.hx,
-                    primal.hy,
-                    primal.hz,
+                    *primal[:6],
                 )
 
             # Only vector DFT recorders enter this path; their field Jacobian
             # is independent of the numeric field and accumulator primals.
-            _observed, pullback = jax.vjp(observe, state)
-            observed_cotangents = pullback(dy)[0]
-            next_dy, next_accumulated, next_banks = reverse_material_step(
-                observed_cotangents,
+            _, pullback = jax.vjp(observe, state)
+            iteration = jnp.int32(nsteps - 1) - index
+            known_h, old_psi = frame or empty_tape
+            return reverse_material_step(
+                pullback(dy)[0],
                 known_h,
-                old_psi_e,
+                old_psi,
                 ctx,
                 coeffs,
                 accumulated,
                 axes,
                 banks,
-                jnp.int32(nsteps - 1) - index,
-            )
-            return (next_dy, next_accumulated, next_banks), None
+                iteration,
+            ), None
 
-        source_gradient = jax.tree.map(lambda _value: None, sources)
         if native_transpose:
-            known_h, old_psi_e = (
-                records[1:]
-                if train_material
-                else ((_EMPTY,) * 3, (_EMPTY,) * len(state.cpml_psi_e_terms))
-            )
+            packed = pack_dft(dy)._replace(current_step=initial_step)
+            known_h, old_psi = tape or empty_tape
             state_gradient, material_gradient, final_banks = reverse_material_step(
-                pack_dft(initial_cotangents)._replace(current_step=initial_step),
+                packed,
                 known_h,
-                old_psi_e,
+                old_psi,
                 ctx,
                 coeffs,
                 gradients,
                 axes,
-                psi_banks,
+                banks,
                 indices,
                 packed_monitors=packed_monitors,
                 observation_origin=clock[0],
@@ -468,12 +375,10 @@ def build_native_step(program, context, update_kernel, split_dft, pack_dft):
             )
             state_gradient = split_dft(state_gradient)
         else:
-            (state_gradient, material_gradient, final_banks), _history = jax.lax.scan(
-                transpose,
-                (initial_cotangents, gradients, psi_banks),
-                records,
-                reverse=True,
+            result, _ = jax.lax.scan(
+                transpose, (dy, gradients, banks), (indices, tape), reverse=True
             )
+            state_gradient, material_gradient, final_banks = result
         nterms = len(state.cpml_psi_h_terms)
         state_gradient = state_gradient._replace(
             t=None,
@@ -488,17 +393,10 @@ def build_native_step(program, context, update_kernel, split_dft, pack_dft):
         gradients = (
             state_gradient,
             coefficient_gradient,
-            source_gradient,
+            jax.tree.map(lambda _: None, sources),
             (None, None),
         )
-        tree = jax.tree.structure(inputs)
-        values = tree.flatten_up_to(gradients)
-        return tree.unflatten(
-            [
-                gradient if active else None
-                for gradient, active in zip(values, jax.tree.leaves(flags), strict=True)
-            ]
-        )
+        return jax.tree.map(lambda active, g: g if active else None, flags, gradients)
 
     def build_chunk(nsteps):
         @jax.custom_vjp
@@ -535,21 +433,12 @@ def build_native_step(program, context, update_kernel, split_dft, pack_dft):
                 initial_step = state.current_step
 
                 def body(carry, _unused):
-                    return native_step(
-                        (
-                            carry,
-                            coeffs,
-                            sources,
-                            (
-                                clock[0],
-                                clock[1] + carry.current_step - initial_step,
-                            ),
-                        )
-                    ), None
+                    step_clock = clock[0], clock[1] + carry.current_step - initial_step
+                    return native_step((carry, coeffs, sources, step_clock)), None
 
                 return jax.lax.scan(body, state, xs=None, length=nsteps)[0]
 
-            return (columns.pullback(replay, inputs, inputs[0], cotangents),)
+            return (columns.pullback(replay, inputs, cotangents),)
 
         native_chunk.defvjp(chunk_forward, chunk_backward, symbolic_zeros=True)
 

@@ -1,3 +1,5 @@
+use std::array::from_fn;
+
 use geo::{Area, BooleanOps, Coord, LineString, Polygon as GeoPolygon, Rect};
 use serde::{Deserialize, Serialize};
 
@@ -140,7 +142,7 @@ impl Aabb {
     }
 
     pub fn volume(&self) -> f64 {
-        (self.max[0] - self.min[0]) * (self.max[1] - self.min[1]) * (self.max[2] - self.min[2])
+        self.extents().into_iter().product()
     }
 
     pub fn intersects(&self, other: &Self) -> bool {
@@ -152,65 +154,51 @@ impl Aabb {
     }
 
     pub fn intersection(&self, other: &Self) -> Option<Self> {
-        let min = [
-            self.min[0].max(other.min[0]),
-            self.min[1].max(other.min[1]),
-            self.min[2].max(other.min[2]),
-        ];
-        let max = [
-            self.max[0].min(other.max[0]),
-            self.max[1].min(other.max[1]),
-            self.max[2].min(other.max[2]),
-        ];
-        if (0..3).all(|axis| max[axis] > min[axis]) {
-            Some(Self { min, max })
-        } else {
-            None
+        let min: Vec3 = from_fn(|i| self.min[i].max(other.min[i]));
+        let max: Vec3 = from_fn(|i| self.max[i].min(other.max[i]));
+        (0..3)
+            .all(|axis| max[axis] > min[axis])
+            .then_some(Self { min, max })
+    }
+
+    pub(crate) fn union(self, other: Self) -> Self {
+        Self {
+            min: from_fn(|i| self.min[i].min(other.min[i])),
+            max: from_fn(|i| self.max[i].max(other.max[i])),
         }
     }
 
+    pub(crate) fn extents(&self) -> Vec3 {
+        from_fn(|i| self.max[i] - self.min[i])
+    }
+
+    fn height_in(&self, low: f64, high: f64) -> f64 {
+        (high.min(self.max[2]) - low.max(self.min[2])).max(0.0)
+    }
+
+    fn crosses_radius<const N: usize>(&self, center: [f64; N], radius: f64) -> bool {
+        minimum_squared_distance(center, self) < radius * radius
+            && maximum_squared_distance(center, self) >= radius * radius
+    }
+
     pub fn center(&self) -> Vec3 {
-        [
-            0.5 * (self.min[0] + self.max[0]),
-            0.5 * (self.min[1] + self.max[1]),
-            0.5 * (self.min[2] + self.max[2]),
-        ]
+        from_fn(|i| 0.5 * (self.min[i] + self.max[i]))
+    }
+
+    fn corner(min: Vec3, max: Vec3, index: usize) -> Vec3 {
+        from_fn(|axis| [min[axis], max[axis]][(index >> axis) & 1])
     }
 
     pub fn corners(&self) -> [Vec3; 8] {
-        std::array::from_fn(|index| {
-            [
-                if index & 1 == 0 {
-                    self.min[0]
-                } else {
-                    self.max[0]
-                },
-                if index & 2 == 0 {
-                    self.min[1]
-                } else {
-                    self.max[1]
-                },
-                if index & 4 == 0 {
-                    self.min[2]
-                } else {
-                    self.max[2]
-                },
-            ]
-        })
+        from_fn(|i| Self::corner(self.min, self.max, i))
     }
 
     pub fn child(&self, index: usize) -> Self {
         let mid = self.center();
-        let mut min = self.min;
-        let mut max = self.max;
-        for axis in 0..3 {
-            if index & (1 << axis) == 0 {
-                max[axis] = mid[axis];
-            } else {
-                min[axis] = mid[axis];
-            }
+        Self {
+            min: Self::corner(self.min, mid, index),
+            max: Self::corner(mid, self.max, index),
         }
-        Self { min, max }
     }
 }
 
@@ -567,6 +555,10 @@ impl Polygon2 {
         Ok(result)
     }
 
+    fn validate(&self) -> Result<()> {
+        Self::new(self.exterior.clone(), self.holes.clone()).map(drop)
+    }
+
     pub fn quantized(mut self, database_unit: f64) -> Result<Self> {
         if !database_unit.is_finite() || database_unit <= 0.0 {
             return Err(RasterError::InvalidPolygon(
@@ -761,13 +753,18 @@ pub struct ExtrudedPolygon {
     pub z_max: f64,
 }
 
+fn validate_height(z_min: f64, z_max: f64) -> Result<()> {
+    if !z_min.is_finite() || !z_max.is_finite() || z_max <= z_min {
+        return Err(RasterError::InvalidPolygon(
+            "extrusion z bounds must be finite and increasing".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl ExtrudedPolygon {
     pub fn new(polygon: Polygon2, z_min: f64, z_max: f64) -> Result<Self> {
-        if !z_min.is_finite() || !z_max.is_finite() || z_max <= z_min {
-            return Err(RasterError::InvalidPolygon(
-                "extrusion z bounds must be finite and increasing".into(),
-            ));
-        }
+        validate_height(z_min, z_max)?;
         Ok(Self {
             polygon,
             z_min,
@@ -793,23 +790,34 @@ impl TaperedExtrudedPolygon {
         sidewall_angle_degrees: f64,
         width_to_z: f64,
     ) -> Result<Self> {
-        ExtrudedPolygon::new(polygon.clone(), z_min, z_max)?;
-        if !sidewall_angle_degrees.is_finite()
-            || sidewall_angle_degrees.abs() >= 89.0
-            || !width_to_z.is_finite()
-            || !(0.0..=1.0).contains(&width_to_z)
-        {
-            return Err(RasterError::InvalidPolygon(
-                "sidewall angle must be finite with magnitude below 89 degrees and width_to_z must lie in [0, 1]".into(),
-            ));
-        }
-        Ok(Self {
+        let extrusion = Self {
             polygon,
             z_min,
             z_max,
             sidewall_angle_degrees,
             width_to_z,
-        })
+        };
+        extrusion.validate_profile()?;
+        Ok(extrusion)
+    }
+
+    fn validate_profile(&self) -> Result<()> {
+        validate_height(self.z_min, self.z_max)?;
+        if !self.sidewall_angle_degrees.is_finite()
+            || self.sidewall_angle_degrees.abs() >= 89.0
+            || !(0.0..=1.0).contains(&self.width_to_z)
+        {
+            return Err(RasterError::InvalidPolygon(
+                "sidewall angle must be finite with magnitude below 89 degrees and width_to_z must lie in [0, 1]".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn padding(&self, volume: &Aabb) -> f64 {
+        self.offset_at(volume.min[2])
+            .abs()
+            .max(self.offset_at(volume.max[2]).abs())
     }
 
     fn offset_at(&self, z: f64) -> f64 {
@@ -881,24 +889,12 @@ impl Geometry {
                 }
             }
             Self::ExtrudedPolygon(extrusion) => {
-                Polygon2::new(
-                    extrusion.polygon.exterior.clone(),
-                    extrusion.polygon.holes.clone(),
-                )?;
-                ExtrudedPolygon::new(extrusion.polygon.clone(), extrusion.z_min, extrusion.z_max)?;
+                extrusion.polygon.validate()?;
+                validate_height(extrusion.z_min, extrusion.z_max)?;
             }
             Self::TaperedExtrudedPolygon(extrusion) => {
-                Polygon2::new(
-                    extrusion.polygon.exterior.clone(),
-                    extrusion.polygon.holes.clone(),
-                )?;
-                TaperedExtrudedPolygon::new(
-                    extrusion.polygon.clone(),
-                    extrusion.z_min,
-                    extrusion.z_max,
-                    extrusion.sidewall_angle_degrees,
-                    extrusion.width_to_z,
-                )?;
+                extrusion.polygon.validate()?;
+                extrusion.validate_profile()?;
             }
             Self::TriangleMesh(mesh) => mesh.validate()?,
         }
@@ -909,8 +905,8 @@ impl Geometry {
         match self {
             Self::Box { bounds } => *bounds,
             Self::Sphere { center, radius } => Aabb {
-                min: [center[0] - radius, center[1] - radius, center[2] - radius],
-                max: [center[0] + radius, center[1] + radius, center[2] + radius],
+                min: center.map(|v| v - radius),
+                max: center.map(|v| v + radius),
             },
             Self::Cylinder {
                 center,
@@ -955,7 +951,7 @@ impl Geometry {
             } => {
                 point[2] >= *z_min
                     && point[2] < *z_max
-                    && squared_distance_2d([point[0], point[1]], *center) < radius * radius
+                    && squared_distance([point[0], point[1]], *center) < radius * radius
             }
             Self::ExtrudedPolygon(extrusion) => {
                 point[2] >= extrusion.z_min
@@ -974,12 +970,10 @@ impl Geometry {
                     .intersection(volume)
                     .map_or(0.0, |intersection| intersection.volume()),
             ),
-            Self::ExtrudedPolygon(extrusion) => {
-                let z_overlap = (extrusion.z_max.min(volume.max[2])
-                    - extrusion.z_min.max(volume.min[2]))
-                .max(0.0);
-                Some(extrusion.polygon.intersection_area(volume) * z_overlap)
-            }
+            Self::ExtrudedPolygon(extrusion) => Some(
+                extrusion.polygon.intersection_area(volume)
+                    * volume.height_in(extrusion.z_min, extrusion.z_max),
+            ),
             Self::TriangleMesh(mesh) => mesh.exact_overlap_volume(volume),
             Self::Sphere { .. } | Self::Cylinder { .. } | Self::TaperedExtrudedPolygon(_) => None,
         }
@@ -990,52 +984,31 @@ impl Geometry {
             return false;
         }
         match self {
-            Self::Box { bounds } => {
-                let overlap = bounds.intersection(volume).map_or(0.0, |v| v.volume());
+            Self::Box { .. } | Self::ExtrudedPolygon(_) => {
+                let overlap = self.exact_overlap_volume(volume).unwrap_or(0.0);
                 overlap > 0.0 && overlap < volume.volume()
             }
-            Self::Sphere { center, radius } => {
-                let radius_squared = radius * radius;
-                minimum_squared_distance(*center, volume) < radius_squared
-                    && maximum_squared_distance(*center, volume) >= radius_squared
-            }
+            Self::Sphere { center, radius } => volume.crosses_radius(*center, *radius),
             Self::Cylinder {
                 center,
                 radius,
                 z_min,
                 z_max,
             } => {
-                let overlaps_z = *z_min < volume.max[2] && *z_max > volume.min[2];
-                let radius_squared = radius * radius;
-                let side_crosses = minimum_squared_distance_2d(*center, volume) < radius_squared
-                    && maximum_squared_distance_2d(*center, volume) >= radius_squared;
-                let cap_crosses = (*z_min > volume.min[2] && *z_min < volume.max[2])
-                    || (*z_max > volume.min[2] && *z_max < volume.max[2]);
-                overlaps_z && (side_crosses || cap_crosses)
-            }
-            Self::ExtrudedPolygon(_) => {
-                let overlap = self.exact_overlap_volume(volume).unwrap_or(0.0);
-                overlap > 0.0 && overlap < volume.volume()
+                // The bounds check has already established axial overlap.
+                volume.crosses_radius(*center, *radius)
+                    || [*z_min, *z_max]
+                        .into_iter()
+                        .any(|z| volume.min[2] < z && z < volume.max[2])
             }
             Self::TaperedExtrudedPolygon(extrusion) => {
-                let inside = volume
+                !volume
                     .corners()
                     .into_iter()
-                    .filter(|point| self.contains_half_open(*point))
-                    .count();
-                let padding = extrusion
-                    .offset_at(volume.min[2])
-                    .abs()
-                    .max(extrusion.offset_at(volume.max[2]).abs());
-                if inside == 8
-                    && !extrusion
+                    .all(|p| self.contains_half_open(p))
+                    || extrusion
                         .polygon
-                        .boundary_may_intersect_rect(volume, padding)
-                {
-                    false
-                } else {
-                    self.bounds().intersection(volume).is_some()
-                }
+                        .boundary_may_intersect_rect(volume, extrusion.padding(volume))
             }
             Self::TriangleMesh(mesh) => mesh.surface_may_intersect(volume),
         }
@@ -1046,43 +1019,35 @@ impl Geometry {
             return Some(Vec::new());
         }
         let mut patches = Vec::new();
+        let mut faces = |axis: usize, low: f64, high: f64| {
+            let mut normal = [0.0; 3];
+            normal[axis] = 1.0;
+            for coordinate in [low, high] {
+                if volume.min[axis] < coordinate && coordinate < volume.max[axis] {
+                    let mut point = volume.min;
+                    point[axis] = coordinate;
+                    let mut plane_points = [point; 3];
+                    for (i, p) in plane_points.iter_mut().enumerate().skip(1) {
+                        let j = (axis + i) % 3;
+                        p[j] = volume.max[j];
+                    }
+                    patches.push(PlanarPatch {
+                        point,
+                        normal,
+                        plane_points,
+                    });
+                }
+            }
+        };
         match self {
             Self::Box { bounds } => {
                 for axis in 0..3 {
-                    for coordinate in [bounds.min[axis], bounds.max[axis]] {
-                        if coordinate > volume.min[axis] && coordinate < volume.max[axis] {
-                            let mut point = volume.min;
-                            point[axis] = coordinate;
-                            let mut normal = [0.0; 3];
-                            normal[axis] = 1.0;
-                            let mut b = point;
-                            let mut c = point;
-                            b[(axis + 1) % 3] = volume.max[(axis + 1) % 3];
-                            c[(axis + 2) % 3] = volume.max[(axis + 2) % 3];
-                            patches.push(PlanarPatch {
-                                point,
-                                normal,
-                                plane_points: [point, b, c],
-                            });
-                        }
-                    }
+                    faces(axis, bounds.min[axis], bounds.max[axis]);
                 }
             }
             Self::ExtrudedPolygon(extrusion) => {
                 if extrusion.polygon.intersection_area(volume) > 0.0 {
-                    for z in [extrusion.z_min, extrusion.z_max] {
-                        if z > volume.min[2] && z < volume.max[2] {
-                            patches.push(PlanarPatch {
-                                point: [volume.min[0], volume.min[1], z],
-                                normal: [0.0, 0.0, 1.0],
-                                plane_points: [
-                                    [volume.min[0], volume.min[1], z],
-                                    [volume.max[0], volume.min[1], z],
-                                    [volume.min[0], volume.max[1], z],
-                                ],
-                            });
-                        }
-                    }
+                    faces(2, extrusion.z_min, extrusion.z_max);
                 }
                 extrusion.polygon.for_each_edge_near(
                     [volume.min[0], volume.min[1]],
@@ -1117,23 +1082,13 @@ impl Geometry {
         minimum_alignment: f64,
     ) -> InterfaceEvidence {
         let mut evidence = InterfaceEvidence::new(minimum_alignment);
+        let point = volume.center();
+        let [dx, dy, _] = volume.extents();
         match self {
             Self::Box { bounds } => add_box_evidence(&mut evidence, bounds, volume),
             Self::Sphere { center, radius } => {
-                let point = volume.center();
-                evidence.add(
-                    [
-                        point[0] - center[0],
-                        point[1] - center[1],
-                        point[2] - center[2],
-                    ],
-                    1.0,
-                );
-                let half_diagonal = 0.5
-                    * (0..3)
-                        .map(|axis| (volume.max[axis] - volume.min[axis]).powi(2))
-                        .sum::<f64>()
-                        .sqrt();
+                evidence.add(sub(point, *center), 1.0);
+                let half_diagonal = 0.5 * squared_distance(volume.max, volume.min).sqrt();
                 if half_diagonal / radius > 0.15 {
                     evidence.mark_ambiguous();
                 }
@@ -1144,60 +1099,37 @@ impl Geometry {
                 z_min,
                 z_max,
             } => {
-                let point = volume.center();
                 let cap_area = rectangle_circle_overlap_upper_bound(volume, *center, *radius);
-                if *z_min > volume.min[2] && *z_min < volume.max[2] {
-                    evidence.add([0.0, 0.0, -1.0], cap_area);
+                for (z, sign) in [(*z_min, -1.0), (*z_max, 1.0)] {
+                    if volume.min[2] < z && z < volume.max[2] {
+                        evidence.add([0.0, 0.0, sign], cap_area);
+                    }
                 }
-                if *z_max > volume.min[2] && *z_max < volume.max[2] {
-                    evidence.add([0.0, 0.0, 1.0], cap_area);
-                }
-                let radial = [point[0] - center[0], point[1] - center[1], 0.0];
-                if minimum_squared_distance_2d(*center, volume) < radius * radius
-                    && maximum_squared_distance_2d(*center, volume) >= radius * radius
-                {
-                    let z_overlap = (z_max.min(volume.max[2]) - z_min.max(volume.min[2])).max(0.0);
-                    evidence.add(
-                        radial,
-                        z_overlap
-                            * (volume.max[0] - volume.min[0]).max(volume.max[1] - volume.min[1]),
-                    );
-                    let half_diagonal_xy = 0.5
-                        * ((volume.max[0] - volume.min[0]).powi(2)
-                            + (volume.max[1] - volume.min[1]).powi(2))
-                        .sqrt();
+                if volume.crosses_radius(*center, *radius) {
+                    let radial = [point[0] - center[0], point[1] - center[1], 0.0];
+                    evidence.add(radial, volume.height_in(*z_min, *z_max) * dx.max(dy));
+                    let half_diagonal_xy = 0.5 * (dx.powi(2) + dy.powi(2)).sqrt();
                     if half_diagonal_xy / radius > 0.15 {
                         evidence.mark_ambiguous();
                     }
                 }
             }
-            Self::ExtrudedPolygon(extrusion) => {
-                add_extrusion_evidence(
-                    &mut evidence,
-                    &extrusion.polygon,
-                    extrusion.z_min,
-                    extrusion.z_max,
-                    0.0,
-                    0.0,
-                    volume,
-                );
-            }
-            Self::TaperedExtrudedPolygon(extrusion) => {
-                let slope = extrusion.sidewall_angle_degrees.to_radians().tan();
-                let padding = extrusion
-                    .offset_at(volume.min[2])
-                    .abs()
-                    .max(extrusion.offset_at(volume.max[2]).abs());
-                add_extrusion_evidence(
-                    &mut evidence,
-                    &extrusion.polygon,
-                    extrusion.z_min,
-                    extrusion.z_max,
-                    slope,
-                    padding,
-                    volume,
-                );
-            }
+            Self::ExtrudedPolygon(e) => add_extrusion_evidence(
+                &mut evidence,
+                &e.polygon,
+                [e.z_min, e.z_max],
+                0.0,
+                0.0,
+                volume,
+            ),
+            Self::TaperedExtrudedPolygon(e) => add_extrusion_evidence(
+                &mut evidence,
+                &e.polygon,
+                [e.z_min, e.z_max],
+                e.sidewall_angle_degrees.to_radians().tan(),
+                e.padding(volume),
+                volume,
+            ),
             Self::TriangleMesh(mesh) => {
                 return mesh.interface_evidence(volume, minimum_alignment);
             }
@@ -1233,47 +1165,37 @@ fn add_box_evidence(evidence: &mut InterfaceEvidence, bounds: &Aabb, volume: &Aa
 fn add_extrusion_evidence(
     evidence: &mut InterfaceEvidence,
     polygon: &Polygon2,
-    z_min: f64,
-    z_max: f64,
+    heights: [f64; 2],
     slope: f64,
     padding: f64,
     volume: &Aabb,
 ) {
     let cap_area = polygon.intersection_area(volume);
-    if strictly_inside(z_min, volume.min[2], volume.max[2]) {
-        evidence.add([0.0, 0.0, -1.0], cap_area);
+    for (z, sign) in heights.into_iter().zip([-1.0, 1.0]) {
+        if strictly_inside(z, volume.min[2], volume.max[2]) {
+            evidence.add([0.0, 0.0, sign], cap_area);
+        }
     }
-    if strictly_inside(z_max, volume.min[2], volume.max[2]) {
-        evidence.add([0.0, 0.0, 1.0], cap_area);
-    }
-    add_extrusion_side_evidence(evidence, polygon, z_min, z_max, slope, padding, volume);
+    add_extrusion_side_evidence(evidence, polygon, heights, slope, padding, volume);
 }
 
 pub(crate) fn add_extrusion_side_evidence(
     evidence: &mut InterfaceEvidence,
     polygon: &Polygon2,
-    z_min: f64,
-    z_max: f64,
+    [low, high]: [f64; 2],
     slope: f64,
     padding: f64,
     volume: &Aabb,
 ) {
-    let z_overlap = (z_max.min(volume.max[2]) - z_min.max(volume.min[2])).max(0.0);
+    let z_overlap = volume.height_in(low, high);
     if z_overlap <= 0.0 {
         return;
     }
-    let rect = Aabb {
-        min: [
-            volume.min[0] - padding,
-            volume.min[1] - padding,
-            volume.min[2],
-        ],
-        max: [
-            volume.max[0] + padding,
-            volume.max[1] + padding,
-            volume.max[2],
-        ],
-    };
+    let mut rect = *volume;
+    for i in 0..2 {
+        rect.min[i] -= padding;
+        rect.max[i] += padding;
+    }
     polygon.for_each_edge_near(
         [rect.min[0], rect.min[1]],
         [rect.max[0], rect.max[1]],
@@ -1345,70 +1267,60 @@ fn sidewall_normal(edge: [f64; 2], slope: f64) -> Vec3 {
 }
 
 fn rectangle_circle_overlap_upper_bound(volume: &Aabb, center: [f64; 2], radius: f64) -> f64 {
-    if minimum_squared_distance_2d(center, volume) >= radius * radius {
+    if minimum_squared_distance(center, volume) >= radius * radius {
         return 0.0;
     }
     (volume.max[0] - volume.min[0]) * (volume.max[1] - volume.min[1])
 }
 
-fn squared_distance(left: Vec3, right: Vec3) -> f64 {
-    (0..3).map(|axis| (left[axis] - right[axis]).powi(2)).sum()
+fn squared_distance<const N: usize>(left: [f64; N], right: [f64; N]) -> f64 {
+    (0..N).map(|i| (left[i] - right[i]).powi(2)).sum()
 }
 
-fn squared_distance_2d(left: [f64; 2], right: [f64; 2]) -> f64 {
-    (left[0] - right[0]).powi(2) + (left[1] - right[1]).powi(2)
-}
-
-fn minimum_squared_distance(point: Vec3, bounds: &Aabb) -> f64 {
-    (0..3)
-        .map(|axis| {
-            if point[axis] < bounds.min[axis] {
-                (bounds.min[axis] - point[axis]).powi(2)
-            } else if point[axis] > bounds.max[axis] {
-                (point[axis] - bounds.max[axis]).powi(2)
-            } else {
-                0.0
-            }
-        })
-        .sum()
-}
-
-fn maximum_squared_distance(point: Vec3, bounds: &Aabb) -> f64 {
-    (0..3)
-        .map(|axis| {
-            (point[axis] - bounds.min[axis])
-                .abs()
-                .max((point[axis] - bounds.max[axis]).abs())
+fn minimum_squared_distance<const N: usize>(point: [f64; N], bounds: &Aabb) -> f64 {
+    (0..N)
+        .map(|i| {
+            (bounds.min[i] - point[i])
+                .max(point[i] - bounds.max[i])
+                .max(0.0)
                 .powi(2)
         })
         .sum()
 }
 
-fn minimum_squared_distance_2d(point: [f64; 2], bounds: &Aabb) -> f64 {
-    minimum_squared_distance([point[0], point[1], bounds.min[2]], bounds)
-}
-
-fn maximum_squared_distance_2d(point: [f64; 2], bounds: &Aabb) -> f64 {
-    (0..2)
-        .map(|axis| {
-            (point[axis] - bounds.min[axis])
+fn maximum_squared_distance<const N: usize>(point: [f64; N], bounds: &Aabb) -> f64 {
+    (0..N)
+        .map(|i| {
+            (point[i] - bounds.min[i])
                 .abs()
-                .max((point[axis] - bounds.max[axis]).abs())
+                .max((point[i] - bounds.max[i]).abs())
                 .powi(2)
         })
         .sum()
 }
 
-fn dot3(left: Vec3, right: Vec3) -> f64 {
+pub(crate) fn sub(a: Vec3, b: Vec3) -> Vec3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+pub(crate) fn cross(a: Vec3, b: Vec3) -> Vec3 {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+pub(crate) fn dot3(left: Vec3, right: Vec3) -> f64 {
     left[0] * right[0] + left[1] * right[1] + left[2] * right[2]
 }
 
 fn normalize(value: Vec3) -> Vec3 {
-    let length = (value[0] * value[0] + value[1] * value[1] + value[2] * value[2]).sqrt();
+    let length = dot3(value, value).sqrt();
     if length == 0.0 {
         value
     } else {
-        [value[0] / length, value[1] / length, value[2] / length]
+        value.map(|v| v / length)
     }
 }
 

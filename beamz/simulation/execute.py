@@ -7,7 +7,7 @@ import os
 import pathlib
 import platform
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from functools import lru_cache, partial
@@ -24,6 +24,7 @@ from beamz._helpers import (
     _finish_inline_progress,
     _print_inline_progress,
     _print_inline_status,
+    env_bool,
 )
 from beamz.const import EPS_0, MU_0
 from beamz.devices.monitors.compiler import vector_dft_only
@@ -32,10 +33,12 @@ from beamz.devices.sources.compiler import (
     CompiledSourceSpec,
     batch_slab_specs,
 )
+from beamz.lattice import _ACTIVE_2D, _FIELD_COMPONENTS, component_axis_offsets_3d
 from beamz.simulation.boundary_masks import compact_boundary_masks
 from beamz.simulation.model import (
     AutoTermination,
     CompiledProgram,
+    RunConfig,
     SimulationState,
     UpdateCoefficients,
     _copy_initial_field,
@@ -43,6 +46,7 @@ from beamz.simulation.model import (
 )
 from beamz.simulation.preparation_trace import trace_preparation
 
+from . import distributed_sources
 from . import kernels as update_runtime
 from . import observe as monitor_runtime
 from . import sharding as sharding_runtime
@@ -57,33 +61,19 @@ from .results import (
     _raw_dft_fields,
 )
 
+# Magnetic and electric injections follow the phase used for normalization.
 SOURCE_PHASE_COMPONENTS = {
-    "pre_e": ("Ex", "Ey", "Ez"),
-    "h": ("Hx", "Hy", "Hz"),
-    "e": ("Ex", "Ey", "Ez"),
+    phase: _FIELD_COMPONENTS[3:] if phase == "h" else _FIELD_COMPONENTS[:3]
+    for phase in ("pre_e", "h", "e")
 }
-
-# Partition sources by leapfrog phase: magnetic and electric injections must sit next to
-# the update whose temporal staggering was used when their amplitudes were normalized.
 SourceBatchMap = dict[
-    tuple[str, str],
-    tuple[BatchedSlabGroup | None, tuple[CompiledSourceSpec, ...]],
+    tuple[str, str], tuple[BatchedSlabGroup | None, tuple[CompiledSourceSpec, ...]]
 ]
 
 # Native CUDA calls capture one graph node sequence per step. Keep captures small
 # enough to instantiate predictably, then replay the same executable from an XLA loop.
 # The even bound also keeps the temporal ping-pong kernel on its fast return layout.
 CUDA_GRAPH_MAX_STEPS = 256
-
-
-_COMPONENT_OFFSETS_2D = {
-    "Ex": (0.0, 0.5),
-    "Ey": (0.5, 0.0),
-    "Ez": (0.0, 0.0),
-    "Hx": (0.5, 0.0),
-    "Hy": (0.0, 0.5),
-    "Hz": (0.5, 0.5),
-}
 
 
 def _axis_integration_weights(edges, offset: float, count: int) -> np.ndarray:
@@ -105,63 +95,17 @@ def _axis_integration_weights(edges, offset: float, count: int) -> np.ndarray:
     return out
 
 
-def _component_integration_weights(
-    program: CompiledProgram, component: str, target=None
-):
-    """Return physical integration weights on one native Yee support.
-
-    With a ``target`` sharding, each device receives only its own slice.
-    """
-    shape = tuple(int(value) for value in getattr(program.grid, component).shape)
-    geometry = program.grid.geometry
-    if program.config.is_3d:
-        from beamz.lattice import component_axis_offsets_3d
-
-        offsets = component_axis_offsets_3d(component)
-        z = _axis_integration_weights(geometry.z_edges, offsets["z"], shape[0])
-        y = _axis_integration_weights(geometry.y_edges, offsets["y"], shape[1])
-        x = _axis_integration_weights(geometry.x_edges, offsets["x"], shape[2])
-        weights = z[:, None, None] * y[None, :, None] * x[None, None, :]
-    else:
-        y_offset, x_offset = _COMPONENT_OFFSETS_2D[component]
-        y = _axis_integration_weights(geometry.y_edges, y_offset, shape[0])
-        x = _axis_integration_weights(geometry.x_edges, x_offset, shape[1])
-        weights = y[:, None] * x[None, :]
-    if target is None:
-        return jnp.asarray(weights)
-    # Cast on the host exactly as jnp.asarray would, then send each slice.
-    weights = weights.astype(jax.dtypes.canonicalize_dtype(weights.dtype))
-    return sharding_runtime._place_array(weights, target)
-
-
-def _diagnostic_target(state, field_name: str):
-    """Return the sharding of a field split across devices, otherwise None."""
-    if state is None:
-        return None
-    sharding = getattr(getattr(state, field_name), "sharding", None)
-    if sharding is None or len(sharding.device_set) < 2:
-        return None
-    return sharding
-
-
-def _diagnostic_material(material, field_shape, target):
-    """Place a full-grid material like its field; leave broadcast values alone."""
-    if target is None or tuple(getattr(material, "shape", ())) != tuple(field_shape):
-        return material
-    return sharding_runtime._place_array(material, target)
-
-
-def _node_integration_weights(program: CompiledProgram, shape: tuple[int, ...]):
-    """Return physical integration weights on the shared Yee-node support."""
-    geometry = program.grid.geometry
-    if program.config.is_3d:
-        z = _axis_integration_weights(geometry.z_edges, 0.0, shape[0])
-        y = _axis_integration_weights(geometry.y_edges, 0.0, shape[1])
-        x = _axis_integration_weights(geometry.x_edges, 0.0, shape[2])
-        return jnp.asarray(z[:, None, None] * y[None, :, None] * x[None, None, :])
-    y = _axis_integration_weights(geometry.y_edges, 0.0, shape[0])
-    x = _axis_integration_weights(geometry.x_edges, 0.0, shape[1])
-    return jnp.asarray(y[:, None] * x[None, :])
+def _integration_widths(
+    geometry, shape: tuple[int, ...], component: str | None = None
+) -> tuple[np.ndarray, ...]:
+    """Separable volume weights for a Yee component or the shared nodes."""
+    offsets = component_axis_offsets_3d(component) if component else {}
+    return tuple(
+        _axis_integration_weights(
+            getattr(geometry, axis + "_edges"), offsets.get(axis, 0.0), count
+        )
+        for axis, count in zip("zyx"[-len(shape) :], shape, strict=True)
+    )
 
 
 def _energy_terms(program: CompiledProgram, state: SimulationState | None = None):
@@ -171,70 +115,45 @@ def _energy_terms(program: CompiledProgram, state: SimulationState | None = None
     field. A sharded run then integrates energy where the fields live instead of
     building whole-grid arrays on the default device.
     """
-    active = (
-        {"Ex", "Ey", "Ez", "Hx", "Hy", "Hz"}
-        if program.config.is_3d
-        else (
-            {"Ez", "Hx", "Hy"}
-            if program.config.polarization_2d == "tm"
-            else {"Ex", "Ey", "Hz"}
-        )
-    )
-    extent = program.grid.geometry.extent
-    domain_measure = float(
-        extent[0] * extent[1] * (extent[2] if program.config.is_3d else 1.0)
-    )
-    targets = {
-        component: _diagnostic_target(state, component.lower()) for component in active
-    }
-    terms = tuple(
-        (
-            component.lower(),
-            _diagnostic_material(
-                getattr(program.grid, material),
-                getattr(program.grid, component).shape,
-                targets[component],
-            ),
-            _component_integration_weights(program, component, targets[component])
-            / domain_measure,
-            constant,
-        )
-        for component, material, constant in (
-            ("Ex", "eps_ex", EPS_0),
-            ("Ey", "eps_ey", EPS_0),
-            ("Ez", "eps_ez", EPS_0),
-            ("Hx", "mu_hx", MU_0),
-            ("Hy", "mu_hy", MU_0),
-            ("Hz", "mu_hz", MU_0),
-        )
-        if component in active
-    )
+    grid, cfg = program.grid, program.config
+    active = _FIELD_COMPONENTS if cfg.is_3d else _ACTIVE_2D[cfg.polarization_2d]
+    extent = grid.geometry.extent
+    volume = float(extent[0] * extent[1] * (extent[2] if cfg.is_3d else 1.0))
+
+    def measure(shape: tuple, component: str | None = None, target=None):
+        weights, *rest = _integration_widths(grid.geometry, shape, component)
+        for width in rest:
+            weights = weights[..., None] * width
+        if target is None:
+            return jnp.asarray(weights) / volume
+        # Match jnp.asarray rounding on the host before placing each slice.
+        weights = weights.astype(jax.dtypes.canonicalize_dtype(weights.dtype))
+        return sharding_runtime._place_array(weights, target) / volume
+
+    terms = []
+    for component in active:
+        name = component.lower()
+        shape = getattr(grid, component).shape
+        prefix, constant = ("eps_", EPS_0) if name[0] == "e" else ("mu_", MU_0)
+        material = getattr(grid, prefix + name)
+        target = getattr(getattr(state, name, None), "sharding", None)
+        if target is not None and len(target.device_set) < 2:
+            target = None
+        if target is not None and getattr(material, "shape", ()) == shape:
+            material = sharding_runtime._place_array(material, target)
+        terms.append((name, material, measure(shape, component, target), constant))
+
     cross_terms = ()
-    material_grid = program.grid.material_grid
-    if material_grid.uses_full_permittivity:
-        node_tensor = np.asarray(material_grid.yee_tensors["eps_node"])
-        node_shape = tuple(int(value) for value in node_tensor.shape[1:])
-        node_measure = _node_integration_weights(program, node_shape) / domain_measure
+    if grid.material_grid.uses_full_permittivity:
+        nodes = np.asarray(grid.material_grid.yee_tensors["eps_node"])
+        weights = measure(nodes.shape[1:])
         cross_terms = tuple(
-            (
-                left.lower(),
-                left,
-                right.lower(),
-                right,
-                jnp.asarray(node_tensor[tensor_index]),
-                node_measure,
-            )
-            for left, right, tensor_index in (
-                ("Ex", "Ey", 3),
-                ("Ex", "Ez", 4),
-                ("Ey", "Ez", 5),
-            )
+            (left, right, jnp.asarray(nodes[i]), weights)
+            for left, right, i in (("Ex", "Ey", 3), ("Ex", "Ez", 4), ("Ey", "Ez", 5))
             if left in active and right in active
         )
-    widths = tuple(
-        jnp.asarray(program.grid.geometry.cell_widths(a)) for a in ("x", "y", "z")
-    )
-    return terms, cross_terms, domain_measure, widths
+    widths = tuple(jnp.asarray(grid.geometry.cell_widths(a)) for a in ("x", "y", "z"))
+    return tuple(terms), cross_terms, volume, widths
 
 
 def _field_diagnostics(state: SimulationState, plan) -> tuple[float, float, bool]:
@@ -252,31 +171,19 @@ def _field_diagnostics(state: SimulationState, plan) -> tuple[float, float, bool
             density * jnp.asarray(measure)
         )
     centered = {}
-    for (
-        left_name,
-        left_component,
-        right_name,
-        right_component,
-        material,
-        measure,
-    ) in cross_terms:
-        node_shape = tuple(int(value) for value in material.shape)
-        for field_name, component in (
-            (left_name, left_component),
-            (right_name, right_component),
-        ):
+    for left, right, material, measure in cross_terms:
+        for component in (left, right):
             if component not in centered:
                 centered[component] = update_runtime.collocate_yee_component(
-                    getattr(state, field_name),
+                    getattr(state, component.lower()),
                     component,
                     "Node",
-                    node_shape,
+                    material.shape,
                     cell_widths=widths,
                 )
+        product = jnp.real(centered[left] * jnp.conj(centered[right]))
         energy_density = energy_density + float(EPS_0) * jnp.sum(
-            material
-            * jnp.real(centered[left_component] * jnp.conj(centered[right_component]))
-            * jnp.asarray(measure)
+            material * product * jnp.asarray(measure)
         )
     return float(energy_density) * domain_measure, float(max_field), bool(finite)
 
@@ -287,27 +194,16 @@ def _remaining_source_activity(
     """Return the maximum future source amplitude relative to each term's peak."""
     total_steps = int(total_steps)
     activity = np.zeros(total_steps, dtype=np.float64)
-    seen = set()
-    for source in program.sources:
-        waveform_key = id(source.waveform)
-        if waveform_key in seen:
-            continue
-        seen.add(waveform_key)
-        waveform = np.abs(np.asarray(source.waveform).reshape(-1))
-        if waveform.size == 0:
-            continue
-        peak = float(np.max(waveform, initial=0.0))
+    waveforms = {id(src.waveform): src.waveform for src in program.sources}
+    for values in waveforms.values():
+        amplitude = np.abs(np.asarray(values).reshape(-1))
+        peak = float(amplitude.max(initial=0.0))
         if peak > 0.0:
-            copied = min(total_steps, waveform.size)
-            np.maximum(
-                activity[:copied],
-                waveform[:copied].astype(np.float64) / peak,
-                out=activity[:copied],
-            )
-            if copied < total_steps:
-                np.maximum(
-                    activity[copied:], float(waveform[-1]) / peak, out=activity[copied:]
-                )
+            samples = amplitude[:total_steps].astype(np.float64) / peak
+            np.maximum(activity[: samples.size], samples, out=activity[: samples.size])
+            if samples.size < total_steps:
+                tail = activity[samples.size :]
+                np.maximum(tail, samples[-1], out=tail)
     np.maximum.accumulate(activity[::-1], out=activity[::-1])
     return activity
 
@@ -363,20 +259,14 @@ def _relative_monitor_change(
     if current.keys() != previous.keys():
         raise ValueError("Automatic termination monitor values changed structure.")
     changes = []
-    for key, current_value in current.items():
-        previous_value = previous[key]
-        if current_value.shape != previous_value.shape:
+    for key, value in current.items():
+        old = previous[key]
+        if value.shape != old.shape:
             raise ValueError("Automatic termination monitor values changed shape.")
-        numerator = float(np.linalg.norm(current_value - previous_value))
-        denominator = max(
-            float(np.linalg.norm(current_value)),
-            float(np.linalg.norm(previous_value)),
-        )
-        changes.append(
-            0.0
-            if denominator <= np.finfo(float).tiny and numerator <= np.finfo(float).tiny
-            else numerator / denominator
-        )
+        delta = float(np.linalg.norm(value - old))
+        norm = max(float(np.linalg.norm(value)), float(np.linalg.norm(old)))
+        tiny = np.finfo(float).tiny
+        changes.append(0.0 if delta <= tiny and norm <= tiny else delta / norm)
     return max(changes, default=0.0)
 
 
@@ -405,16 +295,13 @@ def compiled_source_batches(
 ) -> SourceBatchMap:
     # Apply sources in their scheduled leapfrog phase so amplitude normalization
     # matches field time.
+    groups = defaultdict(list)
+    for spec in source_specs:
+        groups[spec.timing, spec.component].append(spec)
     return {
-        (timing, component): batch_slab_specs(
-            tuple(
-                spec
-                for spec in source_specs
-                if spec.timing == timing and spec.component == component
-            )
-        )
-        for timing, components in SOURCE_PHASE_COMPONENTS.items()
-        for component in components
+        (phase, name): batch_slab_specs(tuple(groups[phase, name]))
+        for phase, components in SOURCE_PHASE_COMPONENTS.items()
+        for name in components
     }
 
 
@@ -424,42 +311,31 @@ def _apply_specs(
     specs: tuple[CompiledSourceSpec, ...],
 ) -> jnp.ndarray:
     # Apply irregular specs in declaration order because overlapping injections add.
-    out = arr
     for spec in specs:
-        safe_idx = jnp.clip(abs_step, 0, spec.waveform.shape[0] - 1)
-        amp = spec.waveform[safe_idx]
-        patch = (spec.coeff * amp).astype(out.dtype)
-        if (
-            spec.is_slab
-            and spec.slab_starts is not None
-            and spec.slab_sizes is not None
-        ):
-            out = _add_source_slab(out, spec.slab_starts, patch)
+        step = jnp.clip(abs_step, 0, len(spec.waveform) - 1)
+        patch = (spec.coeff * spec.waveform[step]).astype(arr.dtype)
+        starts = spec.slab_starts
+        if spec.is_slab and starts is not None and spec.slab_sizes is not None:
+            arr = _add_source_slab(arr, starts, patch)
         else:
-            out = out.at[spec.index].add(patch)
-    return out
+            arr = arr.at[spec.index].add(patch)
+    return arr
 
 
 def _add_source_slab(arr, starts, patch):
     # Scatter-add expresses the exact identity derivative with respect to the
     # incoming field. Slice/read/update has the same forward value but its VJP
     # unnecessarily slices, zeroes and rebuilds whole field grids each step.
-    ndim = arr.ndim
-    # Match dynamic_slice's negative-index normalization and origin clamping
-    # before promising an in-bounds scatter, including clipped source slabs.
-    starts = tuple(
-        jnp.clip(jnp.where(start < 0, start + size, start), 0, size - patch.shape[axis])
-        for axis, (start, size) in enumerate(zip(starts, arr.shape, strict=True))
-    )
+    axes = tuple(range(arr.ndim))
+    origin = jnp.asarray(starts)
+    shape = jnp.asarray(arr.shape)
+    origin = jnp.where(origin < 0, origin + shape, origin)
+    origin = jnp.clip(origin, 0, shape - jnp.asarray(patch.shape))
     return jax.lax.scatter_add(
         arr,
-        jnp.asarray(starts, dtype=jnp.int32),
+        origin.astype(jnp.int32),
         patch,
-        dimension_numbers=jax.lax.ScatterDimensionNumbers(
-            update_window_dims=tuple(range(ndim)),
-            inserted_window_dims=(),
-            scatter_dims_to_operand_dims=tuple(range(ndim)),
-        ),
+        jax.lax.ScatterDimensionNumbers(axes, (), axes),
         indices_are_sorted=True,
         unique_indices=True,
         mode=jax.lax.GatherScatterMode.PROMISE_IN_BOUNDS,
@@ -475,49 +351,27 @@ def _apply_batched_slabs(
 ) -> jnp.ndarray:
     # Batch equal-shaped slabs so source count does not linearly grow generated code.
     safe_idx = jnp.clip(abs_step, 0, group.waveforms.shape[1] - 1)
-    ndim = len(group.max_sizes)
 
-    if group.n == 1:
-        amp = group.waveforms[0, safe_idx]
-        starts_0 = group.starts_tuple[0]
-        if dense_single_slab:
-            pad_width = tuple(
-                (
-                    starts_0[d],
-                    int(arr.shape[d]) - starts_0[d] - group.max_sizes[d],
-                )
-                for d in range(ndim)
-            )
-            dense_coeff = jnp.pad(group.coeffs[0], pad_width)
-            return arr + (dense_coeff * amp).astype(arr.dtype)
+    def patch(i: Any) -> jnp.ndarray:
+        return (group.coeffs[i] * group.waveforms[i, safe_idx]).astype(arr.dtype)
+
+    if group.n == 1 and dense_single_slab:
+        extents = zip(group.starts_tuple[0], arr.shape, group.max_sizes, strict=True)
+        pads = tuple((start, n - start - size) for start, n, size in extents)
+        coeff = jnp.pad(group.coeffs[0], pads)
+        return arr + (coeff * group.waveforms[0, safe_idx]).astype(arr.dtype)
     if group.n <= 2:
         # Static scatter-add keeps a small source plane local to its field shard.
-        # A dynamic read/modify/write can gather the entire distributed field.
         out = arr
-        for index, starts in enumerate(group.starts_tuple):
-            clamped_starts = tuple(
-                min(
-                    max(start if start >= 0 else start + int(arr.shape[axis]), 0),
-                    int(arr.shape[axis]) - group.max_sizes[axis],
-                )
-                for axis, start in enumerate(starts)
-            )
+        for i, starts in enumerate(distributed_sources._clamped_starts(arr, group)):
             region = tuple(
-                slice(start, start + size)
-                for start, size in zip(clamped_starts, group.max_sizes, strict=True)
+                slice(s, s + n) for s, n in zip(starts, group.max_sizes, strict=True)
             )
-            patch = (group.coeffs[index] * group.waveforms[index, safe_idx]).astype(
-                out.dtype
-            )
-            out = out.at[region].add(patch)
+            out = out.at[region].add(patch(i))
         return out
 
-    def body(i, out):
-        # Carry prior additions so overlapping slabs accumulate rather than overwrite.
-        amp = group.waveforms[i, safe_idx]
-        patch = (group.coeffs[i] * amp).astype(out.dtype)
-        starts_i = [group.starts[i, d] for d in range(ndim)]
-        return _add_source_slab(out, starts_i, patch)
+    def body(i: Any, out: jnp.ndarray) -> jnp.ndarray:
+        return _add_source_slab(out, group.starts[i], patch(i))
 
     return jax.lax.fori_loop(0, group.n, body, arr)
 
@@ -532,36 +386,30 @@ def apply_source_phase(
     sharding_plan=None,
     local_single_owner: bool = False,
 ) -> SimulationState:
-    # Apply sources in their scheduled leapfrog phase so amplitude normalization
-    # matches field time.
     updates = {}
+    sharded = sharding_plan is not None and sharding_plan.layout.enabled
     for component in SOURCE_PHASE_COMPONENTS[timing]:
-        field_name = component.lower()
-        value = getattr(eng, field_name)
-        batch, rest = batches[(timing, component)]
+        batch, rest = batches[timing, component]
+        if batch is None and not rest:
+            continue
+        name = component.lower()
+        value = getattr(eng, name)
+        dtype = value.dtype
         if batch is not None:
-            use_local = sharding_plan is not None and sharding_plan.layout.enabled
-            if use_local:
-                from beamz.simulation.distributed_sources import (
-                    apply_batched_slabs,
-                    requires_local_injection,
-                )
-
-                use_local = local_single_owner or requires_local_injection(
+            if sharded and (
+                local_single_owner
+                or distributed_sources.requires_local_injection(
                     value, batch, sharding_plan
                 )
-            if use_local:
-                value = apply_batched_slabs(value, abs_step, batch, sharding_plan)
+            ):
+                value = distributed_sources.apply_batched_slabs(
+                    value, abs_step, batch, sharding_plan
+                )
             else:
                 value = _apply_batched_slabs(
-                    value,
-                    abs_step,
-                    batch,
-                    dense_single_slab=dense_single_slab,
+                    value, abs_step, batch, dense_single_slab=dense_single_slab
                 )
-        if rest:
-            value = _apply_specs(value, abs_step, rest)
-        updates[field_name] = value.astype(getattr(eng, field_name).dtype)
+        updates[name] = _apply_specs(value, abs_step, rest).astype(dtype)
     return eng._replace(**updates)
 
 
@@ -595,11 +443,11 @@ def constrain_phase(
     names = tuple(component.lower() for component in components)
     values = tuple(getattr(state, name) for name in names)
     if not kernel_owns_pec:
-        metallic = boundary.metallic
+        m = boundary.metallic
         masks = (
-            (metallic.hx_mask, metallic.hy_mask, metallic.hz_mask)
+            (m.hx_mask, m.hy_mask, m.hz_mask)
             if timing == "h"
-            else (metallic.ex_mask, metallic.ey_mask, metallic.ez_mask)
+            else (m.ex_mask, m.ey_mask, m.ez_mask)
         )
         values = update_runtime.apply_post_source_boundaries(
             values,
@@ -642,23 +490,21 @@ def forward_step(
             local_single_owner=cfg.backend == "cuda_streamed",
         )
 
-    # 1. Pre-E sources precede H because their waveform is normalized at this leapfrog
-    # phase; the selected kernel then advances the canonical magnetic fields.
+    # Pre-E sources precede the magnetic half-step on the leapfrog grid.
     state = inject(carry, "pre_e")
     if ctx.boundary.periodic_axes:
         state = constrain_phase(state, ctx.boundary, "pre_e")
     dispersion = program.dispersion
-    anisotropic = dispersion.anisotropic if dispersion is not None else None
+    anisotropic = getattr(dispersion, "anisotropic", None)
     if anisotropic is not None:
-        from beamz.simulation.anisotropic import snapshot_electric, snapshot_magnetic
+        from beamz.simulation import anisotropic as tensor
         from beamz.simulation.dispersion import (
             update_anisotropic_electric,
             update_anisotropic_magnetic,
         )
 
-        # Streamed CUDA runs the corrections as native kernels.
         native_tensor = cfg.backend == "cuda_streamed" and not cfg.sharding.enabled
-        old_h_boxes = snapshot_magnetic(state, anisotropic)
+        old_h_boxes = tensor.snapshot_magnetic(state, anisotropic)
     state = update_kernel.update_h(state, ctx, coeffs)
     if anisotropic is not None:
         # Map the vacuum increment through mu^-1 before H sources inject.
@@ -679,36 +525,31 @@ def forward_step(
         and ctx.boundary.cpml.enabled
         and not coeffs.e_inverse_offdiagonal.size
     ):
-        from beamz.simulation.distributed_sources import sources_are_interior
-
         # These kernels already constrain their output. Interior source patches
         # cannot undo that, so avoid six redundant full-volume mask passes.
-        kernel_owns_pec = sources_are_interior(
+        kernel_owns_pec = distributed_sources.sources_are_interior(
             state, ctx.source_batches, program.sharding
         )
 
-    def finish(state, timing):
-        return constrain_phase(
-            state,
-            ctx.boundary,
-            timing,
-            kernel_owns_pec=kernel_owns_pec,
-            known_fields=known_fields,
-        )
-
-    state = finish(state, "h")
+    finish = partial(
+        constrain_phase,
+        boundary=ctx.boundary,
+        kernel_owns_pec=kernel_owns_pec,
+        known_fields=known_fields,
+    )
+    state = finish(state, timing="h")
 
     # 3. Advance E, inject its sources, and restore its masks before observation.
     old_e_state = state
     if anisotropic is not None:
-        old_e_boxes = snapshot_electric(state, anisotropic)
+        old_e_boxes = tensor.snapshot_electric(state, anisotropic)
     state = update_kernel.update_e(state, ctx, coeffs)
     if anisotropic is not None:
-        from beamz.simulation.anisotropic import update_static_electric
-
         # Map the vacuum increment through the full static tensors before E
         # sources inject, mirroring the permeability mapping above.
-        state = update_static_electric(old_e_boxes, state, anisotropic, native_tensor)
+        state = tensor.update_static_electric(
+            old_e_boxes, state, anisotropic, native_tensor
+        )
     state = inject(state, "e")
     from beamz.simulation.dispersion import update_dispersion
 
@@ -718,29 +559,20 @@ def forward_step(
         state = update_anisotropic_electric(
             old_e_boxes, state, dispersion, native_tensor
         )
-    state = finish(state, "e")
+    state = finish(state, timing="e")
 
     # 4. Observe only fully constrained end-of-step fields, then advance both clocks.
     # Derive the default from the absolute source index, retaining explicit
     # observation times for streamed schedules.
-    t_phys = (
-        jnp.asarray(cfg.t0, dtype=jnp.float32)
-        + (state.current_step + 1).astype(jnp.float32) * ctx.dt_scalar
-        if observation_time is None
-        else observation_time
-    )
+    next_step = state.current_step + jnp.array(1, dtype=jnp.int32)
+    t_phys = observation_time
+    if t_phys is None:
+        t_phys = (
+            jnp.asarray(cfg.t0, jnp.float32)
+            + next_step.astype(jnp.float32) * ctx.dt_scalar
+        )
     state = monitor_runtime.update_monitors(
-        program,
-        state,
-        state.current_step,
-        t_phys,
-        ctx.dt_scalar,
-        state.ex,
-        state.ey,
-        state.ez,
-        state.hx,
-        state.hy,
-        state.hz,
+        program, state, state.current_step, t_phys, ctx.dt_scalar, *state[:6]
     )
     if cfg.backend == "jax" and cfg.is_3d and not cfg.sharding.enabled:
         # Keep a common field layout across scan iterations. Recent JAX can
@@ -754,18 +586,12 @@ def forward_step(
             pass
         else:
             layout_type = getattr(layout, "DeviceLocalLayout", layout.Layout)
+            constraint = layout_type((0, 1, 2))
+            fields = (with_layout_constraint(v, constraint) for v in state[:6])
             state = state._replace(
-                **{
-                    name: with_layout_constraint(
-                        getattr(state, name), layout_type((0, 1, 2))
-                    )
-                    for name in ("ex", "ey", "ez", "hx", "hy", "hz")
-                }
+                **dict(zip(SimulationState._fields[:6], fields, strict=True))
             )
-    return state._replace(
-        t=t_phys,
-        current_step=state.current_step + jnp.array(1, dtype=jnp.int32),
-    )
+    return state._replace(t=t_phys, current_step=next_step)
 
 
 class _BoundedCompileScan:
@@ -807,24 +633,89 @@ def build_step_context(
     program, *, donate_state: bool = False, low_memory: bool | str = ""
 ):
     """Bind the shared source, boundary, and memory plan for one timestep."""
-    cfg = program.config
+    return _step_context(
+        program, program.config, donate_state=donate_state, low_memory=low_memory
+    )
+
+
+def _step_context(
+    program: CompiledProgram,
+    cfg: RunConfig,
+    *,
+    donate_state: bool = False,
+    low_memory: bool | str = "",
+    differentiable: bool = False,
+) -> update_runtime.CompiledStepContext:
+    # Single-device AD binds dynamic sources and uses the logical boundary and
+    # storage layout. Sharded AD retains the distributed capacity and mask plan.
+    logical = differentiable and not program.sharding.layout.enabled
     boundary = program.boundary
-    if cfg.backend == "jax" or cfg.sharding.enabled:
+    if not logical and (cfg.backend == "jax" or cfg.sharding.enabled):
         boundary = compact_boundary_masks(boundary)
+    if isinstance(low_memory, str):
+        low_memory = not logical and cuda_capacity_schedule(
+            program, donate_state=donate_state
+        )
     return update_runtime.CompiledStepContext(
         config=cfg,
         boundary=boundary,
-        source_batches=compiled_source_batches(program.sources),
+        source_batches=None
+        if differentiable
+        else compiled_source_batches(program.sources),
         metrics=program.metrics,
         resolution=float(cfg.resolution),
         dt=float(cfg.dt),
         dt_scalar=jnp.asarray(cfg.dt, dtype=jnp.float32),
         is_3d=cfg.is_3d,
-        sharding_plan=program.sharding,
-        low_memory=cuda_capacity_schedule(program, donate_state=donate_state)
-        if isinstance(low_memory, str)
-        else low_memory,
+        differentiable=differentiable,
+        sharding_plan=None if logical else program.sharding,
+        low_memory=low_memory,
     )
+
+
+def _scan_layout(
+    state: SimulationState,
+    program: CompiledProgram,
+    *,
+    cpml: bool,
+    dft: bool,
+    assemble: bool = False,
+) -> SimulationState:
+    """Convert the two independent recorder and absorber banks at scan boundaries."""
+    if cpml:
+        from beamz.simulation.distributed import scan_local_cpml
+
+        state = scan_local_cpml(state, program, assemble=assemble)
+    if dft:
+        from beamz.simulation.distributed_monitors import scan_local_dft
+
+        state = scan_local_dft(state, program, assemble=assemble)
+    return state
+
+
+def _scan_steps(
+    step: Callable, state: SimulationState, cfg, interval: int | None
+) -> SimulationState:
+    """Run a timestep transition, rematerializing both loop levels for reverse AD."""
+    n = cfg.num_steps
+    if interval is None:
+        if cfg.loop_kind == "scan":
+            return jax.lax.scan(step, state, jnp.arange(n, dtype=jnp.int32))[0]
+        return jax.lax.fori_loop(0, n, lambda i, s: step(s, i)[0], state)
+    remat = jax.checkpoint(step)
+
+    def chunk(carry, index):
+        indices = index * interval + jnp.arange(interval, dtype=jnp.int32)
+        return jax.lax.scan(remat, carry, indices)
+
+    full, tail = divmod(n, interval)
+    out, _ = jax.lax.scan(
+        jax.checkpoint(chunk), state, jnp.arange(full, dtype=jnp.int32)
+    )
+    if tail:
+        indices = jnp.arange(full * interval, n, dtype=jnp.int32)
+        out, _ = jax.lax.scan(remat, out, indices)
+    return out
 
 
 def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None) -> Any:
@@ -844,75 +735,91 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
             raise ValueError("Checkpointed differentiation requires backend='jax'.")
         checkpoint_interval = int(checkpoint_interval)
 
-    # 1. Pull immutable configuration out of the program before tracing. These values
+    # Pull immutable configuration out of the program before tracing. These values
     # select shapes and kernels, so they should remain static for executable reuse.
     # Material coefficients remain dynamic inputs across optimization steps.
     cfg = program.config
     step_context = build_step_context(program, donate_state=donate_state)
-    boundary = step_context.boundary
     dt_scalar = step_context.dt_scalar
-    source_batches = step_context.source_batches
-
-    update_kernel = update_runtime.select_update_kernel(step_context)
     from beamz.simulation import distributed_monitors, jax_sharding
 
-    local_jax_cpml = jax_sharding.supported(program)
-    local_dft = distributed_monitors.supported(program)
-    if local_jax_cpml:
-        update_kernel = jax_sharding.select_kernel()
-    cuda_multi_step = (
+    sharded = jax_sharding.supported(program)
+    layout = partial(
+        _scan_layout,
+        program=program,
+        dft=distributed_monitors.supported(program),
+        cpml=sharded
+        or (cfg.backend == "cuda_streamed" and program.sharding.layout.enabled),
+    )
+    update_kernel = (
+        jax_sharding.select_kernel()
+        if sharded
+        else update_runtime.select_update_kernel(step_context)
+    )
+    batches = step_context.source_batches.values()
+    native = (
         cfg.backend != "jax"
         and not cfg.sharding.enabled
         and (program.dispersion is None or program.dispersion.anisotropic is None)
-        and all(not rest for _group, rest in source_batches.values())
+        and all(not rest for _, rest in batches)
+        and (
+            not program.monitors
+            or (
+                not jax.config.read("jax_enable_x64")
+                and all(map(vector_dft_only, program.monitors))
+            )
+        )
     )
-    packed_graph_monitors = None
-    if cuda_multi_step and program.monitors:
+    monitors = None
+    if native and program.monitors:
         from beamz.simulation.cuda import pack_dft_monitors
 
-        cuda_multi_step = not jax.config.read("jax_enable_x64") and all(
-            map(vector_dft_only, program.monitors)
-        )
-        if cuda_multi_step:
-            packed_graph_monitors = pack_dft_monitors(program.monitors)
-    graph_source_groups = (
-        tuple(group for group, _ in source_batches.values()) if cuda_multi_step else ()
-    )
+        monitors = pack_dft_monitors(program.monitors)
+    groups = tuple(group for group, _ in batches) if native else ()
     from beamz.simulation.cuda.mstep.schedule import choose_execution_schedule
 
     mstep_plan, schedule_decision = choose_execution_schedule(
         program,
-        graph_source_groups,
-        packed_graph_monitors,
-        native_supported=cuda_multi_step,
+        groups,
+        monitors,
+        native_supported=native,
         donate_state=donate_state,
         low_memory=step_context.low_memory,
     )
     if schedule_decision.get("capacity_schedule") and not step_context.low_memory:
         step_context = replace(step_context, low_memory=True)
-    native_graph_calls = None
-    if (
-        cfg.cuda_storage_axes != (0, 1, 2)
-        and not cfg.sharding.enabled
-        and not step_context.low_memory
+    axes = cfg.cuda_storage_axes
+    rotate = axes != (0, 1, 2)
+    rotate_graph = rotate and not cfg.sharding.enabled and not step_context.low_memory
+    if rotate_graph and not (
+        native and cfg.is_3d and cfg.metric_kind == "isotropic_uniform"
     ):
-        if not (
-            cuda_multi_step and cfg.is_3d and cfg.metric_kind == "isotropic_uniform"
-        ):
-            raise ValueError(
-                "CUDA storage-axis permutations require a 3D uniform-grid "
-                "native graph with supported slab sources and DFT monitors"
-            )
-        from beamz.simulation.cuda import (
-            run_program_steps,
-            run_source_group_steps,
-            run_steps,
+        raise ValueError(
+            "CUDA storage-axis permutations require a 3D uniform-grid "
+            "native graph with supported slab sources and DFT monitors"
         )
-        from beamz.simulation.cuda.storage import wrap_native_calls
+    # Bind graph dispatch and any rotation once. Only plan buffers are dynamic.
+    if native:
+        from .cuda import run_program_steps, run_source_group_steps, run_steps
+        from .cuda.mstep import run_mstep
+        from .cuda.runtime import run_native_steps
+        from .cuda.storage import wrap_native_calls, wrap_program_call
 
-        native_graph_calls = wrap_native_calls(
-            run_steps, run_program_steps, run_source_group_steps, cfg.cuda_storage_axes
-        )
+        if mstep_plan is not None:
+
+            def temporal(s, ctx, coefficients, sources, dft, n, **clock):
+                return run_mstep(
+                    s, ctx, coefficients, sources, dft, mstep_plan, n, **clock
+                )
+
+            advance_cuda = wrap_program_call(temporal, axes) if rotate else temporal
+        else:
+            calls = None
+            if rotate_graph:
+                calls = wrap_native_calls(
+                    run_steps, run_program_steps, run_source_group_steps, axes
+                )
+            advance_cuda = partial(run_native_steps, native_calls=calls)
 
     def run_scan(
         state: SimulationState,
@@ -921,28 +828,22 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
         mstep_buffers=None,
         anisotropic_plan=None,
     ):
-        runtime_program = program
+        # Optimization may supply traced tensors and pole coefficients. Replace
+        # only those leaves and keep the original static support descriptions.
+        changes = {}
         if anisotropic_plan is not None:
-            # Design-dependent tensor media (topology optimization) rebuild the
-            # plan from traced parameters; it is a pytree with static boxes.
-            runtime_program = replace(
-                runtime_program,
-                dispersion=replace(program.dispersion, anisotropic=anisotropic_plan),
-            )
+            changes["anisotropic"] = anisotropic_plan
         if dispersion_coefficients is not None:
+            pairs = zip(
+                program.dispersion.coefficients, dispersion_coefficients, strict=True
+            )
+            changes["coefficients"] = tuple(
+                (record[0], *values) for record, values in pairs
+            )
+        runtime_program = program
+        if changes:
             runtime_program = replace(
-                runtime_program,
-                dispersion=replace(
-                    runtime_program.dispersion,
-                    coefficients=tuple(
-                        (record[0], *values)
-                        for record, values in zip(
-                            program.dispersion.coefficients,
-                            dispersion_coefficients,
-                            strict=True,
-                        )
-                    ),
-                ),
+                program, dispersion=replace(program.dispersion, **changes)
             )
         # Normal continuations keep one absolute integer clock. Explicit states
         # may intentionally supply a different time origin; preserve that API
@@ -955,21 +856,13 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
         on_grid = jnp.abs(state.t - grid_time) <= clock_tolerance
         observation_origin = cast(jax.Array, jnp.where(on_grid, t0, state.t))
         observation_offset = cast(jax.Array, jnp.where(on_grid, state.current_step, 0))
-        if local_dft:
-            state = distributed_monitors.scan_local_dft(state, program)
-        local_cuda_cpml = (
-            cfg.backend == "cuda_streamed" and program.sharding.layout.enabled
-        )
-        if local_cuda_cpml or local_jax_cpml:
-            from beamz.simulation.distributed import scan_local_cpml
-
-            state = scan_local_cpml(state, program)
+        state = layout(state)
         # Compute differentiable material scales once per invocation. Expressing
         # the lossy update as an increment avoids a field-sized division each step.
         if (
             cfg.backend == "jax"
             and cfg.is_3d
-            and boundary.cpml.enabled
+            and step_context.boundary.cpml.enabled
             and cfg.metric_kind == "isotropic_uniform"
             and not coeffs.e_inverse_offdiagonal.size
         ):
@@ -977,26 +870,25 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
 
             dt_mu, dt_eps = dt_scalar / MU_0, dt_scalar / EPS_0
             scales = {}
-            for component in "xyz":
-                sigma_h = getattr(coeffs, f"h_sigma_m_{component}")
-                sigma_e = getattr(coeffs, f"e_conductivity_{component}")
-                epsilon = getattr(coeffs, f"e_permittivity_{component}")
-                existing_h = getattr(coeffs, f"h_source_{component}")
-                scales[f"h_source_{component}"] = (
-                    existing_h
-                    if existing_h.size
-                    else dt_mu / (1 + 0.5 * dt_mu * sigma_h)
+            for axis in "xyz":
+                h = getattr(coeffs, f"h_source_{axis}")
+                if not h.size:
+                    loss = getattr(coeffs, f"h_sigma_m_{axis}")
+                    scales[f"h_source_{axis}"] = dt_mu / (1 + 0.5 * dt_mu * loss)
+                sigma = getattr(coeffs, f"e_conductivity_{axis}")
+                epsilon = getattr(coeffs, f"e_permittivity_{axis}")
+                compact = isinstance(epsilon, MaterialBlocks) and sigma.ndim == 0
+                values = epsilon.values if compact else material_values(epsilon)
+                scale = dt_eps / (values + 0.5 * dt_eps * sigma)
+                scales[f"e_source_{axis}"] = (
+                    replace(epsilon, values=scale) if compact else scale
                 )
-                if isinstance(epsilon, MaterialBlocks) and sigma_e.ndim == 0:
-                    scales[f"e_source_{component}"] = replace(
-                        epsilon,
-                        values=dt_eps / (epsilon.values + 0.5 * dt_eps * sigma_e),
-                    )
-                else:
-                    scales[f"e_source_{component}"] = dt_eps / (
-                        material_values(epsilon) + 0.5 * dt_eps * sigma_e
-                    )
             coeffs = coeffs._replace(**scales)
+
+        def clock(elapsed):
+            return observation_origin + dt_scalar * (
+                observation_offset + elapsed
+            ).astype(jnp.float32)
 
         def step(carry, step_index):
             return forward_step(
@@ -1005,146 +897,56 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
                 coeffs=coeffs,
                 program=runtime_program,
                 update_kernel=update_kernel,
-                observation_time=observation_origin
-                + dt_scalar * (observation_offset + step_index + 1).astype(jnp.float32),
+                observation_time=clock(step_index + 1),
             ), None
 
-        # 4. Run the same transition through scan or fori_loop. The choice changes the
-        # lowering strategy, not timestep semantics.
-        if cuda_multi_step:
-            from beamz.simulation.cuda.mstep import run_mstep
-            from beamz.simulation.cuda.runtime import run_native_steps
+        if native:
+            buffers = {} if mstep_plan is None else {"plan_buffers": mstep_buffers}
 
-            def invoke_mstep(
-                chunk_state, ctx, coefficients, groups, monitors, steps, **clock
-            ):
-                return run_mstep(
+            def advance(chunk_state, count: int, start):
+                start = jnp.asarray(start, dtype=jnp.int32)
+                chunk_state = chunk_state._replace(
+                    t=clock(start), current_step=state.current_step + start
+                )
+                out = advance_cuda(
                     chunk_state,
-                    ctx,
-                    coefficients,
-                    groups,
-                    monitors,
-                    mstep_plan,
-                    steps,
-                    plan_buffers=mstep_buffers,
-                    **clock,
-                )
-
-            advance_cuda: Callable = partial(
-                run_native_steps, native_calls=native_graph_calls
-            )
-            if mstep_plan is not None:
-                advance_cuda = invoke_mstep
-                if cfg.cuda_storage_axes != (0, 1, 2):
-                    from beamz.simulation.cuda.storage import wrap_program_call
-
-                    advance_cuda = wrap_program_call(
-                        advance_cuda, cfg.cuda_storage_axes
-                    )
-
-            def at_step(chunk_state, elapsed_steps):
-                return chunk_state._replace(
-                    t=observation_origin
-                    + dt_scalar
-                    * (observation_offset + elapsed_steps).astype(jnp.float32),
-                    current_step=state.current_step + elapsed_steps,
-                )
-
-            def advance_native_chunk(chunk_state, chunk_steps: int, elapsed_steps):
-                elapsed_steps = jnp.asarray(elapsed_steps, dtype=jnp.int32)
-                chunk_out = advance_cuda(
-                    at_step(chunk_state, elapsed_steps),
                     step_context,
                     coeffs,
-                    graph_source_groups,
-                    packed_graph_monitors,
-                    chunk_steps,
+                    groups,
+                    monitors,
+                    count,
                     observation_origin=observation_origin,
-                    observation_step_offset=observation_offset + elapsed_steps,
+                    observation_step_offset=observation_offset + start,
+                    **buffers,
                 )
-                completed_steps = elapsed_steps + jnp.asarray(
-                    chunk_steps, dtype=jnp.int32
-                )
-                return at_step(chunk_out, completed_steps)
+                end = start + jnp.int32(count)
+                return out._replace(t=clock(end), current_step=state.current_step + end)
 
-            if cfg.num_steps <= CUDA_GRAPH_MAX_STEPS:
-                scan_out = advance_native_chunk(state, cfg.num_steps, 0)
+            # A fixed native call signature bounds graph-cache size for long scans.
+            limit = CUDA_GRAPH_MAX_STEPS
+            if cfg.num_steps <= limit:
+                scan_out = advance(state, cfg.num_steps, 0)
             else:
-                full_chunks, tail_steps = divmod(cfg.num_steps, CUDA_GRAPH_MAX_STEPS)
-                # The loop body has one fixed native call signature. XLA therefore
-                # reuses its buffers and the CUDA layer hits one bounded graph-cache
-                # entry instead of capturing a graph proportional to the entire run.
+                full, tail = divmod(cfg.num_steps, limit)
                 scan_out = jax.lax.fori_loop(
-                    0,
-                    full_chunks,
-                    lambda _i, chunk_state: advance_native_chunk(
-                        chunk_state,
-                        CUDA_GRAPH_MAX_STEPS,
-                        _i * CUDA_GRAPH_MAX_STEPS,
-                    ),
-                    state,
+                    0, full, lambda i, s: advance(s, limit, i * limit), state
                 )
-                if tail_steps:
-                    scan_out = advance_native_chunk(
-                        scan_out,
-                        tail_steps,
-                        full_chunks * CUDA_GRAPH_MAX_STEPS,
-                    )
-        elif checkpoint_interval is not None:
-
-            def chunk(carry, chunk_index):
-                indices = chunk_index * checkpoint_interval + jnp.arange(
-                    checkpoint_interval, dtype=jnp.int32
-                )
-                return jax.lax.scan(jax.checkpoint(step), carry, indices)[0], None
-
-            chunks, tail = divmod(cfg.num_steps, checkpoint_interval)
-            scan_out, _ = jax.lax.scan(
-                jax.checkpoint(chunk), state, jnp.arange(chunks, dtype=jnp.int32)
-            )
-            if tail:
-                scan_out, _ = jax.lax.scan(
-                    jax.checkpoint(step),
-                    scan_out,
-                    jnp.arange(
-                        chunks * checkpoint_interval, cfg.num_steps, dtype=jnp.int32
-                    ),
-                )
-        elif cfg.loop_kind == "scan":
-            scan_out, _ = jax.lax.scan(
-                step, state, jnp.arange(cfg.num_steps, dtype=jnp.int32)
-            )
+                if tail:
+                    scan_out = advance(scan_out, tail, full * limit)
         else:
-            scan_out = jax.lax.fori_loop(
-                0, cfg.num_steps, lambda index, carry: step(carry, index)[0], state
-            )
-        if local_cuda_cpml or local_jax_cpml:
-            scan_out = scan_local_cpml(scan_out, program, assemble=True)
-        if local_dft:
-            scan_out = distributed_monitors.scan_local_dft(
-                scan_out, program, assemble=True
-            )
-        return scan_out
+            scan_out = _scan_steps(step, state, cfg, checkpoint_interval)
+        return layout(scan_out, assemble=True)
 
-    # 8. Buffer donation is an explicit ownership transfer. The default executable
-    # preserves its input state; callers may opt into the lower-memory variant when
-    # they no longer need that continuation value.
-    donate_argnums = (0,) if donate_state else ()
-    # JAX and the plan adapters expose a dynamic callable/lowering interface.
-    scan: Any
+    # Donation transfers ownership. Older JAX versions lack per-executable
+    # options and must not change process-wide flags to emulate them.
+    options = {}
     if "compiler_options" in inspect.signature(jax.jit).parameters:
-        scan = _BoundedCompileScan(
-            run_scan,
-            jax.jit(
-                run_scan,
-                donate_argnums=donate_argnums,
-                compiler_options=scan_compiler_options(program),
-            ),
-        )
-    # Older supported JAX releases lack per-executable options. Preserve their
-    # existing behavior without changing process-wide XLA_FLAGS after startup.
-    else:
-        scan = jax.jit(run_scan, donate_argnums=donate_argnums)
+        options["compiler_options"] = scan_compiler_options(program)
+    scan: Any = jax.jit(
+        run_scan, donate_argnums=(0,) if donate_state else (), **options
+    )
+    if options:
+        scan = _BoundedCompileScan(run_scan, scan)
     if mstep_plan is not None:
         from beamz.simulation.cuda.mstep import bind_plan_buffers
 
@@ -1158,46 +960,20 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
 
 
 def _init_persistent_cache():
-    # 1. Honor explicit opt-in and opt-out environment controls before changing JAX's
-    # process-wide compilation-cache configuration.
-    if os.environ.get("BEAMZ_ENABLE_JAX_PERSISTENT_CACHE", "").strip().lower() not in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }:
+    if (
+        not env_bool("BEAMZ_ENABLE_JAX_PERSISTENT_CACHE")
+        or env_bool("BEAMZ_DISABLE_JAX_PERSISTENT_CACHE")
+        or os.environ.get("JAX_COMPILATION_CACHE_DIR")
+    ):
         return
-
-    if os.environ.get("BEAMZ_DISABLE_JAX_PERSISTENT_CACHE", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }:
-        return
-
-    # 2. Derive a cache namespace from JAX version, backend, architecture, and Python ABI
-    # so incompatible executables are never reused.
-    py_tag = f"py{sys.version_info.major}{sys.version_info.minor}"
-    backend = jax.default_backend()
-    arch = platform.machine() or "unknown"
-    cache_dir = os.environ.get(
-        "BEAMZ_JAX_CACHE_DIR",
-        str(
-            pathlib.Path.home()
-            / ".cache"
-            / "beamz"
-            / "jax_cache"
-            / f"jax-{jax.__version__}"
-            / backend
-            / arch
-            / py_tag
-        ),
-    )
-    # 3. Preserve a user-provided JAX cache directory; otherwise configure the derived
-    # Beamz location through the newest available JAX API with a compatibility fallback.
-    if os.environ.get("JAX_COMPILATION_CACHE_DIR"):
-        return
+    cache_dir = os.getenv("BEAMZ_JAX_CACHE_DIR")
+    if cache_dir is None:
+        # Keep incompatible JAX executables in separate namespaces.
+        root = pathlib.Path.home() / ".cache" / "beamz" / "jax_cache"
+        version = f"jax-{jax.__version__}"
+        abi = f"py{sys.version_info.major}{sys.version_info.minor}"
+        arch = platform.machine() or "unknown"
+        cache_dir = str(root / version / jax.default_backend() / arch / abi)
     try:
         from jax.experimental.compilation_cache import compilation_cache as cc
 
@@ -1243,126 +1019,90 @@ def initial_program_state(
     """Allocate or restore every runtime buffer required by a compiled plan."""
     cpml, layout = program.boundary.cpml, program.sharding.layout
 
-    def field(name):
-        if continuation is None and layout.enabled:
-            value = getattr(program.grid, name)
-            if isinstance(value, np.ndarray) and all(
-                stride == 0 for stride in value.strides
-            ):
-                shape = layout.padded_shapes[name]
-                target = sharding_runtime._array_sharding(
-                    program,
-                    jax.ShapeDtypeStruct(shape, value.dtype),
-                    program.sharding.mesh,
-                )
-                return jax.jit(
-                    lambda: jnp.zeros(shape, dtype=value.dtype), out_shardings=target
-                )()
-        # Fresh runs use the compiled lattice; continuations supply evolved canonical
-        # arrays without reconstructing a mutable field container.
-        if continuation is None:
-            return _copy_initial_field(getattr(program.grid, name))
-        value = getattr(continuation, name.lower())
-        dtype = field_dtype(name)
-        return value if value.dtype == dtype else value.astype(dtype)
-
-    def field_dtype(name):
-        # Query metadata without copying two additional full fields just to
-        # choose the CPML dtype during fresh-state construction.
-        dtype = getattr(program.grid, name).dtype
+    def field(name: str):
+        seed = getattr(program.grid, name)
         if continuation is not None:
-            dtype = jnp.result_type(dtype, getattr(continuation, name.lower()).dtype)
-        return dtype
-
-    def zeros(shape, dtype):
-        shape = tuple(int(value) for value in shape)
-        return (
-            np.broadcast_to(np.zeros((), dtype=np.dtype(dtype)), shape)
-            if layout.enabled
-            else jnp.zeros(shape, dtype=dtype)
-        )
-
-    # Continue compatible packed CPML memories; a changed boundary plan starts clean.
-    def restore_psi(old, terms, dtype):
-        shapes = tuple(term.slab.shape for term in terms)
-        if len(old) == len(shapes) and all(
-            tuple(value.shape)
-            in (shape, sharding_runtime.logical_cpml_shape(layout, term))
-            for value, shape, term in zip(old, shapes, terms, strict=True)
-        ):
-            return tuple(
-                sharding_runtime._pad_high_to_shape(
-                    # Host-created setup slabs stay on the host, but evolved
-                    # device slabs must not round-trip through NumPy at every
-                    # continuation boundary.
-                    (np.asarray if isinstance(value, np.ndarray) else jnp.asarray)(
-                        value, dtype=dtype
-                    ),
-                    shape,
-                    pad_value=0.0,
-                )
-                for value, shape in zip(old, shapes, strict=True)
+            value = getattr(continuation, name.lower())
+            dtype = jnp.result_type(seed.dtype, value.dtype)
+            return value if value.dtype == dtype else value.astype(dtype)
+        if layout.enabled and isinstance(seed, np.ndarray) and not any(seed.strides):
+            # Allocate the compiled zero lattice directly on its destination mesh.
+            shape = layout.padded_shapes[name]
+            target = sharding_runtime._array_sharding(
+                program, jax.ShapeDtypeStruct(shape, seed.dtype), program.sharding.mesh
             )
-        return tuple(zeros(shape, dtype) for shape in shapes)
+            return jax.jit(
+                lambda: jnp.zeros(shape, dtype=seed.dtype), out_shardings=target
+            )()
+        return _copy_initial_field(seed)
 
-    old_h = () if continuation is None else continuation.cpml_psi_h_terms
-    old_e = () if continuation is None else continuation.cpml_psi_e_terms
-    recorder_shapes = tuple(
-        shape
-        for spec in program.monitors
-        if spec.recorder_index >= 0
-        for shape in spec.field_shapes
-    )
-    # Check metadata before allocating: compatible histories can be much larger
-    # than the fields, and must not need a second bank just to restore a state.
+    def restore_psi(terms: tuple, old: tuple, dtype) -> tuple:
+        shapes = tuple(term.slab.shape for term in terms)
+        # A changed boundary plan invalidates the entire phase's memories.
+        if len(old) != len(terms) or any(
+            v.shape
+            not in (term.slab.shape, sharding_runtime.logical_cpml_shape(layout, term))
+            for v, term in zip(old, terms, strict=True)
+        ):
+            if layout.enabled:
+                zero = np.zeros((), dtype=np.dtype(dtype))
+                return tuple(np.broadcast_to(zero, s) for s in shapes)
+            return tuple(jnp.zeros(s, dtype=dtype) for s in shapes)
+
+        # Keep host slabs on the host and evolved device arrays on the device.
+        restored = []
+        for value, shape in zip(old, shapes, strict=True):
+            xp = np if isinstance(value, np.ndarray) else jnp
+            slab = xp.asarray(value, dtype=dtype)
+            restored.append(
+                sharding_runtime._pad_high_to_shape(slab, shape, pad_value=0.0)
+            )
+        return tuple(restored)
+
+    fields = {c.lower(): field(c) for c in _FIELD_COMPONENTS}
+    recorders = [m for m in program.monitors if m.recorder_index >= 0]
+    # Check compatibility before allocating a potentially large second history.
     if (
         program.monitors
         and continuation is not None
         and continuation.counts.shape == (len(program.monitors),)
-        and tuple(value.shape[1:] for value in continuation.recorded_fields)
-        == recorder_shapes
+        and tuple(v.shape[1:] for v in continuation.recorded_fields)
+        == tuple(s for m in recorders for s in m.field_shapes)
     ):
         monitor_values = {
-            name: getattr(continuation, name) for name in monitor_runtime.MONITOR_FIELDS
+            k: getattr(continuation, k) for k in monitor_runtime.MONITOR_FIELDS
         }
     else:
         monitor_values = monitor_runtime.empty_monitor_values(
-            program,
-            num_steps=max(
-                1,
-                int(
-                    program.config.num_steps if monitor_steps is None else monitor_steps
-                ),
-            ),
+            program, num_steps=monitor_steps
         )
-    # A continuation can promote the fields (for example, Periodic -> Bloch).
-    # Promote recorder storage too, retaining all previous samples and metadata.
-    recorded_fields = list(monitor_values["recorded_fields"])
-    for spec in program.monitors:
-        if spec.recorder_index < 0:
-            continue
-        for component, index in zip(
+    # A continuation can promote the fields (e.g. Periodic -> Bloch).
+    recorded = list(monitor_values["recorded_fields"])
+    for spec in recorders:
+        for c, i in zip(
             spec.canonical_components, spec.field_buffer_indices, strict=True
         ):
-            value = recorded_fields[index]
-            dtype = jnp.result_type(value.dtype, field_dtype(component))
-            if value.dtype != dtype:
-                recorded_fields[index] = value.astype(dtype)
-    monitor_values["recorded_fields"] = tuple(recorded_fields)
+            dtype = jnp.result_type(recorded[i].dtype, fields[c.lower()].dtype)
+            if recorded[i].dtype != dtype:
+                recorded[i] = recorded[i].astype(dtype)
+    monitor_values["recorded_fields"] = tuple(recorded)
     from beamz.simulation.dispersion import initial_polarization
 
     return SimulationState(
         polarization=initial_polarization(program.dispersion, continuation)
         if program.dispersion is not None
         else (),
-        ex=field("Ex"),
-        ey=field("Ey"),
-        ez=field("Ez"),
-        hx=field("Hx"),
-        hy=field("Hy"),
-        hz=field("Hz"),
-        cpml_psi_h_terms=restore_psi(old_h, cpml.h_terms, field_dtype("Hx")),
-        cpml_psi_e_terms=restore_psi(old_e, cpml.e_terms, field_dtype("Ez")),
+        **fields,
+        cpml_psi_h_terms=restore_psi(
+            cpml.h_terms,
+            getattr(continuation, "cpml_psi_h_terms", ()),
+            fields["hx"].dtype,
+        ),
+        cpml_psi_e_terms=restore_psi(
+            cpml.e_terms,
+            getattr(continuation, "cpml_psi_e_terms", ()),
+            fields["ez"].dtype,
+        ),
         **monitor_values,
         t=jnp.asarray(t, dtype=jnp.float32),
         current_step=jnp.asarray(current_step, dtype=jnp.int32),
@@ -1389,10 +1129,7 @@ def program_is_compiled(
 
 
 def run_program(
-    program: CompiledProgram,
-    state: SimulationState,
-    *,
-    donate_state: bool = False,
+    program: CompiledProgram, state: SimulationState, *, donate_state: bool = False
 ) -> SimulationState:
     """Place state and coefficients, then execute the program's cached scan."""
     scan, arguments = _prepare_execution(program, state, donate_state=donate_state)
@@ -1426,13 +1163,10 @@ def _prepare_execution(program, state, *, donate_state=False, eager=False):
 
 def _execution_arguments(program, state, coeffs):
     """Keep grid-sized ADE arrays out of the compiled loop's constant payload."""
-    if program.dispersion is not None and program.dispersion.coefficients:
-        return (
-            state,
-            coeffs,
-            tuple(record[1:] for record in program.dispersion.coefficients),
-        )
-    return state, coeffs
+    if program.dispersion is None or not program.dispersion.coefficients:
+        return state, coeffs
+    poles = tuple(record[1:] for record in program.dispersion.coefficients)
+    return state, coeffs, poles
 
 
 def cuda_schedule_report(program, *, donate_state=False):
@@ -1466,10 +1200,7 @@ def _execution_report(program, *, donate_state, reason="", contract=None):
 
 
 def step_program(
-    program: CompiledProgram,
-    state: SimulationState,
-    *,
-    donate_state: bool = False,
+    program: CompiledProgram, state: SimulationState, *, donate_state: bool = False
 ) -> SimulationState:
     """Execute a program compiled for exactly one canonical timestep."""
     if program.config.num_steps != 1:
@@ -1478,11 +1209,7 @@ def step_program(
 
 
 def _decode_monitor_results(
-    sim,
-    program,
-    state,
-    *,
-    owned_recordings: bool = False,
+    sim, program, state, *, owned_recordings: bool = False
 ) -> dict[str, MonitorResults]:
     """Detach packed monitor rows into the user-visible named mapping."""
     return {
@@ -1499,37 +1226,29 @@ def _decode_monitor_results(
 
 def _compiled_source_launch_powers(program, source_count: int):
     """Return a source power only when all of its compiled terms agree."""
-    values: list[list[float]] = [[] for _ in range(int(source_count))]
+    powers: list[float | None] = [None] * int(source_count)
+    conflicts = set()
     for spec in program.sources:
-        source_index = int(getattr(spec, "source_index", -1))
-        power = getattr(spec, "launched_power", None)
-        if 0 <= source_index < len(values) and power is not None:
-            values[source_index].append(float(power))
-    return tuple(
-        None
-        if not powers
-        or not all(
-            abs(value - powers[0]) <= 1e-10 * max(1.0, abs(powers[0]))
-            for value in powers
-        )
-        else powers[0]
-        for powers in values
-    )
+        index = int(getattr(spec, "source_index", -1))
+        value = getattr(spec, "launched_power", None)
+        if value is None or not 0 <= index < len(powers):
+            continue
+        power = float(value)
+        first = powers[index]
+        if first is None:
+            first = powers[index] = power
+        if not abs(power - first) <= 1e-10 * max(1.0, abs(first)):
+            conflicts.add(index)
+    return tuple(None if i in conflicts else p for i, p in enumerate(powers))
 
 
 def runtime_inputs(
-    program: CompiledProgram,
-    state: SimulationState | None,
-    *,
-    monitor_steps: int,
+    program: CompiledProgram, state: SimulationState | None, *, monitor_steps: int
 ) -> SimulationState:
     """Initialize a fresh segment or restore its continuation buffers."""
+    t, step = (program.config.t0, 0) if state is None else (state.t, state.current_step)
     return initial_program_state(
-        program,
-        t=program.config.t0 if state is None else state.t,
-        current_step=0 if state is None else state.current_step,
-        continuation=state,
-        monitor_steps=monitor_steps,
+        program, t=t, current_step=step, continuation=state, monitor_steps=monitor_steps
     )
 
 
@@ -1545,7 +1264,6 @@ class _ProgramStepper:
         self.timed = timed
         self.eager = timed or precompile
         self.state = state
-        self.program = None
         first, *tails = programs.values()
         self._prepare(first)
         for tail in tails:
@@ -1555,44 +1273,35 @@ class _ProgramStepper:
                 )
 
     def _prepare(self, program):
+        self.program = program
         state = runtime_inputs(program, self.state, monitor_steps=self.monitor_steps)
-        if program is self.program:
-            self.state = _place_state(program, state)
-        else:
-            self.program = program
-            self.scan, arguments = _prepare_execution(
-                program, state, donate_state=self.donate_state, eager=self.eager
-            )
-            self.state, *self.inputs = arguments
-        self.needs_placement = False
+        self.scan, arguments = _prepare_execution(
+            program, state, donate_state=self.donate_state, eager=self.eager
+        )
+        self.state, *self.inputs = arguments
 
     def _advance(self, steps, *, snapshot=True):
         program = self.programs[steps]
-        if self.needs_placement or program is not self.program:
+        if program is not self.program:
             self._prepare(program)
+        elif program.sharding.layout.enabled:
+            # Scan results can use a different placement from the inputs.
+            self.state = _place_state(program, self.state)
         started = perf_counter() if self.timed else 0.0
         self.state = self.scan(self.state, *self.inputs)
         self.state.ez.block_until_ready()
         elapsed = (
             max(perf_counter() - started, np.finfo(float).tiny) if self.timed else 0.0
         )
-        self.needs_placement = program.sharding.layout.enabled
-        if self.needs_placement:
-            self.state = sharding_runtime.crop_state(program, self.state)
-        return self.state, elapsed
-
-
-def _print_performance(performance: SimulationPerformance) -> None:
-    """Print the two execution-only statistics reported for a finished run."""
-    print(f"Simulation runtime: {performance.runtime_s:.2f} s")
-    print(f"GCUPS: {performance.gcups:.3f}")
+        # Observers that need only the clock can reuse the padded device state.
+        state = (
+            sharding_runtime.crop_state(program, self.state) if snapshot else self.state
+        )
+        return state, elapsed
 
 
 def compiled_xla_memory_analysis(
-    program: CompiledProgram,
-    state: SimulationState,
-    *,
-    monitor_steps: int,
+    program: CompiledProgram, state: SimulationState, *, monitor_steps: int
 ) -> dict:
     """Return backend memory data for the exact placed program and state."""
     scan, arguments = _prepare_execution(
@@ -1604,18 +1313,14 @@ def compiled_xla_memory_analysis(
     analysis = getattr(compiled, "memory_analysis", lambda: None)()
     if analysis is None:
         return {"available": False}
-    return {
-        "available": True,
-        **{
-            name: value
-            for name in dir(analysis)
-            if not name.startswith("_")
-            and isinstance(
-                (value := getattr(analysis, name)),
-                (int, float, str, bool, type(None)),
-            )
-        },
+    scalars = (int, float, str, bool, type(None))
+    report = {
+        name: value
+        for name in dir(analysis)
+        if not name.startswith("_")
+        and isinstance(value := getattr(analysis, name), scalars)
     }
+    return {"available": True, **report}
 
 
 def _run_results(
@@ -1652,12 +1357,9 @@ def _run_results(
         performance=stats,
     )
     if stats is not None:
-        _print_performance(stats)
-    return (
-        replace(results, termination=termination)
-        if termination is not None
-        else results
-    )
+        print(f"Simulation runtime: {stats.runtime_s:.2f} s")
+        print(f"GCUPS: {stats.gcups:.3f}")
+    return results if termination is None else replace(results, termination=termination)
 
 
 _PROGRESS_CHUNK_COUNT = 20
@@ -1786,27 +1488,21 @@ def execute_simulation(
     _clear(simulation)
     if plan.binding == "jax" and options["schedule"] == "auto":
         options["backend"] = "jax"
+    options.update(
+        sharding=sharding, expected_runs=expected_runs, dispatch_reason=plan.reason
+    )
     if termination is not None:
         return run_until_terminated(
-            simulation,
-            termination,
-            **options,
-            sharding=sharding,
-            expected_runs=expected_runs,
-            _wall_start=wall_start,
-            dispatch_reason=plan.reason,
+            simulation, termination, _wall_start=wall_start, **options
         )
     return _advance_interop(
         simulation,
         contract=contract,
         state=state,
-        **options,
-        sharding=sharding,
-        expected_runs=expected_runs,
         donate_state=mode == "run" or bool(donate_state),
         mode=mode,
-        dispatch_reason=plan.reason,
         wall_start=wall_start,
+        **options,
     )
 
 
@@ -1873,9 +1569,11 @@ def _advance_interop(
         wall_start=wall_start,
     )
     assert state is not None
+    program = stepper.program
+    del stepper  # Release padded sharded buffers before materializing results.
     results = _run_results(
         simulation,
-        stepper.program,
+        program,
         state,
         steps=contract.steps,
         runtime_s=elapsed if performance else None,
@@ -1886,7 +1584,7 @@ def _advance_interop(
         results,
         "_cuda_plan",
         _execution_report(
-            stepper.program,
+            program,
             donate_state=donate_state,
             reason=dispatch_reason,
             contract=contract,
@@ -1915,29 +1613,28 @@ def run_until_terminated(
     if not isinstance(policy, AutoTermination):
         raise TypeError("termination must be an AutoTermination instance or None.")
     wall_start = perf_counter() if _wall_start is None else _wall_start
-    chunk_steps = min(int(policy.chunk_steps), int(simulation.num_steps))
+    total = int(simulation.num_steps)
+    chunk_steps = min(int(policy.chunk_steps), total)
+
+    compile_segment = partial(
+        simulation.compile,
+        sharding=sharding,
+        backend=backend,
+        schedule=schedule,
+        expected_runs=expected_runs,
+    )
     first_program = (
         _native.program
         if _native is not None
-        else simulation.compile(
-            num_steps=chunk_steps,
-            sharding=sharding,
-            backend=backend,
-            schedule=schedule,
-            expected_runs=expected_runs,
-            progress=progress,
-        )
+        else compile_segment(num_steps=chunk_steps, progress=progress)
     )
     if first_program.grid.material_grid.dispersion:
         raise ValueError(
             "Automatic energy termination does not yet include dispersive material energy. Use a fixed run_time and check spectral convergence with advance()."
         )
     monitors = _selected_monitors(first_program, policy)
-    monitor_tolerance = (
-        None if policy.monitor_change is None else float(policy.monitor_change)
-    )
-    use_monitor = monitor_tolerance is not None and bool(monitors)
-    if policy.field_decay == 0.0 and not use_monitor:
+    tolerance = policy.monitor_change if monitors else None
+    if policy.field_decay == 0.0 and tolerance is None:
         raise ValueError(
             "Automatic termination has no applicable field or monitor criterion."
         )
@@ -1950,7 +1647,7 @@ def run_until_terminated(
         if _native._monitor_check_bytes >= 0:
             monitor_session = _native
 
-    source_activity = _remaining_source_activity(first_program, simulation.num_steps)
+    source_activity = _remaining_source_activity(first_program, total)
     # Built after the first chunk, when the fields carry their run placement.
     terms = None
     state = (
@@ -1958,12 +1655,15 @@ def run_until_terminated(
         if _native is not None
         else SimulationState.initial(first_program.grid, t=float(simulation.time[0]))
     )
-    previous_energy: float | None = None
-    previous_monitor: dict[tuple[str, str, int], np.ndarray] | None = None
-    energy = peak_energy = max_field = 0.0
+    current_step = int(state.current_step)
+    previous_energy = 0.0
+    tiny = np.finfo(float).tiny
+    previous_monitor = None
+    peak_energy = max_field = 0.0
     field_decay = monitor_change = None
     source_decay = _source_residual(source_activity, 0)
     successful_checks = growth_checks = 0
+    measurements: dict[str, Any] = {}
     reason = "time_limit"
     program = first_program
     runtime_s = 0.0
@@ -1975,7 +1675,7 @@ def run_until_terminated(
     if compiling:
         _print_inline_status("Compiling simulation...")
     elif progress:
-        _print_inline_progress(0, int(simulation.num_steps), label="Running simulation")
+        _print_inline_progress(0, total, label="Running simulation")
 
     try:
         stepper = _native
@@ -1983,12 +1683,11 @@ def run_until_terminated(
             stepper = _ProgramStepper(
                 {chunk_steps: first_program},
                 state,
-                monitor_steps=simulation.num_steps,
+                monitor_steps=total,
                 donate_state=True,
                 timed=performance,
             )
-        current_step = int(state.current_step)
-        while current_step < simulation.num_steps:
+        while current_step < total:
             if (
                 current_step > 0
                 and policy.max_wall_time is not None
@@ -1996,15 +1695,10 @@ def run_until_terminated(
             ):
                 reason = "wall_time_limit"
                 break
-            steps = min(chunk_steps, simulation.num_steps - current_step)
+            steps = min(chunk_steps, total - current_step)
             if _native is None and steps != chunk_steps:
-                program = stepper.programs[steps] = simulation.compile(
-                    num_steps=steps,
-                    sharding=sharding,
-                    backend=backend,
-                    schedule=schedule,
-                    expected_runs=expected_runs,
-                    progress=False,
+                program = stepper.programs[steps] = compile_segment(
+                    num_steps=steps, progress=False
                 )
             state, elapsed = stepper._advance(steps, snapshot=monitor_session is None)
             if monitor_session is not None:
@@ -2015,14 +1709,8 @@ def run_until_terminated(
                 if compiling:
                     _finish_inline_progress()
                     compiling = False
-                    _print_inline_progress(
-                        0, int(simulation.num_steps), label="Running simulation"
-                    )
-                _print_inline_progress(
-                    current_step,
-                    int(simulation.num_steps),
-                    label="Running simulation",
-                )
+                    _print_inline_progress(0, total, label="Running simulation")
+                _print_inline_progress(current_step, total, label="Running simulation")
 
             if _native is None and terms is None:
                 terms = _energy_terms(first_program, state)
@@ -2044,61 +1732,55 @@ def run_until_terminated(
                 reason = "nonfinite"
             else:
                 peak_energy = max(peak_energy, energy)
-                field_decay = (
-                    energy / peak_energy if peak_energy > np.finfo(float).tiny else 0.0
-                )
+                field_decay = energy / peak_energy if peak_energy > tiny else 0.0
                 source_decay = _source_residual(source_activity, current_step)
                 source_off = source_decay <= policy.source_decay
-                monitor_change = change
-                if (
-                    source_off
-                    and previous_energy is not None
-                    and previous_energy > np.finfo(float).tiny
+                monitor_change = change if tolerance is not None else None
+                growing = (
+                    previous_energy > tiny
                     and energy > policy.growth_factor * previous_energy
-                ):
-                    growth_checks += 1
-                else:
-                    growth_checks = 0
+                )
+                growth_checks = growth_checks + 1 if source_off and growing else 0
                 if growth_checks >= policy.growth_checks:
                     reason = "diverged"
                 else:
-                    eligible = source_off and current_step >= policy.min_steps
-                    energy_stable = (
-                        policy.field_decay == 0.0 or field_decay <= policy.field_decay
+                    stable = (
+                        source_off
+                        and current_step >= policy.min_steps
+                        and (
+                            not policy.field_decay or field_decay <= policy.field_decay
+                        )
+                        and (
+                            tolerance is None
+                            or (change is not None and change <= tolerance)
+                        )
                     )
-                    monitor_stable = not use_monitor or (
-                        monitor_change is not None
-                        and monitor_tolerance is not None
-                        and monitor_change <= monitor_tolerance
-                    )
-                    successful_checks = (
-                        successful_checks + 1
-                        if eligible and energy_stable and monitor_stable
-                        else 0
-                    )
+                    successful_checks = successful_checks + 1 if stable else 0
                     if successful_checks >= policy.consecutive_checks:
                         reason = "converged"
 
+            # Both reports describe the same completed check, including failures.
+            measurements = dict(
+                field_decay=field_decay,
+                monitor_change=monitor_change,
+                source_decay=source_decay,
+                energy=energy,
+                consecutive_checks=successful_checks,
+            )
             if progress_callback is not None:
                 progress_callback(
                     RunProgress(
-                        step=current_step,
-                        total_steps=int(simulation.num_steps),
-                        time=float(state.t),
-                        elapsed=perf_counter() - wall_start,
-                        field_decay=field_decay,
-                        monitor_change=monitor_change if use_monitor else None,
-                        source_decay=source_decay,
-                        energy=energy,
-                        consecutive_checks=successful_checks,
+                        current_step,
+                        total,
+                        float(state.t),
+                        perf_counter() - wall_start,
+                        **measurements,
                     )
                 )
-
             if reason != "time_limit":
                 break
-
             previous_energy = energy
-            previous_monitor = current_monitor if use_monitor else None
+            previous_monitor = current_monitor if tolerance is not None else None
     finally:
         if progress:
             _finish_inline_progress()
@@ -2117,13 +1799,9 @@ def run_until_terminated(
         steps=int(state.current_step),
         time=float(state.t),
         converged=reason == "converged",
-        field_decay=field_decay,
-        monitor_change=monitor_change if use_monitor else None,
-        source_decay=source_decay,
-        energy=energy,
         peak_energy=peak_energy,
         max_field=max_field,
-        consecutive_checks=successful_checks,
+        **measurements,
     )
     if report.converged and state.dft_weight_sum.size:
         weights = np.array(state.dft_weight_sum, dtype=np.float64, copy=True)

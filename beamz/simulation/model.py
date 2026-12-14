@@ -18,6 +18,7 @@ from beamz.devices._immutable import immutable_snapshot
 from beamz.devices.monitors.compiler import CompiledMonitorSpec
 from beamz.devices.monitors.monitors import _Monitor
 from beamz.devices.sources.compiler import CompiledSourceSpec
+from beamz.lattice import _FIELD_COMPONENTS
 from beamz.simulation.material_blocks import MaterialBlocks
 from beamz.simulation.tensor_regions import TensorRegion
 
@@ -93,12 +94,7 @@ class SimulationRequest:
     sources: tuple[object, ...]
     monitors: tuple[_Monitor, ...]
     boundaries: tuple[object, ...]
-    compiler_sharding: Any = field(
-        default=None,
-        compare=False,
-        hash=False,
-        repr=False,
-    )
+    compiler_sharding: Any = field(default=None, compare=False, hash=False, repr=False)
     _native_preparation: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
@@ -280,31 +276,17 @@ class SimulationState(NamedTuple):
         state is guaranteed to match the simulation's compiled lattice.
         """
 
-        empty2 = jnp.zeros((0, 0), dtype=jnp.float32)
+        from .observe import empty_monitor_values
+
+        # Own copies so JAX can donate runtime buffers without consuming the grid.
         return cls(
-            # Copies keep the compiled lattice reusable when JAX donates runtime buffers.
-            ex=_copy_initial_field(fields.Ex),
-            ey=_copy_initial_field(fields.Ey),
-            ez=_copy_initial_field(fields.Ez),
-            hx=_copy_initial_field(fields.Hx),
-            hy=_copy_initial_field(fields.Hy),
-            hz=_copy_initial_field(fields.Hz),
+            **{
+                c.lower(): _copy_initial_field(getattr(fields, c))
+                for c in _FIELD_COMPONENTS
+            },
             cpml_psi_h_terms=(),
             cpml_psi_e_terms=(),
-            powers=empty2,
-            timestamps=empty2,
-            counts=jnp.zeros((0,), dtype=jnp.int32),
-            freq_flux_re=empty2,
-            freq_flux_im=empty2,
-            freq_phase_re=empty2,
-            freq_phase_im=empty2,
-            dft_vec_re=jnp.zeros((0,), dtype=jnp.float32),
-            dft_vec_im=jnp.zeros((0,), dtype=jnp.float32),
-            dft_weight_sum=jnp.zeros((0,), dtype=jnp.float32),
-            recorded_fields=(),
-            recorded_steps=(),
-            recorded_times=(),
-            recorded_counts=(),
+            **empty_monitor_values(None),
             t=jnp.asarray(t, dtype=jnp.float32),
             current_step=jnp.asarray(current_step, dtype=jnp.int32),
         )
@@ -517,10 +499,7 @@ class ShardingLayout:
 
     def __post_init__(self) -> None:
         # Freeze nested mappings too; a frozen dataclass alone does not protect them.
-        for name in (
-            "logical_shapes",
-            "padded_shapes",
-        ):
+        for name in ("logical_shapes", "padded_shapes"):
             object.__setattr__(self, name, MappingProxyType(dict(getattr(self, name))))
 
 

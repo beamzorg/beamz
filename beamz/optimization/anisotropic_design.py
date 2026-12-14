@@ -33,23 +33,21 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from beamz import lattice
 from beamz._cache_tokens import cache_token
 from beamz.constitutive import (
     collocate_yee_component,
     expand_packed,
     inverse_permittivity_components,
 )
-from beamz.design.anisotropic import AnisotropicMedium, GyrotropicPole, TensorPole
+from beamz.design.anisotropic import (
+    AnisotropicMedium,
+    GyrotropicPole,
+    TensorPole,
+    packed_to_matrix,
+)
+from beamz.design.discretization import _has_cross_terms
 from beamz.design.materials import Material
-from beamz.lattice import component_shapes
-
-
-def _axis_index(component: str) -> int:
-    return "xyz".index(component[-1].lower())
-
-
-def _support_name(component: str) -> str:
-    return "eps_" + component[-1].lower()
 
 
 def _validate_design_material(material, name: str) -> None:
@@ -80,16 +78,6 @@ def _validate_design_material(material, name: str) -> None:
             f"{name} must be a static Material or an AnisotropicMedium; scalar "
             "pole-residue media are not supported as design materials."
         )
-
-
-def _has_poles(material) -> bool:
-    return isinstance(material, AnisotropicMedium) and bool(material.electric_poles)
-
-
-def _components(material_grid) -> tuple[str, ...]:
-    if len(material_grid.shape) == 3:
-        return ("Ex", "Ey", "Ez")
-    return ("Ez",) if material_grid.polarization == "tm" else ("Ex", "Ey")
 
 
 def _collocate_numpy(values, target, shape):
@@ -157,49 +145,37 @@ class AnisotropicDesignBinding:
             )
         self.material_grid = material_grid
         self.mask = np.asarray(mask, dtype=bool)
-        self.components = _components(material_grid)
-        shapes = component_shapes(
-            tuple(material_grid.shape), material_grid.polarization or "tm"
+        shape = tuple(material_grid.shape)
+        pol = material_grid.polarization or "tm"
+        active = (
+            lattice._FIELD_COMPONENTS if len(shape) == 3 else lattice._ACTIVE_2D[pol]
         )
+        self.components = tuple(c for c in active if c.startswith("E"))
+        shapes = lattice.component_shapes(shape, pol)
         self.shapes = {c: shapes[c] for c in self.components}
-        self.node_shape = tuple(n + 1 for n in material_grid.shape)
+        self.node_shape = tuple(n + 1 for n in shape)
         self.coupled = len(self.components) > 1
-        if "epsilon" in material_grid.tensors:
-            cell = expand_packed(material_grid.tensors["epsilon"])
-        else:
-            cell = expand_packed(np.asarray(material_grid.permittivity)[None])
-        self.base_cell = cell
-        self.base_supports = {}
-        for component in self.components:
-            name = _support_name(component)
+        cell = material_grid.tensors.get("epsilon")
+        if cell is None:
+            cell = np.asarray(material_grid.permittivity)[None]
+        self.base_cell = expand_packed(cell)
+        self.base_supports, self.mask_supports = {}, {}
+        mask_cells = self.mask.astype(np.float64)
+        sites = dict(self.shapes)
+        if self.coupled:
+            sites["Node"] = self.node_shape
+        for c, extent in sites.items():
+            name = lattice._TENSOR[c]
             if name in material_grid.yee_tensors:
                 base = expand_packed(material_grid.yee_tensors[name])
             else:
                 base = np.stack(
-                    [
-                        _collocate_numpy(v, component, self.shapes[component])
-                        for v in cell
-                    ]
+                    [_collocate_numpy(v, c, extent) for v in self.base_cell]
                 )
-                if name in material_grid.yee_materials:
-                    base[_axis_index(component)] = material_grid.yee_materials[name]
-            self.base_supports[component] = base
-        if self.coupled:
-            self.base_supports["Node"] = (
-                expand_packed(material_grid.yee_tensors["eps_node"])
-                if "eps_node" in material_grid.yee_tensors
-                else np.stack(
-                    [_collocate_numpy(v, "Node", self.node_shape) for v in cell]
-                )
-            )
-        mask_cells = self.mask.astype(np.float64)
-        self.mask_supports = {
-            c: _collocate_numpy(mask_cells, c, self.shapes[c]) for c in self.components
-        }
-        if self.coupled:
-            self.mask_supports["Node"] = _collocate_numpy(
-                mask_cells, "Node", self.node_shape
-            )
+                if c != "Node" and name in material_grid.yee_materials:
+                    base[lattice._axis_index(c)] = material_grid.yee_materials[name]
+            self.base_supports[c] = base
+            self.mask_supports[c] = _collocate_numpy(mask_cells, c, extent)
         self.eps = [
             np.asarray(material.epsilon_r, dtype=np.float64)
             for material in self.materials
@@ -216,21 +192,16 @@ class AnisotropicDesignBinding:
     @property
     def min_permittivity(self) -> float:
         """Smallest principal high-frequency permittivity of any design material."""
-        values = []
-        for xx, yy, zz, xy, xz, yz in self.eps:
-            tensor = np.array([[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]])
-            values.append(float(np.min(np.linalg.eigvalsh(tensor))))
-        return min(values)
+        return float(np.linalg.eigvalsh(packed_to_matrix(self.eps)).min())
 
     # -- media bookkeeping -------------------------------------------------
 
     def _media_entries(self) -> tuple[_MediumEntry, ...]:
         # Identical pole media share one entry whose fraction sums their weights.
-        media, unclaimed = {}, {}
+        unclaimed = {}
         for index, material in enumerate(self.materials):
-            if _has_poles(material):
+            if isinstance(material, AnisotropicMedium) and material.electric_poles:
                 key = cache_token(material.cache_spec())
-                media.setdefault(key, material)
                 unclaimed[key] = (*unclaimed.get(key, ()), index)
         outside = ~self.mask
         entries = []
@@ -238,18 +209,15 @@ class AnisotropicDesignBinding:
             fraction = np.asarray(fraction, dtype=np.float64)
             indices = unclaimed.pop(cache_token(medium.cache_spec()), None)
             entries.append(_MediumEntry(medium, fraction * outside, indices))
-        for key, indices in unclaimed.items():
-            zero = np.zeros(self.material_grid.shape)
-            entries.append(_MediumEntry(media[key], zero, indices))
+        for indices in unclaimed.values():
+            zero = np.broadcast_to(0.0, self.mask.shape)
+            entries.append(_MediumEntry(self.materials[indices[0]], zero, indices))
         return tuple(entries)
 
-    def _fraction(self, entry: _MediumEntry, rho):
+    def _fraction(self, entry: _MediumEntry, weights: list):
         if entry.indices is None:
             return entry.base_fraction
-        weights = material_weights(rho, len(self.materials))
-        weight = weights[entry.indices[0]]
-        for index in entry.indices[1:]:
-            weight = weight + weights[index]
+        weight = sum(weights[i] for i in entry.indices)
         return entry.base_fraction + self.mask * weight
 
     # -- constitutive fields ----------------------------------------------
@@ -272,7 +240,7 @@ class AnisotropicDesignBinding:
         design = self._design_cell(rho, jnp) * jnp.asarray(self.mask, jnp.float32)
         out = {}
         for support, base in self.base_supports.items():
-            shape = self.node_shape if support == "Node" else self.shapes[support]
+            shape = base.shape[1:]
             sampled = jax.vmap(
                 lambda v, support=support, shape=shape: collocate_yee_component(
                     v, "Cell", support, shape
@@ -303,35 +271,25 @@ class AnisotropicDesignBinding:
             k: np.asarray(v, dtype=np.float64) for k, v in self.supports(rho).items()
         }
         cell = np.asarray(self._cell_tensor(rho), dtype=np.float64)
-        indices = [_axis_index(c) for c in self.components]
+        indices = [lattice._axis_index(c) for c in self.components]
         grid = self.material_grid
-        tensors = dict(grid.tensors)
-        tensors["epsilon"] = cell
         yee_materials = dict(grid.yee_materials)
-        for component in self.components:
-            yee_materials[_support_name(component)] = supports[component][
-                _axis_index(component)
-            ]
-        full = any(np.any(np.abs(v[3:]) > 1e-10) for v in supports.values())
+        for c in self.components:
+            yee_materials[lattice._TENSOR[c]] = supports[c][lattice._axis_index(c)]
+        full = _has_cross_terms(supports.values())
         yee_tensors = dict(grid.yee_tensors)
         if full:
-            for component in self.components:
-                yee_tensors[_support_name(component)] = supports[component]
-            if self.coupled:
-                yee_tensors["eps_node"] = supports["Node"]
-        fractions = [
-            (entry.medium, np.asarray(self._fraction(entry, rho)))
-            for entry in self.entries
-        ]
+            yee_tensors.update({lattice._TENSOR[c]: v for c, v in supports.items()})
+        weights = material_weights(rho, len(self.materials)) if self.entries else []
         tensor_dispersion = tuple(
-            (medium, np.clip(fraction, 0.0, 1.0))
-            for medium, fraction in fractions
-            if np.any(fraction > 1e-7)
+            (entry.medium, fraction.clip(0.0, 1.0))
+            for entry in self.entries
+            if np.any((fraction := np.asarray(self._fraction(entry, weights))) > 1e-7)
         )
         return replace(
             grid,
             permittivity=np.mean(cell[indices], axis=0),
-            tensors=tensors,
+            tensors={**grid.tensors, "epsilon": cell},
             yee_materials=yee_materials,
             yee_tensors=yee_tensors,
             tensor_dispersion=tensor_dispersion,
@@ -351,109 +309,80 @@ class AnisotropicDesignBinding:
                 "non-symmetric or off-diagonal-conductive media."
             )
         coefficients = program.coefficients
-        updates = {}
-        if coefficients.e_inverse_offdiagonal.size:
-            for component in self.components:
-                axis = component[-1].lower()
-                inverse = inverse_permittivity_components(supports[component], xp=jnp)
-                updates[f"e_inverse_diagonal_{axis}"] = inverse[
-                    ..., _axis_index(component)
-                ]
-            if self.coupled:
-                updates["e_inverse_offdiagonal"] = inverse_permittivity_components(
-                    supports["Node"], xp=jnp
-                )[..., 3:]
-            return coefficients._replace(**updates)
-        from beamz.simulation.kernels import precompute_e_update_coefficients
+        if not coefficients.e_inverse_offdiagonal.size:
+            from beamz.simulation.differentiable import _bind_permittivity
 
-        grid = program.grid
-        for component in self.components:
-            axis = component[-1].lower()
-            permittivity = supports[component][_axis_index(component)]
-            if program.config.is_3d:
-                updates[f"e_permittivity_{axis}"] = permittivity
-                continue
-            decay, source = precompute_e_update_coefficients(
-                shape=grid.component_shapes[component],
-                conductivity=getattr(grid, f"sig_{axis}"),
-                permittivity=permittivity,
-                dt=program.config.dt,
-                region=getattr(grid, f"region_{axis}"),
-            )
-            updates[f"e_decay_{axis}"] = decay
-            updates[f"e_source_{axis}"] = source
+            values = ((c, supports[c][lattice._axis_index(c)]) for c in self.components)
+            return _bind_permittivity(program, values)
+        updates = {}
+        for c in self.components:
+            inverse = inverse_permittivity_components(supports[c], xp=jnp)
+            updates["e_inverse_diagonal_" + c[-1]] = inverse[
+                ..., lattice._axis_index(c)
+            ]
+        if self.coupled:
+            inverse = inverse_permittivity_components(supports["Node"], xp=jnp)
+            updates["e_inverse_offdiagonal"] = inverse[..., 3:]
         return coefficients._replace(**updates)
 
     def plan(self, program, rho, supports):
         """Anisotropic plan with design-dependent electric pole regions."""
-        from beamz.simulation.anisotropic import _pole_coefficients, tensor_pole_weights
+        return self._bound_plan(
+            program, rho, supports, self.coefficients(program, supports)
+        )
+
+    def _bound_plan(self, program, rho, supports, coefficients):
+        """Reuse the inverse already bound to the electric step in every pole box."""
+        from beamz.simulation.anisotropic import InverseOperator, _compile_tensor_region
 
         base = program.dispersion.anisotropic
-        if base is None:
-            return None
-        full = bool(program.coefficients.e_inverse_offdiagonal.size)
-        dt = float(program.config.dt)
-        owners = self._electric_region_owners(program)
+        if base is None or not base.electric_regions:
+            return base
+        cross = coefficients.e_inverse_offdiagonal
+        weights = material_weights(rho, len(self.materials))
         regions = []
-        for region, entry in zip(base.electric_regions, owners, strict=True):
-            if entry is None or entry.indices is None:
+        for region, entry in self._electric_regions(program):
+            if entry is None:
                 regions.append(region)
                 continue
             box = region.box
-            poles = [
-                p for p in entry.medium.electric_poles if isinstance(p, TensorPole)
-            ]
-            _c1, _c2, c3 = _pole_coefficients(poles, dt)
-            drive = np.stack([np.asarray(p.weight) for p in poles]) * c3[:, None]
-            fraction = jnp.asarray(self._fraction(entry, rho))[box.cell_slices]
-            diagonal, offdiagonal = tensor_pole_weights(fraction, drive, box)
+            diagonal = tuple(
+                getattr(coefficients, "e_inverse_diagonal_" + c[-1])[part]
+                if cross.size
+                else 1.0 / supports[c][(lattice._axis_index(c), *part)]
+                for c, part, _ in box._sites
+            )
+            offdiagonal = (
+                cross[box.shared_slices]
+                if cross.size and region.inverse.offdiagonal is not None
+                else None
+            )
             regions.append(
-                replace(
-                    region,
-                    diagonal=diagonal,
-                    offdiagonal=offdiagonal,
-                    inverse=self._inverse(box, supports, full, region.inverse),
+                _compile_tensor_region(
+                    entry.medium.electric_poles,
+                    self._fraction(entry, weights),
+                    box,
+                    float(program.config.dt),
+                    InverseOperator(diagonal, offdiagonal),
+                    dtype=None,
                 )
             )
         return replace(base, electric_regions=tuple(regions))
 
-    def _inverse(self, box, supports, full, previous):
-        from beamz.simulation.anisotropic import InverseOperator
-
-        diagonal = []
-        for component, part in zip(box.components, box.slices, strict=True):
-            local = supports[component][(slice(None), *part)]
-            if full:
-                diagonal.append(
-                    inverse_permittivity_components(local, xp=jnp)[
-                        ..., _axis_index(component)
-                    ]
-                )
-            else:
-                diagonal.append(1.0 / local[_axis_index(component)])
-        offdiagonal = None
-        if full and previous.offdiagonal is not None:
-            node = supports["Node"][(slice(None), *box.shared_slices)]
-            offdiagonal = inverse_permittivity_components(node, xp=jnp)[..., 3:]
-        return InverseOperator(tuple(diagonal), offdiagonal)
-
-    def _electric_region_owners(self, program):
-        """Map each compiled electric region to its medium entry (plan order)."""
-        grid_media = program.grid.material_grid.tensor_dispersion
+    def _electric_regions(self, program):
+        """Pair each compiled electric region with its design owner, if any."""
+        designed = {
+            cache_token(e.medium.cache_spec()): e
+            for e in self.entries
+            if e.indices is not None
+        }
         owners = []
-        for medium, fraction in grid_media:
-            if not medium.electric_poles or not np.any(np.asarray(fraction) > 1e-7):
+        for medium, fraction in program.grid.material_grid.tensor_dispersion:
+            poles = medium.electric_poles
+            if not poles or not np.any(np.asarray(fraction) > 1e-7):
                 continue
-            entry = next(
-                (
-                    e
-                    for e in self.entries
-                    if e.medium.cache_spec() == medium.cache_spec()
-                ),
-                None,
-            )
-            if any(isinstance(p, TensorPole) for p in medium.electric_poles):
-                owners.append(entry)
-            if any(isinstance(p, GyrotropicPole) for p in medium.electric_poles):
+            if any(isinstance(p, TensorPole) for p in poles):
+                owners.append(designed.get(cache_token(medium.cache_spec())))
+            if any(isinstance(p, GyrotropicPole) for p in poles):
                 owners.append(None)
-        return owners
+        return zip(program.dispersion.anisotropic.electric_regions, owners, strict=True)

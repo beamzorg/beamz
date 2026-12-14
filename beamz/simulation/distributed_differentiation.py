@@ -5,11 +5,16 @@ from functools import partial
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.sharding import PartitionSpec as P
 
-from beamz.lattice import component_axis_offsets_3d
+from beamz._region_array import any_nonzero, uniform_value
+from beamz.lattice import _FIELD_COMPONENTS, component_axis_offsets_3d
 from beamz.simulation import distributed_monitors, sharding
-from beamz.simulation.distributed import exchange_halos
+from beamz.simulation.distributed import (
+    MESH_AXIS,
+    exchange_halos,
+    field_spec,
+    shard_map,
+)
 
 
 def validate(program):
@@ -28,16 +33,16 @@ def validate(program):
         )
         or any(
             np.dtype(getattr(grid, c).dtype) != np.dtype("float32")
-            for c in ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
+            for c in _FIELD_COMPONENTS
         )
     ):
         raise ValueError(
             "Sharded autodiff requires single-host FP32 uniform 3D scalar Yee physics with PEC/CPML boundaries"
         )
     if any(
-        np.any(np.asarray(getattr(grid, f"sig_{a}")) != 0)
-        or np.any(np.asarray(getattr(grid, f"sigma_m_h{a}")) != 0)
-        or np.any(np.asarray(getattr(grid, f"mu_h{a}")) != 1)
+        any_nonzero(getattr(grid, f"sig_{a}"))
+        or any_nonzero(getattr(grid, f"sigma_m_h{a}"))
+        or uniform_value(getattr(grid, f"mu_h{a}")) != 1
         for a in "xyz"
     ):
         raise ValueError(
@@ -91,18 +96,14 @@ def sample_material(program, value, component):
     """Interpolate owning cells plus one halo, including the exact transpose."""
     plan = program.sharding
     axis, count = plan.layout.axis, plan.layout.num_devices
-    spec = P(*("fdtd" if d == axis else None for d in range(3)))
+    spec = field_spec(axis)
     logical = program.grid.permittivity.shape
     shape = plan.layout.padded_shapes[component]
     offsets = component_axis_offsets_3d(component)
-    try:
-        shard_map = jax.shard_map
-    except AttributeError:
-        from jax.experimental.shard_map import shard_map
 
     @partial(shard_map, mesh=plan.mesh, in_specs=spec, out_specs=spec)
     def sample(local):
-        origin = jax.lax.axis_index("fdtd") * local.shape[axis]
+        origin = jax.lax.axis_index(MESH_AXIS) * local.shape[axis]
         result = exchange_halos(local, axis=axis, num_devices=count, upper=False)
         for d, name in enumerate("zyx"):
             positions = jnp.arange(shape[d] // count if d == axis else shape[d])

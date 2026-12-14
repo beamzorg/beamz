@@ -41,18 +41,12 @@ def masked_conic_filter(values, mask, radius: int, fixed_structure_mask=None):
     - No soft boundary blending or protection zones
     """
     radius = int(max(0, radius))
-    if radius <= 0:
-        return jnp.where(mask, values, 0.0), jnp.ones_like(mask)
-
-    # Fixed waveguides supply filter context without extending the design mask.
-    filter_input = (
-        values
-        if fixed_structure_mask is None
-        else jnp.where(fixed_structure_mask, 1.0, values)
-    )
-    padded = jnp.pad(jnp.asarray(filter_input), radius, mode="edge")
-    filtered = convolve2d(padded, generate_conic_kernel(radius), mode="valid")
-    return jnp.where(mask, filtered, 0.0), jnp.ones_like(mask)
+    if radius:
+        # Fixed waveguides supply context without extending the design mask.
+        context = apply_fixed_density(values, fixed_structure_mask)
+        padded = jnp.pad(context, radius, mode="edge")
+        values = convolve2d(padded, generate_conic_kernel(radius), mode="valid")
+    return jnp.where(mask, values, 0.0), jnp.ones_like(mask)
 
 
 @partial(jax.jit, static_argnames=["axis"])
@@ -128,27 +122,17 @@ def masked_morphological_filter(
         fixed_structure_mask: Optional boolean mask of fixed solid structures (e.g. waveguides)
                               used to provide context for filtering without forcing values.
     """
-    # Treat fixed structures as solid context, then mask the filtered result.
-    filtered = (
-        values
-        if fixed_structure_mask is None
-        else jnp.where(fixed_structure_mask, 1.0, values)
-    )
-    if operation == "erosion":
-        filtered = grayscale_erosion(filtered, radius, tau)
-    elif operation == "dilation":
-        filtered = grayscale_dilation(filtered, radius, tau)
-    elif operation == "opening":
-        filtered = grayscale_opening(filtered, radius, tau)
-    elif operation == "closing":
-        filtered = grayscale_closing(filtered, radius, tau)
-    elif operation == "openclose":
-        # Opening then Closing is a standard noise removal filter
-        filtered = grayscale_closing(
-            grayscale_opening(filtered, radius, tau), radius, tau
-        )
-
-    return jnp.where(mask, jnp.asarray(filtered), 0.0)
+    filtered = apply_fixed_density(values, fixed_structure_mask)
+    operations = {
+        "erosion": (grayscale_erosion,),
+        "dilation": (grayscale_dilation,),
+        "opening": (grayscale_opening,),
+        "closing": (grayscale_closing,),
+        "openclose": (grayscale_opening, grayscale_closing),
+    }
+    for apply in operations.get(operation, ()):
+        filtered = apply(filtered, radius, tau)
+    return jnp.where(mask, filtered, 0.0)
 
 
 def apply_fixed_density(density, fixed_solid=None, fixed_void=None):
@@ -189,7 +173,6 @@ def transform_density(
         ssp_smoothing_radius: SSP smoothing radius in grid-cell units
     """
     density = apply_fixed_density(density, fixed_solid, fixed_void)
-    # Apply filter (returns hard-masked result)
     if filter_type == "morphological":
         filtered = masked_morphological_filter(
             density,
@@ -200,7 +183,6 @@ def transform_density(
             fixed_structure_mask,
         )
     elif filter_type == "conic":
-        # Conic filter (for geometric constraints)
         filtered, _ = masked_conic_filter(density, mask, radius, fixed_structure_mask)
     else:
         raise ValueError(
@@ -240,23 +222,20 @@ def compute_parameter_gradient_vjp(
     Supports both morphological and conic filters with hard boundary masking (literature-standard).
     """
 
-    # Define a wrapper for the transform to differentiate
-    def transform_wrapper(d):
-        return transform_density(
-            d,
-            mask,
-            beta,
-            eta,
-            radius,
-            filter_type,
-            morphology_operation,
-            morphology_tau,
-            fixed_structure_mask,
-            projection_type,
-            ssp_smoothing_radius,
-            fixed_solid,
-            fixed_void,
-        )
-
-    _, pullback = jax.vjp(transform_wrapper, density)
+    transform = partial(
+        transform_density,
+        mask=mask,
+        beta=beta,
+        eta=eta,
+        radius=radius,
+        filter_type=filter_type,
+        morphology_operation=morphology_operation,
+        morphology_tau=morphology_tau,
+        fixed_structure_mask=fixed_structure_mask,
+        projection_type=projection_type,
+        ssp_smoothing_radius=ssp_smoothing_radius,
+        fixed_solid=fixed_solid,
+        fixed_void=fixed_void,
+    )
+    _, pullback = jax.vjp(transform, density)
     return pullback(grad_physical)[0]

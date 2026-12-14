@@ -175,3 +175,33 @@ def test_analytic_fresnel_plane_wave_is_a_discrete_timestep_eigenfield(axis, ban
             [state[k][selection].ravel() for k in names]
         ) * np.exp(1j * omega * dt)
         assert np.linalg.norm(actual - expected) / np.linalg.norm(expected) < 2e-12
+
+
+@pytest.mark.parametrize("beta_dx", [0.0, 0.7, 1.8])
+def test_constant_transverse_magnetic_profiles_have_the_normal_averaging_symbol(
+    beta_dx,
+):
+    from beamz.devices.modes._tensor_yee import inverse_magnetic_operator
+
+    shape = (5, 6, 3)
+    mu = np.array([[2.0, 0.3, 0.1], [0.3, 1.6, 0.2], [0.1, 0.2, 1.1]])
+    field = np.array([3.0, -2.0, 1.0])
+    profiles, indices, tensors = {}, {}, {}
+    for axis, value in zip("xyz", field, strict=True):
+        name = "H" + axis
+        size = component_shape_3d(name, shape)
+        profiles[name] = np.full(size[:2], value)
+        indices[name] = (slice(None), slice(None), 1)
+        tensors["mu_h" + axis] = packed(np.broadcast_to(mu, (*size, 3, 3)))
+    tensors["mu_cell"] = packed(np.broadcast_to(mu, (*shape, 3, 3)))
+    inverse = inverse_magnetic_operator(
+        profiles, indices, tensors, beta=beta_dx, spacing=1.0
+    )
+    # Only cross terms involving Hx move by half a cell in x.
+    symbol = np.linalg.inv(mu)
+    symbol[0, 1:] *= np.cos(beta_dx / 2)
+    symbol[1:, 0] *= np.cos(beta_dx / 2)
+    sizes = [array.size for array in profiles.values()]
+    np.testing.assert_allclose(
+        inverse @ np.repeat(field, sizes), np.repeat(symbol @ field, sizes), rtol=1e-13
+    )

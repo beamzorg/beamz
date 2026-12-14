@@ -3,25 +3,14 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 
 from beamz._helpers import positive_integer
-from beamz.devices._immutable import (
-    finite_tuple,
-    immutable_snapshot,
-    nonnegative_finite_extents,
-    readonly_1d_array,
-)
-from beamz.devices._placement import (
-    line_region_points,
-    plane_region_slices,
-    snap_axis_aligned_line_region,
-    snap_plane_region,
-)
+from beamz.devices import _immutable, _placement
 from beamz.devices.modes.specs import ModeSpec
-from beamz.lattice import yee_plane_coordinates_3d
+from beamz.lattice import _FIELD_COMPONENTS, yee_plane_coordinates_3d
 
 
 def _normalize_center_size(center, size):
-    center = finite_tuple(center, name="Monitor center")
-    size = nonnegative_finite_extents(size, name="Monitor size")
+    center = _immutable.finite_tuple(center, name="Monitor center")
+    size = _immutable.nonnegative_finite_extents(size, name="Monitor size")
     if len(center) == 2:
         center = (center[0], center[1], 0.0)
     if len(size) == 2:
@@ -31,15 +20,12 @@ def _normalize_center_size(center, size):
     return center, size
 
 
-def _plane_start_end_from_center_size(center, size):
-    center, size = _normalize_center_size(center, size)
-    abs_size = np.abs(np.asarray(size, dtype=float))
-    normal_index = int(np.argmin(abs_size))
-    lower = [center[i] - 0.5 * size[i] for i in range(3)]
-    upper = [center[i] + 0.5 * size[i] for i in range(3)]
-    lower[normal_index] = center[normal_index]
-    upper[normal_index] = center[normal_index]
-    return tuple(lower), tuple(upper)
+def _components(values, label: str) -> tuple[str, ...]:
+    fields = tuple(map(str, values))
+    invalid = set(fields).difference(_FIELD_COMPONENTS)
+    if not fields or invalid:
+        raise ValueError(f"Unsupported {label}: {sorted(invalid)}")
+    return fields
 
 
 def _line_normal_2d(start, end) -> tuple[str, float] | None:
@@ -80,7 +66,7 @@ class _Monitor:
 
     def __post_init__(self) -> None:
         center, size = _normalize_center_size(self.center, self.size)
-        frequencies = readonly_1d_array(self.freqs, dtype=float)
+        frequencies = _immutable.readonly_1d_array(self.freqs, dtype=float)
         if np.any(~np.isfinite(frequencies)) or np.any(frequencies <= 0.0):
             raise ValueError("Monitor frequencies must be finite and positive.")
         object.__setattr__(self, "center", center)
@@ -95,21 +81,28 @@ class _Monitor:
     def size_spec(self):
         return self.size
 
+    def _edge(self, sign: int) -> tuple[float, ...]:
+        normal = self.plane_normal
+        return tuple(
+            v if a == normal else v + sign * 0.5 * s
+            for v, s, a in zip(self.center, self.size, "xyz", strict=True)
+        )
+
     @property
     def start(self):
-        return _plane_start_end_from_center_size(self.center, self.size)[0]
+        return self._edge(-1)
 
     @property
     def end(self):
-        return _plane_start_end_from_center_size(self.center, self.size)[1]
+        return self._edge(1)
 
     @property
     def plane_normal(self):
-        return ("x", "y", "z")[int(np.argmin(np.abs(np.asarray(self.size))))]
+        return "xyz"[self.size.index(min(self.size))]
 
     @property
     def plane_position(self):
-        return self.center[{"x": 0, "y": 1, "z": 2}[self.plane_normal]]
+        return self.center["xyz".index(self.plane_normal)]
 
     @property
     def position(self):
@@ -117,7 +110,7 @@ class _Monitor:
 
     @property
     def is_3d(self):
-        return int(np.count_nonzero(np.asarray(self.size) > 0.0)) >= 2
+        return sum(s > 0 for s in self.size) >= 2
 
     def updated_copy(self, **changes):
         return replace(self, **changes)
@@ -153,56 +146,27 @@ class _Monitor:
         dx, dy : float
             Cell spacing along x and y in metres.
         """
-        snapped = self.get_snapped_region(dx=dx, dy=dy)
-        if snapped is not None:
-            return line_region_points(snapped)
-
-        start_x_grid = int(round(self.start[0] / dx))
-        start_y_grid = int(round(self.start[1] / dy))
-        end_x_grid = int(round(self.end[0] / dx))
-        end_y_grid = int(round(self.end[1] / dy))
-
-        if abs(end_x_grid - start_x_grid) > abs(end_y_grid - start_y_grid):
-            num_points = abs(end_x_grid - start_x_grid) + 1
-            x_indices = np.linspace(start_x_grid, end_x_grid, num_points, dtype=int)
-            y_indices = np.linspace(start_y_grid, end_y_grid, num_points, dtype=int)
-        else:
-            num_points = abs(end_y_grid - start_y_grid) + 1
-            x_indices = np.linspace(start_x_grid, end_x_grid, num_points, dtype=int)
-            y_indices = np.linspace(start_y_grid, end_y_grid, num_points, dtype=int)
-
-        return list(zip(x_indices, y_indices, strict=True))
+        start = (round(self.start[0] / dx), round(self.start[1] / dy))
+        end = (round(self.end[0] / dx), round(self.end[1] / dy))
+        count = 1 + max(abs(b - a) for a, b in zip(start, end, strict=True))
+        x, y = np.linspace(start, end, count, dtype=int).T
+        return list(zip(x, y, strict=True))
 
     def _line_sample_coords_2d(self, dx, dy, field_shape=None):
         snapped = self.get_snapped_region(dx=dx, dy=dy, field_shape=field_shape)
         if snapped is None:
             return None
-        if snapped.normal_axis == "x":
-            interval = snapped.axis_interval("y")
-            if interval is None:
-                return None
-            y = (
-                np.arange(int(interval.start), int(interval.stop), dtype=np.float64)
-                + 0.5
-            ) * float(dy)
-            if self.end is not None:
-                x_coord = 0.5 * (float(self.start[0]) + float(self.end[0]))
-            else:
-                x_coord = float(self.start[0])
-            x = np.full(y.shape, x_coord, dtype=np.float64)
-            return x, y
-        interval = snapped.axis_interval("x")
+        normal = 0 if snapped.normal_axis == "x" else 1
+        tangent = 1 - normal
+        interval = snapped.axis_interval("xy"[tangent])
         if interval is None:
             return None
-        x = (
-            np.arange(int(interval.start), int(interval.stop), dtype=np.float64) + 0.5
-        ) * float(dx)
-        if self.end is not None:
-            y_coord = 0.5 * (float(self.start[1]) + float(self.end[1]))
-        else:
-            y_coord = float(self.start[1])
-        y = np.full(x.shape, y_coord, dtype=np.float64)
-        return x, y
+        coords = (
+            np.arange(interval.start, interval.stop, dtype=np.float64) + 0.5
+        ) * float((dx, dy)[tangent])
+        position = 0.5 * (self.start[normal] + self.end[normal])
+        fixed = np.full_like(coords, position)
+        return (fixed, coords) if normal == 0 else (coords, fixed)
 
     def get_grid_slice_3d(self, dx, dy, dz, field_shape):
         """Return array indices for a 3D plane monitor.
@@ -222,56 +186,26 @@ class _Monitor:
         """
         snapped = self.get_snapped_region(dx=dx, dy=dy, dz=dz, field_shape=field_shape)
         if snapped is not None:
-            return plane_region_slices(snapped)
+            return _placement.plane_region_slices(snapped)
 
-        if self.plane_normal == "z":
-            # xy plane at fixed z
-            z_idx = int(round(self.plane_position / dz))
-            x_start = int(round(self.start[0] / dx))
-            x_end = int(round(self.end[0] / dx))
-            y_start = int(round(self.start[1] / dy))
-            y_end = int(round(self.end[1] / dy))
-            return z_idx, slice(y_start, y_end), slice(x_start, x_end)
-
-        elif self.plane_normal == "y":
-            # xz plane at fixed y
-            y_idx = int(round(self.plane_position / dy))
-            x_start = int(round(self.start[0] / dx))
-            x_end = int(round(self.end[0] / dx))
-            z_start = int(round(self.start[2] / dz))
-            z_end = int(round(self.end[2] / dz))
-            return slice(z_start, z_end), y_idx, slice(x_start, x_end)
-        else:  # x normal
-            # yz plane at fixed x
-            x_idx = int(round(self.plane_position / dx))
-            y_start = int(round(self.start[1] / dy))
-            y_end = int(round(self.end[1] / dy))
-            z_start = int(round(self.start[2] / dz))
-            z_end = int(round(self.end[2] / dz))
-            return slice(z_start, z_end), slice(y_start, y_end), x_idx
+        normal = "xyz".index(self.plane_normal)
+        start, end = self.start, self.end
+        return tuple(
+            round(self.plane_position / step)
+            if i == normal
+            else slice(round(start[i] / step), round(end[i] / step))
+            for i, step in ((2, dz), (1, dy), (0, dx))
+        )
 
     def get_analysis_plane_coords_3d(
-        self,
-        *,
-        dx: float,
-        dy: float,
-        dz: float,
-        field_shape: tuple[int, ...],
+        self, *, dx: float, dy: float, dz: float, field_shape: tuple[int, ...]
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return canonical tangential analysis coordinates in metres."""
-        snapped = self.get_snapped_region(
-            dx=dx,
-            dy=dy,
-            dz=dz,
-            field_shape=field_shape,
-        )
+        snapped = self.get_snapped_region(dx=dx, dy=dy, dz=dz, field_shape=field_shape)
         if snapped is None:
             raise ValueError("3D analysis plane requires a snapped monitor region.")
         return yee_plane_coordinates_3d(
-            self.center,
-            self.size,
-            self.plane_normal,
-            snapped,
+            self.center, self.size, self.plane_normal, snapped
         )
 
     def get_snapped_region(self, *, dx, dy, dz=None, field_shape=None):
@@ -286,38 +220,24 @@ class _Monitor:
         field_shape : tuple of int, optional
             Base field shape in ``(z, y, x)`` order; required for 3D monitors.
         """
-        if field_shape is not None and len(tuple(field_shape)) == 3:
-            if dz is None or field_shape is None:
-                return None
-            return snap_plane_region(
-                start=tuple(float(v) for v in self.start),
-                end=(
-                    None
-                    if getattr(self, "end", None) is None
-                    else tuple(float(v) for v in self.end)
-                ),
-                plane_normal=str(getattr(self, "plane_normal", "z")).lower(),
-                size=(
-                    None
-                    if getattr(self, "end", None) is not None
-                    else tuple(float(v) for v in getattr(self, "size", (0.0, 0.0)))
-                ),
-                dx=float(dx),
-                dy=float(dy),
-                dz=float(dz),
-                shape=tuple(int(v) for v in field_shape),
-            )
-
-        if field_shape is not None:
-            shape = tuple(int(v) for v in field_shape)
-        else:
+        if field_shape is None:
             return None
-        return snap_axis_aligned_line_region(
-            tuple(float(v) for v in self.start),
-            tuple(float(v) for v in self.end),
-            float(dx),
-            float(dy),
-            shape,
+        shape = tuple(map(int, field_shape))
+        if len(shape) != 3:
+            return _placement.snap_axis_aligned_line_region(
+                self.start, self.end, float(dx), float(dy), shape
+            )
+        if dz is None:
+            return None
+        return _placement.snap_plane_region(
+            start=self.start,
+            end=self.end,
+            plane_normal=self.plane_normal,
+            size=None,
+            dx=dx,
+            dy=dy,
+            dz=dz,
+            shape=shape,
         )
 
     def get_dft_frequencies(self):
@@ -326,41 +246,38 @@ class _Monitor:
 
     def shifted(self, offset):
         """Return a translated monitor."""
-        delta = tuple(float(value) for value in offset)
-        if len(delta) != 3:
-            raise ValueError("Monitor offsets must contain three values.")
-        return replace(
-            self,
-            center=tuple(
-                value + shift for value, shift in zip(self.center, delta, strict=True)
-            ),
+        return self.updated_copy(
+            center=_immutable.shifted_center(self.center, offset, "Monitor")
         )
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
-class FieldMonitor(_Monitor):
+class _FrequencyMonitor(_Monitor):
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        name = type(self).__name__
+        if self.freqs.size == 0:
+            raise ValueError(f"{name} requires at least one frequency.")
+        if (
+            not isinstance(self, FieldMonitor)
+            and sum(s <= 1e-15 for s in self.size) != 1
+        ):
+            raise ValueError(f"{name} size must contain exactly one zero extent.")
+
+
+@dataclass(frozen=True, kw_only=True, eq=False)
+class FieldMonitor(_FrequencyMonitor):
     """Record selected frequency-domain field components on a plane or line."""
 
     fields: tuple[str, ...] = ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
 
     def __post_init__(self) -> None:
-        if not np.any(
-            np.isclose(
-                tuple(float(value) for value in self.size),
-                0.0,
-                rtol=0.0,
-                atol=1e-15,
-            )
-        ):
+        if not any(abs(float(s)) <= 1e-15 for s in self.size):
             raise ValueError("FieldMonitor size must contain at least one zero extent.")
         super().__post_init__()
-        if self.freqs.size == 0:
-            raise ValueError("FieldMonitor requires at least one frequency.")
-        fields = tuple(str(component) for component in self.fields)
-        invalid = set(fields) - {"Ex", "Ey", "Ez", "Hx", "Hy", "Hz"}
-        if not fields or invalid:
-            raise ValueError(f"Unsupported FieldMonitor fields: {sorted(invalid)}")
-        object.__setattr__(self, "fields", fields)
+        object.__setattr__(
+            self, "fields", _components(self.fields, "FieldMonitor fields")
+        )
 
     @property
     def dft_components(self):
@@ -376,18 +293,9 @@ class FieldRecorder(_Monitor):
     region: str = field(init=False)
 
     def __init__(
-        self,
-        components=("Ez",),
-        interval=10,
-        *,
-        name="fields",
-        center=None,
-        size=None,
+        self, components=("Ez",), interval=10, *, name="fields", center=None, size=None
     ):
-        components = tuple(str(component) for component in components)
-        invalid = set(components) - {"Ex", "Ey", "Ez", "Hx", "Hy", "Hz"}
-        if not components or invalid:
-            raise ValueError(f"Unsupported FieldRecorder components: {sorted(invalid)}")
+        components = _components(components, "FieldRecorder components")
         if (center is None) != (size is None):
             raise ValueError("FieldRecorder requires both center and size.")
         region = "domain" if center is None else "slice"
@@ -420,51 +328,29 @@ class FieldRecorder(_Monitor):
     def shifted(self, offset):
         if self.region == "domain":
             return self
-        delta = tuple(float(value) for value in offset)
-        return self.updated_copy(
-            center=tuple(
-                value + shift for value, shift in zip(self.center, delta, strict=True)
-            )
-        )
+        return super().shifted(offset)
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
-class FluxMonitor(_Monitor):
+class FluxMonitor(_FrequencyMonitor):
     """Record frequency-domain power flux through a center/size plane."""
-
-    def __post_init__(self) -> None:
-        super().__post_init__()
-        if self.freqs.size == 0:
-            raise ValueError("FluxMonitor requires at least one frequency.")
-        if np.count_nonzero(np.isclose(self.size, 0.0, rtol=0.0, atol=1e-15)) != 1:
-            raise ValueError("FluxMonitor size must contain exactly one zero extent.")
 
     @property
     def dft_components(self):
-        return {
-            "x": ("Ey", "Ez", "Hy", "Hz"),
-            "y": ("Ex", "Ez", "Hx", "Hz"),
-            "z": ("Ex", "Ey", "Hx", "Hy"),
-        }[self.plane_normal]
+        normal = self.plane_normal
+        return tuple(c for c in _FIELD_COMPONENTS if c[1] != normal)
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
-class ModeMonitor(_Monitor):
+class ModeMonitor(_FrequencyMonitor):
     """Record modal amplitudes on a center/size plane."""
 
     mode_spec: ModeSpec = field(default_factory=ModeSpec)
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        if self.freqs.size == 0:
-            raise ValueError("ModeMonitor requires at least one frequency.")
-        if np.count_nonzero(np.isclose(self.size, 0.0, rtol=0.0, atol=1e-15)) != 1:
-            raise ValueError("ModeMonitor size must contain exactly one zero extent.")
-        mode_spec = immutable_snapshot(self.mode_spec)
-        if not isinstance(mode_spec, ModeSpec):
-            raise TypeError("ModeMonitor mode_spec must be a ModeSpec.")
-        object.__setattr__(self, "mode_spec", mode_spec)
+        _immutable.normalize_mode_spec(self, "ModeMonitor")
 
     @property
     def dft_components(self):
-        return ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
+        return _FIELD_COMPONENTS

@@ -276,3 +276,21 @@ def test_save_field_video_rejects_conflicting_color_limits():
             cmap_limits="global",
             vmin=-1.0,
         )
+
+
+@pytest.mark.parametrize("plane, axis", [("z", 1), ("y", 2), ("x", 3)])
+def test_volume_video_reads_strided_plane_views(plane, axis):
+    results = _results_3d()
+    recording = results["volume"]
+    frames = recording.fields["Ez"]
+    data = video_module._video_data(
+        results, recording, field="Ez", plane=plane, index=-1
+    )
+    assert np.shares_memory(frames, data.frames)
+    np.testing.assert_array_equal(data.frames, np.take(frames, -1, axis=axis))
+    limit = float(np.max(np.abs(data.frames)))
+    assert video_module._color_limits(data.frames, "global", vmin=None, vmax=None) == (
+        -limit,
+        limit,
+        False,
+    )

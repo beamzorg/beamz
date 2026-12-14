@@ -355,3 +355,38 @@ def test_target_steps_checkpoint_interval_and_snapshot_policy(design, tmp_path):
             optimizer.run(transmission, steps=value)
     with pytest.raises(ValueError, match="checkpoint_every"):
         optimizer.run(transmission, steps=1, checkpoint_every=0)
+
+
+@pytest.mark.parametrize("penalty_input", ["density", "parameters"])
+def test_objective_transforms_once_on_design_grid(design, monkeypatch, penalty_input):
+    calls = []
+
+    def transform(values, pixel_size):
+        calls.append(values.shape)
+        return values**2
+
+    def penalty(values, pixel_size):
+        assert values.shape == (32, 40)
+        return jnp.mean(values)
+
+    region = replace(
+        design.design_region,
+        pixel_size=50e-9,
+        transformations=(transform,),
+        penalties=(penalty,),
+        penalty_input=penalty_input,
+    )
+    problem = design.updated_copy(design_region=region)
+
+    def inspect_grid(grid, *, monitor_names):
+        assert grid.shape != region.params_shape
+        return grid[problem._slices]
+
+    monkeypatch.setattr(problem._problem, "simulation_data", inspect_grid)
+    objective = problem.make_objective_fn(jnp.mean)
+    params = jnp.full(region.params_shape, 0.25)
+    value, gradient = jax.value_and_grad(objective)(params)
+    assert calls == [region.params_shape]
+    expected = (0.0, 0.0) if penalty_input == "density" else (-0.1875, -0.5)
+    np.testing.assert_allclose(value, expected[0], atol=1e-7)
+    np.testing.assert_allclose(gradient, expected[1] / params.size, atol=1e-9)

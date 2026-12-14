@@ -58,35 +58,6 @@ def _statics(medium, family):
     return mu, eps, tuple(medium.magnetic_poles)
 
 
-def _pole_update(pole, step, cos):
-    """Pole recurrence ``p' = C1 p + C2 q + F E + G (change + r)`` per wave vector.
-
-    ``step`` is ``c dt`` in metres, ``change`` is ``E^{n+1} - E^n`` and ``r``
-    the previous change ``E^n - E^{n-1}``: ``G`` is the centred CCPR ``B``
-    term. Returns the four (samples, 3, 3) operators.
-    """
-    from beamz.design.anisotropic import GyrotropicPole, _cross_matrix
-
-    c = LIGHT_SPEED
-    eye = np.broadcast_to(np.eye(3), (len(cos), 3, 3))
-    half = 0.5 * pole.damping / c * step
-    resonance = (pole.resonance / c * step) ** 2
-    weight = _collocated(pole.weight_matrix, cos) * step**2 / c**2
-    if isinstance(pole, GyrotropicPole):
-        # (1 + h - R / 2) j' = (1 - h + R / 2) j + w F - (w0 dt)^2 p with
-        # j = p - q and the precession R reaching across the shared support.
-        rotation = _collocated(_cross_matrix(pole.gyration), cos) * (step / c)
-        implicit = np.linalg.inv((1.0 + half) * eye - 0.5 * rotation)
-        explicit = (1.0 - half) * eye + 0.5 * rotation
-        c1 = eye + implicit @ (explicit - resonance * eye)
-        return c1, -implicit @ explicit, implicit @ weight, np.zeros_like(c1)
-    d = 1.0 + half
-    c1 = (2.0 - resonance) / d * eye
-    c2 = -(1.0 - half) / d * eye
-    edot = _collocated(pole.edot_matrix, cos)
-    return c1, c2, weight / d, edot * (step / (2.0 * c * d))
-
-
 def _implicit_static(static, poles, step) -> np.ndarray:
     """``eps' = eps_inf + sum_p (dt / (2 d_p)) B_p`` over the tensor poles."""
     from beamz.design.anisotropic import TensorPole, packed_to_matrix
@@ -101,9 +72,10 @@ def _implicit_static(static, poles, step) -> np.ndarray:
 
 @lru_cache(maxsize=512)
 def _radius(static, other, poles, family, dt, spacings, polarization) -> float:
-    from beamz.design.anisotropic import GyrotropicPole, packed_to_matrix
+    from beamz.design.anisotropic import GyrotropicPole, _cross_matrix, packed_to_matrix
 
-    step = LIGHT_SPEED * dt  # time in metres
+    c = LIGHT_SPEED
+    step = c * dt  # time in metres
     h = np.asarray(spacings, dtype=np.float64)
     s = _samples(len(h))
     phase = 0.5 * np.pi * s[:, : len(h)]
@@ -111,17 +83,8 @@ def _radius(static, other, poles, family, dt, spacings, polarization) -> float:
     cos = np.ones((len(s), 3))
     kappa[:, : len(h)] = 2.0 / h * np.sin(phase)
     cos[:, : len(h)] = np.cos(phase)
-    x, y, z = kappa.T
-    zero = np.zeros_like(x)
-    curl = 1j * np.stack(
-        [
-            np.stack([zero, -z, y], -1),
-            np.stack([z, zero, -x], -1),
-            np.stack([-y, x, zero], -1),
-        ],
-        -2,
-    )
-    eye = np.broadcast_to(np.eye(3), (len(s), 3, 3))
+    eye = np.eye(3)
+    curl = 1j * np.cross(eye, kappa[:, None, :])
 
     def inverse(tensor):
         return _collocated(np.linalg.inv(tensor), cos)
@@ -136,45 +99,52 @@ def _radius(static, other, poles, family, dt, spacings, polarization) -> float:
     edot = any(getattr(p, "has_edot", False) for p in poles)
     size = 6 + 6 * count + 3 * edot
     r = slice(6 + 6 * count, size)
-    current = [slice(6 + 3 * i, 9 + 3 * i) for i in range(count)]
-    previous = [slice(6 + 3 * (count + i), 9 + 3 * (count + i)) for i in range(count)]
-    updates = [_pole_update(p, step, cos) for p in poles]
-
-    # Explicit pole increments delta_i = p_i* - p_i as rows over the state.
-    deltas = []
-    for (c1, c2, drive, half_b), p, q in zip(updates, current, previous, strict=True):
-        row = np.zeros((len(s), 3, size), dtype=complex)
-        row[:, :, 0:3] = drive
-        row[:, :, p] = c1 - eye
-        row[:, :, q] = c2
-        if edot:
-            row[:, :, r] = half_b
-        deltas.append(row)
-    gyrotropic = [isinstance(p, GyrotropicPole) for p in poles]
-    tensor_delta = sum(
-        (d for d, g in zip(deltas, gyrotropic, strict=True) if not g),
-        np.zeros((len(s), 3, size), dtype=complex),
-    )
+    # Write explicit pole increments into their final matrix rows. Only the
+    # aggregate tensor increment and the implicit half-steps need scratch space.
+    matrix = np.zeros((len(s), size, size), dtype=complex)
+    tensor_delta = np.zeros((len(s), 3, size), dtype=complex)
+    corrections = []
+    for i, pole in enumerate(poles):
+        p = slice(6 + 3 * i, 9 + 3 * i)
+        q = slice(p.start + 3 * count, p.stop + 3 * count)
+        matrix[:, q, p] = eye
+        row = matrix[:, p]
+        half = 0.5 * pole.damping / c * step
+        resonance = (pole.resonance / c * step) ** 2
+        weight = _collocated(pole.weight_matrix, cos) * step**2 / c**2
+        if isinstance(pole, GyrotropicPole):
+            rotation = _collocated(_cross_matrix(pole.gyration), cos) * (step / c)
+            implicit = np.linalg.inv((1 + half) * eye - 0.5 * rotation)
+            explicit = (1 - half) * eye + 0.5 * rotation
+            row[:, :, :3] = implicit @ weight
+            row[:, :, p] = (eye + implicit @ (explicit - resonance * eye)) - eye
+            row[:, :, q] = -implicit @ explicit
+            corrections.append((p, None))
+        else:
+            d = 1.0 + half
+            row[:, :, :3] = weight / d
+            row[:, :, p] = (2.0 - resonance) / d * eye - eye
+            row[:, :, q] = -(1.0 - half) / d * eye
+            if edot:
+                row[:, :, r] = _collocated(pole.edot_matrix, cos) * (step / (2 * c * d))
+            tensor_delta += row
+            corrections.append((p, row[:, :, r]))
     # E^{n+1} - E^n before the gyrotropic correction: the change every CCPR
     # pole's implicit B term sees.
     change = np.zeros((len(s), 3, size), dtype=complex)
     change[:, :, 0:3] = -(step**2) * solve @ curl @ other_m @ curl
     change[:, :, 3:6] = step * solve @ curl
     change -= solve @ tensor_delta
-    matrix = np.zeros((len(s), size, size), dtype=complex)
-    matrix[:, 0:3, :] = change
-    matrix[:, 0:3, 0:3] += eye
-    for d, g in zip(deltas, gyrotropic, strict=True):
-        if g:
-            matrix[:, 0:3, :] -= plain @ d
-    matrix[:, 3:6, 0:3] = -step * other_m @ curl
+    matrix[:, :3] = change
+    matrix[:, :3, :3] += eye
+    matrix[:, 3:6, :3] = -step * other_m @ curl
     matrix[:, 3:6, 3:6] = eye
-    for (_, _, _, half_b), delta, p, q in zip(
-        updates, deltas, current, previous, strict=True
-    ):
-        matrix[:, p, :] = delta + half_b @ change
+    for p, half_b in corrections:
+        if half_b is None:
+            matrix[:, :3] -= plain @ matrix[:, p]
+        elif edot:
+            matrix[:, p] += half_b @ change
         matrix[:, p, p] += eye
-        matrix[:, q, p] = eye
     if edot:
         matrix[:, r, :] = change
     if polarization is not None:

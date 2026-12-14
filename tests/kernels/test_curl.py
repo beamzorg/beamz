@@ -306,6 +306,33 @@ def test_h_boundary_views_insert_high_ghost_before_storage_padding():
     )
 
 
+def test_bloch_ghosts_use_logical_faces_and_preserve_padding_on_every_axis():
+    field = jnp.arange(60, dtype=jnp.float32).reshape(3, 4, 5) + 1j
+    phases = (1j, -1.0, -1j)
+    views = build_h_boundary_views_for_e_3d(
+        field,
+        2 * field,
+        3 * field,
+        logical_shapes={name: (2, 3, 4) for name in ("Hx", "Hy", "Hz")},
+        periodic_axes=frozenset(range(3)),
+        periodic_phases=phases,
+    )
+
+    for name, view in views.items():
+        axis = "zyx".index(name[-1])
+        factor = "xyz".index(name[1]) + 1
+        values = np.moveaxis(np.asarray(field) * factor, axis, 0)
+        expected = np.concatenate(
+            (
+                values[-2:-1] / phases[axis],
+                values[:-1],
+                values[:1] * phases[axis],
+                values[-1:],
+            )
+        )
+        np.testing.assert_array_equal(np.moveaxis(view, axis, 0), expected)
+
+
 def test_fields_do_not_expose_obsolete_low_level_update_methods():
     material = np.ones((5, 6), dtype=np.float32)
     fields = compiled_grid(material, np.zeros_like(material), material, resolution=0.2)

@@ -11,6 +11,8 @@ from typing import Any
 
 import numpy as np
 
+from beamz.lattice import _MATERIAL_SUPPORTS, component_shapes
+
 from .schema import _CACHE_SCHEMA_VERSION, _ENGINE_VERSION
 
 _TENSORS = ("epsilon", "mu", "conductivity")
@@ -35,28 +37,10 @@ def _readonly(value: Any, *, copy: bool = False) -> np.ndarray:
 def _yee_tensor_shapes(
     cell_shape: tuple[int, int, int],
 ) -> dict[str, tuple[int, ...]]:
-    nz, ny, nx = cell_shape
-    ex, ey, ez = (
-        (nz + 1, ny + 1, nx),
-        (nz + 1, ny, nx + 1),
-        (
-            nz,
-            ny + 1,
-            nx + 1,
-        ),
-    )
+    shapes = component_shapes(cell_shape)
     return {
-        "epsilon_ex": ex,
-        "epsilon_ey": ey,
-        "epsilon_ez": ez,
-        "epsilon_node": (nz + 1, ny + 1, nx + 1),
-        "conductivity_ex": ex,
-        "conductivity_ey": ey,
-        "conductivity_ez": ez,
-        "mu_hx": (nz, ny, nx + 1),
-        "mu_hy": (nz, ny + 1, nx),
-        "mu_hz": (nz + 1, ny, nx),
-    }
+        spec.raster: shapes[spec.component] for spec in _MATERIAL_SUPPORTS.values()
+    } | {"epsilon_node": tuple(n + 1 for n in cell_shape)}
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -110,36 +94,22 @@ class RasterResult:
             raise ValueError(
                 f"Native raster output has unknown fields: {sorted(unknown)}"
             )
-        checked_yee_tensors = {}
-        for name, value in yee_tensors.items():
-            array = _readonly(value)
-            if (
-                array.ndim != 4
-                or array.shape[0] not in (1, 3, 6)
-                or array.shape[1:] != shapes[name]
-            ):
+
+        def checked(label: str, values: Any, shape: tuple[int, ...]) -> np.ndarray:
+            array = _readonly(values)
+            if array.shape[:1] not in ((1,), (3,), (6,)) or array.shape[1:] != shape:
                 raise ValueError(
-                    f"{name} has shape {array.shape}; expected compact "
-                    f"(1|3|6, {', '.join(str(value) for value in shapes[name])})."
+                    f"{label} has shape {array.shape}; expected compact "
+                    f"(1|3|6, {', '.join(map(str, shape))})."
                 )
-            checked_yee_tensors[name] = array
+            return array
+
+        yee = {k: checked(k, v, shapes[k]) for k, v in yee_tensors.items()}
+        cells = {k: checked(f"{k} tensor", tensors[k], cell_shape) for k in _TENSORS}
         assign(self, "grid_edges", edges)
         assign(self, "smoothing", str(smoothing))
-        assign(self, "yee_tensors", MappingProxyType(checked_yee_tensors))
-        checked_tensors = {}
-        for name in _TENSORS:
-            array = _readonly(tensors[name])
-            if (
-                array.ndim != 4
-                or array.shape[0] not in (1, 3, 6)
-                or array.shape[1:] != cell_shape
-            ):
-                raise ValueError(
-                    f"{name} tensor has shape {array.shape}; expected compact "
-                    f"(1|3|6, {cell_shape[0]}, {cell_shape[1]}, {cell_shape[2]})."
-                )
-            checked_tensors[name] = array
-        assign(self, "tensors", MappingProxyType(checked_tensors))
+        assign(self, "yee_tensors", MappingProxyType(yee))
+        assign(self, "tensors", MappingProxyType(cells))
         assign(self, "diagnostics", MappingProxyType(dict(diagnostics)))
         assign(self, "scene_hash", str(scene_hash))
         assign(self, "cache_hit", bool(cache_hit))

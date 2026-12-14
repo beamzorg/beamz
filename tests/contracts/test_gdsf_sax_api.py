@@ -486,21 +486,10 @@ def test_build_port_projection_2d_preserves_requested_mode_index_without_seed(
     monkeypatch,
     force_symmetry,
 ):
-    sim = SimpleNamespace()
-    sim.is_3d = False
-    sim.plane_2d = "xy"
-    sim.resolution = 1.0
-    sim.fields = type(
-        "F",
-        (),
-        {"permittivity": np.ones((5, 5), dtype=float)},
-    )()
-
-    def fake_profile(self, monitor, axis, pad_cells):
-        del self, monitor, axis, pad_cells
-        return np.ones((5,), dtype=np.complex128), np.arange(5, dtype=int), 1.0
-
-    monkeypatch.setattr(mp, "_monitor_profile_slice", fake_profile)
+    shape = (5, 5)
+    region = MaterialRegion(np.ones(shape), np.ones(shape), (0, 0), shape)
+    metadata = _analysis_contract(shape=shape).coordinates
+    sim = AnalysisData(metadata, {}, region, [1.0], None)
 
     e0 = np.zeros((3, 5), dtype=np.complex128)
     e1 = np.zeros((3, 5), dtype=np.complex128)
@@ -526,7 +515,9 @@ def test_build_port_projection_2d_preserves_requested_mode_index_without_seed(
         grid_edges=None,
     ):
         requested.append(force_symmetry)
-        del eps, omega, dL, m, direction, filter_pol, target_neff, return_fields
+        np.testing.assert_array_equal(grid_edges[0], np.arange(6))
+        np.testing.assert_array_equal(eps, np.ones(5))
+        del omega, dL, m, direction, filter_pol, target_neff, return_fields
         return (
             np.array([2.3, 1.8], dtype=float),
             [e0, e1],
@@ -537,8 +528,8 @@ def test_build_port_projection_2d_preserves_requested_mode_index_without_seed(
     monkeypatch.setattr(mp, "solve_modes", fake_solve_modes)
 
     monitor = FieldMonitor(
-        center=(0.0, 0.5, 0.0),
-        size=(0.0, 1.0, 0.0),
+        center=(2.125, 0.5, 0.0),
+        size=(4.25, 0.0, 0.0),
         freqs=[1.0],
         name="m2d_mode1",
     )

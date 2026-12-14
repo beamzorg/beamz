@@ -6,23 +6,27 @@ import colorsys
 import hashlib
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 
 from beamz._helpers import get_si_scale_and_label
-from beamz.analysis._coordinates import monitor_plane_coordinates_3d
-from beamz.analysis.data import AnalysisData, analysis_inputs, static_fields
+from beamz._plane_array import physical_crop
+from beamz._region_array import RegionArray
+from beamz.analysis._coordinates import _axis_extent, monitor_plane_coordinates_3d
+from beamz.analysis.data import (
+    AnalysisData,
+    analysis_data,
+    analysis_inputs,
+    static_fields,
+)
 from beamz.devices.visualization import visual_spec_from_device
+from beamz.lattice import _FIELD_COMPONENTS, plane_axes_3d
 from beamz.simulation.observe import source_field_amplitude_normalization
 
 _UM = 1e-6
 _AXIS_INDEX: dict[str, int] = {"z": 0, "y": 1, "x": 2}
-_PLANE_AXES: dict[str, tuple[str, str]] = {
-    "x": ("z", "y"),
-    "y": ("z", "x"),
-    "z": ("y", "x"),
-}
+_PLANE_AXES = {axis: plane_axes_3d(axis) for axis in "xyz"}
 _DESIGN_EXTENT: dict[str, str] = {
     "x": "width",
     "y": "height",
@@ -98,134 +102,90 @@ def _material_color(structure, index):
     return "#{:02x}{:02x}{:02x}".format(int(r * 255), int(g * 255), int(b * 255))
 
 
-def _vertices_2d(vertices):
-    return [(float(v[0]), float(v[1])) for v in vertices or ()]
+def _polygon_rings(structure: Any) -> list:
+    """Keep the original winding of the exterior and every valid interior."""
+    exterior = getattr(structure, "vertices", ())
+    if exterior is None or len(exterior) < 3:
+        return []
+    return [
+        np.asarray(ring, dtype=float)[:, :2]
+        for ring in (exterior, *getattr(structure, "interiors", ()))
+        if len(ring) >= 3
+    ]
 
 
 def _draw_polygon(ax, structure, *, index=0, fill=True, alpha=None, edgecolor="black"):
-    vertices = _vertices_2d(getattr(structure, "vertices", ()))
-    if len(vertices) < 3:
-        return None
-
     from matplotlib.patches import PathPatch
     from matplotlib.path import Path
 
-    coords = []
-    codes = []
-    for path in [
-        vertices,
-        *[_vertices_2d(p) for p in getattr(structure, "interiors", ())],
-    ]:
-        if len(path) < 3:
-            continue
-        coords.append(path[0])
-        codes.append(Path.MOVETO)
-        coords.extend(path[1:])
-        codes.extend([Path.LINETO] * (len(path) - 1))
-        coords.append(path[0])
-        codes.append(Path.CLOSEPOLY)
-
-    facecolor = _material_color(structure, index) if fill else "none"
-    patch = PathPatch(
-        Path(np.asarray(coords), np.asarray(codes)),
-        facecolor=facecolor,
-        edgecolor=edgecolor,
-        linewidth=1.0,
-        alpha=0.22
-        if alpha is None and index == 0
-        else (0.65 if alpha is None else alpha),
+    rings = _polygon_rings(structure)
+    if not rings:
+        return None
+    paths = [Path(np.vstack((ring, ring[0])), closed=True) for ring in rings]
+    if alpha is None:
+        alpha = 0.22 if index == 0 else 0.65
+    return ax.add_patch(
+        PathPatch(
+            Path.make_compound_path(*paths),
+            facecolor=_material_color(structure, index) if fill else "none",
+            edgecolor=edgecolor,
+            linewidth=1.0,
+            alpha=alpha,
+        )
     )
-    ax.add_patch(patch)
-    return patch
 
 
 def draw_geometry(ax, design, *, sources=(), monitors=()):
     for index, structure in enumerate(getattr(design, "structures", ())):
         _draw_polygon(ax, structure, index=index)
-    for source in sources or ():
-        _draw_source(ax, source)
-    for monitor in monitors or ():
-        _draw_monitor(ax, monitor)
+    for device in sources or ():
+        _draw_device(ax, device, source=True)
+    for device in monitors or ():
+        _draw_device(ax, device, source=False)
 
 
-def _draw_source(ax, source):
-    spec = visual_spec_from_device(source)
+def _draw_device(ax: Any, device: Any, *, source: bool) -> None:
+    from matplotlib.patches import Circle, Rectangle
+
+    spec = visual_spec_from_device(device)
     if spec is None:
-        return None
-    center = tuple(float(v) for v in spec.center[:2])
-    direction = str(spec.direction or "").lower()
-    size = np.asarray(spec.size, dtype=float).reshape(-1)
-    width = float(np.max(np.abs(size[:2]))) if size.size else 0.25e-6
-    color = "crimson"
-    if direction in {"+x", "-x"}:
-        x = [center[0], center[0]]
-        y = [center[1] - 0.5 * width, center[1] + 0.5 * width]
-    elif direction in {"+y", "-y"}:
-        x = [center[0] - 0.5 * width, center[0] + 0.5 * width]
-        y = [center[1], center[1]]
-    else:
-        from matplotlib.patches import Circle
-
-        circle = Circle(
-            (center[0], center[1]),
-            radius=0.5 * width,
-            fill=False,
-            ec=color,
-            lw=1.5,
-        )
-        ax.add_patch(circle)
-        return circle
-    (line,) = ax.plot(x, y, color=color, linewidth=2.0, solid_capstyle="round")
-    return line
-
-
-def _monitor_rect(spec):
-    center = np.asarray(spec.center, dtype=float).reshape(-1)
-    size = np.asarray(spec.size, dtype=float).reshape(-1)
-    if center.size < 2 or size.size < 2:
-        return None
-    return (
-        float(center[0] - 0.5 * abs(size[0])),
-        float(center[1] - 0.5 * abs(size[1])),
-        float(abs(size[0])),
-        float(abs(size[1])),
-    )
-
-
-def _draw_monitor(ax, monitor):
-    spec = visual_spec_from_device(monitor)
-    if spec is None:
-        return None
-    if spec.kind == "monitor-line":
+        return
+    center = np.asarray(spec.center, dtype=float).ravel()[:2]
+    size = abs(np.asarray(spec.size, dtype=float).ravel()[:2])
+    if source:
+        direction = str(spec.direction or "").lower()
+        radius = 0.5 * max(size, default=0.25e-6)
+        if direction in {"+x", "-x", "+y", "-y"}:
+            delta = np.zeros(2)
+            delta["yx".index(direction[1])] = radius
+            ax.plot(
+                *np.column_stack((center - delta, center + delta)),
+                color="crimson",
+                lw=2,
+                solid_capstyle="round",
+            )
+        else:
+            ax.add_patch(
+                Circle(tuple(center), radius, fill=False, ec="crimson", lw=1.5)
+            )
+    elif spec.kind == "monitor-line":
         style = spec.style or {}
-        start = style.get("start")
-        end = style.get("end")
-        if start is None or end is None:
-            return None
-        (line,) = ax.plot(
-            [float(start[0]), float(end[0])],
-            [float(start[1]), float(end[1])],
-            color="navy",
-            linewidth=2.0,
+        start, end = style.get("start"), style.get("end")
+        if start is not None and end is not None:
+            ax.plot(
+                *np.asarray([start[:2], end[:2]], dtype=float).T, color="navy", lw=2
+            )
+    elif center.size == size.size == 2:
+        ax.add_patch(
+            Rectangle(
+                tuple(center - 0.5 * size),
+                *size,
+                facecolor="none",
+                ec="navy",
+                ls="--",
+                lw=1.5,
+            )
         )
-        return line
-
-    rect = _monitor_rect(spec)
-    if rect is None:
-        return None
-    from matplotlib.patches import Rectangle
-
-    patch = Rectangle(
-        rect[:2],
-        rect[2],
-        rect[3],
-        facecolor="none",
-        edgecolor="navy",
-        linestyle="--",
-        linewidth=1.5,
-    )
-    ax.add_patch(patch)
-    return patch
 
 
 def _draw_boundaries(ax, sim):
@@ -271,11 +231,10 @@ def plot_design(
     return fig, ax
 
 
-def _index_from_position(position, *, step, count, default):
-    if position is None:
-        return int(default)
-    idx = int(round(float(position) / max(float(step), 1e-30)))
-    return int(np.clip(idx, 0, int(count) - 1))
+def _plane(values: Any, normal: str, index: int) -> np.ndarray:
+    """Select the plane before reading a lazy, broadcast or device volume."""
+    selector = tuple(index if a == normal else slice(None) for a in "zyx")
+    return np.asarray(physical_crop(values[selector]))
 
 
 def extract_axis_aligned_slice(
@@ -291,50 +250,40 @@ def extract_axis_aligned_slice(
     unit=1.0,
 ) -> AxisSlice:
     """Extract a 3D array plane and attach consistent display coordinates."""
-    array = np.asarray(values)
+    array = values if isinstance(values, RegionArray) else np.asarray(values)
     normal = str(axis).lower()
     if array.ndim != 3 or normal not in _PLANE_AXES:
         raise ValueError("Axis-aligned slices require a 3D array and x, y, or z axis.")
-    axis_index = _AXIS_INDEX[normal]
-    origin_by_axis: dict[str, float] = dict(
-        zip(("x", "y", "z"), map(float, origin), strict=True)
-    )
-    absolute_position = position
-    if position is not None and display_position:
-        absolute_position = float(position) + origin_by_axis[normal]
+    i = _AXIS_INDEX[normal]
+    offset = dict(zip("xyz", map(float, origin), strict=True))
     if index is None:
-        index = _index_from_position(
-            absolute_position,
-            step=step,
-            count=array.shape[axis_index],
-            default=array.shape[axis_index] // 2,
-        )
-    index = int(np.clip(index, 0, array.shape[axis_index] - 1))
+        if position is None:
+            index = array.shape[i] // 2
+        else:
+            absolute = float(position) + (offset[normal] if display_position else 0.0)
+            index = round(absolute / max(float(step), 1e-30))
+    index = int(np.clip(index, 0, array.shape[i] - 1))
     vertical, horizontal = _PLANE_AXES[normal]
     if lengths is None:
-        lengths = {
-            name: array.shape[_AXIS_INDEX[name]] * float(step)
-            for name in ("x", "y", "z")
-        }
-    extent = (
-        (0.0 - origin_by_axis[horizontal]) / unit,
-        (float(lengths[horizontal]) - origin_by_axis[horizontal]) / unit,
-        (0.0 - origin_by_axis[vertical]) / unit,
-        (float(lengths[vertical]) - origin_by_axis[vertical]) / unit,
+        lengths = {a: n * float(step) for a, n in zip("zyx", array.shape, strict=True)}
+    extent = tuple(
+        (edge - offset[a]) / unit
+        for a in (horizontal, vertical)
+        for edge in (0.0, float(lengths[a]))
     )
-    shown_position = (
+    shown = (
         float(position)
         if position is not None and display_position
-        else index * float(step) - origin_by_axis[normal]
+        else index * float(step) - offset[normal]
     )
     return AxisSlice(
-        values=np.take(array, index, axis=axis_index),
-        normal=normal,
-        vertical=vertical,
-        horizontal=horizontal,
-        index=index,
-        position=shown_position,
-        extent=extent,
+        _plane(array, normal, index).copy(),
+        normal,
+        vertical,
+        horizontal,
+        index,
+        shown,
+        cast(tuple[float, float, float, float], extent),
     )
 
 
@@ -343,13 +292,12 @@ def _field_view(values, *, val="real", vector=False) -> FieldView:
     key = str(val or "real").lower().replace(" ", "")
     power = key in {"abs^2", "abs2", "abs_sq", "abssq", "power", "intensity"}
     magnitude = key in {"abs", "magnitude"} or power
-    arrays = [np.asarray(value) for value in values] if vector else [np.asarray(values)]
     if vector:
         if not magnitude:
             raise ValueError("Derived vector fields support val='abs' or val='abs^2'.")
-        reduced = np.sum([np.abs(array) ** 2 for array in arrays], axis=0)
+        reduced = np.sum([np.abs(np.asarray(array)) ** 2 for array in values], axis=0)
         return FieldView(reduced if power else np.sqrt(reduced), key, True, power)
-    array = arrays[0]
+    array = np.asarray(values)
     transforms = {
         "real": np.real,
         "re": np.real,
@@ -389,15 +337,12 @@ def plot_field_view(
     y_edges=None,
 ):
     """Plot scalar or complex field data through the shared image primitive."""
-    view = (
-        values
-        if isinstance(values, FieldView)
-        else (
-            _field_view(values, val="real" if val is None else val, vector=vector)
-            if val is not None or vector or np.iscomplexobj(values)
-            else FieldView(np.asarray(values), "scalar", False, False)
-        )
-    )
+    if isinstance(values, FieldView):
+        view = values
+    elif val is not None or vector or np.iscomplexobj(values):
+        view = _field_view(values, val="real" if val is None else val, vector=vector)
+    else:
+        view = FieldView(np.asarray(values), "scalar", False, False)
     array = view.values
     if array.ndim == 1:
         array = array[np.newaxis, :]
@@ -406,6 +351,8 @@ def plot_field_view(
         vmax = scale if np.isfinite(scale) and scale > 0.0 else 1.0
     if vmax is not None and vmin is None:
         vmin = 0.0 if view.magnitude else -float(vmax)
+    aspect = aspect or ("auto" if array.shape[0] == 1 else "equal")
+    colors = dict(cmap=cmap, norm=norm, vmin=vmin, vmax=vmax)
     if (x_edges is None) != (y_edges is None):
         raise ValueError("x_edges and y_edges must be provided together.")
     if x_edges is not None and y_edges is not None:
@@ -419,28 +366,16 @@ def plot_field_view(
                 f"field axis; got field {array.shape}, x {x_edges.shape}, "
                 f"and y {y_edges.shape}."
             )
-        image = ax.pcolormesh(
-            x_edges,
-            y_edges,
-            array,
-            shading="flat",
-            cmap=cmap,
-            norm=norm,
-            vmin=vmin,
-            vmax=vmax,
-        )
-        ax.set_aspect(aspect or ("auto" if array.shape[0] == 1 else "equal"))
+        image = ax.pcolormesh(x_edges, y_edges, array, shading="flat", **colors)
+        ax.set_aspect(aspect)
     else:
         image = ax.imshow(
             array,
             origin="lower",
             extent=extent,
-            cmap=cmap,
-            norm=norm,
-            aspect=aspect or ("auto" if array.shape[0] == 1 else "equal"),
-            vmin=vmin,
-            vmax=vmax,
+            aspect=aspect,
             interpolation=interpolation,
+            **colors,
         )
     return image, view
 
@@ -546,26 +481,14 @@ def _layout_color(material, colors) -> str:
     return colors.get(_material_display_key(material), _LAYOUT_MATERIAL_COLORS[0])
 
 
-def _field_permittivity(sim):
-    if isinstance(sim, AnalysisData):
-        return (
-            np.asarray(())
-            if sim.materials is None
-            else np.asarray(sim.materials.permittivity)
-        )
-    fields = getattr(sim, "fields", None)
-    materials = getattr(fields, "materials", None)
-    value = (
-        getattr(materials, "permittivity", None)
-        if materials is not None
-        else getattr(fields, "permittivity", None)
-    )
-    return np.asarray(()) if value is None else np.asarray(value)
-
-
 def _material_levels(sim):
-    eps = _field_permittivity(sim)
-    finite = np.real(eps[np.isfinite(eps)]) if eps.size else np.asarray(())
+    fields = sim if isinstance(sim, AnalysisData) else getattr(sim, "fields", None)
+    materials = getattr(fields, "materials", None)
+    value = getattr(fields if materials is None else materials, "permittivity", None)
+    if value is None:
+        return None, None
+    eps = np.asarray(value)
+    finite = np.real(eps[np.isfinite(eps)])
     if finite.size == 0:
         return None, None
     unique = np.unique(np.round(finite, decimals=8))
@@ -629,195 +552,68 @@ def _pml_section_layers(sim, normal):
         yield visible
 
 
-def _field_eps_slice(simulation, *, plane="z", index=None, plane_position=None):
-    eps = _field_permittivity(simulation)
-    if eps.size == 0:
-        return None
-    try:
-        normal = {"xy": "z", "xz": "y", "yz": "x"}.get(
-            str(plane).lower(), str(plane).lower()
-        )
-        return extract_axis_aligned_slice(
-            eps,
-            axis=normal,
-            step=float(simulation.resolution),
-            position=plane_position,
-            index=index,
-        ).values
-    except Exception:
-        return None
+def _draw_device_slice_overlay(
+    ax: Any, device: Any, *, normal: str, origin: tuple, color: str, source: bool
+) -> None:
+    from matplotlib.patches import Circle, Rectangle
 
-
-def _draw_field_eps_overlay(
-    ax,
-    eps_slice,
-    *,
-    extent,
-    reverse=False,
-    alpha=0.2,
-    core_permittivity=None,
-    x_edges=None,
-    y_edges=None,
-):
-    if eps_slice is None:
-        return None
-    eps_real = np.real(np.asarray(eps_slice))
-    finite = eps_real[np.isfinite(eps_real)]
-    if finite.size == 0:
-        return None
-    eps_min = float(np.nanmin(finite))
-    eps_max = (
-        float(core_permittivity)
-        if core_permittivity is not None
-        else float(np.nanmax(finite))
-    )
-    eps_span = max(eps_max - eps_min, 1e-5)
-    eps_fraction = np.clip((eps_real - eps_min) / eps_span, 0.0, 1.0)
-    eps_color = eps_fraction if reverse else 1.0 - eps_fraction
-    core = eps_real >= 0.5 * eps_max
-    if not np.any(core):
-        return None
-    rgba = np.zeros((*core.shape, 4), dtype=float)
-    rgba[core, :3] = eps_color[core, None]
-    rgba[core, 3] = np.clip(float(alpha), 0.0, 1.0)
-    if x_edges is not None and y_edges is not None:
-        overlay = ax.pcolormesh(
-            x_edges,
-            y_edges,
-            rgba,
-            shading="flat",
-        )
-        ax.set_aspect("equal")
-        return overlay
-    return ax.imshow(
-        rgba,
-        origin="lower",
-        extent=(extent[0], extent[1], extent[2], extent[3]),
-        aspect="equal",
-        interpolation="nearest",
-    )
-
-
-def _field_display_scale_and_units(field):
-    family = str(field)[:1].upper()
-    if family == "E":
-        return _UM, "V/um"
-    if family == "H":
-        return _UM, "A/um"
-    return 1.0, ""
-
-
-def _device_geometry(device):
-    """Return normalized axis, center, size, and direction for an overlay device."""
     spec = visual_spec_from_device(device)
-    if spec is None or len(spec.center) < 3:
-        return None
-    center, size = np.asarray(spec.center), np.asarray(spec.size)
-    direction = str(spec.direction or "").lower()
-    axis = next((name for name in _PLANE_AXES if direction.endswith(name)), None)
-    if axis is None and size.size == 3 and np.any(np.isclose(size, 0.0)):
-        axis = ("x", "y", "z")[int(np.argmin(np.abs(size)))]
-    if axis is None:
-        return None
-    if size.size == 2:
-        size = {"x": (0.0, *size), "y": (size[0], 0.0, size[1]), "z": (*size, 0.0)}[
-            axis
-        ]
-    return axis, center.astype(float), np.asarray(size, dtype=float), direction
-
-
-def _draw_device_slice_overlay(ax, device, *, normal, origin, color, source):
-    spec = visual_spec_from_device(device)
-    if spec is not None and (spec.style or {}).get("shape") == "circle":
-        from matplotlib.patches import Circle
-
-        vertical, horizontal = _PLANE_AXES[normal]
-        indices = tuple("xyz".index(axis) for axis in (horizontal, vertical))
-        center = (
-            spec.center
-            if len(spec.center) == 2
-            else tuple(spec.center[i] for i in indices)
-        )
-        patch = Circle(
-            tuple(
-                (value - origin[i]) / _UM
-                for value, i in zip(center, indices, strict=True)
-            ),
-            radius=0.5 * spec.size[0] / _UM,
-            fill=False,
-            edgecolor=color,
-            linewidth=2.0,
-        )
-        ax.add_patch(patch)
-        return patch
-    geometry = _device_geometry(device)
-    if geometry is None:
+    if spec is None:
         return
-    axis, center, size, direction = geometry
     vertical, horizontal = _PLANE_AXES[normal]
-    if axis == normal:
-        # A source or monitor whose plane is parallel to the displayed cross
-        # section is best represented by its full footprint, rather than the
-        # two center lines used for edge-on devices.
-        from matplotlib.patches import Rectangle
-
-        origin_by_axis = dict(zip(("x", "y", "z"), map(float, origin), strict=True))
-        indices = {"x": 0, "y": 1, "z": 2}
-        horizontal_index = indices[horizontal]
-        vertical_index = indices[vertical]
-        lower = (
-            (center[horizontal_index] - 0.5 * size[horizontal_index])
-            - origin_by_axis[horizontal],
-            (center[vertical_index] - 0.5 * size[vertical_index])
-            - origin_by_axis[vertical],
+    indices = ["xyz".index(axis) for axis in (horizontal, vertical)]
+    offset = np.asarray(origin, dtype=float)[indices]
+    center = np.asarray(spec.center, dtype=float)
+    if (spec.style or {}).get("shape") == "circle":
+        xy = center if len(center) == 2 else center[indices]
+        ax.add_patch(
+            Circle(
+                tuple((xy - offset) / _UM),
+                0.5 * spec.size[0] / _UM,
+                fill=False,
+                edgecolor=color,
+                linewidth=2.0,
+            )
         )
-        rectangle = Rectangle(
-            tuple(value / _UM for value in lower),
-            size[horizontal_index] / _UM,
-            size[vertical_index] / _UM,
-            facecolor=color,
-            edgecolor=color,
-            alpha=0.25,
-            linewidth=2.0,
-        )
-        ax.add_patch(rectangle)
-        return rectangle
-    if axis == horizontal:
-        segments = [(False, vertical, horizontal, True)]
-    elif axis == vertical:
-        segments = [(True, horizontal, vertical, True)]
-    elif normal == "z":
-        segments = [
-            (True, horizontal, vertical, True),
-            (False, vertical, horizontal, False),
-        ]
-    else:
         return
-    origin_by_axis: dict[str, float] = dict(
-        zip(("x", "y", "z"), map(float, origin), strict=True)
-    )
-    indices = {"x": 0, "y": 1, "z": 2}
-    for horizontal_line, span_axis, fixed_axis, arrow in segments:
-        span_index, fixed_index = indices[span_axis], indices[fixed_axis]
-        half = 0.5 * size[span_index]
-        span = (
-            center[span_index] - half - origin_by_axis[span_axis],
-            center[span_index] + half - origin_by_axis[span_axis],
+    if len(center) < 3:
+        return
+
+    direction = str(spec.direction or "").lower()
+    size = np.asarray(spec.size, dtype=float)
+    axis = next((name for name in _PLANE_AXES if direction.endswith(name)), None)
+    if axis is None:
+        if size.size != 3 or not np.any(np.isclose(size, 0.0)):
+            return
+        axis = "xyz"[int(np.argmin(np.abs(size)))]
+    if size.size == 2:
+        size = np.insert(size, "xyz".index(axis), 0.0)
+
+    # Work in the displayed frame for both face-on and edge-on devices.
+    xy = (center[indices] - offset) / _UM
+    span = size[indices] / _UM
+    if axis == normal:
+        ax.add_patch(
+            Rectangle(
+                tuple(xy - 0.5 * span),
+                *span,
+                facecolor=color,
+                edgecolor=color,
+                alpha=0.25,
+                linewidth=2.0,
+            )
         )
-        fixed = (center[fixed_index] - origin_by_axis[fixed_axis]) / _UM
-        span = tuple(value / _UM for value in span)
-        x, y = (span, (fixed, fixed)) if horizontal_line else ((fixed, fixed), span)
-        ax.plot(x, y, color=color, lw=2.0)
-        if not (source and arrow):
-            continue
-        anchor = (center[span_index] - origin_by_axis[span_axis]) / _UM
-        delta = -0.55 if direction.startswith("-") else 0.55
-        start_xy = (anchor, fixed) if horizontal_line else (fixed, anchor)
-        end_xy = (anchor, fixed + delta) if horizontal_line else (fixed + delta, anchor)
+        return
+    along = int(axis == vertical)
+    span[along] = 0.0
+    ax.plot(*np.column_stack((xy - span / 2, xy + span / 2)), color=color, lw=2.0)
+    if source:
+        end = xy.copy()
+        end[along] += -0.55 if direction.startswith("-") else 0.55
         ax.annotate(
             "",
-            xy=end_xy,
-            xytext=start_xy,
+            xy=tuple(end),
+            xytext=tuple(xy),
             arrowprops={"arrowstyle": "-|>", "color": color, "lw": 2.0},
         )
 
@@ -845,17 +641,16 @@ def overlay_boundaries(
         else 0.0
         for edge, length in zip(names, (width, width, height, height), strict=True)
     )
-    specs = []
     side_height = max(height - bottom - top, 0.0)
-    if left > 0.0 and side_height:
-        specs.append((x0, y0 + bottom, left, side_height))
-    if right > 0.0 and side_height:
-        specs.append((x1 - right, y0 + bottom, right, side_height))
-    if bottom > 0.0:
-        specs.append((x0, y0, width, bottom))
-    if top > 0.0:
-        specs.append((x0, y1 - top, width, top))
-    rectangles = tuple(Rectangle(spec[:2], *spec[2:], **style) for spec in specs)
+    specs = (
+        (x0, y0 + bottom, left, side_height),
+        (x1 - right, y0 + bottom, right, side_height),
+        (x0, y0, width, bottom),
+        (x0, y1 - top, width, top),
+    )
+    rectangles = tuple(
+        Rectangle((x, y), w, h, **style) for x, y, w, h in specs if w and h
+    )
     for rect in rectangles:
         ax.add_patch(rect)
     return rectangles
@@ -864,26 +659,20 @@ def overlay_boundaries(
 def _layout_slice(normal, position, *, design, origin) -> AxisSlice:
     """Describe a displayed design plane without quantizing it to the grid."""
     vertical, horizontal = _PLANE_AXES[normal]
-    extents: dict[str, float] = {
-        "x": float(design.width),
-        "y": float(design.height),
-        "z": float(design.depth or 0.0),
-    }
-    origin_by_axis: dict[str, float] = dict(zip(("x", "y", "z"), origin, strict=True))
-    extent = (
-        -float(origin_by_axis[horizontal]) / _UM,
-        (extents[horizontal] - float(origin_by_axis[horizontal])) / _UM,
-        -float(origin_by_axis[vertical]) / _UM,
-        (extents[vertical] - float(origin_by_axis[vertical])) / _UM,
+    offsets = dict(zip("xyz", map(float, origin), strict=True))
+    extent = tuple(
+        (end - offsets[axis]) / _UM
+        for axis in (horizontal, vertical)
+        for end in (0.0, float(getattr(design, _DESIGN_EXTENT[axis]) or 0))
     )
     return AxisSlice(
-        values=np.empty((0, 0)),
-        normal=normal,
-        vertical=vertical,
-        horizontal=horizontal,
-        index=0,
-        position=float(position),
-        extent=extent,
+        np.empty((0, 0)),
+        normal,
+        vertical,
+        horizontal,
+        0,
+        float(position),
+        cast(tuple[float, float, float, float], extent),
     )
 
 
@@ -898,405 +687,104 @@ def _structure_z_bounds(structure, design) -> tuple[float, float]:
 
 def _planar_structure_geometry(structure):
     """Build a Shapely geometry for a planar BeamZ structure when available."""
-    vertices = _vertices_2d(getattr(structure, "vertices", ()))
-    if len(vertices) < 3:
+    rings = _polygon_rings(structure)
+    if not rings:
         return None
     from shapely.geometry import Polygon
     from shapely.geometry.polygon import orient
 
-    holes = [
-        _vertices_2d(interior)
-        for interior in getattr(structure, "interiors", ())
-        if len(interior) >= 3
-    ]
-    geometry = Polygon(vertices, holes=holes)
+    geometry = Polygon(rings[0], holes=rings[1:])
     if not geometry.is_valid:
         geometry = geometry.buffer(0)
     return orient(geometry, sign=1.0) if not geometry.is_empty else None
 
 
-def _polygon_geometries(geometry):
-    """Yield the polygon leaves of a Shapely geometry collection."""
+def _geometry_parts(geometry: Any, kind: str) -> Any:
     if geometry is None or geometry.is_empty:
         return
-    if geometry.geom_type == "Polygon":
+    if geometry.geom_type == kind:
         yield geometry
-        return
-    for child in getattr(geometry, "geoms", ()):
-        yield from _polygon_geometries(child)
-
-
-def _line_segments(geometry):
-    """Yield non-zero x spans from a Shapely line intersection."""
-    if geometry is None or geometry.is_empty:
-        return
-    if geometry.geom_type == "LineString":
-        coordinates = np.asarray(geometry.coords, dtype=float)
-        if coordinates.shape[0] >= 2:
-            low = float(np.min(coordinates[:, 0]))
-            high = float(np.max(coordinates[:, 0]))
-            if high > low:
-                yield low, high
-        return
-    for child in getattr(geometry, "geoms", ()):
-        yield from _line_segments(child)
-
-
-def _path_patch(ax, geometry, *, normal, origin, facecolor):
-    """Draw a Shapely polygon as an antialiased vector patch in a layout plane."""
-    from matplotlib.patches import PathPatch
-    from matplotlib.path import Path
-
-    vertical, horizontal = _PLANE_AXES[normal]
-    origin_by_axis: dict[str, float] = dict(zip(("x", "y", "z"), origin, strict=True))
-    axis_index: dict[str, int] = {"x": 0, "y": 1, "z": 2}
-    h_index = axis_index[horizontal]
-    v_index = axis_index[vertical]
-    patches = []
-    for polygon in _polygon_geometries(geometry):
-        coords = []
-        codes = []
-        for ring in (polygon.exterior, *polygon.interiors):
-            ring_coords = np.asarray(ring.coords[:-1], dtype=float)
-            if ring_coords.shape[0] < 3:
-                continue
-            if normal == "z":
-                transformed = np.column_stack(
-                    (
-                        (ring_coords[:, h_index] - origin_by_axis[horizontal]) / _UM,
-                        (ring_coords[:, v_index] - origin_by_axis[vertical]) / _UM,
-                    )
-                )
-            else:
-                # xz sections arrive as x/z polygons, whose two coordinates are
-                # already in the horizontal/vertical order for a y-normal view.
-                transformed = np.column_stack(
-                    (
-                        (ring_coords[:, 0] - origin_by_axis[horizontal]) / _UM,
-                        (ring_coords[:, 1] - origin_by_axis[vertical]) / _UM,
-                    )
-                )
-            coords.extend(transformed)
-            codes.extend(
-                (Path.MOVETO, *(Path.LINETO,) * (len(transformed) - 1), Path.CLOSEPOLY)
-            )
-            coords.append(transformed[0])
-        if not coords:
-            continue
-        patch = PathPatch(
-            Path(np.asarray(coords), np.asarray(codes)),
-            facecolor=facecolor,
-            # Filled structures use painter's order. An edge stroke would leave
-            # a light seam when a later structure overlaps an earlier one.
-            edgecolor="none",
-            linewidth=0.0,
-            antialiased=True,
-            joinstyle="round",
-        )
-        ax.add_patch(patch)
-        patches.append(patch)
-    return tuple(patches)
-
-
-def _rectangle_geometry(x0, x1, y0, y1):
-    from shapely.geometry import box
-
-    return box(float(x0), float(y0), float(x1), float(y1))
-
-
-def _draw_sphere_slice(ax, structure, *, normal, position, origin, facecolor):
-    """Draw the exact circular section of a sphere, if it intersects the plane."""
-    from matplotlib.patches import Circle
-
-    center = np.asarray(structure.center, dtype=float)
-    radius = float(structure.radius)
-    fixed_axis = {"x": 0, "y": 1, "z": 2}[normal]
-    squared_radius = radius**2 - (float(position) - center[fixed_axis]) ** 2
-    if squared_radius < 0.0:
-        return None
-    radius = float(np.sqrt(squared_radius))
-    if normal == "z":
-        horizontal, vertical = "x", "y"
-        coordinates = center[0], center[1]
-    elif normal == "y":
-        horizontal, vertical = "x", "z"
-        coordinates = center[0], center[2]
     else:
-        horizontal, vertical = "y", "z"
-        coordinates = center[1], center[2]
-    origin_by_axis = dict(zip(("x", "y", "z"), origin, strict=True))
-    patch = Circle(
-        (
-            (coordinates[0] - origin_by_axis[horizontal]) / _UM,
-            (coordinates[1] - origin_by_axis[vertical]) / _UM,
-        ),
-        radius / _UM,
-        facecolor=facecolor,
-        edgecolor="none",
-        linewidth=0.0,
-        antialiased=True,
-    )
-    ax.add_patch(patch)
-    return patch
+        for child in getattr(geometry, "geoms", ()):
+            yield from _geometry_parts(child, kind)
 
 
-def _draw_structure_slice(
-    ax,
-    structure,
+def _draw_geometry_cross_section(
+    ax: Any,
+    sim: Any,
     *,
-    normal,
-    position,
-    design,
-    origin,
-    facecolor,
-):
-    """Draw one faithful geometric slice of a public structure specification."""
+    normal: str,
+    position: float,
+    origin: tuple,
+    colors: dict,
+) -> None:
+    from matplotlib.patches import Circle, PathPatch
+    from matplotlib.path import Path
+    from shapely.geometry import LineString, box
+
     from beamz.design.structures import Box, Sphere
 
-    if isinstance(structure, Sphere):
-        return _draw_sphere_slice(
-            ax,
-            structure,
-            normal=normal,
-            position=position,
-            origin=origin,
-            facecolor=facecolor,
-        )
-    if isinstance(structure, Box):
-        lower = structure.lower
-        upper = structure.upper
-        if normal == "z" and lower[2] <= position <= upper[2]:
-            return _path_patch(
-                ax,
-                _rectangle_geometry(lower[0], upper[0], lower[1], upper[1]),
-                normal=normal,
-                origin=origin,
-                facecolor=facecolor,
-            )
-        if normal == "y" and lower[1] <= position <= upper[1]:
-            return _path_patch(
-                ax,
-                _rectangle_geometry(lower[0], upper[0], lower[2], upper[2]),
-                normal=normal,
-                origin=origin,
-                facecolor=facecolor,
-            )
-        return ()
-
-    geometry = _planar_structure_geometry(structure)
-    if geometry is None:
-        return ()
-    z_min, z_max = _structure_z_bounds(structure, design)
-    if normal == "z":
-        if z_min <= position <= z_max:
-            return _path_patch(
-                ax, geometry, normal=normal, origin=origin, facecolor=facecolor
-            )
-        return ()
-    if normal != "y" or not (z_min <= z_max):
-        return ()
-
-    from shapely.geometry import LineString
-
-    x_min, _, x_max, _ = geometry.bounds
-    line = LineString(((x_min, float(position)), (x_max, float(position))))
-    patches = []
-    for left, right in _line_segments(geometry.intersection(line)):
-        patches.extend(
-            _path_patch(
-                ax,
-                _rectangle_geometry(left, right, z_min, z_max),
-                normal=normal,
-                origin=origin,
-                facecolor=facecolor,
-            )
-        )
-    return tuple(patches)
-
-
-def _draw_geometry_cross_section(ax, sim, *, normal, position, origin, colors):
-    """Paint background and structures in painter's order without using the mesh."""
     design = sim.design
-    if normal == "z":
-        background = _rectangle_geometry(0.0, design.width, 0.0, design.height)
-    else:
-        background = _rectangle_geometry(0.0, design.width, 0.0, design.depth)
-    _path_patch(
-        ax,
-        background,
-        normal=normal,
-        origin=origin,
-        facecolor=_layout_color(design.background, colors),
-    )
+    fixed = "xyz".index(normal)
+    indices = [i for i in range(3) if i != fixed]
+    offset = np.asarray(origin)[indices]
+    style = dict(edgecolor="none", linewidth=0.0, antialiased=True)
+
+    def paint(geometry: Any, color: str) -> None:
+        # Projected polygons already use the two in-plane coordinates. Keep
+        # each interior ring as a separate subpath so holes remain transparent.
+        for polygon in _geometry_parts(geometry, "Polygon"):
+            paths = [
+                Path((np.asarray(r.coords)[:, :2] - offset) / _UM, closed=True)
+                for r in (polygon.exterior, *polygon.interiors)
+                if len(r.coords) >= 4
+            ]
+            if paths:
+                patch = PathPatch(
+                    Path.make_compound_path(*paths),
+                    facecolor=color,
+                    joinstyle="round",
+                    **style,
+                )
+                ax.add_patch(patch)
+
+    height = design.height if normal == "z" else design.depth
+    paint(box(0.0, 0.0, design.width, height), _layout_color(design.background, colors))
     for structure in design.structures:
         material = getattr(structure, "material", None)
         if material is None:
             continue
+        color = _layout_color(material, colors)
         if not design.is_3d:
-            _path_patch(
-                ax,
-                _planar_structure_geometry(structure),
-                normal=normal,
-                origin=origin,
-                facecolor=_layout_color(material, colors),
-            )
-            continue
-        _draw_structure_slice(
-            ax,
-            structure,
-            normal=normal,
-            position=position,
-            design=design,
-            origin=origin,
-            facecolor=_layout_color(material, colors),
-        )
-
-
-def _plot_simulation_slices(
-    sim,
-    *,
-    z,
-    y,
-    origin,
-    display_position,
-    width_ratios,
-    figsize,
-    show,
-    cmap,
-    categorical,
-    overlays,
-    source_markers=True,
-    monitor_markers=True,
-    xlim=None,
-    ylim=None,
-    zlim=None,
-):
-    """Compose two simulation cross sections from the generic slice primitives."""
-    fields = static_fields(sim)
-    eps = np.asarray(fields.permittivity)
-    if eps.ndim != 3:
-        return plot_design(
-            sim.design,
-            sources=sim.sources,
-            monitors=sim.monitors,
-            figsize=figsize,
-            show=show,
-            title="Simulation Layout",
-        )
-    lengths = {
-        axis: float(getattr(sim.design, attr)) for axis, attr in _DESIGN_EXTENT.items()
-    }
-    resolution = float(getattr(sim, "resolution", 1.0))
-    steps = {
-        "z": float(getattr(fields, "dz", resolution)),
-        "y": float(getattr(fields, "dy", resolution)),
-    }
-    unit = _UM if categorical else 1.0
-    slices = [
-        extract_axis_aligned_slice(
-            eps,
-            axis=axis,
-            step=steps[axis],
-            position=position,
-            origin=origin,
-            display_position=display_position,
-            lengths=lengths,
-            unit=unit,
-        )
-        for axis, position in (("z", z), ("y", y))
-    ]
-    if categorical:
-        core_eps, substrate_eps = _material_levels(sim)
-        xy, xz = (
-            _material_category_array(
-                item.values,
-                core_permittivity=core_eps,
-                substrate_permittivity=substrate_eps,
-            )
-            for item in slices
-        )
-        if abs(float(z)) <= 0.5 * resolution:
-            xy = np.where(xy >= 2, xy, 1)
-        z_coords = np.arange(eps.shape[0], dtype=float) * resolution
-        substrate_height = float(origin[2])
-        xz = np.where((z_coords > substrate_height)[:, None] & (xz == 1), 0, xz)
-        xz = np.where((z_coords <= substrate_height)[:, None] & (xz == 0), 1, xz)
-        values = (xy, xz)
-        cmap, norm = _material_cmap()
-    else:
-        values, norm = (item.values for item in slices), None
-
-    fig, axes = _pyplot().subplots(
-        1,
-        2,
-        figsize=figsize,
-        gridspec_kw={"width_ratios": width_ratios} if width_ratios else None,
-    )
-    axes = list(np.ravel(axes))
-    images = [
-        plot_field_view(
-            ax,
-            value,
-            extent=item.extent,
-            cmap=cmap,
-            norm=norm,
-            aspect="equal" if categorical or item.normal == "z" else "auto",
-        )[0]
-        for ax, value, item in zip(axes, values, slices, strict=True)
-    ]
-    if overlays:
-        overlay_simulation_devices(
-            axes,
-            sim,
-            origin,
-            source_markers=source_markers,
-            monitor_markers=monitor_markers,
-        )
-        style = dict(
-            facecolor="#9a9a9a",
-            alpha=0.35,
-            hatch="xx",
-            edgecolor="#777777",
-            linewidth=0.0,
-        )
-        for ax, item in zip(axes, slices, strict=True):
-            for thicknesses in _pml_section_layers(sim, item.normal):
-                overlay_boundaries(
-                    ax,
-                    item.extent,
-                    thicknesses,
-                    **style,
+            paint(_planar_structure_geometry(structure), color)
+        elif isinstance(structure, Sphere):
+            center = np.asarray(structure.center, dtype=float)
+            radius2 = float(structure.radius) ** 2 - (position - center[fixed]) ** 2
+            if radius2 >= 0:
+                xy = tuple((center[indices] - offset) / _UM)
+                ax.add_patch(
+                    Circle(xy, np.sqrt(radius2) / _UM, facecolor=color, **style)
                 )
-
-    if categorical:
-        for ax, item in zip(axes, slices, strict=True):
-            ax.set(
-                title=f"cross section at {item.normal}={item.position / _UM:.2f} (um)",
-                xlabel=f"{item.horizontal} (um)",
-                ylabel=f"{item.vertical} (um)",
-            )
-        axes[0].set_xlim(slices[0].extent[:2])
-        axes[1].set_xlim(slices[1].extent[:2])
-    else:
-        for ax, image, item in zip(axes, images, slices, strict=True):
-            ax.set_title(f"{item.normal} slice {item.index}")
-            _axis_labels(
-                ax,
-                width=lengths[item.horizontal],
-                height=lengths[item.vertical],
-                y_label=item.vertical,
-            )
-            fig.colorbar(image, ax=ax, label="permittivity")
-    if xlim is not None:
-        axes[0].set_xlim(*xlim)
-        axes[1].set_xlim(*xlim)
-    if ylim is not None:
-        axes[0].set_ylim(*ylim)
-    if zlim is not None:
-        axes[1].set_ylim(*zlim)
-    fig.tight_layout()
-    _maybe_show(fig, show=show)
-    return fig, axes
+        elif isinstance(structure, Box):
+            lower, upper = structure.lower, structure.upper
+            if lower[fixed] <= position <= upper[fixed]:
+                i, j = indices
+                paint(box(lower[i], lower[j], upper[i], upper[j]), color)
+        else:
+            geometry = _planar_structure_geometry(structure)
+            if geometry is None:
+                continue
+            bottom, top = _structure_z_bounds(structure, design)
+            if normal == "z":
+                if bottom <= position <= top:
+                    paint(geometry, color)
+            elif bottom <= top:
+                left, _, right, _ = geometry.bounds
+                cut = LineString(((left, position), (right, position)))
+                for part in _geometry_parts(geometry.intersection(cut), "LineString"):
+                    low, _, high, _ = part.bounds
+                    if high > low:
+                        paint(box(low, bottom, high, top), color)
 
 
 def overlay_simulation_devices(
@@ -1330,179 +818,23 @@ def _overlay_layout_devices(
             )
 
 
-def _overlay_layout_pml(ax, sim, *, normal, extent):
-    for thicknesses in _pml_section_layers(sim, normal):
+def _overlay_layout_pml(ax, sim, *, normal, extent, sampled: bool = False) -> None:
+    face, alpha, hatch, edge = (
+        ("#9a9a9a", 0.35, "xx", "#777777")
+        if sampled
+        else ("#666666", 0.22, "///", "#666666")
+    )
+    for layers in _pml_section_layers(sim, normal):
         overlay_boundaries(
             ax,
             extent,
-            thicknesses,
-            facecolor="#666666",
-            alpha=0.22,
-            hatch="///",
-            edgecolor="#666666",
+            layers,
+            facecolor=face,
+            alpha=alpha,
+            hatch=hatch,
+            edgecolor=edge,
             linewidth=0.0,
         )
-
-
-def _plot_3d_material_cross_sections(
-    sim,
-    *,
-    z=None,
-    y=None,
-    width_ratios=None,
-    figsize=None,
-    show=True,
-    cmap="Grays",
-):
-    fig, axes = _plot_simulation_slices(
-        sim,
-        z=z,
-        y=y,
-        origin=(0.0, 0.0, 0.0),
-        display_position=False,
-        width_ratios=width_ratios,
-        figsize=figsize or (10.0, 4.0),
-        show=show,
-        cmap=cmap,
-        categorical=False,
-        overlays=False,
-    )
-    return fig, np.asarray(axes)
-
-
-def _plot_3d_geometry_cross_sections(
-    sim,
-    *,
-    z,
-    y,
-    origin,
-    source_markers,
-    monitor_markers,
-    width_ratios,
-    figsize,
-    show,
-    xlim,
-    ylim,
-    zlim,
-):
-    """Draw setup cross sections directly from the design geometry.
-
-    This intentionally does not call :meth:`Simulation.compile`: material-grid
-    slices are valuable for inspecting discretization, but a setup plot should
-    preserve the exact polygon edges supplied by the user.
-    """
-    design = sim.design
-    slices = (
-        _layout_slice("z", z, design=design, origin=origin),
-        _layout_slice("y", y, design=design, origin=origin),
-    )
-    fig, axes = _pyplot().subplots(
-        1,
-        2,
-        figsize=figsize,
-        gridspec_kw={"width_ratios": width_ratios} if width_ratios else None,
-        constrained_layout=True,
-    )
-    axes = list(np.ravel(axes))
-    colors = _layout_material_colors(design)
-    for ax, item in zip(axes, slices, strict=True):
-        physical_position = item.position + float(
-            origin[{"x": 0, "y": 1, "z": 2}[item.normal]]
-        )
-        _draw_geometry_cross_section(
-            ax,
-            sim,
-            normal=item.normal,
-            position=physical_position,
-            origin=origin,
-            colors=colors,
-        )
-
-    for ax, item in zip(axes, slices, strict=True):
-        _overlay_layout_pml(ax, sim, normal=item.normal, extent=item.extent)
-
-    overlay_simulation_devices(
-        axes,
-        sim,
-        origin,
-        source_markers=source_markers,
-        monitor_markers=monitor_markers,
-    )
-    for ax, item in zip(axes, slices, strict=True):
-        ax.set(
-            title=f"cross section at {item.normal}={item.position / _UM:.2f} (um)",
-            xlabel=f"{item.horizontal} (um)",
-            ylabel=f"{item.vertical} (um)",
-            xlim=item.extent[:2],
-            ylim=item.extent[2:],
-        )
-        ax.grid(False)
-    axes[0].set_aspect("equal", adjustable="box")
-    axes[1].set_aspect("auto")
-    if xlim is not None:
-        axes[0].set_xlim(*xlim)
-        axes[1].set_xlim(*xlim)
-    if ylim is not None:
-        axes[0].set_ylim(*ylim)
-    if zlim is not None:
-        axes[1].set_ylim(*zlim)
-    _maybe_show(fig, show=show)
-    return fig, axes
-
-
-def _plot_3d_cross_sections(
-    sim,
-    *,
-    z=0.0,
-    y=0.0,
-    origin=None,
-    source_markers=True,
-    monitor_markers=True,
-    width_ratios=None,
-    figsize=None,
-    show=True,
-    xlim=None,
-    ylim=None,
-    zlim=None,
-):
-    if origin is None:
-        origin = _simulation_origin(sim)
-    # Imported scenes and user-provided MaterialGrid instances only retain a
-    # rasterized material field, so they keep the established grid-slice view.
-    # Native Design simulations instead use their analytic geometry.
-    if getattr(sim, "material_grid", None) is None:
-        return _plot_3d_geometry_cross_sections(
-            sim,
-            z=z,
-            y=y,
-            origin=origin,
-            source_markers=source_markers,
-            monitor_markers=monitor_markers,
-            width_ratios=width_ratios,
-            figsize=figsize or (11.0, 4.0),
-            show=show,
-            xlim=xlim,
-            ylim=ylim,
-            zlim=zlim,
-        )
-    return _plot_simulation_slices(
-        sim,
-        z=z,
-        y=y,
-        origin=origin,
-        display_position=True,
-        width_ratios=width_ratios,
-        figsize=figsize or (11.0, 4.0),
-        show=show,
-        cmap=None,
-        categorical=True,
-        overlays=True,
-        source_markers=source_markers,
-        monitor_markers=monitor_markers,
-        xlim=xlim,
-        ylim=ylim,
-        zlim=zlim,
-    )
 
 
 def plot_simulation_permittivity(
@@ -1530,7 +862,7 @@ def plot_simulation_permittivity(
     micrometres. A 3D simulation accepts one x, y, or z slice (z=0 by default).
     """
     materials = sim._material_grid()
-    eps = np.real(np.asarray(materials.permittivity))
+    eps = materials.permittivity
     grid = materials.grid
     origin = _simulation_origin(sim)
     edges = {
@@ -1554,12 +886,13 @@ def plot_simulation_permittivity(
             0,
             len(edges[normal]) - 2,
         )
-        eps = np.take(eps, int(index), axis=_AXIS_INDEX[normal])
+        eps = _plane(eps, normal, int(index))
     elif sim.plane_2d != "xy" or normal != "z":
         raise ValueError("2D permittivity plotting currently supports the xy plane.")
     vertical, horizontal = _PLANE_AXES[normal]
     x_edges, y_edges = edges[horizontal] / _UM, edges[vertical] / _UM
     fig, ax = _figure_axes(ax, figsize=figsize or (7.0, 4.5))
+    eps = np.real(np.asarray(eps))
     image, _ = plot_field_view(
         ax, eps, x_edges=x_edges, y_edges=y_edges, cmap=cmap, vmin=vmin, vmax=vmax
     )
@@ -1585,81 +918,6 @@ def plot_simulation_permittivity(
     return fig, ax
 
 
-def _plot_2d_layout(
-    sim,
-    *,
-    origin,
-    ax,
-    figsize,
-    show,
-    title,
-    source_markers,
-    monitor_markers,
-    xlim,
-    ylim,
-):
-    """Draw the stored 2D plane with the same visual language as 3D sections."""
-    from beamz.lattice import (
-        grid_axes_in_physical_frame_2d,
-        physical_vector_to_grid_2d,
-    )
-
-    origin = _simulation_origin(sim) if origin is None else origin
-    local_origin = physical_vector_to_grid_2d(origin, sim.plane_2d)
-    horizontal, vertical, normal = grid_axes_in_physical_frame_2d(sim.plane_2d)
-    item = _layout_slice("z", 0.0, design=sim.design, origin=local_origin)
-    fig, ax = _figure_axes(ax, figsize=figsize or (7.0, 4.5))
-    if sim.material_grid is None:
-        _draw_geometry_cross_section(
-            ax,
-            sim,
-            normal="z",
-            position=0.0,
-            origin=local_origin,
-            colors=_layout_material_colors(sim.design),
-        )
-    else:
-        # Imported/material-only simulations must show their actual design,
-        # rather than the placeholder analytic background.
-        materials = sim._material_grid()
-        grid = materials.grid
-        edges = [
-            (np.asarray(grid.axis_edges(axis)) - grid.origin[i] - local_origin[i]) / _UM
-            for i, axis in enumerate(("x", "y"))
-        ]
-        cmap, norm = _material_cmap()
-        plot_field_view(
-            ax,
-            _material_category_array(materials.permittivity),
-            x_edges=edges[0],
-            y_edges=edges[1],
-            cmap=cmap,
-            norm=norm,
-        )
-    # Boundary names refer to the stored plane; device positions are physical.
-    _overlay_layout_pml(ax, sim, normal="z", extent=item.extent)
-    _overlay_layout_devices(
-        ax,
-        sim,
-        normal=normal,
-        origin=origin,
-        source_markers=source_markers,
-        monitor_markers=monitor_markers,
-    )
-    ax.set(
-        title=title,
-        xlabel=f"{horizontal} (um)",
-        ylabel=f"{vertical} (um)",
-        xlim=item.extent[:2] if xlim is None else xlim,
-        ylim=item.extent[2:] if ylim is None else ylim,
-    )
-    ax.set_aspect("equal", adjustable="box")
-    ax.grid(False)
-    fig.tight_layout()
-    _maybe_show(fig, show=show)
-    return fig, ax
-
-
 def plot_simulation(
     sim,
     *,
@@ -1680,59 +938,185 @@ def plot_simulation(
     **_kwargs,
 ):
     """Plot styled 2D layouts or 3D cross sections, with axes in micrometres."""
-    if not sim.is_3d:
-        return _plot_2d_layout(
-            sim,
-            origin=origin,
+    from beamz import lattice
+
+    markers = dict(source_markers=source_markers, monitor_markers=monitor_markers)
+    three = sim.is_3d
+    if three and z is None and y is None:
+        fig, ax = plot_design(
+            sim.design,
+            sources=getattr(sim, "sources", ()),
+            monitors=getattr(sim, "monitors", ()),
             ax=ax,
             figsize=figsize,
-            show=show,
+            show=False,
             title=title,
-            source_markers=source_markers,
-            monitor_markers=monitor_markers,
-            xlim=xlim,
-            ylim=ylim,
         )
-    if z is not None or y is not None:
-        if ax is not None:
-            raise ValueError("3D cross-section plots create their own axes.")
-        if not categorical_cross_sections:
-            return _plot_3d_material_cross_sections(
-                sim,
-                z=z,
-                y=y,
-                width_ratios=width_ratios,
-                figsize=figsize,
-                show=show,
-            )
-        return _plot_3d_cross_sections(
-            sim,
-            z=0.0 if z is None else z,
-            y=0.0 if y is None else y,
-            origin=origin,
-            source_markers=source_markers,
-            monitor_markers=monitor_markers,
-            width_ratios=width_ratios,
-            figsize=figsize,
-            show=show,
-            xlim=xlim,
-            ylim=ylim,
-            zlim=zlim,
-        )
+        _draw_boundaries(ax, sim)
+        fig.tight_layout()
+        return _maybe_show(fig, show=show), ax
+    if three and ax is not None:
+        raise ValueError("3D cross-section plots create their own axes.")
 
-    fig, ax = plot_design(
-        sim.design,
-        sources=getattr(sim, "sources", ()),
-        monitors=getattr(sim, "monitors", ()),
-        ax=ax,
-        figsize=figsize,
-        show=False,
-        title=title,
+    categorical = not three or categorical_cross_sections
+    geometry = categorical and getattr(sim, "material_grid", None) is None
+    if categorical:
+        origin = _simulation_origin(sim) if origin is None else origin
+        z, y = (0.0 if z is None else z), (0.0 if y is None else y)
+    else:
+        origin = (0.0, 0.0, 0.0)
+    positions = (("z", z), ("y", y)) if three else (("z", 0.0),)
+    local = (
+        origin if three else lattice.physical_vector_to_grid_2d(origin, sim.plane_2d)
     )
-    _draw_boundaries(ax, sim)
-    fig.tight_layout()
-    _maybe_show(fig, show=show)
-    return fig, ax
+
+    # Continuous sections and planar grids use the physical design bounds.
+    # Sampled 3D sections derive their extents from the field slices.
+    if geometry or not three:
+        slices = [
+            _layout_slice(axis, pos, design=sim.design, origin=local)
+            for axis, pos in positions
+        ]
+        if geometry:
+            colors = _layout_material_colors(sim.design)
+        else:
+            materials = sim._material_grid()
+            grid = materials.grid
+            x_edges, y_edges = (
+                (np.asarray(grid.axis_edges(a)) - grid.origin[i] - local[i]) / _UM
+                for i, a in enumerate("xy")
+            )
+            values = [_material_category_array(materials.permittivity)]
+    else:
+        fields = static_fields(sim)
+        eps = fields.permittivity
+        if eps.ndim != 3:
+            return plot_design(
+                sim.design,
+                sources=sim.sources,
+                monitors=sim.monitors,
+                figsize=figsize or (11.0 if categorical else 10.0, 4.0),
+                show=show,
+                title="Simulation Layout",
+            )
+        resolution = float(getattr(sim, "resolution", 1.0))
+        lengths = {
+            axis: float(getattr(sim.design, attr))
+            for axis, attr in _DESIGN_EXTENT.items()
+        }
+        slices = [
+            extract_axis_aligned_slice(
+                eps,
+                axis=axis,
+                step=float(getattr(fields, "d" + axis, resolution)),
+                position=pos,
+                origin=origin,
+                display_position=categorical,
+                lengths=lengths,
+                unit=_UM if categorical else 1.0,
+            )
+            for axis, pos in positions
+        ]
+        values = [item.values for item in slices]
+        if categorical:
+            core, substrate = _material_levels(sim)
+            xy, xz = (
+                _material_category_array(
+                    data, core_permittivity=core, substrate_permittivity=substrate
+                )
+                for data in values
+            )
+            if abs(slices[0].position) <= 0.5 * resolution:
+                xy = np.where(xy >= 2, xy, 1)
+            above = (
+                np.arange(eps.shape[0], dtype=float) * resolution > float(origin[2])
+            )[:, None]
+            xz = np.where(above & (xz == 1), 0, xz)
+            values = [xy, np.where(~above & (xz == 0), 1, xz)]
+
+    if three:
+        fig, axes = _pyplot().subplots(
+            1,
+            2,
+            figsize=figsize or (11.0 if categorical else 10.0, 4.0),
+            gridspec_kw={"width_ratios": width_ratios} if width_ratios else None,
+            constrained_layout=True if geometry else None,
+        )
+    else:
+        fig, ax = _figure_axes(ax, figsize=figsize or (7.0, 4.5))
+        axes = [ax]
+    if not geometry:
+        cmap, norm = _material_cmap() if categorical else ("Grays", None)
+    for i, (axis, item) in enumerate(zip(axes, slices, strict=True)):
+        normal = item.normal
+        if geometry:
+            position = (
+                item.position + float(local["xyz".index(normal)]) if three else 0.0
+            )
+            _draw_geometry_cross_section(
+                axis, sim, normal=normal, position=position, origin=local, colors=colors
+            )
+        else:
+            coords: dict[str, Any] = (
+                dict(extent=item.extent)
+                if three
+                else dict(x_edges=x_edges, y_edges=y_edges)
+            )
+            image, _ = plot_field_view(
+                axis,
+                values[i],
+                cmap=cmap,
+                norm=norm,
+                aspect="equal" if categorical or normal == "z" else "auto",
+                **coords,
+            )
+            if not categorical:
+                axis.set_title(f"{normal} slice {item.index}")
+                _axis_labels(
+                    axis,
+                    width=lengths[item.horizontal],
+                    height=lengths[item.vertical],
+                    y_label=item.vertical,
+                )
+                fig.colorbar(image, ax=axis, label="permittivity")
+                continue
+        if geometry or not three:
+            _overlay_layout_pml(axis, sim, normal=normal, extent=item.extent)
+    if not categorical:
+        fig.tight_layout()
+        return _maybe_show(fig, show=show), axes
+
+    if three:
+        overlay_simulation_devices(axes, sim, origin, **markers)
+    else:
+        horizontal, vertical, normal = lattice.grid_axes_in_physical_frame_2d(
+            sim.plane_2d
+        )
+        _overlay_layout_devices(ax, sim, normal=normal, origin=origin, **markers)
+    for i, (axis, item) in enumerate(zip(axes, slices, strict=True)):
+        if three:
+            horizontal, vertical = item.horizontal, item.vertical
+            title = f"cross section at {item.normal}={item.position / _UM:.2f} (um)"
+        if geometry or not three:
+            axis.grid(False)
+            axis.set_ylim(item.extent[2:])
+            axis.set_aspect("equal" if i == 0 else "auto", adjustable="box")
+        else:
+            _overlay_layout_pml(
+                axis, sim, normal=item.normal, extent=item.extent, sampled=True
+            )
+        axis.set(
+            title=title,
+            xlabel=f"{horizontal} (um)",
+            ylabel=f"{vertical} (um)",
+            xlim=item.extent[:2] if xlim is None else xlim,
+        )
+        limit = ylim if i == 0 else zlim
+        if limit is not None:
+            axis.set_ylim(*limit)
+    if not geometry or not three:
+        fig.tight_layout()
+    return _maybe_show(fig, show=show), list(axes) if three else ax
 
 
 def view_simulation_3d(sim, *, mode="auto", open_browser=True, show=False, **kwargs):
@@ -1767,15 +1151,10 @@ def _coord_extent_um(da, *, sim=None):
         coord = np.asarray(da.coords[dim], dtype=float)
         if coord.size == 0:
             return (0.0, 1.0)
-        values = (coord - float(offset_by_dim.get(dim, 0.0))) / 1e-6
-        if values.size == 1:
-            return (float(values[0] - 0.5), float(values[0] + 0.5))
-        step = float(np.nanmedian(np.diff(values)))
-        return (float(values[0] - 0.5 * step), float(values[-1] + 0.5 * step))
+        values = (coord - float(offset_by_dim.get(dim, 0.0))) / _UM
+        return _axis_extent(values, fallback_step=1.0)
 
-    x0, x1 = axis_extent(x_dim)
-    y0, y1 = axis_extent(y_dim)
-    return (x0, x1, y0, y1), (x_dim, y_dim)
+    return (*axis_extent(x_dim), *axis_extent(y_dim)), (x_dim, y_dim)
 
 
 def _plot_image(
@@ -1783,31 +1162,18 @@ def _plot_image(
     *,
     ax=None,
     figsize=None,
-    extent=None,
     xlabel="x (um)",
     ylabel="y (um)",
     title=None,
-    cmap="RdBu",
     colorbar=True,
     show=True,
-    vmin=None,
-    vmax=None,
     xlim=None,
     ylim=None,
-    interpolation="nearest",
+    **image,
 ):
     fig, ax = _figure_axes(ax, figsize=(6.0, 4.0) if figsize is None else figsize)
-    im, _view = plot_field_view(
-        ax,
-        values,
-        extent=extent,
-        cmap=cmap,
-        vmin=vmin,
-        vmax=vmax,
-        interpolation=interpolation,
-    )
-    ax.set_xlabel(xlabel)
-    ax.set_ylabel(ylabel)
+    im, _ = plot_field_view(ax, values, **image)
+    ax.set(xlabel=xlabel, ylabel=ylabel)
     if title:
         ax.set_title(title)
     if xlim is not None:
@@ -1841,44 +1207,45 @@ def _select_saved_field(da, *, frame=None, z=None, y=None):
     return selected
 
 
-def _monitor_frequency_index(data, frequency):
+def _monitor_frequency_index(data, frequency, frequency_index: int | None = None):
     freqs = np.asarray(data.frequencies, dtype=float)
     if freqs.size == 0:
         raise ValueError(f"Monitor {data.name!r} has no DFT data.")
     if frequency is None:
-        return 0, freqs
+        if frequency_index is None:
+            return 0, freqs
+        frequency = freqs[int(np.clip(frequency_index, 0, freqs.size - 1))]
     return int(np.argmin(np.abs(freqs - float(frequency)))), freqs
 
 
-def _available_dft_component(data, component):
-    try:
-        return np.asarray(data.field(component), dtype=np.complex128)
-    except ValueError:
-        return None
-
-
-def _monitor_dft_values(data, field_name, *, frequency=None, val="real"):
-    field_name = str(field_name or "Ez")
-    idx, freqs = _monitor_frequency_index(data, frequency)
-    if field_name in {"E", "H"}:
-        arrays = [
-            comp_values
-            for comp in (f"{field_name}{axis}" for axis in "xyz")
-            if (comp_values := _available_dft_component(data, comp)) is not None
-        ]
-        if not arrays:
-            raise ValueError(f"No DFT components found for field {field_name!r}.")
-        vector_val = (
-            val if str(val).lower() in {"abs^2", "power", "intensity"} else "abs"
-        )
-        return _field_view(
-            [array[idx] for array in arrays], val=vector_val, vector=True
-        ).values, freqs[idx]
-
-    values = _available_dft_component(data, field_name)
-    if values is None:
-        raise ValueError(f"No DFT component found for field {field_name!r}.")
-    return _field_view(values[idx], val=val).values, freqs[idx]
+def _dft_components(
+    data: AnalysisData, field: str, index: int, shape: tuple[int, ...] = ()
+) -> tuple[list[np.ndarray], bool]:
+    # Convert just the requested frequency bin, even for full 3D sweeps.
+    vector = field in {"E", "H"}
+    names = tuple(field + a for a in "xyz") if vector else (field,)
+    components = []
+    for name in names:
+        if name not in data.fields and (vector or not shape):
+            continue
+        samples = np.asarray(data.field(name)[index], dtype=np.complex128)
+        if shape:
+            expected = int(np.prod(shape))
+            if samples.size != expected:
+                raise ValueError(
+                    f"Recorded DFT plane has {samples.size} samples, but its exact "
+                    f"rectilinear coordinates require shape {shape} ({expected} samples)."
+                )
+            samples = samples.reshape(shape)
+        components.append(samples)
+    if not components:
+        if shape:
+            raise ValueError(
+                f"No DFT data recorded for derived field {field!r}. Expected at least one of: {', '.join(names)}."
+            )
+        label = "components" if vector else "component"
+        raise ValueError(f"No DFT {label} found for field {field!r}.")
+    return components, vector
 
 
 def _monitor_plane_shape_and_coords(simulation, monitor, *, region=None):
@@ -1893,38 +1260,6 @@ def _monitor_plane_shape_and_coords(simulation, monitor, *, region=None):
         coords0 = coords0[: plane_shape[0]]
         coords1 = coords1[: plane_shape[1]]
     return plane_shape, coords0, coords1, region
-
-
-def _reshape_dft_plane(values, f_idx, plane_shape):
-    shape = tuple(int(v) for v in plane_shape)
-    samples = np.asarray(values[f_idx], dtype=np.complex128)
-    expected = int(np.prod(shape))
-    if samples.size != expected:
-        raise ValueError(
-            f"Recorded DFT plane has {samples.size} samples, but its exact "
-            f"rectilinear coordinates require shape {shape} ({expected} samples)."
-        )
-    return samples.reshape(shape)
-
-
-def _dft_plane_components(data, field, frequency_index, plane_shape):
-    """Return one or more reshaped component planes for a DFT field request."""
-    field = str(field)
-    if field not in {"E", "H"}:
-        values = np.asarray(data.field(field), dtype=np.complex128)
-        return [_reshape_dft_plane(values, frequency_index, plane_shape)], False
-    names = tuple(f"{field}{axis}" for axis in "xyz")
-    components = [
-        _reshape_dft_plane(values, frequency_index, plane_shape)
-        for name in names
-        if (values := _available_dft_component(data, name)) is not None
-    ]
-    if not components:
-        raise ValueError(
-            f"No DFT data recorded for derived field {field!r}. "
-            f"Expected at least one of: {', '.join(names)}."
-        )
-    return components, True
 
 
 def _normalize_dft_components(components, normalization, frequency_index, count):
@@ -1943,42 +1278,17 @@ def _normalize_dft_components(components, normalization, frequency_index, count)
     return [value / normalization[frequency_index] for value in components]
 
 
-def _coordinate_extent(coords0, coords1, *, origin0, origin1, fallback_step):
-    def bounds(coords, origin):
-        coords = np.asarray(coords, dtype=float)
-        step = (
-            float(np.mean(np.diff(coords))) if coords.size > 1 else float(fallback_step)
-        )
-        return (
-            (float(coords[0]) - 0.5 * step - float(origin)) / _UM,
-            (float(coords[-1]) + 0.5 * step - float(origin)) / _UM,
-        )
-
-    x0, x1 = bounds(coords1, origin1)
-    y0, y1 = bounds(coords0, origin0)
-    return x0, x1, y0, y1
-
-
 def _edges_are_uniform(edges) -> bool:
     edges = np.asarray(edges, dtype=float)
     widths = np.diff(edges)
     if widths.size < 2:
         return True
     scale = max(1.0, float(np.max(np.abs(edges), initial=0.0)))
-    return bool(
-        np.allclose(
-            widths,
-            widths[0],
-            rtol=1e-12,
-            atol=8.0 * np.finfo(float).eps * scale,
-        )
-    )
+    tolerance = 8.0 * np.finfo(float).eps * scale
+    return bool(np.allclose(widths, widths[0], rtol=1e-12, atol=tolerance))
 
 
-def _field_colorbar_label(
-    field, view, *, display_field=None, units="", show_units=True
-):
-    label = display_field or field
+def _field_colorbar_label(label: str, view: FieldView, units: str = "") -> str:
     if view.power:
         text = f"|{label}|" + r"$^2$"
     elif view.magnitude:
@@ -1989,7 +1299,7 @@ def _field_colorbar_label(
         text = f"phase({label})"
     else:
         text = f"Re({label})"
-    if show_units and units:
+    if units:
         text += f" ({f'({units})^2' if view.power else units})"
     return text
 
@@ -1998,142 +1308,16 @@ def _add_field_colorbar(fig, ax, image, **kwargs):
     """Add a compact colorbar whose orientation follows the visible field extent."""
     x0, x1 = ax.get_xlim()
     y0, y1 = ax.get_ylim()
-    x_span = abs(x1 - x0)
-    y_span = abs(y1 - y0)
-    if y_span >= x_span:
-        return fig.colorbar(
-            image,
-            ax=ax,
-            location="right",
-            fraction=0.05,
-            pad=0.04,
-            aspect=30,
-            **kwargs,
-        )
+    # A horizontal bar needs extra padding below the x-axis label.
+    vertical = abs(y1 - y0) >= abs(x1 - x0)
     return fig.colorbar(
         image,
         ax=ax,
-        location="bottom",
-        fraction=0.075,
-        # Keep the colorbar clear of the x-axis label after tight_layout().
-        pad=0.2,
-        aspect=35,
+        location="right" if vertical else "bottom",
+        fraction=0.05 if vertical else 0.075,
+        pad=0.04 if vertical else 0.2,
+        aspect=30 if vertical else 35,
         **kwargs,
-    )
-
-
-def _overlay_material_slice(
-    ax,
-    simulation,
-    *,
-    normal,
-    position,
-    origin,
-    reverse,
-    alpha,
-    core_permittivity,
-    sample_region=None,
-):
-    vertical, horizontal = _PLANE_AXES[normal]
-    origin_by_axis: dict[str, float] = dict(
-        zip(("x", "y", "z"), map(float, origin), strict=True)
-    )
-    grid = getattr(simulation.coordinates, "grid", None)
-    plot_x_edges = None
-    plot_y_edges = None
-    if grid is not None and sample_region is not None:
-        materials = simulation.materials
-        eps = (
-            np.asarray(materials.permittivity)
-            if materials is not None
-            else np.asarray(())
-        )
-        if materials is not None and eps.ndim == 3:
-            storage_axes = ("z", "y", "x")
-            selectors = []
-            for dimension, axis in enumerate(storage_axes):
-                data_origin = int(materials.origin[dimension])
-                if axis == normal:
-                    selector = int(sample_region.plane_index) - data_origin
-                    if not 0 <= selector < eps.shape[dimension]:
-                        return None
-                else:
-                    interval = sample_region.axis_interval(axis)
-                    if interval is None:
-                        return None
-                    start = int(interval.start) - data_origin
-                    stop = int(interval.stop) - data_origin
-                    if start < 0 or stop > eps.shape[dimension] or stop <= start:
-                        return None
-                    selector = slice(
-                        start,
-                        stop,
-                    )
-                selectors.append(selector)
-            eps_slice = eps[tuple(selectors)]
-        else:
-            eps_slice = None
-        vertical_interval = sample_region.axis_interval(vertical)
-        horizontal_interval = sample_region.axis_interval(horizontal)
-        if vertical_interval is None or horizontal_interval is None:
-            return None
-        x_edges = (
-            grid.axis_edges(horizontal)[
-                horizontal_interval.start : horizontal_interval.stop + 1
-            ]
-            - origin_by_axis[horizontal]
-        ) / _UM
-        y_edges = (
-            grid.axis_edges(vertical)[
-                vertical_interval.start : vertical_interval.stop + 1
-            ]
-            - origin_by_axis[vertical]
-        ) / _UM
-        extent = (x_edges[0], x_edges[-1], y_edges[0], y_edges[-1])
-        if not _edges_are_uniform(x_edges) or not _edges_are_uniform(y_edges):
-            plot_x_edges, plot_y_edges = x_edges, y_edges
-    else:
-        eps_slice = _field_eps_slice(
-            simulation, plane=normal, plane_position=float(position)
-        )
-        if eps_slice is None:
-            return None
-        shape = np.asarray(eps_slice).shape
-        metadata = simulation.coordinates
-        lengths: dict[str, float] = {
-            "x": metadata.width,
-            "y": metadata.height,
-            "z": metadata.depth,
-        }
-
-        def length(axis, fallback):
-            return float(lengths[axis] or fallback)
-
-        extent = (
-            (0.0 - origin_by_axis[horizontal]) / _UM,
-            (
-                length(horizontal, shape[1] * simulation.resolution)
-                - origin_by_axis[horizontal]
-            )
-            / _UM,
-            (0.0 - origin_by_axis[vertical]) / _UM,
-            (
-                length(vertical, shape[0] * simulation.resolution)
-                - origin_by_axis[vertical]
-            )
-            / _UM,
-        )
-    if eps_slice is None:
-        return None
-    return _draw_field_eps_overlay(
-        ax,
-        eps_slice,
-        extent=extent,
-        reverse=reverse,
-        alpha=alpha,
-        core_permittivity=core_permittivity,
-        x_edges=plot_x_edges,
-        y_edges=plot_y_edges,
     )
 
 
@@ -2183,118 +1367,146 @@ def plot_dft_field(
     if not getattr(monitor, "is_3d", False):
         raise ValueError("plot_dft_field expects a 3D plane monitor.")
     axis = str(getattr(monitor, "plane_normal", "z")).lower()
-    plane_axes = {"x": ("z", "y"), "y": ("z", "x"), "z": ("y", "x")}
-    if axis not in plane_axes:
+    if axis not in _PLANE_AXES:
         raise ValueError("DFT field monitor plane_normal must be one of x, y, or z.")
-    axis0, axis1 = plane_axes[axis]
+    axis0, axis1 = _PLANE_AXES[axis]
 
-    freqs = np.asarray(data.frequencies, dtype=float)
-    selected_frequency = (
-        freqs[int(np.clip(frequency_index, 0, max(freqs.size - 1, 0)))]
-        if frequency is None and freqs.size
-        else frequency
-    )
-    f_idx, freqs = _monitor_frequency_index(data, selected_frequency)
-
+    f_idx, freqs = _monitor_frequency_index(data, frequency, frequency_index)
     field_key = str(field)
-    coordinate_context = data.coordinates if data is not None else simulation
+    coordinate_context = data.coordinates
     plane_shape, target0, target1, sample_region = _monitor_plane_shape_and_coords(
         coordinate_context, monitor, region=sample_region
     )
-    components, vector = _dft_plane_components(data, field_key, f_idx, plane_shape)
+    components, vector = _dft_components(data, field_key, f_idx, plane_shape)
 
     if source_normalize:
         components = _normalize_dft_components(
             components, source_normalization, f_idx, freqs.size
         )
 
-    field_scale, field_units = _field_display_scale_and_units(field_key)
+    family = field_key[:1].upper()
+    field_units = {"E": "V/um", "H": "A/um"}.get(family, "")
+    field_scale = _UM if field_units else 1.0
     components = [component * field_scale for component in components]
     view = _field_view(components if vector else components[0], val=val, vector=vector)
 
     if origin is None:
         origin = _simulation_origin(coordinate_context)
-    ox, oy, oz = (float(v) for v in origin)
-    origin_by_axis = {"x": ox, "y": oy, "z": oz}
+    origin_by_axis = dict(zip("xyz", map(float, origin), strict=True))
     grid = getattr(coordinate_context, "grid", None)
-    plot_x_edges = None
-    plot_y_edges = None
-    grid_x_edges = None
-    grid_y_edges = None
-    if grid is not None:
-        interval0 = sample_region.axis_interval(axis0)
-        interval1 = sample_region.axis_interval(axis1)
-        if interval0 is None or interval1 is None:
-            raise ValueError("A 3D DFT monitor is missing a tangential grid interval.")
-        edges0 = grid.axis_edges(axis0)
-        edges1 = grid.axis_edges(axis1)
-        x_edges = (
-            edges1[interval1.start : interval1.stop + 1] - origin_by_axis[axis1]
-        ) / _UM
-        y_edges = (
-            edges0[interval0.start : interval0.stop + 1] - origin_by_axis[axis0]
-        ) / _UM
-        grid_x_edges, grid_y_edges = x_edges, y_edges
-        extent = (x_edges[0], x_edges[-1], y_edges[0], y_edges[-1])
-        if not _edges_are_uniform(x_edges) or not _edges_are_uniform(y_edges):
-            plot_x_edges, plot_y_edges = x_edges, y_edges
-    else:
-        extent = _coordinate_extent(
-            target0,
-            target1,
-            origin0=origin_by_axis[axis0],
-            origin1=origin_by_axis[axis1],
-            fallback_step=simulation.resolution,
-        )
+
+    def bounds(name: str, points: np.ndarray) -> np.ndarray:
+        if grid is not None:
+            interval = sample_region.axis_interval(name)
+            if interval is None:
+                raise ValueError(
+                    "A 3D DFT monitor is missing a tangential grid interval."
+                )
+            edges = grid.axis_edges(name)[interval.start : interval.stop + 1]
+        else:
+            # Uniform coordinates are centres. Show the outside cell faces.
+            coords = np.asarray(points, dtype=float)
+            step = np.diff(coords).mean() if coords.size > 1 else float(data.resolution)
+            edges = np.array([coords[0] - step / 2, coords[-1] + step / 2])
+        return (edges - origin_by_axis[name]) / _UM
+
+    x_edges, y_edges = bounds(axis1, target1), bounds(axis0, target0)
+    coordinates: dict[str, Any] = dict(
+        extent=(x_edges[0], x_edges[-1], y_edges[0], y_edges[-1])
+    )
+    graded = not all(map(_edges_are_uniform, (x_edges, y_edges)))
+    if graded:
+        coordinates.update(x_edges=x_edges, y_edges=y_edges)
     fig, ax = _figure_axes(ax, figsize=figsize)
     im, _ = plot_field_view(
         ax,
         view,
-        extent=extent,
         cmap=cmap,
         vmin=vmin,
         vmax=vmax,
         percentile=percentile,
         aspect="equal",
-        x_edges=plot_x_edges,
-        y_edges=plot_y_edges,
+        **coordinates,
     )
+    position = float(getattr(monitor, "plane_position", 0.0))
+
+    def overlay() -> None:
+        materials = simulation.materials
+        if materials is None:
+            return
+        eps = materials.permittivity
+        if eps.ndim != 3 or not eps.size:
+            return
+        if graded:
+            # Apply the same intervals used for the monitor image to its material crop.
+            selectors = []
+            for name, offset, count in zip(
+                "zyx", materials.origin, eps.shape, strict=True
+            ):
+                if name == axis:
+                    index = sample_region.plane_index - offset
+                    if not 0 <= index < count:
+                        return
+                    selectors.append(index)
+                else:
+                    interval = sample_region.intervals[name]
+                    start, stop = interval.start - offset, interval.stop - offset
+                    if not 0 <= start < stop <= count:
+                        return
+                    selectors.append(slice(start, stop))
+            values = physical_crop(eps[tuple(selectors)])
+            coords: dict[str, Any] = coordinates
+        else:
+            # Uniform snapshots can extend beyond the monitor. Resolve both the
+            # plane and its public extent with the same slicer used for geometry.
+            step = simulation.resolution
+            lengths = {
+                axis: getattr(simulation.coordinates, attr, None)
+                or eps.shape[_AXIS_INDEX[axis]] * step
+                for axis, attr in _DESIGN_EXTENT.items()
+            }
+            try:
+                section = extract_axis_aligned_slice(
+                    eps,
+                    axis=axis,
+                    step=step,
+                    position=position,
+                    origin=tuple(origin_by_axis.values()),
+                    lengths=lengths,
+                    unit=_UM,
+                )
+            except (ValueError, TypeError, IndexError, OverflowError):
+                return
+            values = section.values
+            coords = {"extent": section.extent}
+
+        values = np.real(values)
+        finite = values[np.isfinite(values)]
+        if not finite.size:
+            return
+        low = float(finite.min())
+        high = float(finite.max() if core_permittivity is None else core_permittivity)
+        core = values >= 0.5 * high
+        if not np.any(core):
+            return
+        shade = np.clip((values[core] - low) / max(high - low, 1e-5), 0.0, 1.0)
+        rgba = np.zeros((*values.shape, 4))
+        rgba[core, :3] = (shade if view.magnitude else 1.0 - shade)[:, None]
+        rgba[core, 3] = np.clip(float(eps_alpha), 0.0, 1.0)
+        plot_field_view(ax, rgba, cmap=None, aspect="equal", **coords)
 
     if overlay_core:
-        _overlay_material_slice(
-            ax,
-            simulation,
-            normal=axis,
-            position=float(getattr(monitor, "plane_position", 0.0)),
-            origin=origin,
-            reverse=view.magnitude,
-            alpha=eps_alpha,
-            core_permittivity=core_permittivity,
-            sample_region=sample_region if plot_x_edges is not None else None,
-        )
+        overlay()
 
-    draw_grid = bool(show_grid)
-    if draw_grid and grid_x_edges is not None and grid_y_edges is not None:
-        ax.vlines(
-            grid_x_edges,
-            grid_y_edges[0],
-            grid_y_edges[-1],
-            colors=grid_color,
-            linewidths=float(grid_linewidth),
-            alpha=float(grid_alpha),
+    if show_grid and grid is not None:
+        style: dict[str, Any] = dict(
+            colors=grid_color, linewidths=float(grid_linewidth), alpha=float(grid_alpha)
         )
-        ax.hlines(
-            grid_y_edges,
-            grid_x_edges[0],
-            grid_x_edges[-1],
-            colors=grid_color,
-            linewidths=float(grid_linewidth),
-            alpha=float(grid_alpha),
-        )
+        ax.vlines(x_edges, y_edges[0], y_edges[-1], **style)
+        ax.hlines(y_edges, x_edges[0], x_edges[-1], **style)
 
-    ax.set_xlabel(f"{axis1} (um)")
-    ax.set_ylabel(f"{axis0} (um)")
-    plane_value = float(getattr(monitor, "plane_position", 0.0)) - origin_by_axis[axis]
+    ax.set(xlabel=f"{axis1} (um)", ylabel=f"{axis0} (um)")
+    plane_value = position - origin_by_axis[axis]
     ax.set_title(f"cross section at {axis}={plane_value / _UM:.2f} (um)")
     if xlim is not None:
         ax.set_xlim(*xlim)
@@ -2306,11 +1518,7 @@ def plot_dft_field(
             ax,
             im,
             label=_field_colorbar_label(
-                field_key,
-                view,
-                display_field=display_field,
-                units=field_units,
-                show_units=show_units,
+                display_field or field_key, view, field_units if show_units else ""
             ),
             extend="max" if view.magnitude else "both",
         )
@@ -2333,16 +1541,9 @@ def _monitor_extent_um(monitor, values, *, sim=None):
             getattr(sim, "coordinate_offset", (0.0, 0.0, 0.0)), dtype=float
         ).reshape(-1)
         if start.size >= 2 and size.size >= 2:
-            return (
-                (
-                    float((start[0] - offset[0]) / 1e-6),
-                    float((start[0] + size[0] - offset[0]) / 1e-6),
-                    float((start[1] - offset[1]) / 1e-6),
-                    float((start[1] + size[1] - offset[1]) / 1e-6),
-                ),
-                "x",
-                "y",
-            )
+            bounds = np.column_stack((start[:2], start[:2] + size[:2]))
+            extent = (bounds - offset[:2, None]) / _UM
+            return tuple(map(float, extent.flat)), "x", "y"
     return (0.0, float(arr.shape[-1]), 0.0, float(arr.shape[-2])), "sample", "sample"
 
 
@@ -2375,63 +1576,61 @@ def plot_result_field(
     **_kwargs,
 ):
     """Plot saved simulation fields or a monitor DFT field."""
-    inputs = analysis_inputs(results)
-    if args:
-        first_arg = str(args[0])
-        if first_arg in results.monitors or len(args) > 1:
-            monitor_name = first_arg
-        else:
-            field_name = first_arg
     if len(args) > 1:
-        field_name = args[1]
+        monitor_name, field_name = str(args[0]), args[1]
+    elif args:
+        first = str(args[0])
+        if first in results.monitors:
+            monitor_name = first
+        else:
+            field_name = first
     monitor_name = field_monitor_name or monitor_name
     field_name = field_name or field
     frequency = f if frequency is None else frequency
     image_cmap = cmap or ("magma" if str(val).lower() == "abs^2" else "RdBu")
 
+    style: dict[str, Any] = dict(
+        ax=ax,
+        figsize=figsize,
+        cmap=image_cmap,
+        show=show,
+        colorbar=colorbar,
+        vmin=vmin,
+        vmax=vmax,
+        xlim=xlim,
+        ylim=ylim,
+    )
     if monitor_name is not None:
-        data = inputs[str(monitor_name)]
+        data = analysis_data(results, str(monitor_name))
         monitor = data.monitor_geometry
         if getattr(monitor, "is_3d", False) and data.frequencies.size:
-            dft_freqs = data.frequencies
-            if dft_freqs.size:
-                return plot_dft_field(
-                    data,
-                    field=field_name or "Ez",
-                    frequency=frequency,
-                    val=val,
-                    source_normalization=None,
-                    sample_region=results.monitors[str(monitor_name)].sample_region,
-                    ax=ax,
-                    figsize=figsize,
-                    cmap=image_cmap,
-                    show=show,
-                    vmin=vmin,
-                    vmax=vmax,
-                    xlim=xlim,
-                    ylim=ylim,
-                    show_grid=show_grid,
-                    grid_color=grid_color,
-                    grid_linewidth=grid_linewidth,
-                    grid_alpha=grid_alpha,
-                    colorbar=colorbar,
-                )
-        values, freq = _monitor_dft_values(
-            data,
-            field_name or "Ez",
-            frequency=frequency,
-            val=val,
-        )
-        extent, x_dim, y_dim = _monitor_extent_um(
-            monitor,
-            values,
-            sim=data.coordinates,
-        )
+            return plot_dft_field(
+                data,
+                field=field_name or "Ez",
+                frequency=frequency,
+                val=val,
+                sample_region=results.monitors[str(monitor_name)].sample_region,
+                show_grid=show_grid,
+                grid_color=grid_color,
+                grid_linewidth=grid_linewidth,
+                grid_alpha=grid_alpha,
+                **style,
+            )
+        index, freqs = _monitor_frequency_index(data, frequency)
+        freq = freqs[index]
+        parts, vector = _dft_components(data, str(field_name or "Ez"), index)
+        if vector and str(val).lower() not in {"abs^2", "power", "intensity"}:
+            val = "abs"
+        values = _field_view(
+            parts if vector else parts[0], val=val, vector=vector
+        ).values
+        extent, x_dim, y_dim = _monitor_extent_um(monitor, values, sim=data.coordinates)
         title = f"{field_name or 'field'} at {freq * 1e-12:g} THz"
     else:
         from beamz.analysis.adapters import to_xarray
 
-        fields = to_xarray(results)
+        inputs = analysis_inputs(results)
+        fields = to_xarray(inputs)
         if fields is None or not getattr(fields, "data_vars", None):
             raise RuntimeError("No saved fields are available to plot.")
         name = field_name or next(iter(fields.data_vars))
@@ -2442,19 +1641,11 @@ def plot_result_field(
         title = str(name)
     return _plot_image(
         values,
-        ax=ax,
-        figsize=figsize,
         extent=extent,
         xlabel=f"{x_dim} (um)",
         ylabel=f"{y_dim} (um)",
         title=title,
-        cmap=image_cmap,
-        colorbar=colorbar,
-        show=show,
-        vmin=vmin,
-        vmax=vmax,
-        xlim=xlim,
-        ylim=ylim,
+        **style,
     )
 
 
@@ -2484,69 +1675,48 @@ def plot_mode_field_components(
     else:
         axes = np.asarray(ax, dtype=object).reshape(shape)
         fig = axes.flat[0].figure
-    component_index = {name: idx for idx, name in enumerate(("Ex", "Ey", "Ez"))}
-    component_index.update({name: idx for idx, name in enumerate(("Hx", "Hy", "Hz"))})
-    grid_edges = getattr(modes, "grid_edges", None)
-    transverse_axes = getattr(modes, "transverse_axes", None)
-    neffs = []
-    for row, mode_index in enumerate(selected_modes):
-        neff = np.asarray(modes.neffs)[f_idx, mode_index]
-        neffs.append(neff)
-        for col, field_name in enumerate(fields):
-            if field_name not in component_index:
-                raise ValueError(f"Unsupported modal field component {field_name!r}.")
-            source = modes.e_fields if field_name.startswith("E") else modes.h_fields
-            values = np.asarray(source)[f_idx, mode_index, component_index[field_name]]
-            default_cmap = (
-                "RdBu"
-                if value_kind in {"real", "imag"}
-                else "twilight"
-                if value_kind == "phase"
-                else "magma"
-            )
-            raw_field = np.asarray(values)
-            field = (
-                raw_field
-                if grid_edges is not None and raw_field.ndim == len(grid_edges)
-                else np.squeeze(raw_field)
-            )
-            plot_edges = None
-            if grid_edges is not None and len(grid_edges) == field.ndim:
-                plot_edges = tuple(
-                    np.asarray(edge, dtype=float) / _UM for edge in grid_edges
+    # All modes in a solve share transverse coordinates and a colormap.
+    if not cmap:
+        cmap = {"real": "RdBu", "imag": "RdBu", "phase": "twilight"}.get(
+            value_kind, "magma"
+        )
+    edges = getattr(modes, "grid_edges", None)
+    if edges is not None:
+        edges = tuple(np.asarray(edge, dtype=float) / _UM for edge in edges)
+    names = getattr(modes, "transverse_axes", None)
+    neffs = np.asarray(modes.neffs)[f_idx, list(selected_modes)]
+    for col, name in enumerate(fields):
+        if name not in _FIELD_COMPONENTS:
+            raise ValueError(f"Unsupported modal field component {name!r}.")
+        source = modes.e_fields if name[0] == "E" else modes.h_fields
+        samples = np.asarray(source)[f_idx, :, "xyz".index(name[1])]
+        for row, mode in enumerate(selected_modes):
+            values = samples[mode]
+            if edges is None or values.ndim != len(edges):
+                values = np.squeeze(values)
+            x_edges = y_edges = None
+            xlabel = ylabel = "grid index"
+            if edges is not None and len(edges) == values.ndim in (1, 2):
+                labels = (
+                    names
+                    if names is not None and len(names) == len(edges)
+                    else ("axis 0", "axis 1")[: len(edges)]
                 )
-            if field.ndim == 2 and plot_edges is not None:
-                y_edges, x_edges = plot_edges
-                y_axis, x_axis = (
-                    tuple(transverse_axes)
-                    if transverse_axes is not None and len(transverse_axes) == 2
-                    else ("axis 0", "axis 1")
-                )
-                xlabel = f"{x_axis} (um)"
-                ylabel = f"{y_axis} (um)"
-            elif field.ndim == 1 and plot_edges is not None:
-                x_edges = plot_edges[0]
-                y_edges = np.asarray([-0.5, 0.5])
-                x_axis = (
-                    str(transverse_axes[0])
-                    if transverse_axes is not None and len(transverse_axes) == 1
-                    else "axis 0"
-                )
-                xlabel = f"{x_axis} (um)"
-                ylabel = ""
-            else:
-                x_edges = y_edges = None
-                xlabel = ylabel = "grid index"
+                x_edges = edges[-1]
+                y_edges = edges[0] if values.ndim == 2 else np.array([-0.5, 0.5])
+                xlabel = f"{labels[-1]} (um)"
+                ylabel = f"{labels[0]} (um)" if values.ndim == 2 else ""
+            axis = axes[row, col]
             plot_field_view(
-                axes[row, col],
-                field,
+                axis,
+                values,
                 val=value_kind,
-                cmap=cmap or default_cmap,
+                cmap=cmap,
                 x_edges=x_edges,
                 y_edges=y_edges,
             )
-            axes[row, col].set(
-                title=f"{field_name} mode {mode_index}, n_eff={np.real(neff):.4g}",
+            axis.set(
+                title=f"{name} mode {mode}, n_eff={np.real(neffs[row]):.4g}",
                 xlabel=xlabel,
                 ylabel=ylabel,
             )
@@ -2554,4 +1724,4 @@ def plot_mode_field_components(
     fig.tight_layout()
     if show:
         plt.show()
-    return fig, axes, np.asarray(neffs)
+    return fig, axes, neffs

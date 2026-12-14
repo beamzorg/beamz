@@ -24,12 +24,12 @@ from beamz.devices.modes.fields import (
 )
 from beamz.devices.modes.models import BoundarySpec, Grid, Materials, PmlSpec
 from beamz.devices.sources.mode_launch import (
+    _normalize_2d_launch_pair,
     _power_scale,
-    _scale_pair_for_power,
     _scale_profiles_for_power,
     _to_real_profile,
 )
-from beamz.devices.sources.planar_tfsf import _shift_component_indices_along_axis
+from beamz.devices.sources.planar_tfsf import _shifted_planes
 
 
 def _mode_plane_spec(**changes) -> ModePlaneSpec:
@@ -111,7 +111,12 @@ def test_discrete_mode_solver_receives_exact_rectilinear_transverse_edges(monkey
     monkeypatch.setattr(
         discrete_module,
         "_build_profiles",
-        lambda *_args: (profiles, indices, {"initial_power": 1.0}),
+        lambda *_args: (
+            profiles,
+            indices,
+            {k: np.ones(v.shape) for k, v in profiles.items()},
+            1.0,
+        ),
     )
 
     discrete_module.solve_beamz_mode(
@@ -224,7 +229,9 @@ def test_discrete_mode_and_solver_reject_invalid_requests(monkeypatch):
     with pytest.raises(TypeError, match="ModePlaneSpec"):
         discrete_module.solve_beamz_mode(object())  # type: ignore[arg-type]
 
-    monkeypatch.setattr(discrete_module, "solve_grid", lambda **_kwargs: object())
+    monkeypatch.setattr(
+        discrete_module, "solve_grid", lambda **_kwargs: SimpleNamespace(solver_info={})
+    )
     monkeypatch.setattr(discrete_module, "_candidate_modes", lambda *_args: [])
     with pytest.raises(ValueError, match="only 0 modes"):
         discrete_module.solve_beamz_mode(_mode_plane_spec())
@@ -232,7 +239,6 @@ def test_discrete_mode_and_solver_reject_invalid_requests(monkeypatch):
 
 def test_discrete_helpers_cover_degenerate_and_reverse_paths():
     assert discrete_module._boundary_refractive_index(np.empty((0, 0))) == 0.0
-    assert discrete_module._polarization_fraction({}, "x", None) == 1.0
     assert discrete_module._dominant_phase(np.empty(0)) == 0.0
     assert discrete_module._tukey(0, 0.2).size == 0
 
@@ -277,7 +283,9 @@ def test_negative_y_profile_build_flips_electric_components():
         name: np.ones((5, 5), dtype=np.complex128)
         for name in discrete_module._COMPONENTS
     }
-    profiles, _indices, _extra = discrete_module._build_y_profiles(fields, spec)
+    profiles, _indices, weights, _ = discrete_module._build_profiles(fields, spec)
+    for name, values in profiles.items():
+        assert weights[name].shape == values.shape
     assert all(
         np.all(values >= 0.0)
         for name, values in profiles.items()
@@ -313,7 +321,12 @@ def test_refinement_failure_preserves_seed_mode(monkeypatch, raises):
     monkeypatch.setattr(
         discrete_module,
         "_build_profiles",
-        lambda *_args: (profiles, indices, {"initial_power": 1.0}),
+        lambda *_args: (
+            profiles,
+            indices,
+            {k: np.ones(v.shape) for k, v in profiles.items()},
+            1.0,
+        ),
     )
     if raises:
 
@@ -383,7 +396,7 @@ def test_plane_helpers_cover_axes_interval_growth_and_snapping_fallback():
     assert plane_module._plane_extent_by_axis("z", 2.0, 3.0) == {"x": 2.0, "y": 3.0}
     with pytest.raises(ValueError, match="Unsupported"):
         plane_module._plane_extent_by_axis("q", 2.0, 3.0)
-    assert plane_module._ensure_min_interval(2, 2, 5, min_cells=3) == (0, 3)
+    assert plane_module.solve_interval(2, 2, 5, min_cells=3) == (0, 3)
 
     class BrokenRegion:
         def axis_coord(self, _axis):
@@ -393,7 +406,6 @@ def test_plane_helpers_cover_axes_interval_growth_and_snapping_fallback():
             raise RuntimeError("no snapped interval")
 
     local = plane_module._local_mode_plane_spec(
-        np.ones((5, 5)),
         axis="x",
         grid_shape=(5, 5, 5),
         center=(2.5, 2.5, 2.5),
@@ -404,7 +416,8 @@ def test_plane_helpers_cover_axes_interval_growth_and_snapping_fallback():
         resolution=1.0,
         snapped_region=BrokenRegion(),
     )
-    assert local["scalar_permittivity"].ndim == 2
+    assert np.ones((5, 5))[local.crop_slices].ndim == 2
+    assert local.grid_shape == (4, 4, 3)
 
 
 def _flat_tensor(nx=2, ny=2):
@@ -453,8 +466,12 @@ def test_sparse_helpers_cover_degenerate_pml_and_eigen_paths():
             dmin_pmc=(False, False),
             scale=1.0,
         )
-    assert _scipy._make_dxf(sparse, np.ones(1), (1, 2), False).shape == (2, 2)
-    assert _scipy._make_dxb(sparse, np.ones(1), (1, 2), False).shape == (2, 2)
+    assert _scipy._plane_difference(
+        sparse, np.ones(1), (1, 2), False, axis=0, forward=True
+    ).shape == (2, 2)
+    assert _scipy._plane_difference(
+        sparse, np.ones(1), (1, 2), False, axis=0, forward=False
+    ).shape == (2, 2)
 
     empty = sparse.csc_matrix((2, 2), dtype=np.complex128)
     matrix, vector, guess = _scipy._real_arpack_problem_if_close(empty, None, 1.0)
@@ -481,7 +498,9 @@ def test_sparse_helpers_cover_degenerate_pml_and_eigen_paths():
     )
     with pytest.raises(ValueError, match="not recognized"):
         _scipy._create_sfactor("q", 1.0, np.ones(2), 2, 1, True, np.ones(2), None)
-    backward = _scipy._create_sfactor_b(1.0, np.ones(4), 4, 2, False, np.ones(2), None)
+    backward = _scipy._create_sfactor(
+        "b", 1.0, np.ones(4), 4, 2, False, np.ones(2), None
+    )
     assert backward[-1] != 1.0
 
 
@@ -544,17 +563,10 @@ def test_yee_helpers_reject_degenerate_candidates_and_materials():
     assert not accepted
     assert "magnetic overlap" in diagnostics["rejection_reason"]
     assert "non-forward signed power" in diagnostics["rejection_reason"]
-    assert _yee._normalized_component_overlap(zero, zero, ("Ex",)) == 0.0
-    assert np.isinf(_yee._rms_impedance(zero))
-    electric_size = sum(zero[name].size for name in ("Ex", "Ey", "Ez"))
-    magnetic_size = sum(zero[name].size for name in ("Hx", "Hy", "Hz"))
-    assert np.isinf(
-        _yee._energy_ratio(
-            zero,
-            np.ones(electric_size),
-            np.ones(magnetic_size),
-        )
-    )
+    assert diagnostics["electric_overlap"] == diagnostics["magnetic_overlap"] == 0.0
+    for field in ("seed", "candidate"):
+        assert np.isinf(diagnostics[field + "_rms_impedance"])
+        assert np.isinf(diagnostics[field + "_energy_ratio"])
     assert np.isinf(_yee._ratio_change(np.inf, 1.0))
     with pytest.raises(ValueError, match="does not match"):
         _yee._material(np.ones((2, 2)), (slice(None),), (3,))
@@ -633,7 +645,7 @@ def test_solver_helpers_validate_inputs_and_preserve_model_instances():
     with pytest.raises(ValueError, match="finite and positive"):
         solver_module._resolve_freqs(freqs=[np.nan], wavelength=None)
     with pytest.raises(ValueError, match="normal_axis"):
-        solver_module._local_fields_to_global({}, normal_axis=3)
+        Grid((0, 1), (0, 1), normal_axis=3)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="normal_axis"):
         solver_module._field_data_arrays(
             {},
@@ -670,14 +682,17 @@ def test_source_scaling_and_index_helpers_cover_edge_paths(caplog):
     scaled = _scale_profiles_for_power(profiles, 4.0)
     np.testing.assert_array_equal(scaled["Ey"], 2.0)
     assert scaled["Ez"] is None
-    first, second = _scale_pair_for_power(np.ones(1), np.ones(1), 4.0)
+    first, second = _normalize_2d_launch_pair(np.ones(1), np.ones(1), 2.0, 1.0, 4.0)
     np.testing.assert_array_equal(first, 2.0)
     np.testing.assert_array_equal(second, 2.0)
 
-    assert _shift_component_indices_along_axis(None, "x", 1, (2, 2, 2)) is None
-    assert (
-        _shift_component_indices_along_axis(
-            (slice(None), slice(None), slice(None)), "x", 1, (2, 2, 2)
-        )
-        is None
-    )
+
+def test_shifted_planes_clip_to_component_extent():
+    shape = (2, 3, 4)
+    full = slice(None)
+    assert not _shifted_planes(None, "x", shape, 1)
+    assert not _shifted_planes((full, full, full), "x", shape, 1)
+    assert _shifted_planes((full, full, 0), "x", shape, 1) == range(2)
+    assert _shifted_planes((full, 2, full), "y", shape, 1) == range(1, 3)
+    assert _shifted_planes((1, full, full), "z", shape, 20) == range(2)
+    assert not _shifted_planes((full, full, 6), "x", shape, 2)

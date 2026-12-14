@@ -77,3 +77,9 @@ def test_beamz_sdist_owns_the_optional_cuda_sources():
         "cuda/src/**/*",
     ):
         assert f'{{ path = "{path}", format = "sdist" }}' in package_config
+
+
+def test_cuda_abi_exports_all_schema_constants_in_declaration_order():
+    constants = [name for name in vars(abi) if not name.startswith("_")]
+    assert abi.__all__ == constants
+    assert all(name.isupper() for name in constants)

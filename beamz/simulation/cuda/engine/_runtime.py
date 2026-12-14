@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 
 from beamz.devices.monitors.compiler import pack_monitor_layout
+from beamz.simulation import _cuda_abi as abi
 from beamz.simulation import backend as backends
 
 from ._capabilities import _Unsupported
@@ -45,6 +46,30 @@ def _summarize_diagnostics(diagnostics, domain_measure):
     for cross in diagnostics["sums"][6:]:
         energy = np.float32(energy + np.float32(EPS_0) * np.float32(cross))
     return float(energy) * domain_measure, float(np.max(diagnostics["max_fields"])), bool(np.all(diagnostics["finite"]))
+
+
+def _recording_prefix(specs, histories, state, *, validate: bool = True) -> tuple:
+    """Copy only completed frames and preserve their original physical times."""
+    if state is None or not specs:
+        return ()
+    if validate and len(state.recorded_counts) != len(specs):
+        raise _Unsupported("Continuation requires a compatible recorder history")
+    step = int(state.current_step)
+    prefix = []
+    for spec in specs:
+        rid, interval = spec.recorder_index, int(spec.record_interval)
+        count = step // interval
+        if validate:
+            steps = state.recorded_steps[rid][:count]
+            if count != int(state.recorded_counts[rid]) or not np.array_equal(steps, np.arange(1, count + 1) * interval):
+                raise _Unsupported("Continuation requires a complete recorder prefix")
+        for index in spec.field_buffer_indices:
+            dst, src = histories[index], state.recorded_fields[index]
+            if validate and (src.dtype != dst.dtype or src.shape[1:] != dst.shape[1:] or src.shape[0] < count):
+                raise _Unsupported("Continuation requires matching recorder frame supports")
+            dst[:count] = src[:count]
+        prefix.append(np.array(state.recorded_times[rid][:count], copy=True))
+    return tuple(prefix)
 
 
 def _recording_state(specs, histories, clocks, dt, prefix, *, checkpoint_steps=()):
@@ -174,7 +199,7 @@ class _Session:
                     temporal_reason = "temporal execution requires symmetric CPML12 without PEC"
                 elif min(min(self.packet._buffer(name).shape) for name in _FIELDS) <= 24:
                     temporal_reason = "temporal execution requires a positive interior beyond CPML12"
-            groups = tuple(self.packet.arguments[i].shape[0] for i in range(layout.source,layout.monitor,3))
+            groups = tuple(self.packet.arguments[i].shape[0] for i in layout.source_slots(abi.SOURCE_GROUP_COEFFICIENTS_INPUT))
             coincident = int(self.packet.attributes["coincident_source_group_mask"])
             temporal_sources = getattr(module, "compiled_temporal_sources", False)
             if not temporal_sources and any(count>1 and not (coincident>>i)&1 for i,count in enumerate(groups)):
@@ -288,31 +313,6 @@ class _Session:
                 if sign < 0:
                     np.negative(frame, out=frame)
 
-    def _restore_recordings(self, state):
-        self._recording_prefix = ()
-        if state is None or not self._recorder_specs:
-            return
-        step = int(state.current_step)
-        if len(state.recorded_counts) != len(self._recorder_specs):
-            raise _Unsupported("Continuation requires a compatible recorder history")
-        prefix = []
-        for spec in self._recorder_specs:
-            rid = spec.recorder_index
-            count = int(state.recorded_counts[rid])
-            indices = np.asarray(state.recorded_steps[rid])[:count]
-            times = np.asarray(state.recorded_times[rid])[:count]
-            interval = int(spec.record_interval)
-            if count != step // interval or not np.array_equal(indices, np.arange(1, count + 1) * interval):
-                raise _Unsupported("Continuation requires a complete recorder prefix")
-            for index in spec.field_buffer_indices:
-                dst = self.initial.recorded_fields[index]
-                src = np.asarray(state.recorded_fields[index])
-                if src.dtype != dst.dtype or src.shape[1:] != dst.shape[1:] or src.shape[0] < count:
-                    raise _Unsupported("Continuation requires matching recorder frame supports")
-                np.copyto(dst[:count], src[:count])
-            prefix.append(times.copy())
-        self._recording_prefix = tuple(prefix)
-
     def _reset_recording_destination(self):
         if not getattr(self, "_shared_recordings", False):
             return
@@ -393,7 +393,9 @@ class _Session:
             ):
                 raise _Unsupported(f"Explicit state {name} dtype or shape requires the CUDA interoperability binding")
         leaves = (*_graph_leaves(restored), *(getattr(restored, name) for name in _DFT))
-        self._restore_recordings(restored)
+        self._recording_prefix = _recording_prefix(
+            self._recorder_specs, self.initial.recorded_fields, restored
+        )
         self.native.restore_state(tuple(np.ascontiguousarray(value) for value in leaves),
                                   float(observation_origin), step, observation_step)
         self._completed = step
@@ -446,7 +448,8 @@ class _Session:
 
     def _observation_report(self):
         layout = self.packet._layout
-        gathers = self.packet.arguments[layout.monitor:layout.monitor + 2]
+        gathers = tuple(self.packet.arguments[layout.monitor + i]
+                        for i in (abi.MONITOR_INDICES_INPUT, abi.MONITOR_WEIGHTS_INPUT))
         return {
             "temporal_blocks": self._temporal_blocks,
             "ordinary_tail_steps": self._ordinary_tail_steps,
@@ -455,7 +458,7 @@ class _Session:
             "dft_gather_bytes": sum(value.nbytes for value in gathers),
             "dft_gather_layout": "ragged" if len(gathers[0].shape) == 2 else "rectangular",
             "source_waveform_bytes": sum(
-                self.packet.arguments[i].nbytes for i in range(layout.source + 1, layout.monitor, 3)
+                self.packet.arguments[i].nbytes for i in layout.source_slots(abi.SOURCE_GROUP_WAVEFORMS_INPUT)
             ),
         }
 
@@ -467,7 +470,7 @@ class _Session:
             self._completed = 0
             self._on_grid = True
             self._checkpoint_refs = ()
-            self._restore_recordings(None)
+            self._recording_prefix = ()
             template, resident = self.initial, False
         else:
             template, resident = self._resume(simulation, state, segment)
@@ -611,7 +614,14 @@ def _dispatch(simulation: Any = "", *, backend="auto", schedule="auto", sharding
         if backend == "auto":
             return None, _Plan(binding="jax", reason=str(error))
         raise
-    cuda = backends._CudaOptions.from_env()
+    try:
+        cuda = backends._CudaOptions.from_env()
+    except ValueError:
+        if backend != "auto":
+            raise
+        # Defer to compile_program's physics selection. It reads the same
+        # options if it selects CUDA, and ignores them for JAX-only media.
+        return None, _Plan(binding="ffi", reason="defer CUDA options until backend selection")
     if cuda.requires_ffi:
         return None, _Plan(binding="ffi", reason="explicit legacy CUDA options")
     requested = {"streamed": "ordinary", "mstep": "temporal", "auto": "auto"}[schedule]

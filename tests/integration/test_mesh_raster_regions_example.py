@@ -23,7 +23,7 @@ def _assert_material_fields_match(full, reduced):
             np.testing.assert_array_equal(expected, getattr(reduced, group_name)[name])
 
 
-def test_tiled_x_matches_full_grid():
+def test_tiled_x_matches_full_grid(monkeypatch):
     scene = Scene(
         (Material(), Material(permittivity=4.0)),
         (Object(Box((0.2, 0.2, 0.2), (0.8, 0.8, 0.8)), material_id=1),),
@@ -31,7 +31,18 @@ def test_tiled_x_matches_full_grid():
     grid = Grid.uniform((0, 0, 0), (1, 1, 1), (12, 12, 12))
     options = RasterOptions()
     full = full_rasterize(scene, grid, options=options)
+    from beamz.design.raster import _regions
+
+    compile_scene = _regions.compile_scene
+    compiled = []
+
+    def track(scene):
+        compiled.append(scene)
+        return compile_scene(scene)
+
+    monkeypatch.setattr(_regions, "compile_scene", track)
     reduced = rasterize_regions(scene, grid, options=options, tile_x_cells=3)
+    assert compiled == [scene]
     assert isinstance(reduced, RasterResult)
     assert not reduced.cache_hit
     assert reduced.scene_hash == full.scene_hash

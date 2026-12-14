@@ -8,8 +8,13 @@ import numpy as np
 
 from beamz.simulation import _cuda_abi as abi
 
-from ._capabilities import _METRICS, _Unsupported, _validate
-from ._contracts import _CPML, _DFT, _FIELDS, _YEE, _Packet
+from ..storage.material_blocks import (
+    _pack_epsilon,
+    _with_electric,
+    pack_material_blocks,
+)
+from ._capabilities import _Unsupported, _validate
+from ._contracts import _CPML, _DFT, _FIELDS, _METRICS, _YEE, _Packet
 
 _CHUNK_STEPS = 256
 _RECORDING_STAGING_BYTES = 64 << 20
@@ -55,36 +60,28 @@ def _encode_diagnostic_material(material, shape=None):
     return {"values": coefficients, "ends": ends}
 
 
-def _diagnostic_inputs(program, partition=None, *, owned=None):
-    """Lossless materials and separable Yee measures; no volume-sized weights."""
-    from beamz.lattice import component_axis_offsets_3d
-    from beamz.simulation.execute import _axis_integration_weights
+def _diagnostic_inputs(program, partition=None, *, tensor=False):
+    from beamz.simulation.execute import _axis_integration_weights, _integration_widths
 
     materials, axes = [], []
-    if owned is not None and partition is None:
-        raise ValueError("Owned diagnostic coordinates require a local partition")
-
     def region(shape):
-        if owned is None:
-            return selection
-        # The local Yee cell interval uses the staggered high sample only
-        # when the corresponding global component has it.
-        stop = hi + int(shape[dimension] > program.grid.geometry.shape_zyx[dimension])
-        return tuple(slice(lo, stop) if a == dimension else slice(None) for a in range(3))
+        if partition is None: return (slice(None),)*3
+        axis = partition.axis
+        span = partition.interval(shape[axis], owned=not tensor)
+        return (slice(None),)*axis + (span,) + (slice(None),)*(2-axis)
 
-    def measure(edges, offset, count, axis, crop):
-        widths = _axis_integration_weights(edges, offset, count)[crop[axis]]
-        if owned is not None and axis == dimension:
-            widths = np.array(widths, copy=True)
-            widths[:owned[0] - lo] = 0
-            widths[owned[1] - lo:] = 0
-        return widths
+    def measure(shape, crop, component=None):
+        axes = _integration_widths(program.grid.geometry, shape, component)
+        widths = [v[sl] for v, sl in zip(axes, crop, strict=True)]
+        if tensor and partition is not None:
+            axis = partition.axis
+            owned = partition.interval(shape[axis], owned=True)
+            local = widths[axis].copy()
+            local[:owned.start - partition.lo] = 0
+            local[owned.stop - partition.lo:] = 0
+            widths[axis] = local
+        return tuple(widths)
 
-    if partition is None:
-        selection = (slice(None),) * 3
-    else:
-        dimension, lo, hi = partition
-        selection = tuple(slice(lo, hi) if i == dimension else slice(None) for i in range(3))
     for name in _FIELDS:
         component = name.capitalize()
         shape = getattr(program.grid, component).shape
@@ -95,24 +92,18 @@ def _diagnostic_inputs(program, partition=None, *, owned=None):
                 material = np.broadcast_to(np.asarray(material), shape)
             material = material[crop]
         materials.append(_encode_diagnostic_material(material, shape if partition is None else None))
-        offsets = component_axis_offsets_3d(component)
-        axes.append(tuple(
-            measure(getattr(program.grid.geometry, axis + "_edges"), offsets[axis], count, index, crop)
-            for index, (axis, count) in enumerate(zip("zyx", shape, strict=True))
-        ))
+        axes.append(measure(shape, crop, component))
     if getattr(program.grid.material_grid, "uses_full_permittivity", False):
-        if partition is not None and owned is None:
+        if partition is not None and not tensor:
             raise _Unsupported("Native tensor diagnostics require complete local Yee supports")
-        tensor = program.grid.material_grid.yee_tensors["eps_node"]
-        crop = region(tensor.shape[1:])
-        node_widths = tuple(
-            measure(getattr(program.grid.geometry, axis + "_edges"), 0.0, count, index, crop)
-            for index, (axis, count) in enumerate(zip("zyx", tensor.shape[1:], strict=True))
-        )
-        for entry in tensor[3:6]:
+        nodes = program.grid.material_grid.yee_tensors["eps_node"]
+        crop = region(nodes.shape[1:])
+        node_widths = measure(nodes.shape[1:], crop)
+        for entry in nodes[3:6]:
             materials.append(_encode_diagnostic_material(np.asarray(entry[crop])))
             axes.append(node_widths)
-    if owned is not None and len(materials) == 9:
+    if tensor and partition is not None and len(materials) == 9:
+        selection = region(program.grid.geometry.shape_zyx)
         interpolation = tuple(
             _axis_integration_weights(
                 getattr(program.grid.geometry, "zyx"[2 - component] + "_edges"),
@@ -127,7 +118,7 @@ def _diagnostic_inputs(program, partition=None, *, owned=None):
     # Bound device partials and kernel bookkeeping before selecting a schedule.
     required = sum(a.nbytes for spec in materials for a in spec.values()) + sum(a.nbytes for weights in axes for a in weights) + (1 << 20)
     result = materials, axes, domain_measure, required + sum(a.nbytes for a in interpolation)
-    return (*result, interpolation) if owned is not None else result
+    return (*result, interpolation) if tensor and partition is not None else result
 
 
 def _coefficient_table(simulation, module):
@@ -182,7 +173,6 @@ def _compile(simulation: Any = "", module: Any = "", *, steps: int = 0, memory_b
 
 
 def _pack_electric(coeffs, state):
-    from beamz.simulation.cuda.storage.material_blocks import pack_material_blocks
     from beamz.simulation.kernels import phase_materials
 
     material = tuple(map(np.asarray, phase_materials(coeffs, 1)))
@@ -206,11 +196,7 @@ def _pack_electric(coeffs, state):
         if packed is None:
             raise ValueError("Cannot losslessly encode rectilinear electric coefficients")
         tables, codes = packed
-    return coeffs._replace(**{
-        f"e_{kind}_{axis}": value
-        for kind, values in (("decay", tables), ("source", codes))
-        for axis, value in zip("xyz", values, strict=True)
-    })
+    return _with_electric(coeffs, tables, codes)
 
 
 def _source_scatter(spec, shape, timing, component, *, index_dtype: type[np.int32] | type[np.int64] = np.int32):
@@ -420,52 +406,40 @@ def _capture(module, program, state, steps, *, minimum_recorder_chunk=1):
     return _Packet(buffers, attributes), (tensor, scatters, recorders), effects_bytes, chunk
 
 
+def _lossless_axes(grid: Any) -> frozenset[str]:
+    """Inspect each global electric support once, before partitioning."""
+    from beamz._region_array import any_nonzero
+
+    return frozenset(a for a in "xyz" if not any_nonzero(getattr(grid, "sig_" + a)))
+
+
 def _lower_coefficients(program, module, coefficient_table):
     from dataclasses import replace
 
-    import numpy as np
-
-    from beamz.const import EPS_0
-    from beamz.design.discretization import _allclose_bounded
     from beamz.simulation.compile import _elide_uniform_grid
-    from beamz.simulation.cuda.storage.material_blocks import pack_material_blocks
 
-    epsilon = []; lossless = True
+    epsilon = []
     for component, axis in zip(("Ex", "Ey", "Ez"), "xyz", strict=True):
         shape = getattr(program.grid, component).shape
         region = getattr(program.grid, "region_" + axis)
         if any(s.indices(n) != (0, n, 1) for s, n in zip(region, shape, strict=True)):
             raise _Unsupported("CUDA coefficient lowering requires complete Yee supports")
-        sigma = getattr(program.grid, "sig_" + axis)
-        lossless &= _allclose_bounded(sigma, 0, rtol=0, atol=0)
         values = getattr(program.grid, "eps_" + axis)
         if values.dtype != np.float32:
             raise _Unsupported(
                 "CUDA coefficient lowering requires explicit FP32 Yee permittivity"
             )
         epsilon.append(values if values.shape == shape else np.broadcast_to(values, shape))
-    if not lossless:
+    if len(_lossless_axes(program.grid)) != 3:
         if not getattr(module,"compiled_general_ordinary",False):
             raise _Unsupported("Installed coefficient lowering requires lossless materials")
         changes = {f"e_{kind}_{axis}": _elide_uniform_grid(getattr(program.coefficients, f"e_{kind}_{axis}")) for kind in ("decay", "source") for axis in "xyz"}
         return replace(program, coefficients=program.coefficients._replace(**changes))
-    packed = pack_material_blocks(tuple(epsilon), max_bytes=2**63 - 1, host=True)
+    packed = _pack_epsilon(tuple(epsilon), program.config.dt, coefficient_table, 2**63 - 1)
     if packed is None:
         raise ValueError("Cannot losslessly encode the epsilon tables")
-    tables, headers = packed
-    lowered = {}
-    changes = {}
-    for axis, table, codes in zip("xyz", tables, headers, strict=True):
-        key = id(table)
-        if key not in lowered:
-            lowered[key] = coefficient_table(
-                np.ascontiguousarray(table),
-                np.float32(program.config.dt),
-                np.float32(EPS_0),
-            )
-            if not np.isfinite(lowered[key]).all():
-                raise ValueError("Electric coefficients must remain finite FP32")
-            lowered[key].setflags(write=False)
-        changes["e_decay_" + axis] = lowered[key]
-        changes["e_source_" + axis] = codes
-    return replace(program, coefficients=program.coefficients._replace(**changes))
+    table, headers = packed
+    if not np.isfinite(table).all():
+        raise ValueError("Electric coefficients must remain finite FP32")
+    table.setflags(write=False)
+    return replace(program, coefficients=_with_electric(program.coefficients, (table,) * 3, headers))

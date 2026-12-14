@@ -945,3 +945,59 @@ def test_result_keeps_raw_spectra_when_a_monitor_has_no_source_reference():
     assert result.normalization_source is None
     for monitor in monitors:
         np.testing.assert_array_equal(result[monitor.name].flux, [3.0])
+
+
+def test_switching_result_sources_always_uses_the_retained_raw_spectra():
+    dt = 1e-15
+    time = np.array([0.0, dt])
+    sources = tuple(
+        bz.GaussianSource(position=(1.0, 1.0), width=0.5, signal=signal)
+        for signal in ([2.0, 0.0], [0.0, 3.0], [1.0, 1.0])
+    )
+    monitors = {}
+    for name, freq in (("quarter", 0.25 / dt), ("half", 0.5 / dt)):
+        monitor = bz.FieldMonitor(
+            center=(0.0, 0.0, 0.0), size=(0.0, 2.0, 2.0), freqs=[freq], name=name
+        )
+        monitors[name] = bz.MonitorResults(
+            monitor=monitor,
+            fields={},
+            power_history=np.empty(0),
+            power_timestamps=np.empty(0),
+            power_spectrum=np.array([36.0]),
+            dft_fields={"Ez": np.array([[6 + 3j]])},
+        )
+    raw = bz.SimulationResults(
+        metadata=SimulationMetadata(
+            dt,
+            1.0,
+            False,
+            "xy",
+            (0.0, 0.0, 0.0),
+            time,
+            2.0,
+            2.0,
+            0.0,
+            FieldMetadata((2, 2), {}),
+        ),
+        sources=sources,
+        monitors=monitors,
+    )
+    first = raw.renormalize(0)
+    second = first.renormalize(1)
+    np.testing.assert_allclose(first["quarter"].power_spectrum, [9.0])
+    np.testing.assert_allclose(second["quarter"].power_spectrum, [4.0])
+    np.testing.assert_allclose(second["quarter"].dft_fields["Ez"], [[1 - 2j]])
+    # The third waveform vanishes at the second monitor. Both monitors revert.
+    for restored in (second.renormalize(None), second.renormalize(2)):
+        assert restored.normalization_source is None
+        for name, original in monitors.items():
+            current = restored[name]
+            np.testing.assert_array_equal(
+                current.power_spectrum, original.power_spectrum
+            )
+            np.testing.assert_array_equal(
+                current.dft_fields["Ez"], original.dft_fields["Ez"]
+            )
+            assert not current.power_spectrum.flags.writeable
+            assert not current.dft_fields["Ez"].flags.writeable

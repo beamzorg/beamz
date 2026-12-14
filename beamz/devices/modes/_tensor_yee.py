@@ -16,21 +16,21 @@ import numpy as np
 from scipy import sparse
 from scipy.sparse import linalg as spla
 
+from beamz import constitutive
 from beamz.const import EPS_0, LIGHT_SPEED, MU_0
-from beamz.constitutive import (
-    electric_tensor_coefficients,
-    magnetic_tensor_coefficients,
-)
 
-from ._yee import _yee_curl_operators
+from ._yee import _E_COMPONENTS, _H_COMPONENTS, _mode_fields, _yee_curl_operators
 from ._yee import transverse_grid_metrics as transverse_metrics
 
 
 def _average(count):
-    rows = np.repeat(np.arange(count - 1), 2)
-    columns = np.column_stack((np.arange(count - 1), np.arange(1, count))).reshape(-1)
+    columns = np.arange(count - 1)
     return sparse.csc_matrix(
-        (np.full(rows.size, 0.5), (rows, columns)), shape=(count - 1, count)
+        (
+            np.full(2 * columns.size, 0.5),
+            (np.tile(columns, 2), np.concatenate((columns, columns + 1))),
+        ),
+        shape=(count - 1, count),
     )
 
 
@@ -52,46 +52,68 @@ def _extend(count, weights=None):
     return avg.tocsc()
 
 
+def _inverse_family(profiles, indices, tensors, grid, *, magnetic: bool):
+    """Factor out the material and transverse sampling shared by all beta probes."""
+    names = _H_COMPONENTS if magnetic else _E_COMPONENTS
+    nz, ny = profiles[names[0]].shape
+    site = indices[names[0]]
+    if magnetic:
+        diagonal, cross = constitutive.magnetic_tensor_coefficients(tensors)
+        if profiles["Hy"].shape != (nz, ny + 1) or profiles["Hz"].shape != (nz + 1, ny):
+            raise ValueError("Tensor magnetic profiles do not share one cell aperture")
+        if grid is not None and profiles["Ex"].shape != (nz + 1, ny + 1):
+            raise ValueError("Tensor magnetic profiles do not match the node aperture")
+        z, y, x = site
+        site = z, y, min(int(x), np.asarray(cross).shape[2] - 1)
+    else:
+        diagonal, cross = constitutive.electric_tensor_coefficients(tensors)
+    weights = (None, None) if grid is None else transverse_metrics(indices, grid)[1]
+    values = np.asarray(cross[site])
+    if values.shape != (nz, ny, 3):
+        kind = "cell" if magnetic else "node"
+        raise ValueError(f"Tensor {kind} context does not cover the mode aperture")
+    direct = []
+    for row, name in enumerate(names):
+        axis = np.asarray(diagonal[row][indices[name]])
+        if axis.shape != profiles[name].shape:
+            kind = "magnetic" if magnetic else "electric"
+            raise ValueError(f"Tensor {kind} support does not cover the mode aperture")
+        direct.append(sparse.diags(axis.ravel()))
+
+    # Nodes and cells reverse the roles of the two interpolation operators.
+    ey, ez = ny + int(magnetic), nz + int(magnetic)
+    expand = (
+        sparse.kron(sparse.eye(nz), _extend(ey, weights[1])),
+        sparse.kron(_extend(ez, weights[0]), sparse.eye(ny)),
+    )
+    shrink = (
+        sparse.kron(sparse.eye(nz), _average(ey)),
+        sparse.kron(_average(ez), sparse.eye(ny)),
+    )
+    to_site, from_site = (shrink, expand) if magnetic else (expand, shrink)
+    xy, xz, yz = (sparse.diags(v.ravel()) for v in np.moveaxis(values, -1, 0))
+    y_from_z = from_site[0] @ yz @ to_site[1]
+    z_from_y = from_site[1] @ yz @ to_site[0]
+
+    def at_beta(beta: float, spacing: float):
+        normal = np.cos(0.5 * beta * spacing) * sparse.eye(nz * ny)
+        return sparse.bmat(
+            [
+                [direct[0], normal @ xy @ to_site[0], normal @ xz @ to_site[1]],
+                [from_site[0] @ xy @ normal, direct[1], y_from_z],
+                [from_site[1] @ xz @ normal, z_from_y, direct[2]],
+            ],
+            format="csc",
+        )
+
+    return at_beta
+
+
 def inverse_operator(profiles, indices, tensors, *, beta, spacing, grid=None):
     """Assemble E <- inverse-epsilon curl(H) on an x-normal cross section."""
-    diagonal, cross = electric_tensor_coefficients(tensors)
-    nz, ny = profiles["Ex"].shape
-    averages = (None, None) if grid is None else transverse_metrics(indices, grid)[1]
-    c = np.cos(0.5 * beta * spacing)
-    to_node = (
-        c * sparse.eye(nz * ny),
-        sparse.kron(sparse.eye(nz), _extend(ny, averages[1])),
-        sparse.kron(_extend(nz, averages[0]), sparse.eye(ny)),
+    return _inverse_family(profiles, indices, tensors, grid, magnetic=False)(
+        beta, spacing
     )
-    from_node = (
-        c * sparse.eye(nz * ny),
-        sparse.kron(sparse.eye(nz), _average(ny)),
-        sparse.kron(_average(nz), sparse.eye(ny)),
-    )
-    # At a longitudinally invariant port any normal node has the same tensor.
-    node_index = indices["Ex"]
-    node_cross = np.asarray(cross[node_index])
-    if node_cross.shape != (nz, ny, 3):
-        raise ValueError("Tensor node context does not cover the mode aperture")
-    pair = {(0, 1): 0, (0, 2): 1, (1, 2): 2}
-    blocks = []
-    for row, component in enumerate(("Ex", "Ey", "Ez")):
-        line = []
-        for col in range(3):
-            if row == col:
-                values = np.asarray(diagonal[row][indices[component]])
-                if values.shape != profiles[component].shape:
-                    raise ValueError(
-                        "Tensor electric support does not cover the mode aperture"
-                    )
-                line.append(sparse.diags(values.reshape(-1)))
-            else:
-                values = node_cross[..., pair[(min(row, col), max(row, col))]].reshape(
-                    -1
-                )
-                line.append(from_node[row] @ sparse.diags(values) @ to_node[col])
-        blocks.append(line)
-    return sparse.bmat(blocks, format="csc")
 
 
 def inverse_magnetic_operator(profiles, indices, tensors, *, beta, spacing, grid=None):
@@ -102,52 +124,9 @@ def inverse_magnetic_operator(profiles, indices, tensors, *, beta, spacing, grid
     centers by transverse node-to-cell averaging, and return with the
     cell-to-node extension used by the propagation.
     """
-    diagonal, cross = magnetic_tensor_coefficients(tensors)
-    nz, ny = profiles["Hx"].shape
-    if profiles["Hy"].shape != (nz, ny + 1) or profiles["Hz"].shape != (nz + 1, ny):
-        raise ValueError("Tensor magnetic profiles do not share one cell aperture")
-    averages = (None, None)
-    if grid is not None:
-        if profiles["Ex"].shape != (nz + 1, ny + 1):
-            raise ValueError("Tensor magnetic profiles do not match the node aperture")
-        averages = transverse_metrics(indices, grid)[1]
-    c = np.cos(0.5 * beta * spacing)
-    to_cell = (
-        c * sparse.eye(nz * ny),
-        sparse.kron(sparse.eye(nz), _average(ny + 1)),
-        sparse.kron(_average(nz + 1), sparse.eye(ny)),
+    return _inverse_family(profiles, indices, tensors, grid, magnetic=True)(
+        beta, spacing
     )
-    from_cell = (
-        c * sparse.eye(nz * ny),
-        sparse.kron(sparse.eye(nz), _extend(ny + 1, averages[1])),
-        sparse.kron(_extend(nz + 1, averages[0]), sparse.eye(ny)),
-    )
-    # The Hx index selects the cells sharing its transverse position; any
-    # normal cell is equivalent at a longitudinally invariant port.
-    z_index, y_index, x_index = indices["Hx"]
-    x_index = min(int(x_index), np.asarray(cross).shape[2] - 1)
-    cell_cross = np.asarray(cross[z_index, y_index, x_index])
-    if cell_cross.shape != (nz, ny, 3):
-        raise ValueError("Tensor cell context does not cover the mode aperture")
-    pair = {(0, 1): 0, (0, 2): 1, (1, 2): 2}
-    blocks = []
-    for row, component in enumerate(("Hx", "Hy", "Hz")):
-        line = []
-        for col in range(3):
-            if row == col:
-                values = np.asarray(diagonal[row][indices[component]])
-                if values.shape != profiles[component].shape:
-                    raise ValueError(
-                        "Tensor magnetic support does not cover the mode aperture"
-                    )
-                line.append(sparse.diags(values.reshape(-1)))
-            else:
-                values = cell_cross[..., pair[(min(row, col), max(row, col))]]
-                line.append(
-                    from_cell[row] @ sparse.diags(values.reshape(-1)) @ to_cell[col]
-                )
-        blocks.append(line)
-    return sparse.bmat(blocks, format="csc")
 
 
 def refine_tensor_mode(
@@ -170,35 +149,32 @@ def refine_tensor_mode(
     (packed ``mu_hx``, ``mu_hy``, ``mu_hz`` and ``mu_cell``) adds the inverse
     permeability of the propagation; without it the medium is nonmagnetic.
     """
-    shapes = {k: np.asarray(v).shape for k, v in profiles.items()}
-    electric_names, magnetic_names = ("Ex", "Ey", "Ez"), ("Hx", "Hy", "Hz")
-    seed = np.concatenate([profiles[k].reshape(-1) for k in electric_names])
+    seed = np.concatenate([profiles[k].reshape(-1) for k in _E_COMPONENTS])
     omega_d = 2 * np.sin(0.5 * omega * dt) / dt
     target = (omega_d / LIGHT_SPEED) ** 2
     sign = float(direction_sign)
     metrics = None if grid is None else transverse_metrics(indices, grid)[0]
 
+    base_e, base_h, e_beta, h_beta = _yee_curl_operators(
+        sparse, profiles, resolution=spacing, delta=0.0, transverse_metrics=metrics
+    )
+    epsilon = _inverse_family(profiles, indices, tensors, grid, magnetic=False)
+    mu = (
+        _inverse_family(profiles, indices, magnetic_tensors, grid, magnetic=True)
+        if magnetic_tensors
+        else None
+    )
+    vacuum = (
+        None
+        if mu
+        else sparse.eye(sum(np.size(profiles[n]) for n in _H_COMPONENTS), format="csc")
+    )
+
     def solve(k, initial):
         delta = -2j * sign * np.sin(0.5 * k * spacing) / spacing
-        ce, ch, _, _ = _yee_curl_operators(
-            sparse,
-            profiles,
-            resolution=spacing,
-            delta=delta,
-            transverse_metrics=metrics,
-        )
-        inv = inverse_operator(
-            profiles, indices, tensors, beta=k, spacing=spacing, grid=grid
-        )
-        inv_mu = (
-            inverse_magnetic_operator(
-                profiles, indices, magnetic_tensors, beta=k, spacing=spacing, grid=grid
-            )
-            if magnetic_tensors
-            else sparse.eye(
-                sum(np.size(profiles[n]) for n in magnetic_names), format="csc"
-            )
-        )
+        ce, ch = base_e + delta * e_beta, base_h + delta * h_beta
+        inv = epsilon(k, spacing)
+        inv_mu = mu(k, spacing) if mu else vacuum
         op = inv @ ch @ inv_mu @ ce
         count = min(6, op.shape[0] - 2)
         values, vectors = cast(
@@ -263,13 +239,7 @@ def refine_tensor_mode(
     phase = np.angle(magnetic[np.argmax(np.abs(magnetic))])
     electric *= np.exp(-1j * phase)
     magnetic *= np.exp(-1j * phase)
-    out = {}
-    for names, vector in ((electric_names, electric), (magnetic_names, magnetic)):
-        start = 0
-        for name in names:
-            size = np.prod(shapes[name])
-            out[name] = vector[start : start + size].reshape(shapes[name])
-            start += size
+    out = _mode_fields(profiles, electric, magnetic)
     # Both first-order equations, rather than only a second-order eigen-residual.
     faraday = inv_mu @ (ce @ electric) + 1j * MU_0 * omega_d * magnetic
     ampere = inv @ (ch @ magnetic) - 1j * EPS_0 * omega_d * electric

@@ -34,6 +34,15 @@ def test_interpolation_and_hilbert_edge_cases_have_explicit_zero_behavior():
         assert abs(float(np.mean(quadrature))) < 1e-12
 
 
+def test_array_interpolation_holds_the_final_sample_for_one_tick():
+    times = np.arange(-0.5, 3.5, 0.5)
+    sampled = interpolate_time_signal([2.0, 4.0, -2.0], times, 1.0)
+    np.testing.assert_array_equal(sampled, [0.0, 2.0, 3.0, 4.0, 1.0, -2.0, -2.0, 0.0])
+    np.testing.assert_array_equal(
+        interpolate_time_signal([], times, 1.0), np.zeros_like(times)
+    )
+
+
 def test_source_waveform_sampling_supports_protocol_callable_and_arrays():
     sampled = SampledSignal(
         values=np.array([0.0, 1.0, 0.0]),

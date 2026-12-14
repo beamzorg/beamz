@@ -333,3 +333,33 @@ def test_grid_solve_rejects_invalid_options(kwargs):
     eps, x_edges, y_edges = _strip(3, 3)
     with pytest.raises((TypeError, ValueError)):
         solve_grid(eps_xx=eps, x_edges=x_edges, y_edges=y_edges, **kwargs)
+
+
+def test_sweep_reuses_metrics_and_prepares_an_independent_seed_per_solve(monkeypatch):
+    from beamz.devices.modes import solver
+
+    eps, x, y = _strip()
+    calls = []
+
+    def solve(**kwargs):
+        seed = kwargs["initial_vector"]
+        calls.append((kwargs["dlf"], kwargs["dlb"], seed.copy()))
+        seed.fill(0)
+        fields = [np.full((1, eps.size), i + 1.0) for i in range(6)]
+        return np.ones(1), fields, {}
+
+    monkeypatch.setattr(solver, "solve_diagonal_scipy_reference", solve)
+    result = solve_grid(
+        eps_xx=eps,
+        x_edges=x,
+        y_edges=y,
+        normal_axis=1,
+        freqs=[190e12, 193e12],
+        components=("Ex", "Hz", "Hy"),
+    )
+    first, second = calls
+    assert first[0] is second[0] and first[1] is second[1]
+    assert np.any(first[2])
+    np.testing.assert_array_equal(first[2], second[2])
+    for name, value in {"Ex": 1.0, "Hz": -5.0, "Hy": 6.0}.items():
+        np.testing.assert_array_equal(result.field_components[name].values, value)

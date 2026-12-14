@@ -8,6 +8,8 @@ from typing import Any, Mapping
 
 import numpy as np
 
+from beamz.simulation import _cuda_abi as abi
+
 from ._capabilities import _Unsupported
 from ._contracts import (
     _CPML,
@@ -54,17 +56,19 @@ def _resident_packet_bytes(inputs, module, layout):
     compact_indices = getattr(module, "compiled_compact_temporal_indices", False)
     aliasing = getattr(module, "compiled_immutable_aliases", False)
     seen = set()
+    starts = layout.source_slots(abi.SOURCE_GROUP_STARTS_INPUT)
+    phases_and_clocks = range(layout.monitor + abi.MONITOR_PHASE_SIN_INPUT, layout.monitor + abi.MONITOR_INPUT_COUNT)
     payload = 4
     for index, value in enumerate(inputs):
         if index in layout.deferred:
             continue
-        mutable = index in layout.zeroable or layout.monitor + 10 <= index < layout.monitor + 16
+        mutable = index in layout.zeroable or index in phases_and_clocks
         capture = (
-            (6 <= index < 12 and not value.shape)
-            or electric <= index < electric + 6
-            or index == layout.monitor
-            or (index == layout.monitor + 4 and compact_indices)
-            or (layout.source <= index < layout.monitor and (index - layout.source) % 3 == 2)
+            (abi.FIELD_COUNT <= index < 2 * abi.FIELD_COUNT and not value.shape)
+            or electric <= index < electric + abi.FIELD_COUNT
+            or index == layout.monitor + abi.MONITOR_INDICES_INPUT
+            or (index == layout.monitor + abi.MONITOR_COUNTS_INPUT and compact_indices)
+            or index in starts
         )
         key = (id(value), capture) if aliasing and not mutable else index
         if key not in seen:

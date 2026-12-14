@@ -8,13 +8,11 @@ from typing import Any
 
 import numpy as np
 
-from beamz.analysis._coordinates import monitor_plane_coordinates_3d
-from beamz.lattice import (
-    component_coordinates_2d_um,
-    component_coordinates_3d_um,
-    component_coordinates_rectilinear,
-    coordinates_in_public_frame,
-    plane_axes_3d,
+from beamz import lattice
+from beamz.analysis._coordinates import (
+    _axis_extent,
+    _component_coordinates,
+    monitor_plane_coordinates_3d,
 )
 from beamz.simulation.results import MonitorResults, SimulationResults
 
@@ -92,21 +90,6 @@ def _select_recording(results, *, monitor_name, field) -> MonitorResults:
     return matches[0]
 
 
-def _axis_extent(values, *, fallback_step):
-    coordinates = np.asarray(values, dtype=float)
-    if coordinates.size == 0:
-        raise ValueError("Recorded field coordinates are empty.")
-    step = (
-        float(np.nanmedian(np.diff(coordinates)))
-        if coordinates.size > 1
-        else float(fallback_step)
-    )
-    return (
-        float(coordinates[0] - 0.5 * step),
-        float(coordinates[-1] + 0.5 * step),
-    )
-
-
 def _video_data(results, recording, *, field, plane, index):
     metadata = results.metadata
     frames = np.asarray(recording.fields[field])
@@ -117,7 +100,6 @@ def _video_data(results, recording, *, field, plane, index):
         )
 
     offsets_um = tuple(value / _UM for value in metadata.coordinate_offset)
-    offset_by_axis = dict(zip("xyz", offsets_um, strict=True))
     resolution_um = metadata.resolution / _UM
     monitor = recording.monitor
 
@@ -128,156 +110,74 @@ def _video_data(results, recording, *, field, plane, index):
                 "a 2D line recorder cannot be exported as a field video."
             )
         normal = monitor.plane_normal
-        vertical, horizontal = plane_axes_3d(normal)
+        vertical, horizontal = lattice.plane_axes_3d(normal)
         region, coord0, coord1 = monitor_plane_coordinates_3d(
-            metadata,
-            monitor,
-            region=recording.sample_region,
+            metadata, monitor, region=recording.sample_region
         )
         if frames.shape[1:] != (coord0.size, coord1.size):
             raise ValueError(
                 f"Recorded {field!r} frame shape {frames.shape[1:]} does not match "
                 f"the monitor plane {(coord0.size, coord1.size)}."
             )
-        if region is not None and metadata.grid is not None:
-            horizontal_interval = region.axis_interval(horizontal)
-            vertical_interval = region.axis_interval(vertical)
-            assert horizontal_interval is not None and vertical_interval is not None
-            horizontal_edges = metadata.grid.axis_edges(horizontal)
-            vertical_edges = metadata.grid.axis_edges(vertical)
-            x_extent = (
-                horizontal_edges[int(horizontal_interval.start)] / _UM
-                - offset_by_axis[horizontal],
-                horizontal_edges[int(horizontal_interval.stop)] / _UM
-                - offset_by_axis[horizontal],
-            )
-            y_extent = (
-                vertical_edges[int(vertical_interval.start)] / _UM
-                - offset_by_axis[vertical],
-                vertical_edges[int(vertical_interval.stop)] / _UM
-                - offset_by_axis[vertical],
-            )
-        else:
-            x_extent = _axis_extent(
-                coord1 / _UM - offset_by_axis[horizontal],
-                fallback_step=resolution_um,
-            )
-            y_extent = _axis_extent(
-                coord0 / _UM - offset_by_axis[vertical],
-                fallback_step=resolution_um,
-            )
-        plane_position = (
-            float(region.plane_coord)
-            if region is not None
-            else float(monitor.plane_position)
-        )
-        position_um = plane_position / _UM - offset_by_axis[normal]
-        return _VideoData(
-            frames,
-            times,
-            (
-                float(x_extent[0]),
-                float(x_extent[1]),
-                float(y_extent[0]),
-                float(y_extent[1]),
-            ),
-            horizontal,
-            vertical,
-            f"{normal}={position_um:.3g} um",
-        )
 
+        offsets = dict(zip("xyz", offsets_um, strict=True))
+        bounds = []
+        for axis, coords in ((horizontal, coord1), (vertical, coord0)):
+            if metadata.grid is None:
+                values = coords / _UM - offsets[axis]
+                bounds.extend(_axis_extent(values, fallback_step=resolution_um))
+            else:
+                interval = region.axis_interval(axis)
+                assert interval is not None
+                edges = metadata.grid.axis_edges(axis)
+                bounds.extend(
+                    float(edges[i] / _UM - offsets[axis])
+                    for i in (interval.start, interval.stop)
+                )
+        position = region.plane_coord / _UM - offsets[normal]
+        label = f"{normal}={position:.3g} um"
+        return _VideoData(frames, times, tuple(bounds), horizontal, vertical, label)
+
+    dim = 3 if metadata.is_3d else 2
+    if frames.ndim != dim + 1:
+        raise ValueError(
+            f"Full-domain {dim}D frames must have rank {dim + 1}, got {frames.shape}."
+        )
     if metadata.is_3d:
-        if frames.ndim != 4:
-            raise ValueError(
-                f"Full-domain 3D frames must have rank 4, got {frames.shape}."
-            )
         normal = str(plane).lower()
         if normal not in _AXIS_INDEX:
             raise ValueError("plane must be 'x', 'y', or 'z'.")
-        frame_axis = _AXIS_INDEX[normal] + 1
-        selected_index = frames.shape[frame_axis] // 2 if index is None else int(index)
-        if not -frames.shape[frame_axis] <= selected_index < frames.shape[frame_axis]:
+        # A basic slice keeps a view into the recording, even for strided planes.
+        planes = np.moveaxis(frames, _AXIS_INDEX[normal] + 1, 0)
+        size = len(planes)
+        selected = size // 2 if index is None else int(index)
+        if not -size <= selected < size:
             raise IndexError(
-                f"index {selected_index} is outside the {normal} axis with "
-                f"length {frames.shape[frame_axis]}."
+                f"index {selected} is outside the {normal} axis with length {size}."
             )
-        selected_index %= frames.shape[frame_axis]
-        frames = np.take(frames, selected_index, axis=frame_axis)
-        local_coordinates = (
-            {
-                axis: values / _UM
-                for axis, values in component_coordinates_rectilinear(
-                    field, metadata.grid
-                ).items()
-            }
-            if metadata.grid is not None
-            else component_coordinates_3d_um(
-                field,
-                metadata.fields.grid_shape,
-                resolution_um,
-            )
-        )
-        coordinates = coordinates_in_public_frame(local_coordinates, offsets_um)
-        vertical, horizontal = plane_axes_3d(normal)
-        x_extent = _axis_extent(
-            coordinates[horizontal],
-            fallback_step=resolution_um,
-        )
-        y_extent = _axis_extent(
-            coordinates[vertical],
-            fallback_step=resolution_um,
-        )
-        position_um = coordinates[normal][selected_index]
-        return _VideoData(
-            frames,
-            times,
-            (*x_extent, *y_extent),
-            horizontal,
-            vertical,
-            f"{normal}={position_um:.3g} um",
-        )
+        selected %= size
+        frames = planes[selected]
+        vertical, horizontal = lattice.plane_axes_3d(normal)
+    else:
+        horizontal, vertical = metadata.plane_2d
 
-    if frames.ndim != 3:
-        raise ValueError(f"Full-domain 2D frames must have rank 3, got {frames.shape}.")
-    vertical, horizontal = {
-        "xy": ("y", "x"),
-        "xz": ("z", "x"),
-        "yz": ("z", "y"),
-    }[metadata.plane_2d]
-    local_coordinates = (
-        {
-            axis: values / _UM
-            for axis, values in component_coordinates_rectilinear(
-                field,
-                metadata.grid,
-                plane=metadata.plane_2d,
-                polarization=metadata.polarization_2d,
-            ).items()
-        }
-        if metadata.grid is not None
-        else component_coordinates_2d_um(
-            field,
-            metadata.fields.grid_shape,
-            resolution_um,
-            metadata.plane_2d,
-            metadata.polarization_2d,
-        )
+    local = _component_coordinates(
+        field,
+        metadata.fields.grid_shape,
+        resolution_um,
+        metadata.grid,
+        plane="" if metadata.is_3d else metadata.plane_2d,
+        polarization=metadata.polarization_2d,
+        unit=_UM,
     )
-    coordinates = coordinates_in_public_frame(local_coordinates, offsets_um)
-    x_extent = _axis_extent(
-        coordinates[horizontal],
-        fallback_step=resolution_um,
-    )
-    y_extent = _axis_extent(
-        coordinates[vertical],
-        fallback_step=resolution_um,
-    )
+    coordinates = lattice.coordinates_in_public_frame(local, offsets_um)
+    x_extent = _axis_extent(coordinates[horizontal], fallback_step=resolution_um)
+    y_extent = _axis_extent(coordinates[vertical], fallback_step=resolution_um)
+    label = None
+    if metadata.is_3d:
+        label = f"{normal}={coordinates[normal][selected]:.3g} um"
     return _VideoData(
-        frames,
-        times,
-        (*x_extent, *y_extent),
-        horizontal,
-        vertical,
+        frames, times, (*x_extent, *y_extent), horizontal, vertical, label
     )
 
 
@@ -295,8 +195,10 @@ def _color_limits(frames, cmap_limits, *, vmin, vmax):
             )
         if explicit:
             raise ValueError("Use either cmap_limits='global' or vmin/vmax, not both.")
-        limit = float(np.nanmax(np.abs(frames)))
-        if not np.isfinite(limit) or limit <= 0.0:
+        # Bound peak temporary storage to one frame for full-domain recordings.
+        peaks = [np.fmax.reduce(np.abs(frame), axis=None) for frame in frames]
+        limit = float(np.nanmax(peaks))
+        if not 0 < limit < np.inf:
             limit = 1.0
         return -limit, limit, False
     if explicit:
@@ -411,24 +313,9 @@ def save_field_video(
     if fps <= 0 or dpi <= 0:
         raise ValueError("fps and dpi must be positive integers.")
     field = str(field)
-    recording = _select_recording(
-        results,
-        monitor_name=monitor_name,
-        field=field,
-    )
-    data = _video_data(
-        results,
-        recording,
-        field=field,
-        plane=plane,
-        index=index,
-    )
-    low, high, dynamic = _color_limits(
-        data.frames,
-        cmap_limits,
-        vmin=vmin,
-        vmax=vmax,
-    )
+    recording = _select_recording(results, monitor_name=monitor_name, field=field)
+    data = _video_data(results, recording, field=field, plane=plane, index=index)
+    low, high, dynamic = _color_limits(data.frames, cmap_limits, vmin=vmin, vmax=vmax)
     if dynamic:
         low, high = _dynamic_limits(data.frames[0], vmin=low, vmax=high)
 
@@ -436,14 +323,14 @@ def save_field_video(
     if hasattr(writer_type, "isAvailable") and not writer_type.isAvailable():
         raise RuntimeError("Saving a field video requires FFmpeg to be installed.")
     output = Path(filename)
-    width = max(data.extent[1] - data.extent[0], np.finfo(float).eps)
-    height = max(data.extent[3] - data.extent[2], np.finfo(float).eps)
-    figsize = (6.0 * width / height, 6.0) if clean_visualization else (7.0, 5.5)
     if clean_visualization:
-        fig = plt.figure(figsize=figsize)
+        x0, x1, y0, y1 = data.extent
+        epsilon = np.finfo(float).eps
+        width = 6.0 * max(x1 - x0, epsilon) / max(y1 - y0, epsilon)
+        fig = plt.figure(figsize=(width, 6.0))
         ax = fig.add_axes([0, 0, 1, 1])
     else:
-        fig, ax = plt.subplots(figsize=figsize)
+        fig, ax = plt.subplots(figsize=(7.0, 5.5))
     image = ax.imshow(
         data.frames[0],
         origin="lower",
@@ -484,19 +371,15 @@ def save_field_video(
             "yuv420p",
         ],
     )
+    location = "" if data.slice_label is None else f", {data.slice_label}"
     try:
         with writer.saving(fig, str(output), dpi=dpi):
-            for frame_index, frame in enumerate(data.frames):
+            for time, frame in zip(data.times, data.frames, strict=True):
                 image.set_data(frame)
                 if dynamic:
                     image.set_clim(*_dynamic_limits(frame, vmin=vmin, vmax=vmax))
                 if not clean_visualization:
-                    location = (
-                        "" if data.slice_label is None else f", {data.slice_label}"
-                    )
-                    ax.set_title(
-                        f"{field} at t = {_format_time(data.times[frame_index])}{location}"
-                    )
+                    ax.set_title(f"{field} at t = {_format_time(time)}{location}")
                 writer.grab_frame()
     finally:
         plt.close(fig)

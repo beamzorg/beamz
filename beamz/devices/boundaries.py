@@ -3,52 +3,79 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import ClassVar
+from typing import ClassVar, cast
 
 import numpy as np
 
 from beamz.const import µm
+from beamz.devices._immutable import _wavevector
 
 BoundaryEdges = tuple[str, ...] | str
 BoundaryAxes = tuple[str, ...] | str
 _PLANAR_EDGES = ("left", "right", "top", "bottom")
 _VOLUME_EDGES = (*_PLANAR_EDGES, "front", "back")
 _AXES = ("x", "y", "z")
+_AXIS_FACES = {"x": ("left", "right"), "y": ("bottom", "top"), "z": ("front", "back")}
 
 
-def _validate_absorber_parameters(spec) -> None:
+def _normalize_absorber(spec: PML | Absorber) -> None:
     for name in ("sigma_max", "alpha_max"):
         value = getattr(spec, name)
-        if value is not None and (not np.isfinite(float(value)) or float(value) < 0):
-            raise ValueError(f"{name} must be non-negative and finite.")
-    if not np.isfinite(float(spec.kappa_max)) or float(spec.kappa_max) < 1:
+        if value is not None:
+            value = float(value)
+            if not np.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be non-negative and finite.")
+            object.__setattr__(spec, name, value)
+    kappa = float(spec.kappa_max)
+    if not np.isfinite(kappa) or kappa < 1:
         raise ValueError("kappa_max must be finite and at least 1.")
     order = float(spec.m)
     if not np.isfinite(order) or order < 1 or not order.is_integer():
         raise ValueError("m must be a positive integer.")
-    if not 0 < float(spec.target_reflection) < 1:
+    target = float(spec.target_reflection)
+    if not 0 < target < 1:
         raise ValueError("target_reflection must lie strictly between 0 and 1.")
+    if isinstance(spec, Absorber) or spec.thickness is not None:
+        thickness = float(cast(float, spec.thickness))
+        if not np.isfinite(thickness) or thickness < 0:
+            raise ValueError(
+                f"{type(spec).__name__} thickness must be a non-negative finite value."
+            )
+        object.__setattr__(spec, "thickness", thickness)
+    if isinstance(spec, PML):
+        object.__setattr__(spec, "kappa_max", kappa)
+    object.__setattr__(spec, "m", int(spec.m))
+    object.__setattr__(spec, "target_reflection", target)
+    object.__setattr__(spec, "edges", normalize_edges(spec.edges))
+
+
+def _selection(
+    values: BoundaryEdges, allowed: tuple[str, ...], name: str
+) -> BoundaryEdges:
+    if isinstance(values, str) and values.lower() == "all":
+        return "all"
+    if isinstance(values, set):
+        values = tuple(sorted(values))
+    if not isinstance(values, (list, tuple)):
+        values = (values,)
+    normalized = tuple(str(item).lower() for item in values)
+    if invalid := set(normalized).difference(allowed):
+        raise ValueError(f"Unsupported {name}: {sorted(invalid)}")
+    return normalized
 
 
 def normalize_edges(edges: BoundaryEdges) -> BoundaryEdges:
     """Validate and freeze an edge selection while retaining the ``"all"`` sentinel."""
-    if isinstance(edges, str) and edges.lower() == "all":
-        return "all"
-    values = sorted(edges) if isinstance(edges, set) else edges
-    values = values if isinstance(values, (list, tuple)) else (values,)
-    normalized = tuple(str(edge).lower() for edge in values)
-    invalid = set(normalized).difference(_VOLUME_EDGES)
-    if invalid:
-        raise ValueError(f"Unsupported boundary edges: {sorted(invalid)}")
-    return normalized
+    return _selection(edges, _VOLUME_EDGES, "boundary edges")
 
 
 def edges_for_dimension(edges: BoundaryEdges, is_3d: bool) -> tuple[str, ...]:
     """Resolve an edge selection after the compiler knows the domain dimension."""
-    resolved = _VOLUME_EDGES if edges == "all" and is_3d else _PLANAR_EDGES
-    if edges != "all":
-        resolved = tuple(edges)
-    invalid = set(resolved).difference(_VOLUME_EDGES if is_3d else _PLANAR_EDGES)
+    allowed = _VOLUME_EDGES if is_3d else _PLANAR_EDGES
+    if edges == "all":
+        return allowed
+    resolved = tuple(edges)
+    invalid = set(resolved).difference(allowed)
     if invalid:
         raise ValueError(
             f"Boundary edges {sorted(invalid)} are only available in 3D simulations."
@@ -57,7 +84,38 @@ def edges_for_dimension(edges: BoundaryEdges, is_3d: bool) -> tuple[str, ...]:
 
 
 @dataclass(frozen=True, slots=True)
-class PEC:
+class _BoundarySpec:
+    def updated_copy(self, **changes):
+        """Return a validated boundary with selected fields replaced.
+
+        Parameters
+        ----------
+        **changes : object
+            Dataclass fields to replace.
+
+        Returns
+        -------
+        Self
+            New immutable boundary specification.
+
+        Raises
+        ------
+        TypeError or ValueError
+            If a field is unknown or a replacement is invalid.
+        """
+        return replace(self, **changes)
+
+
+class _Wall(_BoundarySpec):
+    __slots__ = ()
+    edges: BoundaryEdges
+
+    def _get_edges_for_dimensionality(self, is_3d: bool) -> list[str]:
+        return list(edges_for_dimension(self.edges, bool(is_3d)))
+
+
+@dataclass(frozen=True, slots=True)
+class PEC(_Wall):
     """Request perfect-electric-conductor behavior on domain edges.
 
     Parameters
@@ -84,33 +142,9 @@ class PEC:
         object.__setattr__(self, "edges", normalize_edges(self.edges))
         object.__setattr__(self, "thickness", 0.0)
 
-    def updated_copy(self, **changes):
-        """Return a validated boundary with selected fields replaced.
-
-        Parameters
-        ----------
-        **changes : object
-            Dataclass fields to replace.
-
-        Returns
-        -------
-        PEC
-            New immutable boundary specification.
-
-        Raises
-        ------
-        TypeError or ValueError
-            If a field is unknown or a replacement is invalid.
-        """
-        return replace(self, **changes)
-
-    def _get_edges_for_dimensionality(self, is_3d):
-        """Compatibility adapter for older low-level callers."""
-        return list(edges_for_dimension(self.edges, bool(is_3d)))
-
 
 @dataclass(frozen=True, slots=True)
-class PML:
+class PML(_Wall):
     """Request a graded absorbing layer on selected domain edges.
 
     Parameters
@@ -160,52 +194,18 @@ class PML:
     target_reflection: float = 1e-6
 
     def __post_init__(self) -> None:
-        _validate_absorber_parameters(self)
-        thickness = None if self.thickness is None else float(self.thickness)
-        if thickness is not None and (not np.isfinite(thickness) or thickness < 0.0):
-            raise ValueError("PML thickness must be a non-negative finite value.")
+        _normalize_absorber(self)
         formulation = str(self.formulation).lower()
         if formulation not in {"sponge", "cpml"}:
             raise ValueError(
                 f"Unsupported boundary formulation {self.formulation!r}. "
                 "Expected one of: 'sponge', 'cpml'."
             )
-        object.__setattr__(self, "edges", normalize_edges(self.edges))
-        object.__setattr__(self, "thickness", thickness)
-        object.__setattr__(self, "sigma_max", None if self.sigma_max is None else float(self.sigma_max))  # fmt: skip
-        object.__setattr__(self, "m", int(self.m))
         object.__setattr__(self, "formulation", formulation)
-        object.__setattr__(self, "kappa_max", float(self.kappa_max))
-        object.__setattr__(self, "alpha_max", None if self.alpha_max is None else float(self.alpha_max))  # fmt: skip
-        object.__setattr__(self, "target_reflection", float(self.target_reflection))
-
-    def updated_copy(self, **changes):
-        """Return a validated boundary with selected fields replaced.
-
-        Parameters
-        ----------
-        **changes : object
-            Dataclass fields to replace.
-
-        Returns
-        -------
-        PML
-            New immutable absorbing-boundary specification.
-
-        Raises
-        ------
-        TypeError or ValueError
-            If a field is unknown or a replacement is invalid.
-        """
-        return replace(self, **changes)
-
-    def _get_edges_for_dimensionality(self, is_3d):
-        """Compatibility adapter for older low-level callers."""
-        return list(edges_for_dimension(self.edges, bool(is_3d)))
 
 
 @dataclass(frozen=True, slots=True)
-class Absorber:
+class Absorber(_Wall):
     """Request a graded-conductivity sponge on selected domain edges.
 
     Parameters
@@ -245,43 +245,11 @@ class Absorber:
     target_reflection: float = 1e-6
 
     def __post_init__(self) -> None:
-        _validate_absorber_parameters(self)
-        thickness = float(self.thickness)
-        if not np.isfinite(thickness) or thickness < 0.0:
-            raise ValueError("Absorber thickness must be a non-negative finite value.")
-        object.__setattr__(self, "edges", normalize_edges(self.edges))
-        object.__setattr__(self, "thickness", thickness)
-        object.__setattr__(self, "sigma_max", None if self.sigma_max is None else float(self.sigma_max))  # fmt: skip
-        object.__setattr__(self, "m", int(self.m))
-        object.__setattr__(self, "target_reflection", float(self.target_reflection))
-
-    def updated_copy(self, **changes):
-        """Return a validated boundary with selected fields replaced.
-
-        Parameters
-        ----------
-        **changes : object
-            Dataclass fields to replace.
-
-        Returns
-        -------
-        Absorber
-            New immutable sponge specification.
-
-        Raises
-        ------
-        TypeError or ValueError
-            If a field is unknown or a replacement is invalid.
-        """
-        return replace(self, **changes)
-
-    def _get_edges_for_dimensionality(self, is_3d):
-        """Compatibility adapter for older low-level callers."""
-        return list(edges_for_dimension(self.edges, bool(is_3d)))
+        _normalize_absorber(self)
 
 
 @dataclass(frozen=True, slots=True)
-class Periodic:
+class Periodic(_BoundarySpec):
     """Identify axes whose opposite domain faces are periodically coupled.
 
     Parameters
@@ -306,41 +274,12 @@ class Periodic:
     axes: BoundaryAxes = "all"
 
     def __post_init__(self) -> None:
-        axes = self.axes
-        if isinstance(axes, str) and axes.lower() == "all":
-            object.__setattr__(self, "axes", "all")
-            return
-        values = sorted(axes) if isinstance(axes, set) else axes
-        values = values if isinstance(values, (list, tuple)) else (values,)
-        normalized = tuple(str(axis).lower() for axis in values)
-        invalid = set(normalized).difference(_AXES)
-        if invalid:
-            raise ValueError(f"Unsupported periodic axes: {sorted(invalid)}")
+        normalized = _selection(self.axes, _AXES, "periodic axes")
         if not normalized:
             raise ValueError("Periodic axes cannot be empty.")
-        if len(set(normalized)) != len(normalized):
+        if normalized != "all" and len(set(normalized)) != len(normalized):
             raise ValueError("Periodic axes must be unique.")
         object.__setattr__(self, "axes", normalized)
-
-    def updated_copy(self, **changes):
-        """Return a validated periodic boundary with selected fields replaced.
-
-        Parameters
-        ----------
-        **changes : object
-            Dataclass fields to replace.
-
-        Returns
-        -------
-        Periodic
-            New immutable periodic-boundary specification.
-
-        Raises
-        ------
-        TypeError or ValueError
-            If a field is unknown or a replacement is invalid.
-        """
-        return replace(self, **changes)
 
 
 @dataclass(frozen=True, slots=True)
@@ -356,16 +295,10 @@ class Bloch(Periodic):
 
     def __post_init__(self) -> None:
         Periodic.__post_init__(self)
-        vector = tuple(float(k) for k in self.wavevector)
-        if len(vector) != 3 or not all(np.isfinite(k) for k in vector):
-            raise ValueError(
-                "Bloch wavevector must contain three finite values in rad/m."
-            )
+        vector = _wavevector(self.wavevector, "Bloch wavevector")
         selected = _AXES if self.axes == "all" else self.axes
         if any(
-            k != 0
-            for axis, k in zip(_AXES, vector, strict=True)
-            if axis not in selected
+            k and axis not in selected for axis, k in zip(_AXES, vector, strict=True)
         ):
             raise ValueError("Bloch wavevector must be zero outside its selected axes.")
         object.__setattr__(self, "wavevector", vector)
@@ -397,32 +330,26 @@ def bloch_wavevector(boundaries, *, is_3d: bool, plane_2d: str = "xy"):
 def bloch_storage_phases(boundaries, geometry, *, is_3d, plane_2d="xy"):
     """Compile forward seam phases in canonical storage-axis order."""
     vector = bloch_wavevector(boundaries, is_3d=is_3d, plane_2d=plane_2d)
-    axes = _AXES if is_3d else active_physical_axes(False, plane_2d)
-    grid_axes = _AXES if is_3d else ("x", "y")
-    return tuple(
-        complex(
-            np.exp(
-                1j * vector[_AXES.index(axis)] * np.ptp(geometry.axis_edges(grid_axis))
-            )
+    physical = active_physical_axes(is_3d, plane_2d)
+    phases = []
+    for axis, grid_axis in zip(physical, _AXES, strict=False):
+        k = vector[_AXES.index(axis)]
+        phases.append(
+            complex(np.exp(1j * k * np.ptp(geometry.axis_edges(grid_axis))))
+            if k
+            else 1.0
         )
-        if vector[_AXES.index(axis)] != 0
-        else 1.0
-        for axis, grid_axis in reversed(tuple(zip(axes, grid_axes, strict=True)))
-    )
+    return tuple(reversed(phases))
 
 
 def active_physical_axes(is_3d: bool, plane_2d: str = "xy") -> tuple[str, ...]:
     """Return public Cartesian axes represented by a simulation lattice."""
     if is_3d:
         return _AXES
-    try:
-        return {
-            "xy": ("x", "y"),
-            "xz": ("x", "z"),
-            "yz": ("y", "z"),
-        }[str(plane_2d).lower()]
-    except KeyError as exc:
-        raise ValueError(f"Unsupported 2D plane {plane_2d!r}.") from exc
+    plane = str(plane_2d).lower()
+    if plane not in {"xy", "xz", "yz"}:
+        raise ValueError(f"Unsupported 2D plane {plane_2d!r}.")
+    return tuple(plane)
 
 
 def periodic_storage_axes(
@@ -440,8 +367,9 @@ def periodic_storage_axes(
         raise ValueError(
             f"Periodic axes {sorted(inactive)} are not active in a {plane_2d} simulation."
         )
-    storage = ("z", "y", "x") if is_3d else tuple(reversed(physical))
-    return frozenset(storage.index(axis) for axis in requested)
+    return frozenset(
+        i for i, axis in enumerate(reversed(physical)) if axis in requested
+    )
 
 
 def validate_boundary_compatibility(
@@ -453,19 +381,15 @@ def validate_boundary_compatibility(
     periodic = periodic_storage_axes(normalized, is_3d=bool(is_3d), plane_2d=plane_2d)
     if not periodic:
         return
-    edge_pairs = (
-        (("front", "back"), ("bottom", "top"), ("left", "right"))
-        if is_3d
-        else (("bottom", "top"), ("left", "right"))
-    )
-    periodic_edges = {edge for axis in periodic for edge in edge_pairs[axis]}
-    conflicts: set[str] = set()
-    for boundary in normalized:
-        if isinstance(boundary, Periodic):
-            continue
-        conflicts.update(
-            periodic_edges.intersection(edges_for_dimension(boundary.edges, is_3d))
-        )
+    storage = "zyx" if is_3d else "yx"
+    periodic_edges = {edge for axis in periodic for edge in _AXIS_FACES[storage[axis]]}
+    conflicts = {
+        face
+        for boundary in normalized
+        if isinstance(boundary, _Wall)
+        for face in edges_for_dimension(boundary.edges, is_3d)
+        if face in periodic_edges
+    }
     if conflicts:
         raise ValueError(
             "Periodic axes cannot also use PEC, PML, or Absorber faces; "

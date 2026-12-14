@@ -8,7 +8,7 @@ mod planes;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::geometry::InterfaceAssessment;
+use crate::geometry::{InterfaceAssessment, cross};
 use crate::grid::SupportSpec;
 use crate::ownership::ResolvedExtrusions;
 use crate::{Aabb, Grid, Material, Result, Scene, SymmetricTensor};
@@ -40,20 +40,6 @@ pub enum OutputComponents {
     TwoDimensionalTe,
 }
 
-impl OutputComponents {
-    fn includes(self, component: Component) -> bool {
-        match self {
-            Self::All => true,
-            Self::TwoDimensionalTm => {
-                matches!(component, Component::Ez | Component::Hx | Component::Hy)
-            }
-            Self::TwoDimensionalTe => {
-                matches!(component, Component::Ex | Component::Ey | Component::Hz)
-            }
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct IntegrationOptions {
     pub smoothing: SmoothingMode,
@@ -81,6 +67,23 @@ impl Default for IntegrationOptions {
 }
 
 impl IntegrationOptions {
+    fn includes(&self, support: SupportSpec) -> bool {
+        use OutputComponents::{TwoDimensionalTe, TwoDimensionalTm};
+        match support {
+            SupportSpec::CELL => true,
+            SupportSpec::NODE => {
+                self.smoothing == SmoothingMode::FarjadpourFull
+                    && self.output_components != TwoDimensionalTm
+            }
+            SupportSpec::EZ | SupportSpec::HX | SupportSpec::HY => {
+                self.output_components != TwoDimensionalTe
+            }
+            SupportSpec::EX | SupportSpec::EY | SupportSpec::HZ => {
+                self.output_components != TwoDimensionalTm
+            }
+        }
+    }
+
     pub fn for_quality(quality: Quality) -> Self {
         let (minimum_depth, max_depth, fraction_error_tolerance, minimum_normal_alignment) =
             match quality {
@@ -159,33 +162,6 @@ pub struct RasterResult {
 }
 
 #[derive(Clone, Copy)]
-enum Component {
-    Ex,
-    Ey,
-    Ez,
-    Hx,
-    Hy,
-    Hz,
-    Node,
-    Cell,
-}
-
-impl Component {
-    fn support(self) -> SupportSpec {
-        match self {
-            Self::Ex => SupportSpec::EX,
-            Self::Ey => SupportSpec::EY,
-            Self::Ez => SupportSpec::EZ,
-            Self::Hx => SupportSpec::HX,
-            Self::Hy => SupportSpec::HY,
-            Self::Hz => SupportSpec::HZ,
-            Self::Node => SupportSpec::NODE,
-            Self::Cell => SupportSpec::CELL,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
 struct RasterDomain<'a> {
     scene: &'a Scene,
     index: &'a ObjectIndex,
@@ -247,6 +223,14 @@ fn resolve_candidates(
 }
 
 impl ObjectIndex {
+    fn for_scene(scene: &Scene, grid: &Grid, options: &IntegrationOptions) -> Self {
+        let resolved =
+            ResolvedExtrusions::build_with_identity(scene, !options.staircase_materials.is_empty());
+        let mut index = Self::build(resolved.as_ref().map_or(scene, |v| &v.scene), grid);
+        index.resolved = resolved;
+        index
+    }
+
     fn build(scene: &Scene, grid: &Grid) -> Self {
         let [nx, ny, nz] = grid.shape();
         let dimensions = [
@@ -341,9 +325,25 @@ struct Sample<T> {
     meta: SampleMeta,
 }
 type CellSample = Sample<Material>;
-// Volume samples use (epsilon, mu, conductivity). Projected Yee samples use
-// the requested property order, so each batch carries only three scalars.
+// Both volume averages and projected Yee samples use this order.
 type ScalarSample = Sample<[f32; 3]>;
+
+#[derive(Clone, Copy)]
+enum Property {
+    Epsilon,
+    Mu,
+    Conductivity,
+}
+
+impl Property {
+    fn tensor(self, material: &Material) -> SymmetricTensor {
+        match self {
+            Self::Epsilon => material.epsilon_r,
+            Self::Mu => material.mu_r,
+            Self::Conductivity => material.conductivity,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct SampleMeta {
@@ -417,148 +417,55 @@ fn rasterize_impl(
     }
     let index_start = Instant::now();
     let original_scene = scene;
-    let resolved =
-        ResolvedExtrusions::build_with_identity(scene, !options.staircase_materials.is_empty());
-    let mut index = ObjectIndex::build(resolved.as_ref().map_or(scene, |value| &value.scene), grid);
-    index.resolved = resolved;
+    let index = ObjectIndex::for_scene(scene, grid, options);
     let scene = index.resolved.as_ref().map_or(scene, |value| &value.scene);
     let indexing_seconds = index_start.elapsed().as_secs_f64();
     let integration_start = Instant::now();
     let mut diagnostics = DiagnosticSummary::default();
-    let epsilon_components = material_component_count(scene, |material| material.epsilon_r);
-    let mu_components = material_component_count(scene, |material| material.mu_r);
-    let conductivity_components = material_component_count(scene, |material| material.conductivity);
-    if options.smoothing == SmoothingMode::FarjadpourDiagonal
-        && [epsilon_components, mu_components, conductivity_components].contains(&6)
-    {
+    use Property::{Conductivity, Epsilon, Mu};
+    let components = [Epsilon, Mu, Conductivity]
+        .map(|property| material_component_count(scene, |material| property.tensor(material)));
+    if options.smoothing == SmoothingMode::FarjadpourDiagonal && components.contains(&6) {
         return Err(crate::RasterError::InvalidMaterial(
             "farjadpour_diagonal cannot preserve intrinsic off-diagonal material coefficients; \
              use farjadpour_full or volume smoothing"
                 .into(),
         ));
     }
-    let scalar_volume = options.smoothing == SmoothingMode::Volume
-        && epsilon_components == 1
-        && mu_components == 1
-        && conductivity_components == 1;
+    let scalar_volume = options.smoothing == SmoothingMode::Volume && components == [1; 3];
     let constant_unit_mu = !scene.materials.is_empty()
         && scene
             .materials
             .iter()
             .all(|material| material.mu_r == SymmetricTensor::isotropic(1.0));
-    let maximum_components = if options.smoothing == SmoothingMode::FarjadpourDiagonal {
-        3
-    } else {
-        6
-    };
     let domain = RasterDomain {
         scene,
         index: &index,
         grid,
         options,
     };
-    let mut epsilon = Vec::with_capacity(3);
-    let mut conductivity = Vec::with_capacity(3);
-    for component in [Component::Ex, Component::Ey, Component::Ez] {
-        if options.output_components.includes(component) {
-            if scalar_volume {
-                let mut fields = raster_scalar_tensors(
-                    domain,
-                    component,
-                    &mut diagnostics,
-                    &[|s| s.values[0], |s| s.values[2]],
-                );
-                conductivity.push(fields.pop().unwrap());
-                epsilon.push(fields.pop().unwrap());
-            } else {
-                let mut fields = raster_material_tensors(
-                    domain,
-                    component,
-                    &mut diagnostics,
-                    maximum_components,
-                    &[|s| s.values.epsilon_r, |s| s.values.conductivity],
-                );
-                conductivity.push(fields.pop().unwrap());
-                epsilon.push(fields.pop().unwrap());
-            }
-        } else {
-            epsilon.push(omitted_tensor(component, grid));
-            conductivity.push(omitted_tensor(component, grid));
-        }
-    }
-    let mut mu = Vec::with_capacity(3);
-    for component in [Component::Hx, Component::Hy, Component::Hz] {
-        if options.output_components.includes(component) {
-            if constant_unit_mu {
-                mu.push(constant_unit_tensor(
-                    component,
-                    grid,
-                    options.broadcast_uniform,
-                ));
-            } else if scalar_volume {
-                mu.push(
-                    raster_scalar_tensors(domain, component, &mut diagnostics, &[|s| s.values[1]])
-                        .pop()
-                        .unwrap(),
-                );
-            } else {
-                mu.push(
-                    raster_material_tensors(
-                        domain,
-                        component,
-                        &mut diagnostics,
-                        maximum_components,
-                        &[|s| s.values.mu_r],
-                    )
-                    .pop()
-                    .unwrap(),
-                );
-            }
-        } else {
-            mu.push(omitted_tensor(component, grid));
-        }
-    }
-    let node_epsilon = if options.smoothing == SmoothingMode::FarjadpourFull
-        && options.output_components != OutputComponents::TwoDimensionalTm
-    {
-        raster_material_tensors(
-            domain,
-            Component::Node,
+    let [[ex, sx], [ey, sy], [ez, sz]] = SupportSpec::ELECTRIC.map(|support| {
+        domain.tensors(
+            support,
             &mut diagnostics,
-            maximum_components,
-            &[|s| s.values.epsilon_r],
+            scalar_volume,
+            [Epsilon, Conductivity],
         )
-        .pop()
-        .unwrap()
-    } else {
-        omitted_tensor(Component::Node, grid)
-    };
-    let (cell_epsilon, cell_mu, cell_conductivity) = if scalar_volume {
-        let mut fields = raster_scalar_tensors(
-            domain,
-            Component::Cell,
-            &mut diagnostics,
-            &[|s| s.values[0], |s| s.values[1], |s| s.values[2]],
-        );
-        let conductivity = fields.pop().unwrap();
-        let mu = fields.pop().unwrap();
-        (fields.pop().unwrap(), mu, conductivity)
-    } else {
-        let mut fields = raster_material_tensors(
-            domain,
-            Component::Cell,
-            &mut diagnostics,
-            maximum_components,
-            &[
-                |s| s.values.epsilon_r,
-                |s| s.values.mu_r,
-                |s| s.values.conductivity,
-            ],
-        );
-        let conductivity = fields.pop().unwrap();
-        let mu = fields.pop().unwrap();
-        (fields.pop().unwrap(), mu, conductivity)
-    };
+    });
+    let mu = SupportSpec::MAGNETIC.map(|support| {
+        if constant_unit_mu && options.includes(support) {
+            return constant_unit_tensor(support, grid, options.broadcast_uniform);
+        }
+        let [field] = domain.tensors(support, &mut diagnostics, scalar_volume, [Mu]);
+        field
+    });
+    let [node_epsilon] = domain.tensors(SupportSpec::NODE, &mut diagnostics, false, [Epsilon]);
+    let [cell_epsilon, cell_mu, cell_conductivity] = domain.tensors(
+        SupportSpec::CELL,
+        &mut diagnostics,
+        scalar_volume,
+        [Epsilon, Mu, Conductivity],
+    );
     diagnostics.validation_seconds = validation_seconds;
     diagnostics.indexing_seconds = indexing_seconds;
     diagnostics.integration_seconds = integration_start.elapsed().as_secs_f64();
@@ -567,10 +474,10 @@ fn rasterize_impl(
     diagnostics.hashing_seconds = hash_start.elapsed().as_secs_f64();
     diagnostics.elapsed_seconds = start.elapsed().as_secs_f64();
     Ok(RasterResult {
-        epsilon: epsilon.try_into().unwrap(),
+        epsilon: [ex, ey, ez],
         node_epsilon,
-        mu: mu.try_into().unwrap(),
-        conductivity: conductivity.try_into().unwrap(),
+        mu,
+        conductivity: [sx, sy, sz],
         cell_epsilon,
         cell_mu,
         cell_conductivity,
@@ -619,27 +526,29 @@ fn record_diagnostics<T>(diagnostics: &mut DiagnosticSummary, samples: &[Sample<
     }
 }
 
-fn omitted_tensor(component: Component, grid: &Grid) -> TensorArray {
-    let logical_shape = component.support().logical_shape(grid);
-    TensorArray {
-        plane_ids: Vec::new(),
-        shape: [0, logical_shape[2], logical_shape[1], logical_shape[0]],
-        values: Vec::new(),
+impl TensorArray {
+    fn dense([nx, ny, nz]: [usize; 3], count: usize, values: Vec<f32>) -> Self {
+        Self {
+            shape: [count, nz, ny, nx],
+            values,
+            plane_ids: Vec::new(),
+        }
     }
 }
 
-fn constant_unit_tensor(component: Component, grid: &Grid, broadcast: bool) -> TensorArray {
-    let [nx, ny, nz] = component.support().logical_shape(grid);
-    TensorArray {
-        plane_ids: Vec::new(),
-        shape: [1, nz, ny, nx],
-        values: vec![1.0; if broadcast { 1 } else { nx * ny * nz }],
-    }
+fn omitted_tensor(component: SupportSpec, grid: &Grid) -> TensorArray {
+    TensorArray::dense(component.logical_shape(grid), 0, Vec::new())
 }
 
-fn compact_component_count(
-    samples: &[CellSample],
-    property: impl Fn(&CellSample) -> SymmetricTensor,
+fn constant_unit_tensor(component: SupportSpec, grid: &Grid, broadcast: bool) -> TensorArray {
+    let shape = component.logical_shape(grid);
+    let count = if broadcast { 1 } else { shape.iter().product() };
+    TensorArray::dense(shape, 1, vec![1.0; count])
+}
+
+fn compact_component_count<T>(
+    samples: &[Sample<T>],
+    property: impl Fn(&Sample<T>) -> SymmetricTensor,
     maximum_components: usize,
 ) -> usize {
     let mut components = 1;
@@ -722,46 +631,41 @@ pub fn interface_samples(
         material.epsilon_r = SymmetricTensor::isotropic((id + 1) as f64);
     }
     let scene = &labelled;
-    let resolved =
-        ResolvedExtrusions::build_with_identity(scene, !options.staircase_materials.is_empty());
-    let mut index = ObjectIndex::build(resolved.as_ref().map_or(scene, |v| &v.scene), grid);
-    index.resolved = resolved;
+    let index = ObjectIndex::for_scene(scene, grid, options);
     let scene = index.resolved.as_ref().map_or(scene, |v| &v.scene);
     let mut output = Vec::new();
     for (axis, (name, component)) in [
-        ("Ex", Component::Ex),
-        ("Ey", Component::Ey),
-        ("Ez", Component::Ez),
+        ("Ex", SupportSpec::EX),
+        ("Ey", SupportSpec::EY),
+        ("Ez", SupportSpec::EZ),
     ]
     .into_iter()
     .enumerate()
     {
-        if !options.output_components.includes(component) {
+        if !options.includes(component) {
             continue;
         }
-        let (_, samples) = raster_support(
-            &index,
+        let domain = RasterDomain {
+            scene,
+            index: &index,
             grid,
-            component,
             options,
-            |volume, candidates, point| {
-                let m = integrate_support_mixture(
-                    scene, &index, grid, volume, candidates, point, options,
-                );
-                match (m.uniform_owner, m.interface, m.fractions) {
-                    (None, InterfaceClass::Laminar(n), Some(f)) => {
-                        let length2: f64 = n.iter().map(|x| x * x).sum();
-                        let weight = n[axis] * n[axis] / length2;
-                        if weight > 1e-12 {
-                            Some((f, weight))
-                        } else {
-                            None
-                        }
+        };
+        let (_, samples) = raster_support(domain, component, |volume, candidates, point| {
+            let m = integrate_support_mixture(domain, volume, candidates, point);
+            match (m.uniform_owner, m.interface, m.fractions) {
+                (None, InterfaceClass::Laminar(n), Some(f)) => {
+                    let length2: f64 = n.iter().map(|x| x * x).sum();
+                    let weight = n[axis] * n[axis] / length2;
+                    if weight > 1e-12 {
+                        Some((f, weight))
+                    } else {
+                        None
                     }
-                    _ => None,
                 }
-            },
-        );
+                _ => None,
+            }
+        });
         let mut result = InterfaceSamples {
             component: name,
             indices: Vec::new(),
@@ -780,349 +684,237 @@ pub fn interface_samples(
     output
 }
 
-fn raster_scalar_tensors(
-    domain: RasterDomain<'_>,
-    component: Component,
-    diagnostics: &mut DiagnosticSummary,
-    properties: &[fn(&ScalarSample) -> f32],
-) -> Vec<TensorArray> {
-    let logical = component.support().logical_shape(domain.grid);
-    raster_scalar_layer(
-        domain,
-        component,
-        diagnostics,
-        properties,
-        logical,
-        0,
-        |volume, candidates, point| {
-            integrate_scalar(
-                domain.scene,
-                volume,
-                candidates,
-                point,
-                domain.options,
-                domain.index,
-                domain.grid,
-            )
-        },
-    )
-}
-
-fn raster_scalar_layer(
-    domain: RasterDomain<'_>,
-    component: Component,
-    diagnostics: &mut DiagnosticSummary,
-    properties: &[fn(&ScalarSample) -> f32],
-    logical: [usize; 3],
-    offset: usize,
-    sample: impl Fn(&Aabb, &[usize], [f64; 3]) -> ScalarSample + Sync,
-) -> Vec<TensorArray> {
-    let length: usize = logical.iter().product();
-    let mut fields: Vec<Vec<f32>> = properties
-        .iter()
-        .map(|_| {
-            Vec::with_capacity(if domain.options.broadcast_uniform {
-                1
-            } else {
-                length
-            })
-        })
-        .collect();
-    for begin in (0..length).step_by(65536) {
-        let end = (begin + 65536).min(length);
-        let (_, samples) = raster_support_range(
-            domain.index,
-            domain.grid,
+impl RasterDomain<'_> {
+    /// Each support is sampled once, regardless of the number of requested properties.
+    fn tensors<const N: usize>(
+        self,
+        component: SupportSpec,
+        diagnostics: &mut DiagnosticSummary,
+        scalar_volume: bool,
+        properties: [Property; N],
+    ) -> [TensorArray; N] {
+        if !self.options.includes(component) {
+            return std::array::from_fn(|_| omitted_tensor(component, self.grid));
+        }
+        let layer = RasterLayer {
+            domain: self,
             component,
-            domain.options,
-            &sample,
-            offset + begin,
-            offset + end,
-        );
-        let repeated = end - begin - samples.len();
-        record_diagnostics(diagnostics, &samples, end - begin);
-        for (values, property) in fields.iter_mut().zip(properties) {
-            if domain.options.broadcast_uniform && (values.is_empty() || values.len() < begin) {
-                let first = *values.first().unwrap_or(&property(&samples[0]));
-                if samples
-                    .iter()
-                    .all(|sample| property(sample).to_bits() == first.to_bits())
-                {
-                    if values.is_empty() {
-                        values.push(first);
-                    }
-                    continue;
-                }
-                values.resize(begin, first);
-                values.reserve_exact(length - begin);
-            }
-            if repeated > 0 {
-                values.resize(end, property(&samples[0]));
-            } else {
-                values.extend(samples.iter().map(property));
-            }
-        }
-    }
-    fields
-        .into_iter()
-        .map(|values| TensorArray {
-            plane_ids: Vec::new(),
-            shape: [1, logical[2], logical[1], logical[0]],
-            values,
-        })
-        .collect()
-}
-
-// Integrate in bounded batches, retaining only compact constitutive values.
-// Promotion is lossless: previous isotropic diagonals are duplicated and previous
-// absent off-diagonal components are zero-filled, exactly as the full-grid pass.
-fn raster_material_tensors(
-    domain: RasterDomain<'_>,
-    component: Component,
-    diagnostics: &mut DiagnosticSummary,
-    maximum_components: usize,
-    properties: &[fn(&CellSample) -> SymmetricTensor],
-) -> Vec<TensorArray> {
-    let support = component.support();
-    let [nx, ny, nz] = support.logical_shape(domain.grid);
-    let schedule = (domain.options.compact_planes
-        && domain.options.project_yee_diagonal
-        && domain.options.smoothing == SmoothingMode::FarjadpourDiagonal
-        && nz >= 8)
-        .then(|| planes::schedule(domain.scene, domain.grid, support, domain.options))
-        .flatten();
-    if let Some((layers, ids, counts)) = schedule {
-        let mut banks: Vec<planes::Bank> = (0..properties.len())
-            .map(|_| planes::Bank::default())
-            .collect();
-        let mut summary = DiagnosticSummary::default();
-        let mut discarded_bits = false;
-        for (representative, times) in layers.into_iter().zip(counts) {
-            let mut layer_diagnostics = DiagnosticSummary::default();
-            let tensors = raster_material_layer(
-                domain,
-                component,
-                &mut layer_diagnostics,
-                maximum_components,
-                properties,
-                Some(representative),
-                &mut discarded_bits,
+            properties,
+        };
+        if scalar_volume {
+            return layer.collect(
+                diagnostics,
+                None,
+                &mut false,
+                1,
+                |b, c, p| integrate_scalar(self, b, c, p),
+                scalar_tensor,
             );
-            if discarded_bits {
-                break;
+        }
+        let [nx, ny, nz] = component.logical_shape(self.grid);
+        let options = self.options;
+        let schedule = (options.compact_planes
+            && options.project_yee_diagonal
+            && options.smoothing == SmoothingMode::FarjadpourDiagonal
+            && nz >= 8)
+            .then(|| planes::schedule(self.scene, self.grid, component, options))
+            .flatten();
+        if let Some((layers, ids, counts)) = schedule {
+            let mut banks = properties.map(|_| planes::Bank::default());
+            let mut summary = DiagnosticSummary::default();
+            let mut discarded_bits = false;
+            for (representative, times) in layers.into_iter().zip(counts) {
+                let mut layer_diagnostics = DiagnosticSummary::default();
+                let tensors = layer.material(
+                    &mut layer_diagnostics,
+                    Some(representative),
+                    &mut discarded_bits,
+                );
+                if discarded_bits {
+                    break;
+                }
+                planes::accumulate(&mut summary, &layer_diagnostics, times);
+                for (bank, tensor) in banks.iter_mut().zip(tensors) {
+                    bank.add(tensor);
+                }
             }
-            planes::accumulate(&mut summary, &layer_diagnostics, times);
-            for (bank, tensor) in banks.iter_mut().zip(tensors) {
-                bank.add(tensor);
+            // A globally promoted tensor can expose bits locally below the
+            // isotropy tolerance. Evaluate the original pass in that case.
+            if !discarded_bits {
+                planes::accumulate(diagnostics, &summary, 1);
+                return banks.map(|bank| bank.finish([nz, ny, nx], &ids));
             }
         }
-        // A globally promoted tensor can expose bits locally below the
-        // isotropy tolerance. Evaluate the original pass in that case.
-        if !discarded_bits {
-            planes::accumulate(diagnostics, &summary, 1);
-            return banks
-                .into_iter()
-                .map(|bank| bank.finish([nz, ny, nx], &ids))
-                .collect();
-        }
+        layer.material(diagnostics, None, &mut false)
     }
-    raster_material_layer(
-        domain,
-        component,
-        diagnostics,
-        maximum_components,
-        properties,
-        None,
-        &mut false,
-    )
 }
 
-fn raster_material_layer(
-    domain: RasterDomain<'_>,
-    component: Component,
-    diagnostics: &mut DiagnosticSummary,
-    maximum_components: usize,
-    properties: &[fn(&CellSample) -> SymmetricTensor],
-    z: Option<usize>,
-    discarded_bits: &mut bool,
-) -> Vec<TensorArray> {
-    let RasterDomain {
-        scene,
-        index,
-        grid,
-        options,
-    } = domain;
-    let projection = match component {
-        Component::Ex | Component::Hx => Some(0),
-        Component::Ey | Component::Hy => Some(1),
-        Component::Ez | Component::Hz => Some(2),
-        _ => None,
+fn scalar_tensor(property: Property, values: &[f32; 3]) -> SymmetricTensor {
+    SymmetricTensor::isotropic(values[property as usize].into())
+}
+
+struct RasterLayer<'a, const N: usize> {
+    domain: RasterDomain<'a>,
+    component: SupportSpec,
+    properties: [Property; N],
+}
+
+impl<const N: usize> RasterLayer<'_, N> {
+    fn material(
+        &self,
+        diagnostics: &mut DiagnosticSummary,
+        z: Option<usize>,
+        discarded_bits: &mut bool,
+    ) -> [TensorArray; N] {
+        let domain = self.domain;
+        let diagonal = domain.options.smoothing == SmoothingMode::FarjadpourDiagonal;
+        let sample = |b: &Aabb, c: &[usize], p| integrate_material(domain, b, c, p);
+        let axis = match self.component {
+            SupportSpec::EX | SupportSpec::HX => Some(0),
+            SupportSpec::EY | SupportSpec::HY => Some(1),
+            SupportSpec::EZ | SupportSpec::HZ => Some(2),
+            _ => None,
+        };
+        if let Some(axis) = axis.filter(|_| diagonal && domain.options.project_yee_diagonal) {
+            let project = |b: &Aabb, c: &[usize], p| {
+                let Sample { values: m, meta } = sample(b, c, p);
+                let values = [m.epsilon_r, m.mu_r, m.conductivity].map(|t| t.0[axis] as f32);
+                ScalarSample { values, meta }
+            };
+            return self.collect(diagnostics, z, discarded_bits, 1, project, scalar_tensor);
+        }
+        self.collect(
+            diagnostics,
+            z,
+            discarded_bits,
+            if diagonal { 3 } else { 6 },
+            sample,
+            Property::tensor,
+        )
     }
-    .filter(|_| {
-        options.project_yee_diagonal && options.smoothing == SmoothingMode::FarjadpourDiagonal
-    });
-    let mut logical = component.support().logical_shape(grid);
-    let plane_size = logical[0] * logical[1];
-    let offset = z.unwrap_or(0) * plane_size;
-    if z.is_some() {
-        logical[2] = 1;
-    }
-    if let Some(axis) = projection {
-        let output: [fn(&ScalarSample) -> f32; 3] =
-            [|s| s.values[0], |s| s.values[1], |s| s.values[2]];
-        return raster_scalar_layer(
+
+    // Promotion replays deferred exceptions only if a later batch needs more planes.
+    // The sample type stays compact for scalar volumes and projected Yee sites.
+    fn collect<T: Send + Copy>(
+        &self,
+        diagnostics: &mut DiagnosticSummary,
+        z: Option<usize>,
+        discarded_bits: &mut bool,
+        maximum_components: usize,
+        sample: impl Fn(&Aabb, &[usize], [f64; 3]) -> Sample<T> + Sync,
+        tensor: impl Fn(Property, &T) -> SymmetricTensor,
+    ) -> [TensorArray; N] {
+        let Self {
             domain,
             component,
-            diagnostics,
-            &output[..properties.len()],
-            logical,
-            offset,
-            |volume, candidates, point| {
-                let (material, meta) =
-                    integrate_material(scene, volume, candidates, point, options, index, grid);
-                let cell = CellSample {
-                    values: material,
-                    meta,
-                };
-                let mut values = [0f32; 3];
-                for (output, property) in values.iter_mut().zip(properties) {
-                    *output = property(&cell).0[axis] as f32;
-                }
-                ScalarSample { values, meta }
-            },
-        );
-    }
-    let length: usize = logical.iter().product();
-    let mut fields: Vec<Vec<f32>> = properties
-        .iter()
-        .map(|_| {
-            if options.broadcast_uniform {
-                Vec::new()
-            } else {
-                vec![0.0; length]
-            }
-        })
-        .collect();
-    let mut deferred: Vec<Vec<Vec<(usize, f32)>>> = properties
-        .iter()
-        .map(|_| (0..maximum_components).map(|_| Vec::new()).collect())
-        .collect();
-    for begin in (0..length).step_by(65536) {
-        let end = (begin + 65536).min(length);
-        let (_, samples) = raster_support_range(
-            index,
-            grid,
-            component,
-            options,
-            |volume, candidates, point| {
-                let (material, meta) =
-                    integrate_material(scene, volume, candidates, point, options, index, grid);
-                CellSample {
-                    values: material,
-                    meta,
-                }
-            },
-            begin + offset,
-            end + offset,
-        );
-        let repeated = end - begin - samples.len();
-        record_diagnostics(diagnostics, &samples, end - begin);
-        for ((values, missing), property) in fields.iter_mut().zip(&mut deferred).zip(properties) {
-            // Defer allocating a volume while this property remains spatially constant.
-            // Compare discarded components too: a later heterogeneous batch may promote
-            // this compact tensor to three or six planes, including signed zero bits.
-            if values.len() < length {
-                let first = *values
-                    .first()
-                    .unwrap_or(&(property(&samples[0]).0[0] as f32));
-                if samples.iter().all(|sample| {
-                    let t = property(sample).0;
-                    (t[0] as f32).to_bits() == first.to_bits()
-                        && t[0].to_bits() == t[1].to_bits()
-                        && t[0].to_bits() == t[2].to_bits()
-                        && t[3..maximum_components].iter().all(|v| v.to_bits() == 0)
-                }) {
-                    if values.is_empty() {
-                        values.push(first);
+            properties,
+        } = *self;
+        let options = domain.options;
+        let mut logical = component.logical_shape(domain.grid);
+        let plane_size = logical[0] * logical[1];
+        let offset = z.unwrap_or(0) * plane_size;
+        if z.is_some() {
+            logical[2] = 1;
+        }
+        let length: usize = logical.iter().product();
+        let initial = if options.broadcast_uniform { 0 } else { length };
+        let mut fields = properties.map(|_| vec![0.0; initial]);
+        let mut deferred = properties.map(|_| vec![Vec::<(usize, f32)>::new(); maximum_components]);
+        for begin in (0..length).step_by(65536) {
+            let end = (begin + 65536).min(length);
+            let (_, samples) =
+                raster_support_range(domain, component, &sample, begin + offset, end + offset);
+            let repeated = end - begin - samples.len();
+            record_diagnostics(diagnostics, &samples, end - begin);
+            for ((values, missing), kind) in fields.iter_mut().zip(&mut deferred).zip(properties) {
+                let property = |s: &Sample<T>| tensor(kind, &s.values);
+                // Defer allocating a volume while this property remains spatially constant.
+                // Compare discarded components too: a later heterogeneous batch may promote
+                // this compact tensor to three or six planes, including signed zero bits.
+                if values.len() < length {
+                    let first = *values
+                        .first()
+                        .unwrap_or(&(property(&samples[0]).0[0] as f32));
+                    if samples.iter().all(|sample| {
+                        let t = property(sample).0;
+                        (t[0] as f32).to_bits() == first.to_bits()
+                            && (maximum_components == 1
+                                || (t[0].to_bits() == t[1].to_bits()
+                                    && t[0].to_bits() == t[2].to_bits()
+                                    && t[3..maximum_components].iter().all(|v| v.to_bits() == 0)))
+                    }) {
+                        if values.is_empty() {
+                            values.push(first);
+                        }
+                        continue;
                     }
-                    continue;
+                    values.resize(length, first);
                 }
-                values.resize(length, first);
-            }
-            let previous = values.len() / length;
-            let components = previous.max(compact_component_count(
-                &samples,
-                property,
-                maximum_components,
-            ));
-            values.resize(components * length, 0.0);
-            for (axis, exceptions) in missing
-                .iter_mut()
-                .enumerate()
-                .take(components)
-                .skip(previous)
-            {
-                let offset = axis * length;
-                if axis < 3 {
-                    values.copy_within(..begin, offset);
-                }
-                for (i, value) in exceptions.drain(..) {
-                    values[offset + i] = value;
-                }
-            }
-            // Keep actual rounded values for already-promoted components, even
-            // when this batch alone would pass the compact/isotropic tolerance.
-            for (axis, plane) in values.chunks_exact_mut(length).enumerate() {
-                if repeated > 0 {
-                    plane[begin..end].fill(property(&samples[0]).0[axis] as f32);
+                let previous = values.len() / length;
+                let components = if previous == maximum_components {
+                    previous
                 } else {
-                    for (value, sample) in plane[begin..end].iter_mut().zip(&samples) {
-                        *value = property(sample).0[axis] as f32;
+                    previous.max(compact_component_count(
+                        &samples,
+                        property,
+                        maximum_components,
+                    ))
+                };
+                values.resize(components * length, 0.0);
+                for (axis, exceptions) in missing
+                    .iter_mut()
+                    .enumerate()
+                    .take(components)
+                    .skip(previous)
+                {
+                    let offset = axis * length;
+                    if axis < 3 {
+                        values.copy_within(..begin, offset);
+                    }
+                    for (i, value) in exceptions.drain(..) {
+                        values[offset + i] = value;
                     }
                 }
-            }
-            // Preserve exceptional discarded bits for a possible later promotion.
-            // Usually these lists are empty, including signed-zero-free isotropy.
-            for (c, exceptions) in missing.iter_mut().enumerate().skip(components) {
-                for (i, sample) in samples.iter().enumerate() {
-                    let tensor = property(sample).0;
-                    let value = tensor[c] as f32;
-                    let default = if c < 3 { tensor[0] as f32 } else { 0.0 };
-                    if value.to_bits() != default.to_bits() {
-                        exceptions.extend((begin + i..=begin + i + repeated).map(|j| (j, value)));
+                // Keep actual rounded values for already-promoted components, even
+                // when this batch alone would pass the compact/isotropic tolerance.
+                for (axis, plane) in values.chunks_exact_mut(length).enumerate() {
+                    if repeated > 0 {
+                        plane[begin..end].fill(property(&samples[0]).0[axis] as f32);
+                    } else {
+                        for (value, sample) in plane[begin..end].iter_mut().zip(&samples) {
+                            *value = property(sample).0[axis] as f32;
+                        }
+                    }
+                }
+                // Preserve exceptional discarded bits for a possible later promotion.
+                // Usually these lists are empty, including signed-zero-free isotropy.
+                for (c, exceptions) in missing.iter_mut().enumerate().skip(components) {
+                    for (i, sample) in samples.iter().enumerate() {
+                        let tensor = property(sample).0;
+                        let value = tensor[c] as f32;
+                        let default = if c < 3 { tensor[0] as f32 } else { 0.0 };
+                        if value.to_bits() != default.to_bits() {
+                            exceptions
+                                .extend((begin + i..=begin + i + repeated).map(|j| (j, value)));
+                        }
                     }
                 }
             }
         }
+        if z.is_some() {
+            *discarded_bits |= deferred.iter().flatten().any(|entries| !entries.is_empty());
+        }
+        fields.map(|values| TensorArray::dense(logical, (values.len() / length).max(1), values))
     }
-    if z.is_some() {
-        *discarded_bits |= deferred.iter().flatten().any(|entries| !entries.is_empty());
-    }
-    fields
-        .into_iter()
-        .map(|values| TensorArray {
-            plane_ids: Vec::new(),
-            shape: [
-                (values.len() / length).max(1),
-                logical[2],
-                logical[1],
-                logical[0],
-            ],
-            values,
-        })
-        .collect()
 }
 
 fn raster_support<T: Send + Clone>(
-    index: &ObjectIndex,
-    grid: &Grid,
-    component: Component,
-    options: &IntegrationOptions,
+    domain: RasterDomain<'_>,
+    component: SupportSpec,
     integrate: impl Fn(&Aabb, &[usize], [f64; 3]) -> T + Sync,
 ) -> ([usize; 3], Vec<T>) {
-    let length = component.support().logical_shape(grid).iter().product();
-    let (shape, mut samples) =
-        raster_support_range(index, grid, component, options, integrate, 0, length);
+    let length = component.logical_shape(domain.grid).iter().product();
+    let (shape, mut samples) = raster_support_range(domain, component, integrate, 0, length);
     if samples.len() < length {
         samples.resize(length, samples[0].clone());
     }
@@ -1130,17 +922,20 @@ fn raster_support<T: Send + Clone>(
 }
 
 fn raster_support_range<T: Send + Clone>(
-    index: &ObjectIndex,
-    grid: &Grid,
-    component: Component,
-    options: &IntegrationOptions,
+    domain: RasterDomain<'_>,
+    support: SupportSpec,
     integrate: impl Fn(&Aabb, &[usize], [f64; 3]) -> T + Sync,
     begin: usize,
     end: usize,
 ) -> ([usize; 3], Vec<T>) {
-    let logical_shape = component.support().logical_shape(grid);
+    let RasterDomain {
+        index,
+        grid,
+        options,
+        ..
+    } = domain;
+    let logical_shape = support.logical_shape(grid);
     let shape_zyx = [logical_shape[2], logical_shape[1], logical_shape[0]];
-    let support = component.support();
     let periodic = options.periodic_axes.iter().any(|&axis| axis);
     if !periodic && begin < end {
         let [nx, ny, _] = logical_shape;
@@ -1249,16 +1044,14 @@ fn raster_support_range<T: Send + Clone>(
 }
 
 fn integrate_scalar(
-    scene: &Scene,
+    domain: RasterDomain<'_>,
     volume: &Aabb,
     candidates: &[usize],
     point: [f64; 3],
-    options: &IntegrationOptions,
-    index: &ObjectIndex,
-    grid: &Grid,
 ) -> ScalarSample {
-    let mixture = integrate_support_mixture(scene, index, grid, volume, candidates, point, options);
-    let [epsilon, mu, conductivity] = if let Some(owner) = mixture.uniform_owner {
+    let scene = domain.scene;
+    let mixture = integrate_support_mixture(domain, volume, candidates, point);
+    let values = if let Some(owner) = mixture.uniform_owner {
         let material = scene.materials[owner];
         [
             material.epsilon_r.0[0],
@@ -1278,48 +1071,43 @@ fn integrate_scalar(
         }
         values
     };
-    ScalarSample {
-        values: [epsilon as f32, mu as f32, conductivity as f32],
-        meta: SampleMeta {
-            error: mixture.error as f32,
-            path: mixture.path,
-            candidate_tests: mixture.candidate_tests,
-            smoothed: false,
-            fallback: None,
-        },
-    }
+    mixture.sample(values.map(|value| value as f32), false, None)
 }
 
 fn integrate_material(
-    scene: &Scene,
+    domain: RasterDomain<'_>,
     volume: &Aabb,
     candidates: &[usize],
     point: [f64; 3],
-    options: &IntegrationOptions,
-    index: &ObjectIndex,
-    grid: &Grid,
-) -> (Material, SampleMeta) {
-    let mixture = integrate_support_mixture(scene, index, grid, volume, candidates, point, options);
+) -> CellSample {
+    let scene = domain.scene;
+    let mixture = integrate_support_mixture(domain, volume, candidates, point);
     let (material, smoothed, fallback) = if let Some(owner) = mixture.uniform_owner {
         (scene.materials[owner], false, None)
     } else {
         effective_material(
             scene,
             mixture.fractions.as_ref().unwrap(),
-            options.smoothing,
+            domain.options.smoothing,
             mixture.interface,
         )
     };
-    (
-        material,
-        SampleMeta {
-            error: mixture.error as f32,
-            path: mixture.path,
-            candidate_tests: mixture.candidate_tests,
-            smoothed,
-            fallback,
-        },
-    )
+    mixture.sample(material, smoothed, fallback)
+}
+
+impl Mixture {
+    fn sample<T>(&self, values: T, smoothed: bool, fallback: Option<FallbackReason>) -> Sample<T> {
+        Sample {
+            values,
+            meta: SampleMeta {
+                error: self.error as f32,
+                path: self.path,
+                candidate_tests: self.candidate_tests,
+                smoothed,
+                fallback,
+            },
+        }
+    }
 }
 
 /// Geometry-only integration result consumed by every constitutive rule.
@@ -1347,14 +1135,17 @@ fn uniform_mixture(owner: usize, path: SamplePath, candidate_tests: u64) -> Mixt
 /// Averaging already-smoothed half supports is not harmonic averaging of the
 /// complete periodic support. Static and dispersive paths share this assembly.
 fn integrate_support_mixture(
-    scene: &Scene,
-    index: &ObjectIndex,
-    grid: &Grid,
+    domain: RasterDomain<'_>,
     volume: &Aabb,
     candidates: &[usize],
     point: [f64; 3],
-    options: &IntegrationOptions,
 ) -> Mixture {
+    let RasterDomain {
+        scene,
+        index,
+        grid,
+        options,
+    } = domain;
     let edges = [&grid.x_edges, &grid.y_edges, &grid.z_edges];
     let crosses =
         (0..3).any(|axis| options.periodic_axes[axis] && volume.min[axis] < edges[axis][0]);
@@ -1498,7 +1289,7 @@ fn staircase_mixture(
     }
     // Always check the actual point, even when adaptive volume integration
     // misses a very small metal feature containing that Yee sample.
-    let owner = owner_at(scene, candidates, point);
+    let owner = scene.owner_among(candidates.iter().copied(), point);
     let touches_metal = options.staircase_materials.iter().any(|&id| {
         owner == id
             || mixture.uniform_owner == Some(id)
@@ -1523,7 +1314,7 @@ fn integrate_mixture(
     resolved: Option<&ResolvedExtrusions>,
     local_resolutions: Option<&LocalResolutions>,
 ) -> Mixture {
-    let mut candidate_tests = candidates.len() as u64;
+    let candidate_tests = candidates.len() as u64;
     if candidates.is_empty() {
         return uniform_mixture(
             scene.background_material,
@@ -1579,7 +1370,7 @@ fn integrate_mixture(
         .iter()
         .any(|index| scene.objects[*index].geometry.surface_may_intersect(volume));
     if !surfaces {
-        let owner = owner_at(scene, candidates, volume.center());
+        let owner = scene.owner_among(candidates.iter().copied(), volume.center());
         return uniform_mixture(owner, SamplePath::Uniform, candidate_tests);
     }
     if let Some(resolved) = resolved {
@@ -1617,70 +1408,47 @@ fn integrate_mixture(
             uniform_owner: None,
         };
     }
-    if candidates.len() == 1 {
-        let object = &scene.objects[candidates[0]];
-        if let Some(overlap) = object.geometry.exact_overlap_volume(volume) {
-            let fraction = (overlap / volume.volume()).clamp(0.0, 1.0);
+    let total = volume.volume();
+    let single = if let [index] = candidates {
+        let object = &scene.objects[*index];
+        object.geometry.exact_overlap_volume(volume).map(|overlap| {
+            let fraction = (overlap / total).clamp(0.0, 1.0);
             let mut fractions = vec![0.0; scene.materials.len()];
             fractions[scene.background_material] = 1.0 - fraction;
             fractions[object.material_id] += fraction;
-            return Mixture {
-                fractions: Some(fractions),
-                interface: classify_interface(scene, volume, candidates, options, 0.0),
-                error: 0.0,
-                path: SamplePath::Exact,
-                candidate_tests,
-                uniform_owner: None,
-            };
-        }
-    }
-    if let Some((fractions, _normal, tests)) = crate::laminar::integrate(scene, volume, candidates)
-    {
-        return Mixture {
-            fractions: Some(fractions),
-            interface: classify_interface(scene, volume, candidates, options, 0.0),
-            error: 0.0,
-            path: SamplePath::Exact,
-            candidate_tests: candidate_tests + tests,
-            uniform_owner: None,
-        };
-    }
-
-    if let Some((fractions, tests)) = crate::laminar::integrate_partition(scene, volume, candidates)
-    {
-        return Mixture {
-            fractions: Some(fractions),
-            interface: classify_interface(scene, volume, candidates, options, 0.0),
-            error: 0.0,
-            path: SamplePath::Exact,
-            candidate_tests: candidate_tests + tests,
-            uniform_owner: None,
-        };
-    }
-    let mut volumes = vec![0.0; scene.materials.len()];
-    let mut estimated_error_volume = 0.0;
-    let mut adaptive_output = AdaptiveOutput {
-        accumulated: &mut volumes,
-        estimated_error_volume: &mut estimated_error_volume,
-        candidate_tests: &mut candidate_tests,
+            (fractions, 0)
+        })
+    } else {
+        None
     };
-    adaptive_integrate(
-        scene,
-        volume,
-        candidates,
-        volume.volume(),
-        0,
-        options,
-        &mut adaptive_output,
-    );
-    let total = volume.volume();
-    let fractions: Vec<f64> = volumes.iter().map(|occupied| occupied / total).collect();
-    let error = (estimated_error_volume / total).min(1.0);
+    let exact = single.or_else(|| crate::laminar::integrate(scene, volume, candidates));
+    let (fractions, path, error, candidate_tests) = if let Some((fractions, tests)) = exact {
+        (fractions, SamplePath::Exact, 0.0, candidate_tests + tests)
+    } else {
+        let mut integral = AdaptiveIntegral {
+            scene,
+            options,
+            total,
+            volumes: vec![0.0; scene.materials.len()],
+            error: 0.0,
+            candidate_tests,
+        };
+        integral.integrate(volume, candidates, 0);
+        for amount in &mut integral.volumes {
+            *amount /= total;
+        }
+        (
+            integral.volumes,
+            SamplePath::Adaptive,
+            (integral.error / total).min(1.0),
+            integral.candidate_tests,
+        )
+    };
     Mixture {
         fractions: Some(fractions),
         interface: classify_interface(scene, volume, candidates, options, error),
         error,
-        path: SamplePath::Adaptive,
+        path,
         candidate_tests,
         uniform_owner: None,
     }
@@ -1727,7 +1495,7 @@ fn classify_interface(
         }
     }
     if candidates.len() != 1 {
-        return match crate::laminar::interface_normal(scene, &evidence_volume, candidates) {
+        return match crate::laminar::classify(scene, &evidence_volume, candidates, None) {
             Some(InterfaceAssessment::Laminar(normal)) => InterfaceClass::Laminar(normal),
             Some(_) => InterfaceClass::Ambiguous(FallbackReason::MultipleOrientations),
             None => InterfaceClass::Ambiguous(FallbackReason::MultipleObjects),
@@ -1753,190 +1521,104 @@ fn interface_class(assessment: InterfaceAssessment) -> InterfaceClass {
     }
 }
 
-struct AdaptiveOutput<'a> {
-    accumulated: &'a mut [f64],
-    estimated_error_volume: &'a mut f64,
-    candidate_tests: &'a mut u64,
+struct AdaptiveIntegral<'a> {
+    scene: &'a Scene,
+    options: &'a IntegrationOptions,
+    total: f64,
+    volumes: Vec<f64>,
+    error: f64,
+    candidate_tests: u64,
 }
 
-fn adaptive_integrate(
-    scene: &Scene,
-    volume: &Aabb,
-    candidates: &[usize],
-    root_volume: f64,
-    depth: u8,
-    options: &IntegrationOptions,
-    output: &mut AdaptiveOutput<'_>,
-) {
-    let intersecting: Vec<usize> = candidates
-        .iter()
-        .copied()
-        .filter(|index| scene.objects[*index].geometry.bounds().intersects(volume))
-        .collect();
-    let has_surface = intersecting
-        .iter()
-        .any(|index| scene.objects[*index].geometry.surface_may_intersect(volume));
-    if !has_surface {
-        output.accumulated[owner_at_counted(
-            scene,
-            &intersecting,
-            volume.center(),
-            output.candidate_tests,
-        )] += volume.volume();
-        return;
-    }
-    let (mut fine, coarse) =
-        octant_material_volumes(scene, volume, &intersecting, output.candidate_tests);
-    let mut estimated_error = mixture_difference(&coarse, &fine);
-    let mut occupied = fine
-        .iter()
-        .filter(|occupied_volume| **occupied_volume > 32.0 * f64::EPSILON * volume.volume())
-        .count();
-    if occupied <= 1 {
-        estimated_error = mixture_difference(&coarse, &fine);
-        // A surface is known to cross this node. Agreement on one owner can be
-        // aliasing rather than convergence, so force refinement. At the depth
-        // limit only these aliased nodes pay for a denser estimate.
-        if estimated_error <= 256.0 * f64::EPSILON * volume.volume() {
-            estimated_error = volume.volume();
-        }
-    }
-    let at_depth_limit = depth >= options.max_depth;
-    if at_depth_limit && occupied <= 1 {
-        fine = if options.max_depth == 0 {
-            sparse_stratified_material_volumes(scene, volume, &intersecting, output.candidate_tests)
-        } else {
-            stratified_material_volumes(scene, volume, &intersecting, 3, output.candidate_tests)
-        };
-        estimated_error = mixture_difference(&coarse, &fine);
-        occupied = fine
+impl AdaptiveIntegral<'_> {
+    fn integrate(&mut self, volume: &Aabb, candidates: &[usize], depth: u8) {
+        let scene = self.scene;
+        let intersecting: Vec<_> = candidates
             .iter()
-            .filter(|occupied_volume| **occupied_volume > 32.0 * f64::EPSILON * volume.volume())
-            .count();
-        if occupied <= 1 {
-            estimated_error = volume.volume();
+            .copied()
+            .filter(|&i| scene.objects[i].geometry.bounds().intersects(volume))
+            .collect();
+        let size = volume.volume();
+        let mut owner = |point| {
+            self.candidate_tests += intersecting.len() as u64;
+            scene.owner_among(intersecting.iter().copied(), point)
+        };
+        let center = owner(volume.center());
+        if !intersecting
+            .iter()
+            .any(|&i| scene.objects[i].geometry.surface_may_intersect(volume))
+        {
+            self.volumes[center] += size;
+            return;
         }
-    }
-    if at_depth_limit
-        || (depth >= options.minimum_depth
-            && estimated_error / root_volume <= options.fraction_error_tolerance)
-    {
-        for (target, occupied_volume) in output.accumulated.iter_mut().zip(fine) {
-            *target += occupied_volume;
+
+        let mut fine = vec![0.0; self.volumes.len()];
+        for child in 0..8 {
+            fine[owner(volume.child(child).center())] += size / 8.0;
         }
-        *output.estimated_error_volume += estimated_error;
-        return;
-    }
-    for child in 0..8 {
-        adaptive_integrate(
-            scene,
-            &volume.child(child),
-            &intersecting,
-            root_volume,
-            depth + 1,
-            options,
-            output,
-        );
-    }
-}
-
-fn octant_material_volumes(
-    scene: &Scene,
-    volume: &Aabb,
-    candidates: &[usize],
-    candidate_tests: &mut u64,
-) -> (Vec<f64>, Vec<f64>) {
-    let mut all = vec![0.0; scene.materials.len()];
-    // A checkerboard subset of the octants aliases any geometry extruded
-    // along an axis: both histograms then agree identically, regardless of
-    // accuracy. Compare with the independent parent-center estimate instead.
-    let mut coarse = vec![0.0; scene.materials.len()];
-    coarse[owner_at_counted(scene, candidates, volume.center(), candidate_tests)] = volume.volume();
-    for child in 0_usize..8 {
-        let owner = owner_at_counted(
-            scene,
-            candidates,
-            volume.child(child).center(),
-            candidate_tests,
-        );
-        all[owner] += volume.volume() / 8.0;
-    }
-    (all, coarse)
-}
-
-fn stratified_material_volumes(
-    scene: &Scene,
-    volume: &Aabb,
-    candidates: &[usize],
-    divisions: usize,
-    candidate_tests: &mut u64,
-) -> Vec<f64> {
-    let mut result = vec![0.0; scene.materials.len()];
-    let sample_count = divisions.pow(3) as f64;
-    let sample_volume = volume.volume() / sample_count;
-    let width: [f64; 3] = std::array::from_fn(|axis| volume.max[axis] - volume.min[axis]);
-    for z in 0..divisions {
-        for y in 0..divisions {
-            for x in 0..divisions {
-                let indices = [x, y, z];
-                let point = std::array::from_fn(|axis| {
-                    volume.min[axis] + (indices[axis] as f64 + 0.5) * width[axis] / divisions as f64
-                });
-                result[owner_at_counted(scene, candidates, point, candidate_tests)] +=
-                    sample_volume;
+        let limit = depth >= self.options.max_depth;
+        let uniform = |histogram: &[f64]| {
+            histogram
+                .iter()
+                .filter(|&&v| v > 32.0 * f64::EPSILON * size)
+                .nth(1)
+                .is_none()
+        };
+        let mut error = center_error(&fine, center, size);
+        // A single owner despite a crossing surface can indicate aliasing.
+        // Force refinement on agreement, and resample only at the depth limit.
+        if uniform(&fine) {
+            if limit {
+                fine.fill(0.0);
+                let count = if depth == 0 { 9 } else { 27 };
+                // The fast preset uses a Latin pattern covering all three strata
+                // along each axis, while deeper presets use the full 3x3x3 grid.
+                for i in 0..count {
+                    let x = i % 3;
+                    let y = i / 3 % 3;
+                    let z = if count == 9 { (x + y) % 3 } else { i / 9 };
+                    let point = std::array::from_fn(|a| {
+                        let width = volume.max[a] - volume.min[a];
+                        volume.min[a] + ([x, y, z][a] as f64 + 0.5) * width / 3.0
+                    });
+                    fine[owner(point)] += size / count as f64;
+                }
+                error = if uniform(&fine) {
+                    size
+                } else {
+                    center_error(&fine, center, size)
+                };
+            } else if error <= 256.0 * f64::EPSILON * size {
+                error = size;
             }
         }
+        if limit
+            || (depth >= self.options.minimum_depth
+                && error / self.total <= self.options.fraction_error_tolerance)
+        {
+            for (target, amount) in self.volumes.iter_mut().zip(fine) {
+                *target += amount;
+            }
+            self.error += error;
+            return;
+        }
+        for child in 0..8 {
+            self.integrate(&volume.child(child), &intersecting, depth + 1);
+        }
     }
-    result
 }
 
-fn sparse_stratified_material_volumes(
-    scene: &Scene,
-    volume: &Aabb,
-    candidates: &[usize],
-    candidate_tests: &mut u64,
-) -> Vec<f64> {
-    let mut result = vec![0.0; scene.materials.len()];
-    let sample_volume = volume.volume() / 9.0;
-    let width: [f64; 3] = std::array::from_fn(|axis| volume.max[axis] - volume.min[axis]);
-    // A 3x3 Latin pattern covers every low/middle/high stratum on every axis
-    // with nine points. It catches thin axis-aligned layers without making the
-    // fast preset pay for the full 27-point reference fallback.
-    for index in 0..9 {
-        let strata = [index % 3, index / 3, (index % 3 + index / 3) % 3];
-        let point = std::array::from_fn(|axis| {
-            volume.min[axis] + (strata[axis] as f64 + 0.5) * width[axis] / 3.0
-        });
-        result[owner_at_counted(scene, candidates, point, candidate_tests)] += sample_volume;
-    }
-    result
-}
-
-fn mixture_difference(lhs: &[f64], rhs: &[f64]) -> f64 {
-    0.5 * lhs
+// A checkerboard subset aliases axis-invariant geometry. Compare with the
+// independent center estimate, a histogram with one nonzero entry.
+fn center_error(fine: &[f64], center: usize, size: f64) -> f64 {
+    0.5 * fine
         .iter()
-        .zip(rhs)
-        .map(|(left, right)| (left - right).abs())
+        .enumerate()
+        .map(|(i, v)| {
+            let coarse = if i == center { size } else { 0.0 };
+            (coarse - v).abs()
+        })
         .sum::<f64>()
-}
-
-fn owner_at(scene: &Scene, candidates: &[usize], point: [f64; 3]) -> usize {
-    candidates
-        .iter()
-        .map(|index| &scene.objects[*index])
-        .filter(|object| object.geometry.contains_half_open(point))
-        .max_by_key(|object| (object.priority, object.id))
-        .map_or(scene.background_material, |object| object.material_id)
-}
-
-fn owner_at_counted(
-    scene: &Scene,
-    candidates: &[usize],
-    point: [f64; 3],
-    candidate_tests: &mut u64,
-) -> usize {
-    *candidate_tests += candidates.len() as u64;
-    owner_at(scene, candidates, point)
 }
 
 fn effective_material(
@@ -2054,14 +1736,6 @@ fn normalize(value: [f64; 3]) -> [f64; 3] {
     value.map(|entry| entry / length)
 }
 
-fn cross(lhs: [f64; 3], rhs: [f64; 3]) -> [f64; 3] {
-    [
-        lhs[1] * rhs[2] - lhs[2] * rhs[1],
-        lhs[2] * rhs[0] - lhs[0] * rhs[2],
-        lhs[0] * rhs[1] - lhs[1] * rhs[0],
-    ]
-}
-
 fn rotate_to_local(value: [[f64; 3]; 3], basis: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
     // Basis vectors are rows, so local = B * global * B^T.
     multiply(multiply(basis, value), transpose(basis))
@@ -2121,21 +1795,44 @@ mod tests {
 
     use super::*;
 
-    fn box_scene(bounds: Aabb, epsilon: f64) -> Scene {
-        Scene::new(
-            vec![
-                Material::default(),
-                Material::new(epsilon, 1.0, 0.0).unwrap(),
-            ],
-            vec![Object {
-                id: 1,
-                material_id: 1,
-                priority: 0,
-                geometry: Geometry::Box { bounds },
-            }],
-            0,
-        )
+    fn unit_grid(shape: [usize; 3]) -> Grid {
+        UniformGrid {
+            min: [0.0; 3],
+            max: [1.0; 3],
+            shape,
+        }
+        .build()
         .unwrap()
+    }
+
+    fn single_object(geometry: Geometry, material: Material) -> Scene {
+        let object = Object {
+            id: 1,
+            material_id: 1,
+            priority: 0,
+            geometry,
+        };
+        Scene::new(vec![Material::default(), material], vec![object], 0).unwrap()
+    }
+
+    fn box_scene(bounds: Aabb, epsilon: f64) -> Scene {
+        single_object(
+            Geometry::Box { bounds },
+            Material::new(epsilon, 1.0, 0.0).unwrap(),
+        )
+    }
+
+    fn material_arrays(result: &RasterResult) -> impl Iterator<Item = &TensorArray> {
+        result
+            .epsilon
+            .iter()
+            .chain(&result.mu)
+            .chain(&result.conductivity)
+            .chain([
+                &result.cell_epsilon,
+                &result.cell_mu,
+                &result.cell_conductivity,
+            ])
     }
 
     #[test]
@@ -2168,29 +1865,7 @@ mod tests {
         options.compact_planes = true;
         let compact = rasterize(&scene, &grid, &options).unwrap();
         assert!(!compact.epsilon[0].plane_ids.is_empty());
-        for (expected, got) in reference
-            .epsilon
-            .iter()
-            .chain(&reference.mu)
-            .chain(&reference.conductivity)
-            .chain([
-                &reference.cell_epsilon,
-                &reference.cell_mu,
-                &reference.cell_conductivity,
-            ])
-            .zip(
-                compact
-                    .epsilon
-                    .iter()
-                    .chain(&compact.mu)
-                    .chain(&compact.conductivity)
-                    .chain([
-                        &compact.cell_epsilon,
-                        &compact.cell_mu,
-                        &compact.cell_conductivity,
-                    ]),
-            )
-        {
+        for (expected, got) in material_arrays(&reference).zip(material_arrays(&compact)) {
             assert_eq!(got.shape, expected.shape);
             let plane = got.shape[2] * got.shape[3];
             for (i, &value) in expected.values.iter().enumerate() {
@@ -2222,44 +1897,26 @@ mod tests {
         // terms. A later full tensor must restore those earlier values exactly.
         scene.materials[0].epsilon_r = SymmetricTensor([1.0, 1.0, 1.0, 1e-15, -0.0, 2e-15]);
         scene.materials[1].epsilon_r = SymmetricTensor([4.0, 5.0, 6.0, 0.1, 0.2, 0.3]);
-        let grid = UniformGrid {
-            min: [0.0; 3],
-            max: [1.0; 3],
-            shape: [73, 41, 31],
-        }
-        .build()
-        .unwrap();
+        let grid = unit_grid([73, 41, 31]);
         let index = ObjectIndex::build(&scene, &grid);
         let options = IntegrationOptions::default();
         let mut diagnostics = DiagnosticSummary::default();
-        let actual = raster_material_tensors(
-            RasterDomain {
-                scene: &scene,
-                index: &index,
-                grid: &grid,
-                options: &options,
-            },
-            Component::Cell,
+        let domain = RasterDomain {
+            scene: &scene,
+            index: &index,
+            grid: &grid,
+            options: &options,
+        };
+        let [actual] = domain.tensors(
+            SupportSpec::CELL,
             &mut diagnostics,
-            6,
-            &[|s| s.values.epsilon_r],
-        )
-        .pop()
-        .unwrap();
-        let (shape, samples) = raster_support(
-            &index,
-            &grid,
-            Component::Cell,
-            &options,
-            |volume, candidates, point| {
-                let (material, meta) =
-                    integrate_material(&scene, volume, candidates, point, &options, &index, &grid);
-                CellSample {
-                    values: material,
-                    meta,
-                }
-            },
+            false,
+            [Property::Epsilon],
         );
+        let (shape, samples) =
+            raster_support(domain, SupportSpec::CELL, |volume, candidates, point| {
+                integrate_material(domain, volume, candidates, point)
+            });
         let expected = tensor_from_samples(shape, &samples, |s| s.values.epsilon_r, 6);
         assert_eq!(actual.shape, expected.shape);
         assert_eq!(
@@ -2282,13 +1939,7 @@ mod tests {
     #[test]
     fn yee_shapes_are_component_specific() {
         let scene = box_scene(Aabb::new([0.0; 3], [1.0; 3]).unwrap(), 4.0);
-        let grid = UniformGrid {
-            min: [0.0; 3],
-            max: [1.0; 3],
-            shape: [2, 3, 4],
-        }
-        .build()
-        .unwrap();
+        let grid = unit_grid([2, 3, 4]);
         let result = rasterize(&scene, &grid, &IntegrationOptions::default()).unwrap();
         assert_eq!(result.epsilon[0].shape, [1, 5, 4, 2]);
         assert_eq!(result.epsilon[1].shape, [1, 5, 3, 3]);
@@ -2320,13 +1971,7 @@ mod tests {
             0,
         )
         .unwrap();
-        let grid = UniformGrid {
-            min: [0.0; 3],
-            max: [1.0; 3],
-            shape: [2, 3, 4],
-        }
-        .build()
-        .unwrap();
+        let grid = unit_grid([2, 3, 4]);
         let result = rasterize(&scene, &grid, &IntegrationOptions::default()).unwrap();
         assert!(
             result
@@ -2339,13 +1984,7 @@ mod tests {
     #[test]
     fn exact_box_fraction_is_volume_weighted() {
         let scene = box_scene(Aabb::new([0.25, 0.0, 0.0], [0.75, 1.0, 1.0]).unwrap(), 5.0);
-        let grid = UniformGrid {
-            min: [0.0; 3],
-            max: [1.0; 3],
-            shape: [1, 1, 1],
-        }
-        .build()
-        .unwrap();
+        let grid = unit_grid([1; 3]);
         let result = rasterize(&scene, &grid, &IntegrationOptions::default()).unwrap();
         assert_abs_diff_eq!(result.epsilon[1].values[0], 3.0, epsilon = 1e-6);
     }
@@ -2355,55 +1994,33 @@ mod tests {
         for axis in 0..3 {
             let mut upper = [2.0; 3];
             upper[axis] = 0.37;
-            let scene = Scene::new(
-                vec![Material::default(), Material::new(4.0, 1.0, 0.0).unwrap()],
-                vec![Object {
-                    id: 1,
-                    material_id: 1,
-                    priority: 0,
-                    geometry: Geometry::Box {
-                        bounds: Aabb::new([-1.0; 3], upper).unwrap(),
-                    },
-                }],
-                0,
-            )
-            .unwrap();
-            let mut tests = 0;
-            let (fine, coarse) = octant_material_volumes(
-                &scene,
-                &Aabb::new([0.0; 3], [1.0; 3]).unwrap(),
-                &[0],
-                &mut tests,
-            );
-            assert_abs_diff_eq!(fine[1], 0.5, epsilon = 1e-15);
-            assert_abs_diff_eq!(mixture_difference(&coarse, &fine), 0.5, epsilon = 1e-15);
-            assert_eq!(tests, 9);
+            let scene = box_scene(Aabb::new([-1.0; 3], upper).unwrap(), 4.0);
+            let options = IntegrationOptions::for_quality(Quality::Fast);
+            let mut integral = AdaptiveIntegral {
+                scene: &scene,
+                options: &options,
+                total: 1.0,
+                volumes: vec![0.0; 2],
+                error: 0.0,
+                candidate_tests: 0,
+            };
+            integral.integrate(&Aabb::new([0.0; 3], [1.0; 3]).unwrap(), &[0], 0);
+            assert_abs_diff_eq!(integral.volumes[1], 0.5, epsilon = 1e-15);
+            assert_abs_diff_eq!(integral.error, 0.5, epsilon = 1e-15);
+            assert_eq!(integral.candidate_tests, 9);
         }
     }
 
     #[test]
     fn curved_fraction_quality_is_estimate_driven_and_never_disappears() {
-        let scene = Scene::new(
-            vec![Material::default(), Material::new(2.0, 1.0, 0.0).unwrap()],
-            vec![Object {
-                id: 1,
-                material_id: 1,
-                priority: 0,
-                geometry: Geometry::Sphere {
-                    center: [0.5; 3],
-                    radius: 0.4,
-                },
-            }],
-            0,
-        )
-        .unwrap();
-        let grid = UniformGrid {
-            min: [0.0; 3],
-            max: [1.0; 3],
-            shape: [1; 3],
-        }
-        .build()
-        .unwrap();
+        let scene = single_object(
+            Geometry::Sphere {
+                center: [0.5; 3],
+                radius: 0.4,
+            },
+            Material::new(2.0, 1.0, 0.0).unwrap(),
+        );
+        let grid = unit_grid([1; 3]);
         let exact_fraction = 4.0 * std::f64::consts::PI * 0.4_f64.powi(3) / 3.0;
         let fast_options = IntegrationOptions::for_quality(Quality::Fast);
         let fast_mixture = integrate_mixture(
@@ -2450,26 +2067,19 @@ mod tests {
                 vec![],
             )
             .unwrap();
-            Scene::new(
-                vec![Material::default(), Material::new(4.0, 1.0, 0.0).unwrap()],
-                vec![Object {
-                    id: 1,
-                    material_id: 1,
-                    priority: 0,
-                    geometry: Geometry::TaperedExtrudedPolygon(
-                        crate::TaperedExtrudedPolygon::new(
-                            polygon,
-                            0.041 * scale,
-                            0.937 * scale,
-                            17.3,
-                            0.37,
-                        )
-                        .unwrap(),
-                    ),
-                }],
-                0,
+            single_object(
+                Geometry::TaperedExtrudedPolygon(
+                    crate::TaperedExtrudedPolygon::new(
+                        polygon,
+                        0.041 * scale,
+                        0.937 * scale,
+                        17.3,
+                        0.37,
+                    )
+                    .unwrap(),
+                ),
+                Material::new(4.0, 1.0, 0.0).unwrap(),
             )
-            .unwrap()
         }
         let volume = Aabb::new([0.4, 4.0 / 6.0, 4.0 / 7.0], [0.6, 5.0 / 6.0, 5.0 / 7.0]).unwrap();
         let scaled = Aabb::new(
@@ -2505,26 +2115,13 @@ mod tests {
     fn fast_quality_does_not_erase_a_thin_tapered_layer() {
         let polygon =
             Polygon2::new(vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], vec![]).unwrap();
-        let scene = Scene::new(
-            vec![Material::default(), Material::new(4.0, 1.0, 0.0).unwrap()],
-            vec![Object {
-                id: 1,
-                material_id: 1,
-                priority: 0,
-                geometry: Geometry::TaperedExtrudedPolygon(
-                    crate::TaperedExtrudedPolygon::new(polygon, 0.0, 0.22, 10.0, 0.0).unwrap(),
-                ),
-            }],
-            0,
-        )
-        .unwrap();
-        let grid = UniformGrid {
-            min: [0.0; 3],
-            max: [1.0; 3],
-            shape: [1; 3],
-        }
-        .build()
-        .unwrap();
+        let scene = single_object(
+            Geometry::TaperedExtrudedPolygon(
+                crate::TaperedExtrudedPolygon::new(polygon, 0.0, 0.22, 10.0, 0.0).unwrap(),
+            ),
+            Material::new(4.0, 1.0, 0.0).unwrap(),
+        );
+        let grid = unit_grid([1; 3]);
         let result = rasterize(
             &scene,
             &grid,
@@ -2539,45 +2136,28 @@ mod tests {
     fn extruded_polygon_overlap_is_exact() {
         let polygon =
             Polygon2::new(vec![[0.0, 0.0], [0.5, 0.0], [0.5, 1.0], [0.0, 1.0]], vec![]).unwrap();
-        let scene = Scene::new(
-            vec![Material::default(), Material::new(9.0, 1.0, 0.0).unwrap()],
-            vec![Object {
-                id: 1,
-                material_id: 1,
-                priority: 0,
-                geometry: Geometry::ExtrudedPolygon(
-                    crate::ExtrudedPolygon::new(polygon, 0.0, 1.0).unwrap(),
-                ),
-            }],
-            0,
-        )
-        .unwrap();
-        let grid = UniformGrid {
-            min: [0.0; 3],
-            max: [1.0; 3],
-            shape: [1, 1, 1],
-        }
-        .build()
-        .unwrap();
+        let scene = single_object(
+            Geometry::ExtrudedPolygon(crate::ExtrudedPolygon::new(polygon, 0.0, 1.0).unwrap()),
+            Material::new(9.0, 1.0, 0.0).unwrap(),
+        );
+        let grid = unit_grid([1; 3]);
         let result = rasterize(&scene, &grid, &IntegrationOptions::default()).unwrap();
         assert_abs_diff_eq!(result.cell_epsilon.values[0], 5.0, epsilon = 1e-6);
     }
 
-    #[test]
-    fn two_dimensional_tm_only_emits_solver_components() {
+    fn raster_2d(output_components: OutputComponents) -> RasterResult {
         let scene = box_scene(Aabb::new([0.2, 0.2, 0.0], [0.8, 0.8, 1.0]).unwrap(), 12.0);
-        let grid = UniformGrid {
-            min: [0.0; 3],
-            max: [1.0; 3],
-            shape: [12, 11, 1],
-        }
-        .build()
-        .unwrap();
+        let grid = unit_grid([12, 11, 1]);
         let options = IntegrationOptions {
-            output_components: OutputComponents::TwoDimensionalTm,
+            output_components,
             ..IntegrationOptions::default()
         };
-        let result = rasterize(&scene, &grid, &options).unwrap();
+        rasterize(&scene, &grid, &options).unwrap()
+    }
+
+    #[test]
+    fn two_dimensional_tm_only_emits_solver_components() {
+        let result = raster_2d(OutputComponents::TwoDimensionalTm);
         assert!(result.epsilon[0].values.is_empty());
         assert!(result.epsilon[1].values.is_empty());
         assert!(!result.epsilon[2].values.is_empty());
@@ -2589,19 +2169,7 @@ mod tests {
 
     #[test]
     fn two_dimensional_te_only_emits_solver_components() {
-        let scene = box_scene(Aabb::new([0.2, 0.2, 0.0], [0.8, 0.8, 1.0]).unwrap(), 12.0);
-        let grid = UniformGrid {
-            min: [0.0; 3],
-            max: [1.0; 3],
-            shape: [12, 11, 1],
-        }
-        .build()
-        .unwrap();
-        let options = IntegrationOptions {
-            output_components: OutputComponents::TwoDimensionalTe,
-            ..IntegrationOptions::default()
-        };
-        let result = rasterize(&scene, &grid, &options).unwrap();
+        let result = raster_2d(OutputComponents::TwoDimensionalTe);
         assert!(!result.epsilon[0].values.is_empty());
         assert!(!result.epsilon[1].values.is_empty());
         assert!(result.epsilon[2].values.is_empty());
@@ -2615,13 +2183,7 @@ mod tests {
     #[test]
     fn diagonal_mode_is_harmonic_normal_to_axis_aligned_interface() {
         let scene = box_scene(Aabb::new([0.0, 0.0, 0.0], [0.5, 1.0, 1.0]).unwrap(), 4.0);
-        let grid = UniformGrid {
-            min: [0.0; 3],
-            max: [1.0; 3],
-            shape: [1, 1, 1],
-        }
-        .build()
-        .unwrap();
+        let grid = unit_grid([1; 3]);
         let options = IntegrationOptions {
             smoothing: SmoothingMode::FarjadpourDiagonal,
             ..IntegrationOptions::default()
@@ -2665,43 +2227,28 @@ mod tests {
         let polygon = Polygon2::new(vec![[-1.0, -1.0], [2.0, -1.0], [-1.0, 2.0]], vec![]).unwrap();
         let geometry =
             Geometry::ExtrudedPolygon(crate::ExtrudedPolygon::new(polygon, -1.0, 2.0).unwrap());
-        let scene = Scene::new(
-            vec![Material::default(), Material::new(4.0, 1.0, 0.0).unwrap()],
-            vec![Object {
-                id: 1,
-                material_id: 1,
-                priority: 0,
-                geometry: geometry.clone(),
-            }],
-            0,
-        )
-        .unwrap();
-        let grid = UniformGrid {
-            min: [0.0; 3],
-            max: [1.0; 3],
-            shape: [1; 3],
-        }
-        .build()
-        .unwrap();
-        let options = IntegrationOptions {
-            smoothing: SmoothingMode::FarjadpourFull,
-            ..IntegrationOptions::default()
-        };
-        let result = rasterize(&scene, &grid, &options).unwrap();
+        let scene = single_object(geometry.clone(), Material::new(4.0, 1.0, 0.0).unwrap());
+        let grid = unit_grid([1; 3]);
+        let result = full_tensor_raster(&scene, &grid);
 
-        for (component, tensor) in [Component::Ex, Component::Ey, Component::Ez, Component::Node]
-            .into_iter()
-            .zip(result.epsilon.iter().chain([&result.node_epsilon]))
+        for (component, tensor) in [
+            SupportSpec::EX,
+            SupportSpec::EY,
+            SupportSpec::EZ,
+            SupportSpec::NODE,
+        ]
+        .into_iter()
+        .zip(result.epsilon.iter().chain([&result.node_epsilon]))
         {
             assert_eq!(tensor.shape[0], 6);
-            let logical_shape = component.support().logical_shape(&grid);
+            let logical_shape = component.logical_shape(&grid);
             let sample_count: usize = logical_shape.iter().product();
             for flat in 0..sample_count {
                 let x = flat % logical_shape[0];
                 let rest = flat / logical_shape[0];
                 let y = rest % logical_shape[1];
                 let z = rest / logical_shape[1];
-                let support = component.support().volume(&grid, [x, y, z]);
+                let support = component.volume(&grid, [x, y, z]);
                 let fraction = geometry.exact_overlap_volume(&support).unwrap() / support.volume();
                 let arithmetic = 1.0 + 3.0 * fraction;
                 let harmonic = 1.0 / (1.0 - fraction + fraction / 4.0);
@@ -2754,11 +2301,7 @@ mod tests {
     fn nonuniform_dual_volume_controls_support_tensor_fraction() {
         let scene = box_scene(Aabb::new([0.0, -1.0, -1.0], [1.0, 3.0, 5.0]).unwrap(), 4.0);
         let grid = Grid::new(vec![0.0, 1.0, 3.0], vec![0.0, 2.0], vec![0.0, 4.0]).unwrap();
-        let options = IntegrationOptions {
-            smoothing: SmoothingMode::FarjadpourFull,
-            ..IntegrationOptions::default()
-        };
-        let result = rasterize(&scene, &grid, &options).unwrap();
+        let result = full_tensor_raster(&scene, &grid);
 
         // Ey at x-edge 1 owns the nonuniform dual interval [0.5, 2.0]. The
         // high-index material occupies one third of it, so epsilon normal to
@@ -2777,18 +2320,8 @@ mod tests {
             Aabb::new([0.25, -1.0, -1.0], [0.75, 2.0, 2.0]).unwrap(),
         ] {
             let scene = box_scene(bounds, 4.0);
-            let grid = UniformGrid {
-                min: [0.0; 3],
-                max: [1.0; 3],
-                shape: [1; 3],
-            }
-            .build()
-            .unwrap();
-            let options = IntegrationOptions {
-                smoothing: SmoothingMode::FarjadpourFull,
-                ..IntegrationOptions::default()
-            };
-            let result = rasterize(&scene, &grid, &options).unwrap();
+            let grid = unit_grid([1; 3]);
+            let result = full_tensor_raster(&scene, &grid);
             assert!(result.diagnostics.smoothed_samples > 0);
             assert_eq!(result.diagnostics.ambiguous_interface_samples, 0);
         }
@@ -2797,18 +2330,8 @@ mod tests {
     #[test]
     fn multi_orientation_support_falls_back_to_volume_average() {
         let scene = box_scene(Aabb::new([0.0, 0.0, -1.0], [0.5, 0.5, 2.0]).unwrap(), 4.0);
-        let grid = UniformGrid {
-            min: [0.0; 3],
-            max: [1.0; 3],
-            shape: [1; 3],
-        }
-        .build()
-        .unwrap();
-        let options = IntegrationOptions {
-            smoothing: SmoothingMode::FarjadpourFull,
-            ..IntegrationOptions::default()
-        };
-        let result = rasterize(&scene, &grid, &options).unwrap();
+        let grid = unit_grid([1; 3]);
+        let result = full_tensor_raster(&scene, &grid);
         assert_abs_diff_eq!(result.cell_epsilon.values[0], 1.75, epsilon = 1e-6);
         assert!(result.diagnostics.fallback_multiple_orientations > 0);
     }
@@ -2842,18 +2365,8 @@ mod tests {
             0,
         )
         .unwrap();
-        let grid = UniformGrid {
-            min: [0.0; 3],
-            max: [1.0; 3],
-            shape: [1; 3],
-        }
-        .build()
-        .unwrap();
-        let options = IntegrationOptions {
-            smoothing: SmoothingMode::FarjadpourFull,
-            ..IntegrationOptions::default()
-        };
-        let result = rasterize(&scene, &grid, &options).unwrap();
+        let grid = unit_grid([1; 3]);
+        let result = full_tensor_raster(&scene, &grid);
         assert_eq!(result.diagnostics.fallback_multiple_objects, 0);
         assert!(result.diagnostics.smoothed_samples > 0);
         // The higher-priority object wins the overlap [0.4, 0.6].
@@ -2871,32 +2384,15 @@ mod tests {
 
     #[test]
     fn undefined_interface_normal_falls_back_without_nan() {
-        let scene = Scene::new(
-            vec![Material::default(), Material::new(4.0, 1.0, 0.0).unwrap()],
-            vec![Object {
-                id: 1,
-                material_id: 1,
-                priority: 0,
-                geometry: Geometry::Sphere {
-                    center: [0.5; 3],
-                    radius: 0.4,
-                },
-            }],
-            0,
-        )
-        .unwrap();
-        let grid = UniformGrid {
-            min: [0.0; 3],
-            max: [1.0; 3],
-            shape: [1; 3],
-        }
-        .build()
-        .unwrap();
-        let options = IntegrationOptions {
-            smoothing: SmoothingMode::FarjadpourFull,
-            ..IntegrationOptions::default()
-        };
-        let result = rasterize(&scene, &grid, &options).unwrap();
+        let scene = single_object(
+            Geometry::Sphere {
+                center: [0.5; 3],
+                radius: 0.4,
+            },
+            Material::new(4.0, 1.0, 0.0).unwrap(),
+        );
+        let grid = unit_grid([1; 3]);
+        let result = full_tensor_raster(&scene, &grid);
         assert!(
             result
                 .cell_epsilon
@@ -2905,6 +2401,14 @@ mod tests {
                 .all(|value| value.is_finite())
         );
         assert!(result.diagnostics.ambiguous_interface_samples > 0);
+    }
+
+    fn full_tensor_raster(scene: &Scene, grid: &Grid) -> RasterResult {
+        let options = IntegrationOptions {
+            smoothing: SmoothingMode::FarjadpourFull,
+            ..IntegrationOptions::default()
+        };
+        rasterize(scene, grid, &options).unwrap()
     }
 
     fn diagonal_smoothing() -> IntegrationOptions {
@@ -2919,25 +2423,18 @@ mod tests {
         // The x = 0.55 face crosses one column of cells, so the grid holds
         // background, fully filled and interface cells.
         let scene = box_scene(Aabb::new([0.0; 3], [0.55, 1.0, 1.0]).unwrap(), 4.0);
-        let grid = UniformGrid {
-            min: [0.0; 3],
-            max: [1.0; 3],
-            shape: [10, 3, 2],
-        }
-        .build()
-        .unwrap();
+        let grid = unit_grid([10, 3, 2]);
         let result = rasterize(&scene, &grid, &diagonal_smoothing()).unwrap();
         let summary = &result.diagnostics;
-        let expected: usize = [Component::Ex, Component::Ey, Component::Ez, Component::Cell]
-            .iter()
-            .map(|component| {
-                component
-                    .support()
-                    .logical_shape(&grid)
-                    .iter()
-                    .product::<usize>()
-            })
-            .sum();
+        let expected: usize = [
+            SupportSpec::EX,
+            SupportSpec::EY,
+            SupportSpec::EZ,
+            SupportSpec::CELL,
+        ]
+        .iter()
+        .map(|component| component.logical_shape(&grid).iter().product::<usize>())
+        .sum();
         assert_eq!(summary.samples, expected);
         assert_eq!(
             summary.samples,
@@ -2958,26 +2455,8 @@ mod tests {
             mu_r: SymmetricTensor::isotropic(1.0),
             conductivity: SymmetricTensor::isotropic(0.0),
         };
-        let scene = |bounds| {
-            Scene::new(
-                vec![Material::default(), anisotropic],
-                vec![Object {
-                    id: 1,
-                    material_id: 1,
-                    priority: 0,
-                    geometry: Geometry::Box { bounds },
-                }],
-                0,
-            )
-            .unwrap()
-        };
-        let grid = UniformGrid {
-            min: [0.0; 3],
-            max: [1.0; 3],
-            shape: [4, 4, 4],
-        }
-        .build()
-        .unwrap();
+        let scene = |bounds| single_object(Geometry::Box { bounds }, anisotropic);
+        let grid = unit_grid([4, 4, 4]);
         let inside = scene(Aabb::new([0.25; 3], [0.75; 3]).unwrap());
         let outside = scene(Aabb::new([2.0; 3], [3.0; 3]).unwrap());
         let options = diagonal_smoothing();

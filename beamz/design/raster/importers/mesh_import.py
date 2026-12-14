@@ -61,6 +61,9 @@ def from_mesh_arrays(
     )
 
 
+_FACES = [[1, 2, 3], [0, 3, 2], [0, 1, 3], [0, 2, 1]]
+
+
 def _tetra_faces(points: np.ndarray, tetrahedra: np.ndarray) -> np.ndarray:
     """Orient all faces in bulk using local, scale-normalized determinants."""
     vertices = points[tetrahedra]
@@ -75,7 +78,7 @@ def _tetra_faces(points: np.ndarray, tetrahedra: np.ndarray) -> np.ndarray:
     )
     if np.any(np.abs(determinant) <= tolerance):
         raise ValueError("Degenerate tetrahedral cells have zero or unresolved volume.")
-    faces = tetrahedra[:, [[1, 2, 3], [0, 3, 2], [0, 1, 3], [0, 2, 1]]].copy()
+    faces = tetrahedra[:, _FACES]
     faces[determinant < 0] = faces[determinant < 0, :, ::-1]
     return faces.reshape(-1, 3)
 
@@ -172,80 +175,52 @@ def from_mesh(
         if len(values) >= 1
     }
 
-    surface_regions: dict[int, list[np.ndarray]] = defaultdict(list)
-    surface_blocks: list[np.ndarray] = []
-    tetra_blocks: list[tuple[np.ndarray, np.ndarray | None]] = []
+    surfaces: dict[int, list[np.ndarray]] = defaultdict(list)
+    volumes: dict[int, list[np.ndarray]] = defaultdict(list)
+    untagged: list[np.ndarray] = []
     physical_data = data.cell_data.get("gmsh:physical", [])
     for index, block in enumerate(data.cells):
-        if not len(block.data):
+        if not len(block.data) or block.type not in ("triangle", "tetra"):
             continue
-        if block.type == "triangle":
-            triangles = _cell_indices(
-                block.data,
-                width=3,
-                point_count=len(points),
-                cell_type="triangle",
-            )
-            tags = (
-                _cell_tags(physical_data[index], cell_count=len(triangles))
-                if index < len(physical_data)
-                else None
-            )
-            if tags is None:
-                surface_blocks.append(triangles)
-            else:
-                for tag in np.unique(tags):
-                    surface_regions[int(tag)].append(triangles[tags == tag])
-        elif block.type == "tetra":
-            tetrahedra = _cell_indices(
-                block.data,
-                width=4,
-                point_count=len(points),
-                cell_type=block.type,
-            )
-            tags = (
-                _cell_tags(physical_data[index], cell_count=len(tetrahedra))
-                if index < len(physical_data)
-                else None
-            )
-            tetra_blocks.append((tetrahedra, tags))
+        volume = block.type == "tetra"
+        groups = volumes if volume else surfaces
+        cells = _cell_indices(
+            block.data,
+            width=4 if volume else 3,
+            point_count=len(points),
+            cell_type=block.type,
+        )
+        if index < len(physical_data):
+            tags = _cell_tags(physical_data[index], cell_count=len(cells))
+            for tag in np.unique(tags):
+                groups[int(tag)].append(cells[tags == tag])
+        elif volume:
+            volumes[0].append(cells)
+        else:
+            untagged.append(cells)
+    # Preserve the order of explicitly tagged triangles before untagged ones.
+    if untagged:
+        surfaces[0].extend(untagged)
 
-    if tetra_blocks:
-        surface = surface_blocks + [
-            block for blocks in surface_regions.values() for block in blocks
-        ]
-        if surface:
-            # Surface cells accompanying a volume mesh must annotate its faces.
-            faces = np.concatenate(
-                [
-                    cells[:, [[1, 2, 3], [0, 3, 2], [0, 1, 3], [0, 2, 1]]].reshape(
-                        -1, 3
-                    )
-                    for cells, _ in tetra_blocks
-                ]
-            )
+    if volumes:
+        if surfaces:
+            # Surface cells in a volume mesh must annotate tetrahedral faces.
+            tetra = np.concatenate([a for group in volumes.values() for a in group])
+            faces = tetra[:, _FACES].reshape(-1, 3)
             keys = np.unique(np.sort(faces, axis=1), axis=0)
-            annotations = np.sort(np.concatenate(surface), axis=1)
-            if len(np.unique(np.vstack((keys, annotations)), axis=0)) != len(keys):
+            surface = np.concatenate([a for group in surfaces.values() for a in group])
+            annotated = np.vstack((keys, np.sort(surface, axis=1)))
+            if len(np.unique(annotated, axis=0)) != len(keys):
                 raise ValueError(
                     "Surface cells outside the tetrahedral mesh would be lost; import them separately."
                 )
-        tetra_regions: dict[int, list[np.ndarray]] = defaultdict(list)
-        for tetrahedra, tags in tetra_blocks:
-            if tags is None:
-                tetra_regions[0].append(tetrahedra)
-            else:
-                for tag in np.unique(tags):
-                    tetra_regions[int(tag)].append(tetrahedra[tags == tag])
         regions = {
-            tag: [_tetra_boundary(points, np.concatenate(blocks))]
-            for tag, blocks in tetra_regions.items()
+            tag: _tetra_boundary(points, np.concatenate(blocks))
+            for tag, blocks in volumes.items()
         }
         physical_dimension = 3
     else:
-        regions = surface_regions
-        if surface_blocks:
-            regions[0].extend(surface_blocks)
+        regions = {tag: np.concatenate(blocks) for tag, blocks in surfaces.items()}
         physical_dimension = 2
 
     if not regions:
@@ -254,7 +229,7 @@ def from_mesh(
     scene_materials = [background]
     objects = []
     known_regions = set(regions)
-    for object_id, (tag, blocks) in enumerate(sorted(regions.items()), start=1):
+    for object_id, (tag, triangles) in enumerate(sorted(regions.items()), start=1):
         name = field_names.get(
             (tag, physical_dimension),
             field_names.get((tag, -1), tag),
@@ -266,7 +241,6 @@ def from_mesh(
                 f"No material configured for mesh physical region {name!r}."
             )
         scene_materials.append(region_material)
-        triangles = np.concatenate(blocks)
         # Bounds must describe this physical region, not every region in the
         # source file. Interior tetrahedral nodes are no longer needed either.
         used, remapped = np.unique(triangles, return_inverse=True)

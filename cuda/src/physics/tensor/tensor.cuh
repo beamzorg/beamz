@@ -1,16 +1,10 @@
-// Included after UpdateComponent: reuse exactly the streamed curl and CPML
-// arithmetic, then apply the reciprocal shared-node constitutive correction.
+// Capture the streamed curl before applying the shared-node correction.
 template <bool Cpml, int MetricKind, bool Packed = false>
 __global__ void TensorElectricUpdate(BeamzLaunch launch, BeamzTensorLaunch tensor) {
   const int x = blockIdx.x * blockDim.x + threadIdx.x;
   const int y = blockIdx.y * blockDim.y + threadIdx.y;
   const int z = blockIdx.z * blockDim.z + threadIdx.z;
-  UpdateComponent<1, 0, Cpml, MetricKind, true, false, -1, Packed, false, true>(
-      launch, z, y, x, &tensor);
-  UpdateComponent<1, 1, Cpml, MetricKind, true, false, -1, Packed, false, true>(
-      launch, z, y, x, &tensor);
-  UpdateComponent<1, 2, Cpml, MetricKind, true, false, -1, Packed, false, true>(
-      launch, z, y, x, &tensor);
+  YeeUpdate<1, Cpml, MetricKind, Packed>::Apply(launch, z, y, x, tensor);
 }
 
 template <int Component>

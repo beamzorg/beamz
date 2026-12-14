@@ -43,13 +43,10 @@ class GridQualityReport:
         return getattr(self, _axis_name(axis))
 
     def satisfies_max_scale(
-        self,
-        max_scale: float,
-        *,
-        active_axes: tuple[Axis, ...] = _AXES,
+        self, max_scale: float, *, active_axes: tuple[Axis, ...] = _AXES
     ) -> bool:
         limit = float(max_scale)
-        return all(self.axis(axis).max_adjacent_ratio <= limit for axis in active_axes)
+        return all(q.max_adjacent_ratio <= limit for q in map(self.axis, active_axes))
 
 
 def _axis_name(axis: Axis | int) -> Axis:
@@ -66,7 +63,7 @@ def _axis_name(axis: Axis | int) -> Axis:
 def _positive_counts(shape) -> tuple[int, int, int]:
     if len(shape) != 3:
         raise ValueError("Grid shape must contain three positive integer counts.")
-    counts = tuple(int(value) for value in shape)
+    counts = tuple(map(int, shape))
     if any(
         count <= 0 or value != count for value, count in zip(shape, counts, strict=True)
     ):
@@ -129,17 +126,8 @@ class RectilinearGrid:
             for lower, upper in zip(minimum, maximum, strict=True)
         ):
             raise ValueError("Uniform-grid bounds must be finite and increasing.")
-        return cls(
-            *(
-                np.linspace(
-                    float(minimum[index]),
-                    float(maximum[index]),
-                    counts[index] + 1,
-                    dtype=np.float64,
-                )
-                for index in range(3)
-            )
-        )
+        limits = zip(minimum, maximum, counts, strict=True)
+        return cls(*(np.linspace(float(lo), float(hi), n + 1) for lo, hi, n in limits))
 
     @classmethod
     def from_spacing(
@@ -151,25 +139,19 @@ class RectilinearGrid:
     ) -> RectilinearGrid:
         """Realize constant per-axis spacings from a physical lower corner."""
         counts = _positive_counts(shape)
-        if isinstance(spacing, tuple):
-            spacings = tuple(float(value) for value in spacing)
-        else:
-            spacings = (float(spacing),) * 3
-        if len(spacings) != 3 or any(
-            not np.isfinite(value) or value <= 0.0 for value in spacings
-        ):
+        spacings = (
+            tuple(map(float, spacing))
+            if isinstance(spacing, tuple)
+            else (float(spacing),) * 3
+        )
+        if len(spacings) != 3 or any((not 0.0 < value < np.inf) for value in spacings):
             raise ValueError("Grid spacing must contain three positive finite values.")
-        spacing_x, spacing_y, spacing_z = spacings
-        spacings = (spacing_x, spacing_y, spacing_z)
-        lower = tuple(float(value) for value in origin)
+        lower = tuple(map(float, origin))
         if len(lower) != 3 or not np.all(np.isfinite(lower)):
             raise ValueError("Grid origin must contain three finite coordinates.")
+        intervals = zip(lower, spacings, counts, strict=True)
         return cls(
-            *(
-                lower[index]
-                + spacings[index] * np.arange(counts[index] + 1, dtype=np.float64)
-                for index in range(3)
-            )
+            *(lo + step * np.arange(n + 1, dtype=float) for lo, step, n in intervals)
         )
 
     @property
@@ -212,33 +194,26 @@ class RectilinearGrid:
     @property
     def shape(self) -> tuple[int, int, int]:
         """Cell counts in public ``(x, y, z)`` order."""
-        return (
-            int(self.x_edges.size - 1),
-            int(self.y_edges.size - 1),
-            int(self.z_edges.size - 1),
-        )
+        x, y, z = (len(edges) - 1 for edges in self.edges)
+        return x, y, z
 
     @property
     def shape_zyx(self) -> tuple[int, int, int]:
-        x_size, y_size, z_size = self.shape
-        return z_size, y_size, x_size
+        x, y, z = self.shape
+        return z, y, x
 
     @property
     def is_axis_uniform(self) -> bool:
-        return all(
-            _widths_are_equal(
-                self.cell_widths(axis), self.cell_widths(axis)[0], self.axis_edges(axis)
-            )
-            for axis in _AXES
-        )
+        for edges in self.edges:
+            widths = np.diff(edges)
+            if not _widths_are_equal(widths, widths[0], edges):
+                return False
+        return True
 
     @property
     def is_uniform(self) -> bool:
         reference = float(self.cell_widths("x")[0])
-        return all(
-            _widths_are_equal(self.cell_widths(axis), reference, self.axis_edges(axis))
-            for axis in _AXES
-        )
+        return all(_widths_are_equal(np.diff(e), reference, e) for e in self.edges)
 
     @property
     def metric_kind(
@@ -250,20 +225,14 @@ class RectilinearGrid:
         self, active_axes: tuple[Axis, ...]
     ) -> Literal["isotropic_uniform", "axis_uniform", "rectilinear"]:
         """Classify derivative metrics over the axes active in a solver."""
-        axes: tuple[Axis, ...] = tuple(_axis_name(axis) for axis in active_axes)
-        if not axes:
+        edges = [self.axis_edges(_axis_name(a)) for a in active_axes]
+        if not edges:
             raise ValueError("Metric classification requires at least one active axis.")
-        widths = tuple(self.cell_widths(axis) for axis in axes)
-        reference = float(widths[0][0])
-        if all(
-            _widths_are_equal(values, reference, self.axis_edges(axis))
-            for axis, values in zip(axes, widths, strict=True)
-        ):
+        samples = [(np.diff(e), e) for e in edges]
+        reference = float(samples[0][0][0])
+        if all(_widths_are_equal(w, reference, e) for w, e in samples):
             return "isotropic_uniform"
-        if all(
-            _widths_are_equal(values, float(values[0]), self.axis_edges(axis))
-            for axis, values in zip(axes, widths, strict=True)
-        ):
+        if all(_widths_are_equal(w, float(w[0]), e) for w, e in samples):
             return "axis_uniform"
         return "rectilinear"
 
@@ -295,7 +264,7 @@ class RectilinearGrid:
 
     def translated(self, offset: tuple[float, float, float]) -> RectilinearGrid:
         """Return the same cell widths in a translated coordinate frame."""
-        shift = tuple(float(value) for value in offset)
+        shift = tuple(map(float, offset))
         if len(shift) != 3 or not np.all(np.isfinite(shift)):
             raise ValueError("Grid translation must contain three finite values.")
         return type(self)(
@@ -319,24 +288,12 @@ class RectilinearGrid:
         edges = self.axis_edges(axis)
         coordinate = float(coordinate)
         if snap == "lower":
-            return int(
-                np.clip(
-                    np.searchsorted(edges, coordinate, side="right") - 1,
-                    0,
-                    edges.size - 1,
-                )
-            )
+            return max(0, int(np.searchsorted(edges, coordinate, side="right")) - 1)
+        upper = min(int(np.searchsorted(edges, coordinate)), edges.size - 1)
         if snap == "upper":
-            return int(
-                np.clip(
-                    np.searchsorted(edges, coordinate, side="left"), 0, edges.size - 1
-                )
-            )
+            return upper
         if snap != "nearest":
             raise ValueError(f"Unknown grid snapping rule {snap!r}.")
-        upper = int(
-            np.clip(np.searchsorted(edges, coordinate, side="left"), 0, edges.size - 1)
-        )
         lower = max(0, upper - 1)
         return (
             lower
@@ -350,18 +307,13 @@ class RectilinearGrid:
 
     def face_area(self, normal_axis: Axis | int) -> np.ndarray:
         normal = _axis_name(normal_axis)
-        widths = {axis: self.cell_widths(axis) for axis in _AXES}
-        transverse = tuple(axis for axis in _AXES if axis != normal)
-        first, second = transverse
-        return widths[first][:, None] * widths[second][None, :]
+        a, b = (self.cell_widths(axis) for axis in _AXES if axis != normal)
+        return np.outer(a, b)
 
     def cfl_time_step(
-        self,
-        courant: float = 1.0,
-        *,
-        active_axes: tuple[Axis, ...] = _AXES,
+        self, courant: float = 1.0, *, active_axes: tuple[Axis, ...] = _AXES
     ) -> float:
-        axes: tuple[Axis, ...] = tuple(_axis_name(axis) for axis in active_axes)
+        axes: tuple[Axis, ...] = tuple(_axis_name(a) for a in active_axes)
         if not axes:
             raise ValueError("CFL calculation requires at least one active axis.")
         inverse_metric = sum(

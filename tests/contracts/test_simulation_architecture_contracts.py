@@ -180,6 +180,35 @@ def test_array_inputs_are_copied_and_marked_readonly():
         source.signal[0] = 1.0
 
 
+def test_centered_design_translates_in_one_ordered_pass(monkeypatch):
+    shapes = tuple(
+        Box(
+            center=(x * 1e-7, 0, 0), size=(1e-7, np.inf, 1e-7), material=Material(2 + x)
+        )
+        for x in range(8)
+    )
+    design = Design(background=Material(1), structures=shapes)
+    checked = []
+    validate = Design._validate_structure
+
+    def track(shape):
+        checked.append(shape)
+        validate(shape)
+
+    monkeypatch.setattr(Design, "_validate_structure", staticmethod(track))
+    sim = Simulation(
+        design, domain=(2e-6, 1e-6, 1e-6), resolution=1e-7, time=np.arange(3) * 1e-17
+    )
+    assert tuple(checked) == sim.design.structures
+    for original, shifted in zip(shapes, checked, strict=True):
+        assert shifted.material == original.material
+        assert np.isinf(original.size[1])
+        assert shifted.height == 1e-6
+        np.testing.assert_allclose(
+            shifted.position, (original.center[0] + 0.95e-6, 0, 0.45e-6)
+        )
+
+
 def test_design_and_geometry_inputs_are_immutable_specs():
     background = Material(permittivity=1.0)
     core = Material(permittivity=12.0)
@@ -208,6 +237,26 @@ def test_design_and_geometry_inputs_are_immutable_specs():
     changed = box.updated_copy(material=background)
     assert changed.material is background
     assert box.material is core
+
+
+def test_polygon_union_preserves_painter_order_and_distinct_profiles():
+    core = Material(12.0)
+    left = Rectangle(position=(0, 0), width=2, height=2, depth=1, material=core)
+    right = left.updated_copy(position=(1, 0))
+    upper = left.updated_copy(z=2)
+    tapered = left.updated_copy(sidewall_angle=5)
+    ring = Ring(material=core, depth=1)
+    cover = left.updated_copy(material=Material(2.0))
+    structures = (upper, left, cover, ring, right, tapered, left)
+    design = Design(structures=structures)
+    merged = design.unified_polygons().structures
+
+    assert len(merged) == 5
+    assert merged[0] is upper and merged[2:] == (cover, ring, tapered)
+    assert isinstance(merged[1], Polygon)
+    assert merged[1].material is core and merged[1].depth == 1
+    assert {point[0] for point in merged[1].vertices} >= {0, 3}
+    assert design.structures == structures
 
 
 def test_simulation_replaces_design_functionally():

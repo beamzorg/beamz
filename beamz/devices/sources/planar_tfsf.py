@@ -2,68 +2,43 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from types import SimpleNamespace
-from typing import cast
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from numpy.typing import DTypeLike
 
+from beamz import lattice
 from beamz._plane_array import physical_crop
+from beamz._region_array import active_bounds, any_nonzero
 from beamz.design.grid import RectilinearGrid
 from beamz.devices._immutable import readonly_array
 from beamz.devices.modes.discrete import ComponentIndex
 from beamz.devices.modes.fields import _axis_coordinate, _axis_index, _phase_delay
-from beamz.lattice import (
-    advance_e_field,
-    advance_h_field,
-    build_h_boundary_views_for_e_3d,
-    component_axis_offsets_3d,
-    curl_e_to_h_3d,
-    curl_e_to_h_3d_metric,
-    curl_h_to_e_3d,
-    curl_h_to_e_3d_metric,
-)
 
 from .specs import FieldProfile3D
 
-_FIELD_COMPONENTS_3D = ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz")
-_E_COMPONENTS_3D = ("Ex", "Ey", "Ez")
-_H_COMPONENTS_3D = ("Hx", "Hy", "Hz")
+_E_COMPONENTS_3D, _H_COMPONENTS_3D = (
+    lattice._FIELD_COMPONENTS[:3],
+    lattice._FIELD_COMPONENTS[3:],
+)
 _AXIS_POS_3D = {"z": 0, "y": 1, "x": 2}
-_STAGGERED_ALONG_AXIS = {
-    "x": {"Ex", "Hy", "Hz"},
-    "y": {"Ey", "Hx", "Hz"},
-    "z": {"Ez", "Hx", "Hy"},
-}
 
 
-def _shift_component_indices_along_axis(
-    indices: ComponentIndex | None, axis, shift, field_shape
-) -> ComponentIndex | None:
-    """Shift component support by integer cells along the propagation axis."""
-    if indices is None:
-        return None
-    axis_pos = _AXIS_POS_3D[axis]
-    out = list(indices)
-    plane_idx = out[axis_pos]
-    if isinstance(plane_idx, slice):
-        return None
-    plane_new = int(plane_idx) + int(shift)
-    if plane_new < 0 or plane_new >= int(field_shape[axis_pos]):
-        return None
-    out[axis_pos] = plane_new
-    return cast(ComponentIndex, tuple(out))
-
-
-def _shape3(shape) -> tuple[int, int, int]:
-    values = tuple(int(v) for v in shape)
-    if len(values) != 3:
-        raise ValueError(f"Expected a 3D shape, got {values!r}.")
-    return (values[0], values[1], values[2])
+def _shifted_planes(
+    index: ComponentIndex | None, axis: str, shape: tuple[int, ...], max_shift: int
+) -> range:
+    """The same clipped support drives both the incident field and its local crop."""
+    plane = _axis_index(index, axis)
+    if plane is None:
+        return range(0)
+    radius = max(1, int(max_shift))
+    return range(
+        max(0, plane - radius), min(shape[_AXIS_POS_3D[axis]], plane + radius + 1)
+    )
 
 
 @dataclass(frozen=True)
@@ -87,18 +62,10 @@ def _require_k_axis(field_profile: FieldProfile3D) -> float:
     return float(field_profile.k_axis)
 
 
-def _field_arrays_like(fields, *, dtype) -> dict[str, np.ndarray]:
-    return {
-        component: np.zeros(getattr(fields, component).shape, dtype=dtype)
-        for component in _FIELD_COMPONENTS_3D
-    }
-
-
-def _component_axis_coordinate(fields, component, axis, index, resolution) -> float:
-    grid = getattr(fields, "geometry", None)
-    if grid is None or grid.metric_kind == "isotropic_uniform":
-        return _axis_coordinate(component, index, axis, resolution)
-    return _axis_coordinate(component, index, axis, resolution, grid)
+def _metric_grid(grid: RectilinearGrid | None) -> RectilinearGrid | None:
+    return (
+        grid if grid is not None and grid.metric_kind != "isotropic_uniform" else None
+    )
 
 
 def build_incident_3d_phasor_state(
@@ -115,49 +82,37 @@ def build_incident_3d_phasor_state(
     """Construct a complex carrier phasor for a local 3D incident field."""
     axis = field_profile.axis
     k_num = _require_k_axis(field_profile)
+    grid = _metric_grid(getattr(fields, "geometry", None))
     omega = float(field_profile.omega)
     plane_coord = float(field_profile.phase_plane_coord)
     ref_coord = float(field_profile.phase_ref_coord)
     direction_sign = float(field_profile.direction_sign)
-    max_shift = int(max(1, max_shift))
-
-    field_arrays = _field_arrays_like(fields, dtype=dtype)
-    field_shapes = {name: arr.shape for name, arr in field_arrays.items()}
-
-    for comp_name, profile in field_profile.components.items():
-        idx = field_profile.indices.get(comp_name)
-        if idx is None:
+    pos = _AXIS_POS_3D[axis]
+    field_arrays = {
+        name: np.zeros(getattr(fields, name).shape, dtype=dtype)
+        for name in lattice._FIELD_COMPONENTS
+    }
+    for name, profile in field_profile.components.items():
+        index = field_profile.indices.get(name)
+        if index is None:
             continue
-
-        profile_arr = np.asarray(profile, dtype=np.complex128)
-        base_time = float(t_e if comp_name.startswith("E") else t_h)
-
-        for shift in range(-max_shift, max_shift + 1):
-            shifted_idx = _shift_component_indices_along_axis(
-                idx, axis, shift, field_shapes[comp_name]
-            )
-            if shifted_idx is None:
+        target = field_arrays[name]
+        source = np.asarray(profile, dtype=np.complex128)
+        base_time = float(t_e if name.startswith("E") else t_h)
+        mask_at = (
+            ref_coord if lattice.component_axis_offsets_3d(name)[axis] else plane_coord
+        )
+        support = list(index)
+        for i in _shifted_planes(index, axis, target.shape, max_shift):
+            coord = _axis_coordinate(name, i, axis, resolution, grid)
+            if masked and direction_sign * (coord - mask_at) < -1e-12:
                 continue
-
-            shifted_axis_idx = _axis_index(shifted_idx, axis)
-            coord = _component_axis_coordinate(
-                fields, comp_name, axis, shifted_axis_idx, resolution
-            )
-            if masked:
-                mask_coord = (
-                    ref_coord
-                    if comp_name in _STAGGERED_ALONG_AXIS[axis]
-                    else plane_coord
-                )
-                if direction_sign * (coord - mask_coord) < -1e-12:
-                    continue
-
+            support[pos] = i
+            idx = tuple(support)
             delay = _phase_delay(omega, k_num, coord - ref_coord)
-            phase = omega * (base_time - delay)
-            field_arrays[comp_name][shifted_idx] = field_arrays[comp_name][
-                shifted_idx
-            ] + profile_arr * np.exp(1j * phase)
-
+            target[idx] = target[idx] + source * np.exp(
+                1j * (omega * (base_time - delay))
+            )
     return field_arrays
 
 
@@ -174,38 +129,34 @@ def deembed_3d_phasor_profiles(
     """Return local source-plane phasors in the source profile gauge."""
     axis = field_profile.axis
     k_num = _require_k_axis(field_profile)
+    grid = _metric_grid(getattr(fields, "geometry", None))
     omega = float(field_profile.omega)
     ref_coord = float(field_profile.phase_ref_coord)
+    axis_pos = _AXIS_POS_3D[axis]
     out: dict[str, np.ndarray] = {}
-    for component in _FIELD_COMPONENTS_3D:
+    for component in lattice._FIELD_COMPONENTS:
         idx = field_profile.indices.get(component)
         if idx is None or component not in state:
             continue
-        axis_pos = _AXIS_POS_3D[axis]
         axis_idx = _axis_index(idx, axis)
         if axis_idx is None:
             raise ValueError("3D source profiles require a single Yee plane")
         plane = np.take(state[component], axis_idx, axis=axis_pos).astype(
             np.complex128, copy=False
         )
-        transverse = tuple(item for i, item in enumerate(idx) if i != axis_pos)
+        transverse = idx[:axis_pos] + idx[axis_pos + 1 :]
         # Only the profiled plane enters the launch-power quadrature.
         for residual in residuals:
             if residual.component != component:
                 continue
-            start, stop, _ = residual.index[axis_pos].indices(
-                state[component].shape[axis_pos]
-            )
+            index = residual.index
+            start, stop, _ = index[axis_pos].indices(state[component].shape[axis_pos])
             if start <= axis_idx < stop:
-                region = tuple(
-                    item for i, item in enumerate(residual.index) if i != axis_pos
-                )
+                region = index[:axis_pos] + index[axis_pos + 1 :]
                 plane[region] += np.take(
                     residual.residual, axis_idx - start, axis=axis_pos
                 )
-        coord = _component_axis_coordinate(
-            fields, component, axis, axis_idx, resolution
-        )
+        coord = _axis_coordinate(component, axis_idx, axis, resolution, grid)
         base_time = float(t_e if component.startswith("E") else t_h)
         delay = _phase_delay(omega, k_num, coord - ref_coord)
         phase = omega * (base_time - delay)
@@ -223,19 +174,18 @@ def launched_side_component_mask_3d(
     """Return a broadcast mask for the component-local launched side."""
     axis = field_profile.axis
     axis_pos = _AXIS_POS_3D[axis]
-    grid = getattr(field_profile, "grid", None)
-    if grid is None or grid.metric_kind == "isotropic_uniform":
-        offset = 1.0 if component in _STAGGERED_ALONG_AXIS[axis] else 0.5
-        coord = (np.arange(int(shape[axis_pos]), dtype=np.float64) + offset) * float(
-            resolution
-        )
+    staggered = lattice.component_axis_offsets_3d(component)[axis]
+    count = int(shape[axis_pos])
+    grid = _metric_grid(getattr(field_profile, "grid", None))
+    if grid is None:
+        offset = 1.0 if staggered else 0.5
+        coord = (np.arange(count, dtype=float) + offset) * float(resolution)
     else:
         base = (
             np.asarray(grid.axis_edges(axis))[1:]
-            if component in _STAGGERED_ALONG_AXIS[axis]
+            if staggered
             else np.asarray(grid.centers(axis))
         )
-        count = int(shape[axis_pos])
         if base.size < count:
             widths = np.asarray(grid.cell_widths(axis))
             extra = base[-1] + widths[-1] * np.arange(1, count - base.size + 1)
@@ -243,7 +193,7 @@ def launched_side_component_mask_3d(
         coord = base[:count]
     mask_coord = (
         float(field_profile.phase_ref_coord)
-        if component in _STAGGERED_ALONG_AXIS[axis]
+        if staggered
         else float(field_profile.phase_plane_coord)
     )
     launched = float(field_profile.direction_sign) * (coord - mask_coord) >= -1e-12
@@ -253,30 +203,23 @@ def launched_side_component_mask_3d(
 
 
 def mask_incident_3d_state_to_launched_side(
-    field_profile: FieldProfile3D,
-    state: dict[str, np.ndarray],
-    *,
-    resolution: float,
+    field_profile: FieldProfile3D, state: dict[str, np.ndarray], *, resolution: float
 ) -> dict[str, np.ndarray]:
     """Keep only the side of an incident state that should enter the grid."""
     out: dict[str, np.ndarray] = {}
     for component, values in state.items():
         arr = np.asarray(values)
         mask = launched_side_component_mask_3d(
-            field_profile,
-            component,
-            arr.shape,
-            resolution=resolution,
+            field_profile, component, arr.shape, resolution=resolution
         )
         out[component] = np.where(mask, arr, np.zeros((), dtype=arr.dtype))
     return out
 
 
 def component_slices_to_cell_bbox(
-    component: str,
-    index: tuple[slice, slice, slice],
+    component: str, index: tuple[slice, slice, slice]
 ) -> tuple[tuple[int, int], tuple[int, int], tuple[int, int]]:
-    offsets = component_axis_offsets_3d(component)
+    offsets = lattice.component_axis_offsets_3d(component)
     bounds: list[tuple[int, int]] = []
     for axis_name, item in zip(("z", "y", "x"), index, strict=True):
         start = int(item.start or 0)
@@ -301,18 +244,9 @@ def crop_local_residual(
     mask = np.abs(values) > float(atol)
     if not np.any(mask):
         return None
-    local_crop = []
-    for axis in range(mask.ndim):
-        occupied = np.flatnonzero(
-            mask.any(axis=tuple(d for d in range(mask.ndim) if d != axis))
-        )
-        local_crop.append(slice(int(occupied[0]), int(occupied[-1]) + 1))
-    local_crop = tuple(local_crop)
+    local_crop = tuple(slice(a, b) for a, b in active_bounds(mask))
     global_crop = tuple(
-        slice(
-            int(parent.start or 0) + int(child.start or 0),
-            int(parent.start or 0) + int(child.stop or 0),
-        )
+        slice((parent.start or 0) + child.start, (parent.start or 0) + child.stop)
         for parent, child in zip(local_index, local_crop, strict=True)
     )
     return ModeSource3DResidual(
@@ -324,8 +258,7 @@ def crop_local_residual(
 
 
 def normalize_3d_component_index(
-    index: tuple,
-    shape: tuple[int, int, int],
+    index: tuple, shape: tuple[int, int, int]
 ) -> tuple[slice, slice, slice]:
     out: list[slice] = []
     for item, dim in zip(index, shape, strict=True):
@@ -347,7 +280,7 @@ def component_slices_from_cell_bounds(
     cell_bounds: tuple[tuple[int, int], tuple[int, int], tuple[int, int]],
     field_shape: tuple[int, int, int],
 ) -> tuple[slice, slice, slice]:
-    offsets = component_axis_offsets_3d(component)
+    offsets = lattice.component_axis_offsets_3d(component)
     out: list[slice] = []
     for axis, (lo, hi), dim in zip(
         ("z", "y", "x"), cell_bounds, field_shape, strict=True
@@ -365,19 +298,12 @@ def shift_3d_component_index_to_local(
     component_slice: tuple[slice, slice, slice],
     field_shape: tuple[int, int, int],
 ) -> tuple:
-    out: list[int | slice] = []
-    for item, parent, dim in zip(index, component_slice, field_shape, strict=True):
+    out = []
+    normalized = normalize_3d_component_index(index, field_shape)
+    for item, parent, span in zip(index, component_slice, normalized, strict=True):
         base = int(parent.start or 0)
-        if isinstance(item, slice):
-            start, stop, step = item.indices(int(dim))
-            if step != 1:
-                raise ValueError("3D source component slices must be contiguous")
-            out.append(slice(int(start) - base, int(stop) - base))
-        else:
-            idx = int(item)
-            if idx < 0:
-                idx += int(dim)
-            out.append(idx - base)
+        lo = span.start - base
+        out.append(slice(lo, span.stop - base) if isinstance(item, slice) else lo)
     return tuple(out)
 
 
@@ -401,100 +327,74 @@ def translate_region_to_local(
 
 
 def local_3d_phasor_context(
-    field_profile: FieldProfile3D,
-    fields,
-    *,
-    resolution: float,
-    max_shift: int,
+    field_profile: FieldProfile3D, fields, *, resolution: float, max_shift: int
 ):
-    geometry = getattr(fields, "geometry", None)
-    if geometry is not None and geometry.metric_kind == "isotropic_uniform":
-        geometry = None
+    geometry = _metric_grid(getattr(fields, "geometry", None))
     axis = field_profile.axis
     axis_pos = _AXIS_POS_3D[axis]
-    field_shapes = {
-        component: _shape3(getattr(fields, component).shape)
-        for component in _FIELD_COMPONENTS_3D
-    }
-    # These bounds describe node supports: component_slices_from_cell_bounds
-    # removes one endpoint for center-aligned components. Clamping to the
-    # material-cell count would lose the outer Yee node (and truncate profiles
-    # spanning that plane), so use the complete node lattice here.
-    grid_shape = tuple(
-        max(shape[d] for shape in field_shapes.values()) for d in range(3)
+    field_shapes = {}
+    for component in lattice._FIELD_COMPONENTS:
+        dims = tuple(map(int, getattr(fields, component).shape))
+        if len(dims) != 3:
+            raise ValueError(f"Expected a 3D shape, got {dims!r}.")
+        field_shapes[component] = dims
+    # Uniform profiles can reach the last Yee node. A metric crop takes its
+    # cell count from the parent and adds the staggered endpoints below.
+    grid_shape = (
+        geometry.shape[::-1]
+        if geometry is not None
+        else tuple(map(max, zip(*field_shapes.values(), strict=True)))
     )
-    if geometry is not None:
-        # Component slices add the node endpoints required by each staggering.
-        # The metric crop itself needs exactly one edge more than its cells.
-        grid_shape = tuple(reversed(geometry.shape))
-    lows = [int(v) for v in grid_shape]
-    highs = [0, 0, 0]
-    found = False
-
-    max_shift = int(max(1, max_shift))
-    for component, profile in field_profile.components.items():
-        index = field_profile.indices.get(component)
+    boxes = []
+    for name, profile in field_profile.components.items():
+        index = field_profile.indices.get(name)
         if profile is None or index is None:
             continue
-        for shift in range(-max_shift, max_shift + 1):
-            shifted = _shift_component_indices_along_axis(
-                index,
-                axis,
-                shift,
-                field_shapes[component],
-            )
-            if shifted is None:
-                continue
-            shifted_slices = normalize_3d_component_index(
-                shifted,
-                field_shapes[component],
-            )
-            bounds = component_slices_to_cell_bbox(component, shifted_slices)
-            for dim, (lo, hi) in enumerate(bounds):
-                lows[dim] = min(lows[dim], int(lo))
-                highs[dim] = max(highs[dim], int(hi))
-            found = True
-
-    if not found:
+        shape = field_shapes[name]
+        planes = _shifted_planes(index, axis, shape, max_shift)
+        if not planes:
+            continue
+        support = list(index)
+        support[axis_pos] = slice(planes.start, planes.stop)
+        spans = normalize_3d_component_index(tuple(support), shape)
+        boxes.append(component_slices_to_cell_bbox(name, spans))
+    if not boxes:
         return None
 
-    halo = 4
-    cell_bounds = cast(
-        tuple[tuple[int, int], tuple[int, int], tuple[int, int]],
-        tuple(
-            (
-                max(0, int(lo) - halo),
-                min(int(size), int(hi) + halo),
-            )
-            for lo, hi, size in zip(lows, highs, grid_shape, strict=True)
-        ),
+    # Include the four-cell stencil halo on each side.
+    z, y, x = tuple(
+        (max(0, min(s[0] for s in spans) - 4), min(n, max(s[1] for s in spans) + 4))
+        for n, spans in zip(grid_shape, zip(*boxes, strict=True), strict=True)
     )
+    cell_bounds = (z, y, x)
     component_slices = {
-        component: component_slices_from_cell_bounds(
-            component,
-            cell_bounds,  # type: ignore[arg-type]
-            field_shapes[component],
-        )
-        for component in _FIELD_COMPONENTS_3D
+        c: component_slices_from_cell_bounds(c, cell_bounds, shape)
+        for c, shape in field_shapes.items()
     }
-    if any(
-        any(int(s.stop or 0) <= int(s.start or 0) for s in slices)
-        for slices in component_slices.values()
-    ):
+    if any(s.stop <= s.start for slices in component_slices.values() for s in slices):
         return None
 
     local_geometry = None
     if geometry is not None:
-        # Give the window the parent's own edges (absolute coordinates, so phase
-        # references need no offset) and keep the parent's metric class. The window
-        # carries a halo where the incident state vanishes, so the window-edge
-        # metric differs from the parent's only where it multiplies zero fields.
-        local_geometry = _cropped_rectilinear_grid(geometry, component_slices)
-        if local_geometry is None:
-            return None
+        # Keep absolute parent coordinates and the parent metric class. All
+        # six cropped supports must span the same complete cells and nodes.
+        edges = []
+        for i, a in enumerate(("z", "y", "x")):
+            cells = component_slices["E" + a][i]
+            parent = np.asarray(geometry.axis_edges(a))
+            if cells.stop >= parent.size:
+                return None
+            for name, spans in component_slices.items():
+                node = lattice.component_axis_offsets_3d(name)[a] == 0
+                if spans[i] != slice(cells.start, cells.stop + node):
+                    return None
+            edges.append(parent[cells.start : cells.stop + 1])
+        local_geometry = _CroppedRectilinearGrid(
+            *reversed(edges), parent_metric_kind=str(geometry.metric_kind)
+        )
 
-    cell_slice = tuple(slice(int(lo), int(hi)) for lo, hi in cell_bounds)
-    cell_shape = tuple(int(s.stop or 0) - int(s.start or 0) for s in cell_slice)
+    cell_slice = tuple(slice(lo, hi) for lo, hi in cell_bounds)
+    cell_shape = tuple(hi - lo for lo, hi in cell_bounds)
     local_fields = SimpleNamespace(
         boundaries=getattr(fields, "boundaries", None),
         permittivity=np.empty(cell_shape, dtype=fields.permittivity.dtype),
@@ -502,95 +402,43 @@ def local_3d_phasor_context(
     if local_geometry is not None:
         local_fields.geometry = local_geometry
 
-    def local_material_attr(
-        attr: str,
-        slices: tuple[slice, slice, slice],
-    ) -> np.ndarray:
-        value = getattr(fields, attr)
-        local_shape = tuple(int(s.stop or 0) - int(s.start or 0) for s in slices)
-        if np.ndim(value) == 0:
-            arr = np.asarray(value)
-            return np.broadcast_to(arr, local_shape)
-        return np.asarray(physical_crop(value[slices]))
-
     for component, slices in component_slices.items():
-        field = getattr(fields, component)
-        shape = tuple(int(s.stop or 0) - int(s.start or 0) for s in slices)
-        setattr(
-            local_fields,
-            component,
-            np.broadcast_to(np.zeros((), dtype=field.dtype), shape),
-        )
-
-    for component, attr_prefix in (
-        ("Ex", "x"),
-        ("Ey", "y"),
-        ("Ez", "z"),
-    ):
-        slices = component_slices[component]
-        full_shape = field_shapes[component]
-        eps = local_material_attr(f"eps_{attr_prefix}", slices)
-        sig = local_material_attr(f"sig_{attr_prefix}", slices)
-        region = getattr(
-            fields,
-            f"region_{attr_prefix}",
-            (slice(None), slice(None), slice(None)),
-        )
-        setattr(local_fields, f"eps_{attr_prefix}", eps)
-        setattr(local_fields, f"sig_{attr_prefix}", sig)
-        setattr(
-            local_fields,
-            f"region_{attr_prefix}",
-            translate_region_to_local(region, slices, full_shape),
-        )
-
-    for component, attr in (
-        ("Hx", "sigma_m_hx"),
-        ("Hy", "sigma_m_hy"),
-        ("Hz", "sigma_m_hz"),
-    ):
-        setattr(
-            local_fields,
-            attr,
-            local_material_attr(attr, component_slices[component]),
-        )
+        shape = tuple(s.stop - s.start for s in slices)
+        zero = np.zeros((), dtype=getattr(fields, component).dtype)
+        setattr(local_fields, component, np.broadcast_to(zero, shape))
+        phase, a = component
+        names = ("eps_" + a, "sig_" + a) if phase == "E" else ("sigma_m_h" + a,)
+        for name in names:
+            value = getattr(fields, name)
+            crop = (
+                np.broadcast_to(np.asarray(value), shape)
+                if np.ndim(value) == 0
+                else np.asarray(physical_crop(value[slices]))
+            )
+            setattr(local_fields, name, crop)
+        if phase == "E":
+            region = getattr(
+                fields, "region_" + a, (slice(None), slice(None), slice(None))
+            )
+            local = translate_region_to_local(region, slices, field_shapes[component])
+            setattr(local_fields, "region_" + a, local)
 
     material_grid = getattr(fields, "material_grid", None)
-    tensors = getattr(fields, "yee_tensors", None)
-    if tensors is None:
-        tensors = getattr(material_grid, "yee_tensors", {})
-    tensor_crop = tuple(slice(int(lo), int(hi) + 1) for lo, hi in cell_bounds)
-    local_fields.yee_tensors = {
-        name: np.asarray(
-            values[
-                (
-                    slice(None),
-                    *(
-                        tensor_crop
-                        if name == "eps_node"
-                        else component_slices["E" + name[-1]]
-                    ),
-                )
-            ]
-        )
-        for name, values in tensors.items()
-    }
-    magnetic = getattr(fields, "magnetic_tensors", None)
-    if magnetic is None:
-        magnetic = getattr(material_grid, "magnetic_tensors", {})
-    local_fields.magnetic_tensors = {
-        name: np.asarray(values)[
-            (
-                slice(None),
-                *(
-                    cell_slice
-                    if name == "mu_cell"
-                    else component_slices["H" + name[-1]]
-                ),
-            )
-        ]
-        for name, values in magnetic.items()
-    }
+    nodes = tuple(slice(lo, hi + 1) for lo, hi in cell_bounds)
+    for family, phase, centered, box in (
+        ("yee_tensors", "E", "eps_node", nodes),
+        ("magnetic_tensors", "H", "mu_cell", cell_slice),
+    ):
+        tensors = getattr(fields, family, None)
+        if tensors is None:
+            tensors = getattr(material_grid, family, {})
+        cropped = {}
+        for name, values in tensors.items():
+            region = box if name == centered else component_slices[phase + name[-1]]
+            if phase == "H":
+                values = np.asarray(values)
+            cropped[name] = np.asarray(values[(slice(None), *region)])
+        setattr(local_fields, family, cropped)
 
     offset = (
         0.0
@@ -599,24 +447,17 @@ def local_3d_phasor_context(
     )
     local_indices = {
         component: shift_3d_component_index_to_local(
-            index,
-            component_slices[component],
-            field_shapes[component],
+            index, component_slices[component], field_shapes[component]
         )
         for component, index in field_profile.indices.items()
         if index is not None
     }
-    local_profile = FieldProfile3D(
-        components=field_profile.components,
-        indices=local_indices,  # type: ignore[arg-type]
-        axis=field_profile.axis,
-        direction_sign=field_profile.direction_sign,
-        omega=field_profile.omega,
-        k_axis=field_profile.k_axis,
+    local_profile = replace(
+        field_profile,
+        indices=local_indices,
         phase_ref_coord=float(field_profile.phase_ref_coord) - offset,
         phase_plane_coord=float(field_profile.phase_plane_coord) - offset,
-        grid=getattr(local_fields, "geometry", None),
-        power_weights=field_profile.power_weights,
+        grid=local_geometry,
     )
     return local_profile, local_fields, component_slices
 
@@ -638,34 +479,6 @@ class _CroppedRectilinearGrid(RectilinearGrid):
 
     def metric_kind_for(self, active_axes):  # type: ignore[override]
         return self.parent_metric_kind
-
-
-def _cropped_rectilinear_grid(
-    geometry,
-    component_slices: dict[str, tuple[slice, slice, slice]],
-) -> _CroppedRectilinearGrid | None:
-    """Slice ``geometry`` to the cell window that the component slices describe.
-
-    Ex/Ey/Ez are cell-centred along x/y/z, so their slice along that axis is the
-    window's cell range; every component must then agree with it. Returns None
-    when they do not, so the caller keeps the exact dense path.
-    """
-    edges = []
-    for axis, centred, array_axis in (("x", "Ex", 2), ("y", "Ey", 1), ("z", "Ez", 0)):
-        cells = component_slices[centred][array_axis]
-        lo, hi = int(cells.start or 0), int(cells.stop or 0)
-        parent_edges = np.asarray(geometry.axis_edges(axis))
-        if hi <= lo or hi + 1 > parent_edges.size:
-            return None
-        for component, slices in component_slices.items():
-            count = int(slices[array_axis].stop or 0) - int(
-                slices[array_axis].start or 0
-            )
-            node = component_axis_offsets_3d(component)[axis] == 0.0
-            if int(slices[array_axis].start or 0) != lo or count != hi - lo + int(node):
-                return None
-        edges.append(parent_edges[lo : hi + 1])
-    return _CroppedRectilinearGrid(*edges, parent_metric_kind=str(geometry.metric_kind))
 
 
 def dense_3d_delta_residuals(
@@ -695,14 +508,14 @@ def dense_3d_delta_residuals(
 
 @partial(jax.jit, static_argnames=("dt", "resolution", "grid"))
 def _incident_h_step(state, sigma, dt, *, resolution, grid):
-    ex, ey, ez, hx, hy, hz = (state[c] for c in _FIELD_COMPONENTS_3D)
+    ex, ey, ez, hx, hy, hz = (state[c] for c in lattice._FIELD_COMPONENTS)
     curls = (
-        curl_e_to_h_3d(ex, ey, ez, resolution)
-        if grid is None or grid.metric_kind == "isotropic_uniform"
-        else curl_e_to_h_3d_metric(ex, ey, ez, grid)
+        lattice.curl_e_to_h_3d(ex, ey, ez, resolution)
+        if grid is None
+        else lattice.curl_e_to_h_3d_metric(ex, ey, ez, grid)
     )
     return tuple(
-        advance_h_field(field, curl, loss, dt)
+        lattice.advance_h_field(field, curl, loss, dt)
         for field, curl, loss in zip((hx, hy, hz), curls, sigma, strict=True)
     )
 
@@ -711,29 +524,19 @@ def advance_incident_h_3d(
     fields, state, dt, *, resolution: float
 ) -> dict[str, np.ndarray]:
     """Advance a static incident state with one compiled H half-step."""
-    grid = getattr(fields, "geometry", None)
+    grid = _metric_grid(getattr(fields, "geometry", None))
+    components = _H_COMPONENTS_3D
+    sigma = tuple(getattr(fields, "sigma_m_h" + a) for a in "xyz")
     updated = _incident_h_step(
-        {c: jnp.asarray(state[c]) for c in _FIELD_COMPONENTS_3D},
-        tuple(jnp.asarray(getattr(fields, "sigma_m_h" + a)) for a in "xyz"),
+        {c: jnp.asarray(state[c]) for c in lattice._FIELD_COMPONENTS},
+        tuple(map(jnp.asarray, sigma)),
         float(dt),
         resolution=resolution,
         grid=grid,
     )
-    advanced: dict[str, np.ndarray] = dict(
-        zip(_H_COMPONENTS_3D, map(np.asarray, updated), strict=True)
+    after: dict[str, np.ndarray] = dict(
+        zip(components, map(np.asarray, updated), strict=True)
     )
-    return _map_through_permeability(fields, state, advanced, dt, grid)
-
-
-def _map_through_permeability(fields, before, after, dt, grid):
-    """Apply the propagation's tensor-permeability correction to an H advance.
-
-    The time step advances H with vacuum permeability and then maps the
-    (semi-implicit, possibly lossy) increment through the inverse of the packed
-    permeability tensor: diagonals on H sites, cross terms on cell centers.
-    The incident state must follow the same update, or a mode source in a
-    magnetic medium injects mu times the intended magnetic increment.
-    """
     tensors = getattr(fields, "magnetic_tensors", None)
     if tensors is None:
         tensors = getattr(
@@ -744,42 +547,36 @@ def _map_through_permeability(fields, before, after, dt, grid):
     from beamz.const import MU_0
     from beamz.constitutive import apply_tensor_dense, lossy_tensor_inverse
 
-    components = _H_COMPONENTS_3D
+    # Recover the semi-implicit vacuum increment before applying the packed
+    # inverse permeability. The incident wave must follow the propagation law.
     losses = {
-        c: dt
-        * np.asarray(getattr(fields, "sigma_m_h" + c[-1].lower()), dtype=np.float64)
-        / (2.0 * MU_0)
-        for c in components
+        c: dt * np.asarray(v, dtype=np.float64) / (2.0 * MU_0)
+        for c, v in zip(components, sigma, strict=True)
     }
     diagonal, cross = lossy_tensor_inverse(
-        {c: tensors["mu_h" + c[-1].lower()] for c in components},
+        {c: tensors["mu_" + c.lower()] for c in components},
         tensors["mu_cell"],
         losses,
         "Cell",
     )
     increments = []
-    for c in components:
-        beta, old = losses[c], np.asarray(before[c])
-        increments.append(
-            jnp.asarray(
-                (after[c] - (1.0 - beta) / (1.0 + beta) * old) * (1.0 + beta)
-                - 2.0 * beta * old
-            )
-        )
+    for c, beta in losses.items():
+        old = np.asarray(state[c])
+        delta = (after[c] - (1.0 - beta) / (1.0 + beta) * old) * (1.0 + beta)
+        increments.append(jnp.asarray(delta - 2.0 * beta * old))
+    widths = None
+    if grid is not None:
+        widths = tuple(np.asarray(grid.cell_widths(a)) for a in ("x", "y", "z"))
     mapped = apply_tensor_dense(
         tuple(increments),
         tuple(jnp.asarray(diagonal[c]) for c in components),
         jnp.asarray(cross),
         components,
         "Cell",
-        cell_widths=(
-            tuple(np.asarray(grid.cell_widths(a)) for a in "xyz")
-            if grid is not None and grid.metric_kind != "isotropic_uniform"
-            else None
-        ),
+        cell_widths=widths,
     )
     return {
-        c: np.asarray(before[c]) + np.asarray(m)
+        c: np.asarray(state[c]) + np.asarray(m)
         for c, m in zip(components, mapped, strict=True)
     }
 
@@ -796,12 +593,12 @@ def _incident_e_step(
         ex_shape=ex.shape,
         ey_shape=ey.shape,
         ez_shape=ez.shape,
-        boundary_views=build_h_boundary_views_for_e_3d(hx, hy, hz, edges),
+        boundary_views=lattice.build_h_boundary_views_for_e_3d(hx, hy, hz, edges),
     )
     curls = (
-        curl_h_to_e_3d(hx, hy, hz, resolution, **kwargs)
-        if grid is None or grid.metric_kind == "isotropic_uniform"
-        else curl_h_to_e_3d_metric(hx, hy, hz, grid, **kwargs)
+        lattice.curl_h_to_e_3d(hx, hy, hz, resolution, **kwargs)
+        if grid is None
+        else lattice.curl_h_to_e_3d_metric(hx, hy, hz, grid, **kwargs)
     )
     if coupled:
         from beamz.constitutive import advance_e_tensor_dense
@@ -814,13 +611,13 @@ def _incident_e_step(
             _E_COMPONENTS_3D,
             dt,
             cell_widths=(
-                tuple(np.asarray(grid.cell_widths(a)) for a in "xyz")
-                if grid is not None and grid.metric_kind != "isotropic_uniform"
+                tuple(np.asarray(grid.cell_widths(a)) for a in ("x", "y", "z"))
+                if grid is not None
                 else None
             ),
         )
     return tuple(
-        advance_e_field(
+        lattice.advance_e_field(
             field, curl, sigma, epsilon, dt, tuple(slice(*bounds) for bounds in region)
         )
         for field, curl, (sigma, epsilon), region in zip(
@@ -843,7 +640,7 @@ def advance_incident_e_3d(
     if coupled:
         from beamz.constitutive import electric_tensor_coefficients
 
-        if any(np.any(np.asarray(getattr(fields, "sig_" + a)) != 0) for a in "xyz"):
+        if any(any_nonzero(getattr(fields, "sig_" + a)) for a in "xyz"):
             raise ValueError("Tensor incident fields require lossless electric updates")
         diagonal, cross = electric_tensor_coefficients(tensors)
         materials = (tuple(jnp.asarray(v) for v in diagonal), jnp.asarray(cross))
@@ -861,7 +658,7 @@ def advance_incident_e_3d(
         materials,
         float(dt),
         resolution=resolution,
-        grid=getattr(fields, "geometry", None),
+        grid=_metric_grid(getattr(fields, "geometry", None)),
         edges=frozenset(
             resolve_metallic_edges(getattr(fields, "boundaries", None), is_3d=True)
         ),
@@ -888,6 +685,21 @@ def compute_discrete_3d_phasor_residuals(
     masked_state: dict[str, np.ndarray] | None = None,
 ) -> tuple[ModeSource3DResidual, ...]:
     """Compute launched-side residuals, sharing the incident H half-step."""
+    return _incident_residuals(**locals())[0]
+
+
+def _incident_residuals(
+    field_profile,
+    fields,
+    *,
+    resolution,
+    max_shift,
+    dt,
+    magnetic=True,
+    electric=True,
+    masked_state=None,
+):
+    # Keep the actual solve window with its masked half-steps for launch power.
     context = local_3d_phasor_context(
         field_profile, fields, resolution=resolution, max_shift=max_shift
     )
@@ -895,6 +707,16 @@ def compute_discrete_3d_phasor_residuals(
     if context is not None:
         field_profile, fields, component_indices = context
 
+    def residuals(target, current, timing):
+        if masked_state is not None:
+            masked_state.update(current)
+        return dense_3d_delta_residuals(
+            {c: target[c] - current[c] for c in target},
+            timing=timing,
+            component_indices=component_indices,
+        )
+
+    # Project the unrestricted half-steps before allocating the masked fields.
     def incident(masked):
         return build_incident_3d_phasor_state(
             field_profile,
@@ -907,30 +729,19 @@ def compute_discrete_3d_phasor_residuals(
             max_shift=max_shift,
         )
 
-    def launched(state):
-        return mask_incident_3d_state_to_launched_side(
-            field_profile, state, resolution=resolution
-        )
+    launched = partial(
+        mask_incident_3d_state_to_launched_side, field_profile, resolution=resolution
+    )
+    advance_h = partial(advance_incident_h_3d, fields, dt=dt, resolution=resolution)
+    advance_e = partial(advance_incident_e_3d, fields, dt=dt, resolution=resolution)
 
-    def residuals(target, current, timing):
-        if masked_state is not None:
-            masked_state.update(current)
-        return dense_3d_delta_residuals(
-            {c: target[c] - current[c] for c in target},
-            timing=timing,
-            component_indices=component_indices,
-        )
-
-    # Complete the unrestricted solve before constructing the masked state.
-    # Only the projected H and E half-steps cross that lifetime boundary.
     full = incident(False)
-    h_full = advance_incident_h_3d(fields, full, dt, resolution=resolution)
+    h_full = advance_h(full)
+    e_target = {}
     if electric:
         for component in _H_COMPONENTS_3D:
             del full[component]
-        e_target = launched(
-            advance_incident_e_3d(fields, full, h_full, dt, resolution=resolution)
-        )
+        e_target = launched(advance_e(full, h_full))
     del full
     h_target = launched(h_full)
     del h_full
@@ -938,17 +749,9 @@ def compute_discrete_3d_phasor_residuals(
     masked = incident(True)
     result = ()
     if magnetic:
-        result = residuals(
-            h_target,
-            advance_incident_h_3d(fields, masked, dt, resolution=resolution),
-            "h",
-        )
+        result = residuals(h_target, advance_h(masked), "h")
     if electric:
         for component in _H_COMPONENTS_3D:
             del masked[component]
-        result += residuals(
-            e_target,
-            advance_incident_e_3d(fields, masked, h_target, dt, resolution=resolution),
-            "e",
-        )
-    return result
+        result += residuals(e_target, advance_e(masked, h_target), "e")
+    return result, context

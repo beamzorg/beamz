@@ -104,7 +104,10 @@ def _apply(program, choice):
         # rotated-layout fast path by restoring its byte-ID/dense encoding once,
         # at setup; no block expansion occurs inside a timed invocation.
         from beamz.simulation.compile import _pack_cuda_lossless_e_coefficients
-        from beamz.simulation.cuda.storage.material_blocks import unpack_material_blocks
+        from beamz.simulation.cuda.storage.material_blocks import (
+            _with_electric,
+            unpack_material_blocks,
+        )
 
         shapes = program.boundary.logical_component_shapes
         sources = tuple(
@@ -119,48 +122,11 @@ def _apply(program, choice):
         )
         decays = (jax.numpy.float32(1),) * 3
         packed = _pack_cuda_lossless_e_coefficients(decays, sources)
-        if packed is not None:
-            decays, sources = packed
-        coefficients = coefficients._replace(
-            **{
-                f"e_{kind}_{c}": value
-                for kind, values in (("decay", decays), ("source", sources))
-                for c, value in zip("xyz", values, strict=True)
-            }
-        )
+        coefficients = _with_electric(coefficients, *(packed or (decays, sources)))
     return replace(
         program,
         coefficients=coefficients,
         config=replace(program.config, cuda_storage_axes=axes, cuda_flags=flags),
-    )
-
-
-def _queue_work(shape):
-    """Count 64x4 queue thread slots per phase, including inactive lanes.
-
-    Mirrors LaunchCpmlQueueTile in cuda/src/update.cu for CPML12. Across
-    either Yee triplet, the per-axis maximum extent is n+1 and minimum is n.
-    The queue partitions z faces, then y faces, then x faces, then the core.
-    This is a geometric work proxy, not a prediction of memory traffic or time;
-    native fusion can replace the core with a different kernel.
-    """
-    z, y, x = shape
-    iz, iy, ix = z - 24, y - 24, x - 24
-
-    def tiles(n, width):
-        return (n + width - 1) // width
-
-    z_blocks = tiles(x + 1, 64) * tiles(y + 1, 4) * 25
-    y_blocks = tiles(x + 1, 64) * tiles(25, 4) * iz
-    x_blocks = tiles(25, 64) * tiles(iy, 4) * iz
-    core_blocks = tiles(ix, 64) * tiles(iy, 4) * iz
-    shell_slots = 256 * (z_blocks + y_blocks + x_blocks)
-    core_slots = 256 * core_blocks
-    return dict(
-        shell_slots=shell_slots,
-        core_slots=core_slots,
-        total_slots=shell_slots + core_slots,
-        slots_per_cell=(shell_slots + core_slots) / (z * y * x),
     )
 
 
@@ -183,13 +149,24 @@ def predict_layout(shape) -> dict[str, Any]:
         raise ValueError("Expected three integer domain extents") from exc
     if len(shape) != 3 or min(shape) <= 24:
         raise ValueError("CPML12 layout prediction needs three extents above 24")
-    candidates: dict[str, dict[str, Any]] = {
-        "".join(map(str, axes)): dict(
-            stored_shape=tuple(shape[a] for a in axes),
-            **_queue_work(tuple(shape[a] for a in axes)),
+    # CPML12 queues partition the z, y and x faces, then the interior.
+    # Count inactive lanes too: every 64x4 block issues 256 thread slots.
+    candidates: dict[str, dict[str, Any]] = {}
+    for axes in _AXES:
+        z, y, x = stored = tuple(shape[a] for a in axes)
+        columns = (x + 1 + 63) // 64
+        inner_rows = (y - 24 + 3) // 4
+        z_faces = 25 * columns * ((y + 1 + 3) // 4)
+        # 25 boundary cells occupy seven rows of tiles or one column.
+        shell = 256 * (z_faces + (z - 24) * (7 * columns + inner_rows))
+        core = 256 * ((x - 24 + 63) // 64) * inner_rows * (z - 24)
+        candidates["".join(map(str, axes))] = dict(
+            stored_shape=stored,
+            shell_slots=shell,
+            core_slots=core,
+            total_slots=shell + core,
+            slots_per_cell=(shell + core) / (x * y * z),
         )
-        for axes in _AXES
-    }
     baseline = candidates["012"]["total_slots"]
     best = min(candidates, key=lambda name: candidates[name]["total_slots"])
     reduction = 1 - candidates[best]["total_slots"] / baseline

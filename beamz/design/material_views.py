@@ -17,11 +17,8 @@ import jax.numpy as jnp
 import numpy as np
 
 from beamz.constitutive import collocate_yee_component, expand_packed
-from beamz.lattice import component_shapes
-
-
-def _axis_index(component: str) -> int:
-    return "xyz".index(component[-1].lower())
+from beamz.design.discretization import _SUPPORTS
+from beamz.lattice import _axis_index, component_shapes
 
 
 def foldable(medium) -> bool:
@@ -97,77 +94,95 @@ class DispersionFolding:
 
     @classmethod
     def from_material_grid(cls, material_grid, *, media=None) -> DispersionFolding:
-        polarization = material_grid.polarization
-        if len(material_grid.shape) == 3:
-            components = ("Ex", "Ey", "Ez")
-        elif polarization == "tm":
-            components = ("Ez",)
-        else:
-            components = ("Ex", "Ey")
-        shapes = component_shapes(tuple(material_grid.shape), polarization or "tm")
-        node_shape = tuple(n + 1 for n in material_grid.shape)
+        pol = material_grid.polarization
+        supports = _SUPPORTS[pol if len(material_grid.shape) == 2 else None]
+        electric = {
+            s.component: k for k, s in supports.items() if s.cell == "permittivity"
+        }
+        magnetic = {
+            s.component: k for k, s in supports.items() if s.cell == "permeability"
+        }
+        shapes = component_shapes(tuple(material_grid.shape), pol or "tm")
+        shapes["Node"] = tuple(n + 1 for n in material_grid.shape)
 
-        def at(values, target, shape):
-            return np.asarray(
-                collocate_yee_component(jnp.asarray(values), "Cell", target, shape),
-                dtype=np.float64,
+        def at(values, target: str) -> np.ndarray:
+            values = collocate_yee_component(
+                jnp.asarray(values), "Cell", target, shapes[target]
+            )
+            return np.asarray(values, dtype=np.float64)
+
+        def sites(names: dict, fractions: tuple) -> tuple:
+            return tuple({c: at(f, c) for c in names} for f in fractions)
+
+        def diagonals(names: dict) -> Mapping:
+            yee = material_grid.yee_materials
+            return MappingProxyType(
+                {
+                    k: np.asarray(yee[k], dtype=np.float64)
+                    for k in names.values()
+                    if k in yee
+                }
             )
 
         if media is None:
             media = material_grid.tensor_dispersion
         media = tuple((m, f) for m, f in media if foldable(m))
         poles = tuple(_pole_arrays(m) for m, _ in media)
-        coupled_capable = len(components) > 1 and (
+        cells = tuple(np.asarray(f, dtype=np.float64) for _, f in media)
+        coupled = len(electric) > 1 and (
             bool(material_grid.yee_tensors)
             or any(np.any(packed[:, 3:] != 0.0) for p in poles for packed in p[2:])
         )
-        cell_fraction, site_fraction, node_fraction = [], [], []
-        for _medium, fraction in media:
-            fraction = np.asarray(fraction, dtype=np.float64)
-            cell_fraction.append(fraction)
-            site_fraction.append({c: at(fraction, c, shapes[c]) for c in components})
-            node_fraction.append(
-                at(fraction, "Node", node_shape) if coupled_capable else None
-            )
-        base_cell = expand_packed(
+        base = expand_packed(
             material_grid.tensors.get(
                 "epsilon", np.asarray(material_grid.permittivity)[None]
             )
         )
-        names = {c: "eps_" + c[-1].lower() for c in components}
-        base_yee_materials = {
-            name: np.asarray(material_grid.yee_materials[name], dtype=np.float64)
-            for name in names.values()
-            if name in material_grid.yee_materials
-        }
-        base_yee_tensors = {}
-        if coupled_capable:
-            for component, name in names.items():
+        epsilon = diagonals(electric)
+        tensors = {}
+        if coupled:
+            for component, name in (electric | {"Node": "eps_node"}).items():
                 if name in material_grid.yee_tensors:
-                    base = expand_packed(material_grid.yee_tensors[name])
+                    tensors[name] = expand_packed(material_grid.yee_tensors[name])
                 else:
-                    base = np.stack(
-                        [at(v, component, shapes[component]) for v in base_cell]
-                    )
-                    if name in base_yee_materials:
-                        # Keep the smoothed self-diagonal the propagation uses.
-                        base[_axis_index(component)] = base_yee_materials[name]
-                base_yee_tensors[name] = base
-            base_yee_tensors["eps_node"] = (
-                expand_packed(material_grid.yee_tensors["eps_node"])
-                if "eps_node" in material_grid.yee_tensors
-                else np.stack([at(v, "Node", node_shape) for v in base_cell])
+                    data = np.stack([at(v, component) for v in base])
+                    # Keep the smoothed self-diagonal the propagation uses.
+                    if name in epsilon:
+                        data[_axis_index(component)] = epsilon[name]
+                    tensors[name] = data
+
+        extra: dict = {}
+        if any(m.magnetic_poles for m, _ in media):
+            # Supports absent from a non-magnetic background carry identity.
+            identity = np.array([1.0, 1.0, 1.0, 0.0, 0.0, 0.0]).reshape(
+                (6,) + (1,) * len(material_grid.shape)
+            )
+            mu = {}
+            for c, k in (magnetic | {"Cell": "mu_cell"}).items():
+                data = material_grid.magnetic_tensors.get(k)
+                shape = material_grid.shape if c == "Cell" else shapes[c]
+                packed = (
+                    expand_packed(data)
+                    if data is not None
+                    else np.broadcast_to(identity, (6, *shape))
+                )
+                mu[k] = np.array(packed, dtype=np.float64)
+            extra = dict(
+                magnetic_poles=tuple(_pole_arrays(m, "H") for m, _ in media),
+                h_site_fraction=sites(magnetic, tuple(f for _, f in media)),
+                base_magnetic_tensors=MappingProxyType(mu),
+                base_mu_yee_materials=diagonals(magnetic),
             )
         return cls(
-            components,
+            tuple(electric),
             poles,
-            tuple(cell_fraction),
-            tuple(site_fraction),
-            tuple(node_fraction),
-            base_cell,
-            MappingProxyType(base_yee_materials),
-            MappingProxyType(base_yee_tensors),
-            **_magnetic_folding(material_grid, media, shapes),
+            cells,
+            sites(electric, cells),
+            tuple(at(f, "Node") if coupled else None for f in cells),
+            base,
+            epsilon,
+            MappingProxyType(tensors),
+            **extra,
         )
 
     def overlaps(self) -> bool:
@@ -176,180 +191,98 @@ class DispersionFolding:
     def crop(self, cells: tuple, supports: tuple) -> DispersionFolding:
         """Restrict to a snapshot: ``cells`` for cell arrays, ``supports`` else."""
 
-        def cut(array, parts, packed=False):
-            if array is None:
-                return None
-            index = ((slice(None),) if packed else ()) + tuple(parts)
-            return np.asarray(array)[index].copy()
+        def cut(array, parts: tuple) -> np.ndarray:
+            return np.asarray(array)[tuple(parts)].copy()
+
+        def sites(group: tuple) -> tuple:
+            return tuple({c: cut(a, supports) for c, a in row.items()} for row in group)
+
+        def fields(group: Mapping, *, packed: bool = False) -> Mapping:
+            prefix = (slice(None),) if packed else ()
+            return MappingProxyType(
+                {
+                    k: cut(v, (*prefix, *(cells if k == "mu_cell" else supports)))
+                    for k, v in group.items()
+                }
+            )
 
         return DispersionFolding(
             self.components,
             self.poles,
             tuple(cut(f, cells) for f in self.cell_fraction),
-            tuple(
-                {c: cut(a, supports) for c, a in sites.items()}
-                for sites in self.site_fraction
-            ),
-            tuple(cut(f, supports) for f in self.node_fraction),
-            np.asarray(self.base_cell)[(slice(None), *cells)].copy(),
-            MappingProxyType(
-                {k: cut(v, supports) for k, v in self.base_yee_materials.items()}
-            ),
-            MappingProxyType(
-                {
-                    k: cut(v, supports, packed=True)
-                    for k, v in self.base_yee_tensors.items()
-                }
-            ),
+            sites(self.site_fraction),
+            tuple(None if f is None else cut(f, supports) for f in self.node_fraction),
+            cut(self.base_cell, (slice(None), *cells)),
+            fields(self.base_yee_materials),
+            fields(self.base_yee_tensors, packed=True),
             self.magnetic_poles,
-            tuple(
-                {c: cut(a, supports) for c, a in sites.items()}
-                for sites in self.h_site_fraction
-            ),
-            MappingProxyType(
-                {
-                    k: cut(v, cells if k == "mu_cell" else supports, packed=True)
-                    for k, v in self.base_magnetic_tensors.items()
-                }
-            ),
-            MappingProxyType(
-                {k: cut(v, supports) for k, v in self.base_mu_yee_materials.items()}
-            ),
+            sites(self.h_site_fraction),
+            fields(self.base_magnetic_tensors, packed=True),
+            fields(self.base_mu_yee_materials),
         )
 
     def fold(self, frequency: float) -> dict:
         """Static coefficients at ``frequency``: scalar, cell, Yee, and node arrays."""
-        chis = [
-            _packed_susceptibility(resonance, damping, weight, frequency, *edot)
-            for resonance, damping, weight, *edot in self.poles
-        ]
+        yee_materials = {}
 
-        def add_packed(base, fractions):
-            out = np.array(base, dtype=np.float64, copy=True)
-            for chi, fraction in zip(chis, fractions, strict=True):
-                out = out + chi.reshape((6,) + (1,) * fraction.ndim) * fraction
-            return out
+        def family(
+            label: str, poles: tuple, sites: tuple, diagonals: Mapping, bases: Mapping
+        ) -> dict:
+            chis = [
+                _packed_susceptibility(r, d, w, frequency, *edot)
+                for r, d, w, *edot in poles
+            ]
 
-        def add_diagonal(base, fractions, index):
-            out = np.array(base, dtype=np.float64, copy=True)
-            for chi, fraction in zip(chis, fractions, strict=True):
-                out = out + chi[index] * fraction
-            return out
+            def add(name: str, base: np.ndarray, *, packed: bool) -> np.ndarray:
+                if name == "eps_node":
+                    fractions = self.node_fraction
+                elif name in ("epsilon", "mu_cell"):
+                    fractions = self.cell_fraction
+                else:
+                    fractions = tuple(row[label + name[-1]] for row in sites)
+                out = np.array(base, dtype=np.float64, copy=True)
+                for chi, fraction in zip(chis, fractions, strict=True):
+                    weight = (
+                        chi.reshape((6,) + (1,) * fraction.ndim)
+                        if packed
+                        else chi[_axis_index(name)]
+                    )
+                    out = out + weight * fraction
+                return out
 
-        def site_fractions(name):
-            return [sites["E" + name[-1]] for sites in self.site_fraction]
+            for k, v in diagonals.items():
+                yee_materials[k] = add(k, v, packed=False)
+            return {k: add(k, v, packed=True) for k, v in bases.items()}
 
-        cell = add_packed(self.base_cell, self.cell_fraction)
-        scalar = np.mean(cell[[_axis_index(c) for c in self.components]], axis=0)
-        yee_materials = {
-            name: add_diagonal(base, site_fractions(name), _axis_index(name))
-            for name, base in self.base_yee_materials.items()
-        }
-        yee_tensors = {}
-        for name, base in self.base_yee_tensors.items():
-            if name == "eps_node":
-                fractions = self.node_fraction
-            else:
-                fractions = site_fractions(name)
-            yee_tensors[name] = add_packed(base, fractions)
+        electric = family(
+            "E",
+            self.poles,
+            self.site_fraction,
+            self.base_yee_materials,
+            {"epsilon": self.base_cell, **self.base_yee_tensors},
+        )
+        cell = electric.pop("epsilon")
+        axes = [_axis_index(c) for c in self.components]
         folded = {
-            "permittivity": scalar,
+            "permittivity": np.mean(cell[axes], axis=0),
             "epsilon": cell,
             "yee_materials": yee_materials,
-            "yee_tensors": yee_tensors,
+            "yee_tensors": electric,
         }
         if self.magnetic_poles:
-            folded.update(self._fold_magnetic(frequency, yee_materials))
+            magnetic = family(
+                "H",
+                self.magnetic_poles,
+                self.h_site_fraction,
+                self.base_mu_yee_materials,
+                self.base_magnetic_tensors,
+            )
+            mu = magnetic["mu_cell"]
+            axes = [_axis_index(k) for k in magnetic if k != "mu_cell"]
+            folded.update(
+                mu=mu, permeability=np.mean(mu[axes], axis=0), magnetic_tensors=magnetic
+            )
         return folded
-
-    def _fold_magnetic(self, frequency: float, yee_materials: dict) -> dict:
-        """Permeability ``mu_inf + sum_m fraction_m Re chi_m(f)`` on every support."""
-        chis = [
-            _packed_susceptibility(resonance, damping, weight, frequency, *edot)
-            for resonance, damping, weight, *edot in self.magnetic_poles
-        ]
-
-        def add(base, fractions, index=None):
-            out = np.array(base, dtype=np.float64, copy=True)
-            for chi, fraction in zip(chis, fractions, strict=True):
-                if index is None:
-                    out = out + chi.reshape((6,) + (1,) * fraction.ndim) * fraction
-                else:
-                    out = out + chi[index] * fraction
-            return out
-
-        def sites(component):
-            return [fractions[component] for fractions in self.h_site_fraction]
-
-        magnetic = {
-            name: add(
-                base,
-                self.cell_fraction if name == "mu_cell" else sites("H" + name[-1]),
-            )
-            for name, base in self.base_magnetic_tensors.items()
-        }
-        yee_materials.update(
-            {
-                name: add(base, sites("H" + name[-1]), "xyz".index(name[-1]))
-                for name, base in self.base_mu_yee_materials.items()
-            }
-        )
-        cell = magnetic["mu_cell"]
-        active = ["xyz".index(name[-1]) for name in magnetic if name != "mu_cell"]
-        return {
-            "mu": cell,
-            "permeability": np.mean(cell[active], axis=0),
-            "magnetic_tensors": magnetic,
-        }
-
-
-def _magnetic_folding(material_grid, media, shapes) -> dict:
-    """Magnetic-pole folding data, or nothing when no folded medium has them."""
-    if not any(medium.magnetic_poles for medium, _ in media):
-        return {}
-    if len(material_grid.shape) == 3:
-        components = ("Hx", "Hy", "Hz")
-    elif material_grid.polarization == "tm":
-        components = ("Hx", "Hy")
-    else:
-        components = ("Hz",)
-    tensors = material_grid.magnetic_tensors
-    identity = np.array([1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
-
-    def base(name, shape):
-        if name in tensors:
-            return np.array(expand_packed(tensors[name]), dtype=np.float64)
-        shape = tuple(shape)
-        return np.array(
-            np.broadcast_to(identity.reshape((6,) + (1,) * len(shape)), (6, *shape)),
-            dtype=np.float64,
-        )
-
-    names = {c: "mu_h" + c[-1].lower() for c in components}
-    base_magnetic = {name: base(name, shapes[c]) for c, name in names.items()}
-    base_magnetic["mu_cell"] = base("mu_cell", material_grid.shape)
-    h_site_fraction = tuple(
-        {
-            c: np.asarray(
-                collocate_yee_component(jnp.asarray(fraction), "Cell", c, shapes[c]),
-                dtype=np.float64,
-            )
-            for c in components
-        }
-        for _medium, fraction in media
-    )
-    return {
-        "magnetic_poles": tuple(_pole_arrays(m, "H") for m, _ in media),
-        "h_site_fraction": h_site_fraction,
-        "base_magnetic_tensors": MappingProxyType(base_magnetic),
-        "base_mu_yee_materials": MappingProxyType(
-            {
-                name: np.asarray(material_grid.yee_materials[name], dtype=np.float64)
-                for name in names.values()
-                if name in material_grid.yee_materials
-            }
-        ),
-    }
 
 
 def mode_port_folding(material_grid, port=None) -> DispersionFolding | None:

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import replace
 from functools import partial
-from typing import cast
 
 import jax
 import jax.numpy as jnp
@@ -137,29 +136,21 @@ def pack_psi(original, updated, term, axis):
     return jax.lax.psum(updated, MESH_AXIS) if term.axis == axis else updated
 
 
-def _owned_psi(value, term, *, axis, origin, extent, logical_shape):
+def _owned_psi(value, term, layout, origin, extent):
     """Keep only this rank's physical recurrence entries; neutralize padding."""
+    axis = layout.axis
+    logical = layout.logical_shapes[term.component]
     mask = jnp.asarray(True)
-    for d, size in enumerate(value.shape):
-        positions = jnp.arange(size, dtype=jnp.int32)
+    for d, pos in enumerate(jnp.indices(value.shape, dtype=jnp.int32, sparse=True)):
         if d == term.axis:
-            positions = cast(
-                jax.Array,
-                jnp.where(
-                    positions < term.slab.low,
-                    positions,
-                    positions - term.slab.low + logical_shape[d] - term.slab.high,
-                ),
-            )
+            gap = logical[d] - term.slab.low - term.slab.high
+            pos = jnp.where(pos < term.slab.low, pos, pos + gap)
         elif d == axis:
-            positions = positions + origin
-        valid = (positions >= 0) & (positions < logical_shape[d])
-        if d == axis and d == term.axis:
-            valid &= (positions >= origin) & (positions < origin + extent)
-        shape = [1, 1, 1]
-        shape[d] = size
-        mask = mask & valid.reshape(shape)
-    return cast(jax.Array, jnp.where(mask, value, jnp.zeros_like(value)))
+            pos = pos + origin
+        mask &= (pos >= 0) & (pos < logical[d])
+        if d == axis == term.axis:
+            mask &= (pos >= origin) & (pos < origin + extent)
+    return jnp.where(mask, value, jnp.zeros_like(value))
 
 
 def scan_local_cpml(state, program, *, assemble=False):
@@ -183,24 +174,14 @@ def scan_local_cpml(state, program, *, assemble=False):
             if term.axis != axis:
                 values.append(value)
                 continue
-            extent = (
-                plan.layout.padded_shapes[term.component][axis]
-                // plan.layout.num_devices
-            )
-            logical_shape = plan.layout.logical_shapes[term.component]
 
-            def distribute(
-                value, term=term, extent=extent, logical_shape=logical_shape
-            ):
-                owned = _owned_psi(
-                    value,
-                    term,
-                    axis=axis,
-                    origin=jax.lax.axis_index(MESH_AXIS) * extent,
-                    extent=extent,
-                    logical_shape=logical_shape,
+            def distribute(value, term=term):
+                layout = plan.layout
+                extent = (
+                    layout.padded_shapes[term.component][axis] // layout.num_devices
                 )
-                return owned[None, ...]
+                origin = jax.lax.axis_index(MESH_AXIS) * extent
+                return _owned_psi(value, term, layout, origin, extent)[None, ...]
 
             convert = scan_local_map(plan, distribute, assemble=assemble)
             values.append(convert(value))

@@ -1,45 +1,33 @@
 """Region-wise Yee material preparation for partitioned three-dimensional grids."""
 
+from collections.abc import Callable
+from typing import Any
+
 import numpy as np
 
+from beamz import lattice
 from beamz._region_array import TILE_BYTES, RegionArray, broadcast_base
 from beamz.const import EPS_0, MU_0
-from beamz.lattice import MaterialCoefficients, component_axis_offsets_3d
 
 
 def sample_material(grid, component, shape):
     """Match lattice.py's axis-ordered interpolation using only local input cells."""
     if grid.ndim == 0 or (isinstance(grid, np.ndarray) and not any(grid.strides)):
         return np.asarray(grid[(0,) * grid.ndim], dtype=np.float32)
-    offsets = component_axis_offsets_3d(component)
+    offsets = lattice.component_axis_offsets_3d(component)
 
     def read(region):
-        pairs, bounds = [], []
+        # Read the bounding cells and one lower neighbor on averaged E axes.
+        bounds, indices = [], []
         for axis, key, n in zip("zyx", region, grid.shape, strict=True):
-            hi = np.clip(np.arange(key.start, key.stop), 0, n - 1)
-            lo = (
-                np.clip(hi - 1, 0, n - 1)
-                if component.startswith("E") and offsets[axis] == 0
-                else hi
-            )
-            # At the high boundary both bracketing cells clamp to the last voxel.
-            if component.startswith("E") and offsets[axis] == 0:
-                lo = np.clip(np.arange(key.start, key.stop) - 1, 0, n - 1)
-            if not hi.size:
+            if key.start == key.stop:
                 return np.empty(tuple(s.stop - s.start for s in region), np.float32)
-            start = int(min(lo.min(), hi.min()))
-            stop = int(max(lo.max(), hi.max())) + 1
-            bounds.append(slice(start, stop))
-            pairs.append((lo - start, hi - start))
-        values = np.asarray(grid[tuple(bounds)], dtype=np.float32)
-        for axis, ((lo, hi), name) in enumerate(zip(pairs, "zyx", strict=True)):
-            if component.startswith("E") and offsets[name] == 0:
-                values = np.float32(0.5) * (
-                    np.take(values, lo, axis=axis) + np.take(values, hi, axis=axis)
-                )
-            else:
-                values = np.take(values, hi, axis=axis)
-        return values
+            halo = int(component.startswith("E") and offsets[axis] == 0)
+            start = min(n - 1, max(0, key.start - halo))
+            bounds.append(slice(start, min(n, key.stop)))
+            indices.append(np.arange(key.start - start, key.stop - start))
+        local = np.asarray(grid[tuple(bounds)], dtype=np.float32)
+        return lattice._sample_yee_axes(local, component, indices, np)
 
     if isinstance(grid, np.ndarray) and 0 in grid.strides:
         # Translation along a repeated axis does not change Yee interpolation.
@@ -81,24 +69,7 @@ def mapped_material(shape, function, *values):
 
 
 def build_region_materials(fields):
-    sigma, mu = fields.conductivity, fields.permeability
-    # This path supports CPML (or no absorber), whose loss lives in psi.
-    # Physical electric conductivity must not introduce magnetic damping.
-    sigma_base = np.asarray(0, np.float32)
-    data = {"total_conductivity": sigma}
-    for axis in "xyz":
-        e, h = "E" + axis, "H" + axis
-        data["eps_" + axis] = sample_material(
-            fields.permittivity, e, getattr(fields, e).shape
-        )
-        data["sig_" + axis] = sample_material(sigma, e, getattr(fields, e).shape)
-        data["region_" + axis] = (slice(None),) * 3
-        data["eps_e" + axis] = data["eps_" + axis]
-        data["sigma_m_h" + axis] = sample_material(
-            sigma_base, h, getattr(fields, h).shape
-        )
-        data["mu_h" + axis] = sample_material(mu, h, getattr(fields, h).shape)
-    return MaterialCoefficients(**data)
+    return lattice._assemble_materials(fields, {}, regional=sample_material)
 
 
 def lossless_electric_source(epsilon, dt, eps0=EPS_0):
@@ -117,36 +88,29 @@ def electric_coefficients(shape, sigma, epsilon, dt):
     def alpha(s, e):
         return s * np.float32(dt) / (np.float32(2 * EPS_0) * e)
 
-    decay = mapped_material(
-        shape,
-        lambda s, e: (np.float32(1) - alpha(s, e)) / (np.float32(1) + alpha(s, e)),
-        sigma,
-        epsilon,
-    )
-    source = mapped_material(
-        shape,
-        lambda s, e: (
-            (np.float32(dt) / (np.float32(EPS_0) * e)) / (np.float32(1) + alpha(s, e))
-        ),
-        sigma,
-        epsilon,
-    )
-    return decay, source
+    def source(s, e):
+        return lossless_electric_source(e, dt) / (np.float32(1) + alpha(s, e))
+
+    return _lossy_pair(shape, alpha, source, sigma, epsilon)
 
 
 def magnetic_coefficients(sigma, dt):
     def alpha(s):
         return s * np.float32(dt) / np.float32(2 * MU_0)
 
-    return (
-        mapped_material(
-            sigma.shape,
-            lambda s: (np.float32(1) - alpha(s)) / (np.float32(1) + alpha(s)),
-            sigma,
-        ),
-        mapped_material(
-            sigma.shape,
-            lambda s: np.float32(dt / MU_0) / (np.float32(1) + alpha(s)),
-            sigma,
-        ),
+    def source(s):
+        return np.float32(dt / MU_0) / (np.float32(1) + alpha(s))
+
+    return _lossy_pair(sigma.shape, alpha, source, sigma)
+
+
+def _lossy_pair(
+    shape: tuple, alpha: Callable, source: Callable, *values: Any
+) -> tuple[Any, Any]:
+    def decay(*args: Any) -> Any:
+        loss = alpha(*args)
+        return (np.float32(1) - loss) / (np.float32(1) + loss)
+
+    return mapped_material(shape, decay, *values), mapped_material(
+        shape, source, *values
     )

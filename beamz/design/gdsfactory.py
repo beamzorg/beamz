@@ -32,13 +32,6 @@ from beamz.simulation import AutoTermination, Simulation, SimulationResults
 Layer = tuple[int, int]
 
 
-def _positive(value: float, *, name: str) -> float:
-    result = float(value)
-    if not np.isfinite(result) or result <= 0.0:
-        raise ValueError(f"{name} must be finite and positive.")
-    return result
-
-
 @dataclass(frozen=True, slots=True)
 class Settings:
     """Numerical policy for a GDSFactory component simulation.
@@ -67,10 +60,10 @@ class Settings:
     )
 
     def __post_init__(self) -> None:
-        layer = tuple(int(value) for value in self.layer)
+        layer = tuple(map(int, self.layer))
         if len(layer) != 2:
             raise ValueError("layer must be a (layer, datatype) pair.")
-        wavelengths = tuple(float(value) for value in self.wavelengths)
+        wavelengths = tuple(map(float, self.wavelengths))
         if len(wavelengths) != 2:
             raise ValueError("wavelengths must contain exactly (start, stop).")
         if not all(np.isfinite(value) and value > 0.0 for value in wavelengths):
@@ -88,13 +81,13 @@ class Settings:
             "pml_thickness",
             "run_time",
         ):
-            _positive(getattr(self, name), name=name)
-        for name in ("xy_padding", "z_padding"):
+            value = float(getattr(self, name))
+            if not np.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be finite and positive.")
+        for name in ("xy_padding", "z_padding", "port_overlap"):
             value = float(getattr(self, name))
             if not np.isfinite(value) or value < 0:
                 raise ValueError(f"{name} must be finite and non-negative.")
-        if float(self.port_overlap) < 0.0 or not np.isfinite(float(self.port_overlap)):
-            raise ValueError("port_overlap must be finite and non-negative.")
         if self.grid_spec is not None and not isinstance(self.grid_spec, GridSpec):
             raise TypeError("grid_spec must be a GridSpec or None.")
         if not isinstance(self.mode_spec, ModeSpec):
@@ -118,7 +111,7 @@ class Settings:
     def frequency_width(self) -> float:
         """Return a Gaussian bandwidth that covers the requested samples."""
         freqs = self.frequencies
-        return max(float(freqs[-1] - freqs[0]), 0.05 * self.center_frequency)
+        return max(float(freqs[-1] - freqs[0]), 0.05 * float(np.mean(freqs)))
 
     def resolved_grid_spec(self) -> GridSpec:
         """Return the requested grid or a wavelength-aware default policy."""
@@ -147,24 +140,6 @@ class PortMetadata:
     inward_direction: str
     axis: str
     size: tuple[float, float, float]
-
-
-def _opposite(direction: str) -> str:
-    return ("-" if direction.startswith("+") else "+") + direction[1:]
-
-
-def _port_metadata(ports: Sequence[Port]) -> tuple[PortMetadata, ...]:
-    return tuple(
-        PortMetadata(
-            name=port.name,
-            datum_center=port.center,
-            outward_direction=_opposite(port.signed_direction),
-            inward_direction=port.signed_direction,
-            axis=port.axis,
-            size=port.size,
-        )
-        for port in ports
-    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,7 +172,17 @@ class PreparedComponent:
     @property
     def port_metadata(self) -> tuple[PortMetadata, ...]:
         """Return the documented source/monitor and port-direction convention."""
-        return _port_metadata(self.ports)
+        return tuple(
+            PortMetadata(
+                p.name,
+                p.center,
+                ("-" if p.direction == "+" else "+") + p.axis,
+                p.signed_direction,
+                p.axis,
+                p.size,
+            )
+            for p in self.ports
+        )
 
     @property
     def component_name(self) -> str:
@@ -210,17 +195,14 @@ class PreparedComponent:
 
     def simulation_template(self) -> Simulation:
         """Build a source-free native BeamZ simulation with all modal monitors."""
-        monitors = tuple(
-            port.to_monitor(self.settings.frequencies) for port in self.ports
-        )
+        settings = self.settings
+        freqs = settings.frequencies
         return Simulation(
             design=self.design,
-            monitors=monitors,
-            boundaries=(
-                PML(thickness=self.settings.pml_thickness, formulation="cpml"),
-            ),
-            grid_spec=self.settings.resolved_grid_spec(),
-            run_time=self.settings.run_time,
+            monitors=tuple(port.to_monitor(freqs) for port in self.ports),
+            boundaries=(PML(thickness=settings.pml_thickness, formulation="cpml"),),
+            grid_spec=settings.resolved_grid_spec(),
+            run_time=settings.run_time,
             normalize_source=0,
         )
 
@@ -233,9 +215,7 @@ class PreparedComponent:
         """
         port = self.port(source_port)
         source = port.to_source(
-            self.settings.center_frequency,
-            self.settings.frequency_width,
-            source_time=None,
+            self.settings.center_frequency, self.settings.frequency_width
         )
         return self.simulation_template().updated_copy(sources=(source,))
 
@@ -251,13 +231,14 @@ class PreparedComponent:
         simulation = self.simulation_for(port)
         shape = tuple(int(value) for value in simulation.grid.shape)
         cells = int(np.prod(shape))
+        memory = cells * 12 * np.dtype(np.float32).itemsize
         # Six E/H fields plus common material and boundary work arrays.  This is a
         # deliberately conservative planning figure, not a backend allocation claim.
         estimate: dict[str, Any] = {
             "grid_shape": shape,
             "grid_cells": cells,
-            "estimated_memory_bytes": cells * 12 * np.dtype(np.float32).itemsize,
-            "estimated_memory_gb": cells * 12 * np.dtype(np.float32).itemsize / 1e9,
+            "estimated_memory_bytes": memory,
+            "estimated_memory_gb": memory / 1e9,
             "n_simulations": len(self.ports),
             "compiled_estimate": None,
         }
@@ -289,49 +270,45 @@ class PreparedComponent:
         ``SimulationResults``.  ``excitations='all'`` returns the full named
         S-matrix; a sequence, or one port name, computes selected columns.
         """
-        if excitations == "all":
-            source_names = tuple(port.name for port in self.ports)
-        elif isinstance(excitations, str):
-            source_names = (excitations,)
+        import beamz
+
+        order = tuple(p.name for p in self.ports)
+        if isinstance(excitations, str):
+            source_names = order if excitations == "all" else (excitations,)
         else:
-            source_names = tuple(str(name) for name in excitations)
+            source_names = tuple(map(str, excitations))
         if not source_names:
             raise ValueError("excitations must select at least one source port.")
         if len(set(source_names)) != len(source_names):
             raise ValueError("excitations must not contain duplicate port names.")
-        unknown = sorted(set(source_names).difference(port.name for port in self.ports))
+        unknown = sorted(set(source_names).difference(order))
         if unknown:
             raise ValueError(f"excitations contains unknown port(s): {unknown}.")
 
-        native_results: dict[str, SimulationResults] = {}
-        extracted: dict[str, SParameterResult] = {}
-        combined: dict[tuple[str, str], np.ndarray] = {}
-        diagnostics: dict[str, Any] = {}
+        native_results, extracted, combined = {}, {}, {}
+        frequencies = self.settings.frequencies
         for source_name in source_names:
-            result = self.simulation_for(source_name).run(
+            native_results[source_name] = self.simulation_for(source_name).run(
                 termination=termination,
                 progress=progress,
                 sharding=sharding,
             )
-            column = s_parameters(
-                result,
+            column = extracted[source_name] = s_parameters(
+                native_results[source_name],
                 source_port=source_name,
                 ports=self.ports,
-                frequencies=self.settings.frequencies,
+                frequencies=frequencies,
                 min_incident_db=min_incident_db,
                 mode_strategy=mode_strategy,
             )
-            native_results[source_name] = result
-            extracted[source_name] = column
             combined.update(column.s_matrix)
-            diagnostics[source_name] = column.diagnostics
 
         s_matrix = SParameterResult(
             s_matrix=combined,
-            frequencies=self.settings.frequencies,
+            frequencies=frequencies,
             diagnostics={
-                "source_columns": diagnostics,
-                "port_order": tuple(port.name for port in self.ports),
+                "source_columns": {k: v.diagnostics for k, v in extracted.items()},
+                "port_order": order,
                 "normalization": "modal incident amplitude at source port datum",
                 "mode_strategy": str(mode_strategy).lower(),
             },
@@ -341,34 +318,21 @@ class PreparedComponent:
             sparameters=s_matrix,
             native_results=native_results,
             source_columns=extracted,
-            provenance=_provenance(self, source_names),
+            provenance={
+                "beamz_version": beamz.__version__,
+                "component_name": self.component_name,
+                "source_ports": source_names,
+                "port_order": order,
+                "frequencies_hz": tuple(map(float, frequencies)),
+                "wavelengths_m": self.settings.wavelengths,
+                "layer": self.settings.layer,
+                "source_origin_m": self.imported.source_origin,
+                "import_levels": tuple(map(dict, self.imported.report)),
+                "pml_thickness_m": self.settings.pml_thickness,
+                "run_time_s": self.settings.run_time,
+                "normalization": "S[out, in] = outgoing/outgoing modal amplitude at port datums",
+            },
         )
-
-
-def _provenance(
-    setup: PreparedComponent, source_names: Sequence[str]
-) -> Mapping[str, object]:
-    """Build serializable, result-owned setup provenance."""
-    import beamz
-
-    return MappingProxyType(
-        {
-            "beamz_version": beamz.__version__,
-            "component_name": setup.component_name,
-            "source_ports": tuple(source_names),
-            "port_order": tuple(port.name for port in setup.ports),
-            "frequencies_hz": tuple(
-                float(value) for value in setup.settings.frequencies
-            ),
-            "wavelengths_m": setup.settings.wavelengths,
-            "layer": setup.settings.layer,
-            "source_origin_m": setup.imported.source_origin,
-            "import_levels": tuple(dict(entry) for entry in setup.imported.report),
-            "pml_thickness_m": setup.settings.pml_thickness,
-            "run_time_s": setup.settings.run_time,
-            "normalization": "S[out, in] = outgoing/outgoing modal amplitude at port datums",
-        }
-    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -390,13 +354,9 @@ class ComponentSimulationResults:
             raise TypeError("setup must be a PreparedComponent.")
         if not isinstance(self.sparameters, SParameterResult):
             raise TypeError("sparameters must be an SParameterResult.")
-        object.__setattr__(
-            self, "native_results", MappingProxyType(dict(self.native_results))
-        )
-        object.__setattr__(
-            self, "source_columns", MappingProxyType(dict(self.source_columns))
-        )
         object.__setattr__(self, "provenance", MappingProxyType(dict(self.provenance)))
+        for name in ("native_results", "source_columns"):
+            object.__setattr__(self, name, MappingProxyType(dict(getattr(self, name))))
 
     def plot_sparameters(self, *, ax: Any = None, db: bool = True):
         """Plot the named S-matrix columns against vacuum wavelength."""
@@ -494,6 +454,9 @@ def prepare(
             )
         imported = component
     else:
+        # Simple core/cladding extrusion can include the port extensions on
+        # first import. Process stacks also check port bounds before padding.
+        simple = layer_stack is None
         imported = import_component(
             component,
             layer=resolved.layer,
@@ -508,31 +471,29 @@ def prepare(
             bounds=bounds,
             fill_levels=fill_levels,
             port_levels=port_levels,
+            extend_ports=simple,
+            xy_padding=resolved.xy_padding if simple else 0.0,
+            z_padding=resolved.z_padding if simple else 0.0,
+            port_overlap=resolved.port_overlap if simple else 0.0,
         )
-    source = imported._source
-    if source is None or imported.design is not source.design:
-        raise ValueError(
-            "Imported geometry was edited or has no cached source; use a native Simulation."
+    if isinstance(component, ImportedComponent) or layer_stack is not None:
+        source = imported._source
+        if source is None or imported.design is not source.design:
+            raise ValueError(
+                "Imported geometry was edited or has no cached source; use a native Simulation."
+            )
+        imported = _render_import(
+            source.render,
+            xy_padding=resolved.xy_padding,
+            z_padding=resolved.z_padding,
+            overlap=resolved.port_overlap,
+            bounds=source.bounds if bounds is None else bounds,
         )
-    imported = _render_import(
-        source.render,
-        xy_padding=resolved.xy_padding,
-        z_padding=resolved.z_padding,
-        overlap=resolved.port_overlap,
-        bounds=source.bounds if bounds is None else bounds,
-    )
     if not imported.ports:
         raise ValueError("GDSFactory component has no optical ports to simulate.")
-    ports = tuple(
-        port.updated_copy(mode_spec=resolved.mode_spec) for port in imported.ports
-    )
-    imported = replace(imported, ports=ports)
+    ports = tuple(p.updated_copy(mode_spec=resolved.mode_spec) for p in imported.ports)
     return PreparedComponent(
-        imported=imported,
-        settings=resolved,
-        component=component,
-        layer_stack=layer_stack,
-        material_map=material_map,
+        replace(imported, ports=ports), resolved, component, layer_stack, material_map
     )
 
 

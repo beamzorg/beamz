@@ -19,23 +19,8 @@ def _pascal_case(value: str) -> str:
 
 def _render_python(schema: dict) -> str:
     targets = schema["targets"]
-    exported = [
-        "CUDA_ABI_VERSION",
-        "CUDA_COMPONENT_VERSION",
-        *(f"CUDA_{name.upper()}_TARGET" for name in targets),
-        "CUDA_STREAMED_TARGETS",
-        *(f"CUDA_{name.upper()}" for name in schema["flags"]),
-        "CUDA_DEFAULT_FLAGS",
-        *(f"NATIVE_SCHEDULE_{name.upper()}" for name in schema["schedule_flags"]),
-        *(f"PROGRAM_LAYOUT_{name.upper()}" for name in schema["program_layouts"]),
-        *(name.upper() for name in schema["layout"]),
-    ]
     lines = [
         '"""Generated CUDA FFI contract. Do not edit by hand."""',
-        "",
-        "__all__ = [",
-        *(f"    {json.dumps(name)}," for name in exported),
-        "]",
         "",
         f"CUDA_ABI_VERSION = {schema['abi_version']}",
         f"CUDA_COMPONENT_VERSION = {json.dumps(schema['component_version'])}",
@@ -61,6 +46,9 @@ def _render_python(schema: dict) -> str:
     lines.append("")
     for name, value in schema["layout"].items():
         lines.append(f"{name.upper()} = {value}")
+    # All top-level assignments in the generated module are ABI constants.
+    exports = [line.partition(" = ")[0] for line in lines if " = " in line]
+    lines[2:2] = ["__all__ = [", *(f'    "{name}",' for name in exports), "]", ""]
     lines.append("")
     return "\n".join(lines)
 

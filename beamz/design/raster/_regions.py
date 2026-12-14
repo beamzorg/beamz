@@ -40,7 +40,10 @@ def _validate_region_inputs(scene: Scene, grid: Grid, options: RasterOptions) ->
             if np.asarray(value).ndim != 0:
                 raise ValueError("Region rasterization requires isotropic materials.")
     for obj in scene.objects:
-        geometry_bounds(obj.geometry)
+        if not isinstance(obj.geometry, (Box, ExtrudedPolygon, Mesh)):
+            raise TypeError(
+                f"Unsupported raster geometry: {type(obj.geometry).__name__}"
+            )
 
 
 def rasterize_regions(
@@ -64,24 +67,21 @@ def rasterize_regions(
     guard_cells = _integer(guard_cells, "guard_cells", minimum=2)
     if substrate_object is None:
         assembled, details = rasterize_tiled_x(
-            scene, grid, options, tile_cells=tile_x_cells, guard_cells=guard_cells
+            scene, grid, options, tile_x_cells, guard_cells
         )
+        scene_hash = assembled.scene_hash
     else:
         assembled, details = rasterize_split_substrate(
-            scene,
-            grid,
-            options,
-            core_tile_cells=tile_x_cells,
-            substrate_object=substrate_object,
-            guard_cells=guard_cells,
+            scene, grid, options, tile_x_cells, substrate_object, guard_cells
         )
+        scene_hash = compile_scene(scene).hash
     return RasterResult._from_arrays(
         grid_edges=grid.edges,
         smoothing=assembled.smoothing,
         tensors=assembled.tensors,
         yee_tensors=assembled.yee_tensors,
         diagnostics={"strategy": "regions", "details": details},
-        scene_hash=compile_scene(scene).hash,
+        scene_hash=scene_hash,
     )
 
 
@@ -99,27 +99,39 @@ def geometry_bounds(geometry) -> tuple[np.ndarray, np.ndarray]:
     raise TypeError(f"Unsupported raster geometry: {type(geometry).__name__}")
 
 
+def _interval(
+    edges: np.ndarray, lower: float, upper: float, guard: int
+) -> tuple[int, int]:
+    start = int(np.searchsorted(edges, lower, side="right")) - 1
+    stop = int(np.searchsorted(edges, upper, side="left"))
+    return max(0, start - guard), min(len(edges) - 1, stop + guard)
+
+
+def _subgrid(grid: Grid, region: tuple) -> Grid:
+    return Grid(*(e[a : b + 1] for e, (a, b) in zip(grid.edges, region, strict=True)))
+
+
+def _field_value(material: Material, name: str) -> float:
+    field = name.partition("_")[0]
+    attr = {"epsilon": "permittivity", "mu": "permeability"}.get(field, field)
+    return float(getattr(material, attr))
+
+
 def occupied_region(scene, grid, guard_cells: int = 2) -> tuple[tuple[int, int], ...]:
     if not scene.objects:
         raise ValueError("The occupied-region method requires at least one object")
     lower, upper = zip(
         *(geometry_bounds(obj.geometry) for obj in scene.objects), strict=True
     )
-    bounds_min = np.min(lower, axis=0)
-    bounds_max = np.max(upper, axis=0)
-    region = []
-    for edges, minimum, maximum in zip(grid.edges, bounds_min, bounds_max, strict=True):
-        first = max(
-            0, int(np.searchsorted(edges, minimum, side="right")) - 1 - guard_cells
+    region = tuple(
+        _interval(e, a, b, guard_cells)
+        for e, a, b in zip(
+            grid.edges, np.min(lower, axis=0), np.max(upper, axis=0), strict=True
         )
-        last = min(
-            len(edges) - 1,
-            int(np.searchsorted(edges, maximum, side="left")) + guard_cells,
-        )
-        if first >= last:
-            raise ValueError("Scene object is outside the raster grid")
-        region.append((first, last))
-    return tuple(region)
+    )
+    if any(start >= stop for start, stop in region):
+        raise ValueError("Scene object is outside the raster grid")
+    return region
 
 
 def _isotropic_array(shape, fill: float, dtype) -> np.ndarray:
@@ -137,165 +149,128 @@ def _promote_components(array: np.ndarray, count: int) -> np.ndarray:
     return expanded
 
 
+def _background(
+    local: np.ndarray, region: tuple, grid: Grid, fill: float
+) -> np.ndarray:
+    # Preserve each Yee support's extra edge sites on the full grid.
+    counts = (
+        n + size - (b - a)
+        for n, size, (a, b) in zip(
+            grid.shape_zyx, local.shape[1:], reversed(region), strict=True
+        )
+    )
+    return _isotropic_array((local.shape[0], *counts), fill, local.dtype)
+
+
 def padded_array(
     local: np.ndarray, region: tuple[tuple[int, int], ...], grid, fill: float
 ) -> np.ndarray:
-    local_counts = tuple(end - start for start, end in region)
-    global_counts = tuple(len(edges) - 1 for edges in grid.edges)
-    full_shape = (local.shape[0],) + tuple(
-        global_count + local_count - region_count
-        for global_count, local_count, region_count in zip(
-            global_counts[::-1], local.shape[1:], local_counts[::-1], strict=True
-        )
+    full = _background(local, region, grid, fill)
+    part = tuple(
+        slice(a, a + n)
+        for (a, _), n in zip(reversed(region), local.shape[1:], strict=True)
     )
-    full = _isotropic_array(full_shape, fill, local.dtype)
-    x, y, z = region
-    full[
-        :,
-        z[0] : z[0] + local.shape[1],
-        y[0] : y[0] + local.shape[2],
-        x[0] : x[0] + local.shape[3],
-    ] = local
+    full[(slice(None), *part)] = local
     return full
 
 
-def _tile_y_bounds(scene, x_min: float, x_max: float) -> tuple[float, float] | None:
-    """Conservative y bounds of objects crossing an x strip."""
-    from shapely.geometry import Polygon as ShapelyPolygon
-    from shapely.geometry import box as shapely_box
+def _footprints(scene: Scene):
+    from shapely import Polygon
 
-    from beamz.design.raster import Box, ExtrudedPolygon, Mesh
-
-    intervals = []
+    # Reuse polygon geometry and triangle bounds for every guarded strip.
     for obj in scene.objects:
         geometry = obj.geometry
-        lower, upper = geometry_bounds(geometry)
-        if upper[0] < x_min or lower[0] > x_max:
-            continue
-        if isinstance(geometry, ExtrudedPolygon):
-            polygon = ShapelyPolygon(geometry.polygon.exterior)
-            clipped = polygon.intersection(
-                shapely_box(x_min, lower[1], x_max, upper[1])
-            )
-            if clipped.is_empty:
-                continue
-            intervals.append((clipped.bounds[1], clipped.bounds[3]))
-        elif isinstance(geometry, Box):
-            intervals.append((lower[1], upper[1]))
-        elif isinstance(geometry, Mesh):
+        lo, hi = geometry_bounds(geometry)
+        if isinstance(geometry, Mesh):
             vertices = np.asarray(geometry.vertices)
             triangles = np.asarray(geometry.triangles)
-            triangle_x = vertices[triangles, 0]
-            crossing = (triangle_x.min(axis=1) <= x_max) & (
-                triangle_x.max(axis=1) >= x_min
-            )
-            if np.any(crossing):
-                crossing_y = vertices[triangles[crossing], 1]
-                intervals.append((float(crossing_y.min()), float(crossing_y.max())))
-            else:
-                intervals.append((lower[1], upper[1]))
+            x = vertices[triangles, 0]
+            xy = (x.min(axis=1), x.max(axis=1), vertices[:, 1], triangles)
+        elif isinstance(geometry, ExtrudedPolygon):
+            xy = Polygon(geometry.polygon.exterior)
         else:
-            intervals.append((lower[1], upper[1]))
+            xy = None
+        yield lo, hi, xy
+
+
+def _tile_y_bounds(
+    footprints: tuple, x_min: float, x_max: float
+) -> tuple[float, float] | None:
+    from shapely import box
+
+    intervals = []
+    for lo, hi, xy in footprints:
+        if hi[0] < x_min or lo[0] > x_max:
+            continue
+        low, high = lo[1], hi[1]
+        if isinstance(xy, tuple):
+            left, right, y, triangles = xy
+            crossing = triangles[(left <= x_max) & (right >= x_min)]
+            if crossing.size:
+                values = y[crossing]
+                low, high = values.min(), values.max()
+        elif xy is not None:
+            clipped = xy.intersection(box(x_min, low, x_max, high))
+            if clipped.is_empty:
+                continue
+            _, low, _, high = clipped.bounds
+        intervals.append((low, high))
     if not intervals:
         return None
-    return min(start for start, _ in intervals), max(stop for _, stop in intervals)
+    starts, stops = zip(*intervals, strict=True)
+    return min(starts), max(stops)
 
 
 def rasterize_tiled_x(scene, grid, options, tile_cells: int, guard_cells: int = 2):
     """Raster x strips with a tight y range, then fill the known background."""
-    from beamz.design.raster import Grid, compile_scene
-
     if tile_cells < 1:
         raise ValueError("tile_cells must be positive")
-    occupied = occupied_region(scene, grid, guard_cells=guard_cells)
-    z_region = occupied[2]
+    (first, last), _, z_region = occupied_region(scene, grid, guard_cells)
+    footprints = tuple(_footprints(scene))
     background = scene.materials[scene.background_material]
-    fill_values = {
-        "epsilon": float(background.permittivity),
-        "mu": float(background.permeability),
-        "conductivity": float(background.conductivity),
-    }
     compiled = compile_scene(scene)
-    tensors = {}
-    yee_tensors = {}
+    groups = {"tensors": {}, "yee_tensors": {}}
     tiles = []
     tile_diagnostics = []
     native_seconds = 0.0
     expand_seconds = 0.0
     smoothing = None
-    for x_start in range(occupied[0][0], occupied[0][1], tile_cells):
-        x_stop = min(x_start + tile_cells, occupied[0][1])
+    for x_start in range(first, last, tile_cells):
+        x_stop = min(x_start + tile_cells, last)
         local_x = (
             max(0, x_start - guard_cells),
             min(len(grid.x_edges) - 1, x_stop + guard_cells),
         )
         y_bounds = _tile_y_bounds(
-            scene, grid.x_edges[local_x[0]], grid.x_edges[local_x[1]]
+            footprints, grid.x_edges[local_x[0]], grid.x_edges[local_x[1]]
         )
         if y_bounds is None:
             continue
-        y_start = max(
-            0,
-            int(np.searchsorted(grid.y_edges, y_bounds[0], side="right"))
-            - 1
-            - guard_cells,
-        )
-        y_stop = min(
-            len(grid.y_edges) - 1,
-            int(np.searchsorted(grid.y_edges, y_bounds[1], side="left")) + guard_cells,
-        )
+        y_start, y_stop = _interval(grid.y_edges, *y_bounds, guard_cells)
         region = (local_x, (y_start, y_stop), z_region)
-        local_grid = Grid(
-            *(
-                edges[start : end + 1]
-                for edges, (start, end) in zip(grid.edges, region, strict=True)
-            )
-        )
+        local_grid = _subgrid(grid, region)
         started = perf_counter()
         local = compiled.rasterize(local_grid, options=options)
         native_seconds += perf_counter() - started
         tile_diagnostics.append(dict(local.diagnostics))
         started = perf_counter()
         smoothing = local.smoothing
-        for group_name, destination in (
-            ("tensors", tensors),
-            ("yee_tensors", yee_tensors),
-        ):
+        for group_name, destination in groups.items():
             for name, local_array in getattr(local, group_name).items():
                 if name not in destination:
-                    local_counts = tuple(end - start for start, end in region)
-                    global_counts = tuple(len(edges) - 1 for edges in grid.edges)
-                    global_shape = (local_array.shape[0],) + tuple(
-                        global_count + local_count - region_count
-                        for global_count, local_count, region_count in zip(
-                            global_counts[::-1],
-                            local_array.shape[1:],
-                            local_counts[::-1],
-                            strict=True,
-                        )
+                    destination[name] = _background(
+                        local_array, region, grid, _field_value(background, name)
                     )
-                    destination[name] = _isotropic_array(
-                        global_shape,
-                        fill_values[name.split("_")[0]],
-                        local_array.dtype,
-                    )
-                component_count = max(destination[name].shape[0], local_array.shape[0])
-                destination[name] = _promote_components(
-                    destination[name], component_count
-                )
-                local_array = _promote_components(local_array, component_count)
-                global_x_stop = x_stop + int(
-                    x_stop == len(grid.x_edges) - 1
-                    and local_array.shape[3] > local_x[1] - local_x[0]
-                )
-                local_start = x_start - local_x[0]
-                local_stop = global_x_stop - local_x[0]
-                destination[name][
-                    :,
-                    z_region[0] : z_region[0] + local_array.shape[1],
-                    y_start : y_start + local_array.shape[2],
-                    x_start:global_x_stop,
-                ] = local_array[:, :, :, local_start:local_stop]
+                target = destination[name]
+                count = max(target.shape[0], local_array.shape[0])
+                target = destination[name] = _promote_components(target, count)
+                source = _promote_components(local_array, count)
+                # Only the last strip owns the outermost x edge.
+                stop = target.shape[-1] if x_stop == grid.shape[0] else x_stop
+                slab = source[..., x_start - local_x[0] : stop - local_x[0]]
+                z = z_region[0]
+                _, nz, ny, _ = slab.shape
+                target[:, z : z + nz, y_start : y_start + ny, x_start:stop] = slab
         expand_seconds += perf_counter() - started
         tiles.append(
             {
@@ -307,11 +282,11 @@ def rasterize_tiled_x(scene, grid, options, tile_cells: int, guard_cells: int = 
     result = SimpleNamespace(
         grid_edges=grid.edges,
         smoothing=smoothing,
-        tensors=tensors,
-        yee_tensors=yee_tensors,
+        scene_hash=compiled.hash,
+        **groups,
         diagnostics={"tiles": tile_diagnostics},
     )
-    if not tensors:
+    if not groups["tensors"]:
         raise ValueError("No occupied strips were rasterized.")
     return result, {
         "tiles": tiles,
@@ -329,30 +304,19 @@ def rasterize_split_substrate(
     guard_cells: int = 2,
 ):
     """Raster a remote, full-width substrate interface apart from the device."""
-    from beamz.design.raster import Box, Grid, Scene, compile_scene
-
     if substrate_object is None or not any(
         obj is substrate_object for obj in scene.objects
     ):
         raise ValueError("substrate_object must be an object in the scene.")
     substrate = substrate_object
-    if not isinstance(substrate.geometry, Box):
+    geometry = substrate.geometry
+    if not isinstance(geometry, Box):
         raise ValueError("Split substrate must be a Box.")
-    if not np.allclose(
-        substrate.geometry.minimum[:2],
-        (grid.x_edges[0], grid.y_edges[0]),
-        rtol=0,
-        atol=1e-15,
-    ) or not np.allclose(
-        substrate.geometry.maximum[:2],
-        (grid.x_edges[-1], grid.y_edges[-1]),
-        rtol=0,
-        atol=1e-15,
-    ):
+    xy = np.array([geometry.minimum[:2], geometry.maximum[:2]])
+    bounds = np.array([(edges[0], edges[-1]) for edges in grid.edges[:2]]).T
+    if not np.allclose(xy, bounds, rtol=0, atol=1e-15):
         raise ValueError("Split substrate must span the entire x-y grid")
-    if not np.isclose(
-        substrate.geometry.minimum[2], grid.z_edges[0], rtol=0, atol=1e-15
-    ):
+    if not np.isclose(geometry.minimum[2], grid.z_edges[0], rtol=0, atol=1e-15):
         raise ValueError("Split substrate must start at the lower z grid edge")
     core_scene = Scene(
         scene.materials,
@@ -360,100 +324,57 @@ def rasterize_split_substrate(
         scene.background_material,
     )
     substrate_scene = Scene(scene.materials, (substrate,), scene.background_material)
-    core_region = occupied_region(core_scene, grid, guard_cells=guard_cells)
-    interface_edge = int(
-        np.searchsorted(grid.z_edges, substrate.geometry.maximum[2], side="left")
-    )
-    substrate_region = (
-        (0, len(grid.x_edges) - 1),
-        (0, len(grid.y_edges) - 1),
-        (max(0, interface_edge - 3), min(len(grid.z_edges) - 1, interface_edge + 3)),
-    )
+    core_region = occupied_region(core_scene, grid, guard_cells)
+    edge = int(np.searchsorted(grid.z_edges, geometry.maximum[2]))
+    nx, ny, nz = grid.shape
+    z = max(0, edge - 3)
+    substrate_region = ((0, nx), (0, ny), (z, min(nz, edge + 3)))
     if substrate_region[2][1] >= core_region[2][0]:
         raise ValueError("Substrate and core regions overlap")
 
-    def raster_local(part_scene, region):
-        local_grid = Grid(
-            *(
-                edges[start : end + 1]
-                for edges, (start, end) in zip(grid.edges, region, strict=True)
-            )
-        )
-        started = perf_counter()
-        result = compile_scene(part_scene).rasterize(local_grid, options=options)
-        return result, perf_counter() - started
-
+    started = perf_counter()
+    local = _subgrid(grid, core_region)
     if core_tile_cells:
-        core_grid = Grid(
-            *(
-                edges[start : end + 1]
-                for edges, (start, end) in zip(grid.edges, core_region, strict=True)
-            )
-        )
-        started = perf_counter()
         core, core_tiles = rasterize_tiled_x(
-            core_scene, core_grid, options, core_tile_cells, guard_cells
+            core_scene, local, options, core_tile_cells, guard_cells
         )
-        core_seconds = perf_counter() - started
     else:
-        core, core_seconds = raster_local(core_scene, core_region)
+        core = compile_scene(core_scene).rasterize(local, options=options)
         core_tiles = None
-    lower, substrate_seconds = raster_local(substrate_scene, substrate_region)
+    core_seconds = perf_counter() - started
+    started = perf_counter()
+    lower = compile_scene(substrate_scene).rasterize(
+        _subgrid(grid, substrate_region), options=options
+    )
+    substrate_seconds = perf_counter() - started
     started = perf_counter()
     background = scene.materials[scene.background_material]
     silicon = scene.materials[substrate.material_id]
-    filled_tensors = {}
-    filled_yee = {}
-    for group_name, destination in (
-        ("tensors", filled_tensors),
-        ("yee_tensors", filled_yee),
-    ):
+    groups = {"tensors": {}, "yee_tensors": {}}
+    for group_name, destination in groups.items():
         core_group = getattr(core, group_name)
         substrate_group = getattr(lower, group_name)
-        if set(core_group) != set(substrate_group):
+        if core_group.keys() != substrate_group.keys():
             raise ValueError("Split material fields differ")
         for name, core_array in core_group.items():
             lower_array = substrate_group[name]
-            material_name = name.split("_")[0]
-            component_count = max(core_array.shape[0], lower_array.shape[0])
-            template = _promote_components(core_array, component_count)
-            fill = float(
-                getattr(
-                    background,
-                    {
-                        "epsilon": "permittivity",
-                        "mu": "permeability",
-                        "conductivity": "conductivity",
-                    }[material_name],
-                )
+            count = max(core_array.shape[0], lower_array.shape[0])
+            template = _promote_components(core_array, count)
+            global_array = padded_array(
+                template, core_region, grid, _field_value(background, name)
             )
-            silicon_value = float(
-                getattr(
-                    silicon,
-                    {
-                        "epsilon": "permittivity",
-                        "mu": "permeability",
-                        "conductivity": "conductivity",
-                    }[material_name],
-                )
+            global_array[:, :z] = _isotropic_array(
+                (count, 1, 1, 1), _field_value(silicon, name), global_array.dtype
             )
-            global_array = padded_array(template, core_region, grid, fill)
-            substrate_start = substrate_region[2][0]
-            global_array[:, :substrate_start] = _isotropic_array(
-                (component_count, 1, 1, 1), silicon_value, global_array.dtype
-            )
-            z_start = substrate_region[2][0]
-            z_stop = z_start + lower_array.shape[1]
-            global_array[:, z_start:z_stop] = _promote_components(
-                lower_array, component_count
+            global_array[:, z : z + lower_array.shape[1]] = _promote_components(
+                lower_array, count
             )
             destination[name] = global_array
     expand_seconds = perf_counter() - started
     result = SimpleNamespace(
         grid_edges=grid.edges,
         smoothing=core.smoothing,
-        tensors=filled_tensors,
-        yee_tensors=filled_yee,
+        **groups,
         diagnostics={
             "core": dict(core.diagnostics),
             "substrate": dict(lower.diagnostics),

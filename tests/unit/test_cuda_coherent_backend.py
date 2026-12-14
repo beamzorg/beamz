@@ -365,6 +365,32 @@ def test_explicit_cuda_unavailability_does_not_silently_become_jax(monkeypatch):
     assert result is None and plan.binding == "jax"
 
 
+def test_auto_checks_physics_before_enforcing_cuda_options(monkeypatch):
+    import beamz as bz
+    from beamz.simulation import backend
+
+    extension = SimpleNamespace(
+        coherent_backend_version=1, __abi_version__=backend.CUDA_ABI_VERSION
+    )
+    monkeypatch.delenv("JAX_PLATFORMS", raising=False)
+    monkeypatch.setenv("BEAMZ_CUDA_MEMORY_POLICY", "invalid")
+    monkeypatch.setattr(backend, "_load_extension", lambda: extension)
+    monkeypatch.setattr(backend, "resolve_backend", lambda _: "cuda_streamed")
+    sim = bz.Simulation(
+        domain=(0.4e-6,) * 3,
+        resolution=0.1e-6,
+        time=np.arange(3) * 1e-17,
+        boundaries=[bz.PEC()],
+        setup_device="cpu",
+    )
+    for requested in ("auto", "cuda"):
+        with pytest.raises(ValueError, match="BEAMZ_CUDA_MEMORY_POLICY"):
+            sim.run(backend=requested, performance=False)
+
+    periodic = sim.updated_copy(boundaries=[bz.Periodic(axes=("x", "y", "z"))])
+    assert periodic.run(backend="auto", performance=False).cuda_plan["binding"] == "jax"
+
+
 def test_explicit_legacy_default_tile_keeps_the_interop_binding(monkeypatch):
     from beamz.simulation import backend
     from beamz.simulation.cuda.engine._runtime import _dispatch

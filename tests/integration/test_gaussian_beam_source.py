@@ -583,3 +583,24 @@ def test_gaussian_beam_source_grating_coupler_like_compile_smoke():
     assert program.sources
     assert any(spec.component.startswith("E") for spec in program.sources)
     assert any(spec.component.startswith("H") for spec in program.sources)
+
+
+@pytest.mark.parametrize("axis", "xyz")
+def test_default_beam_waist_uses_only_transverse_extents(axis):
+    size = tuple(
+        0.0 if a == axis else extent
+        for a, extent in zip("xyz", (4.0, 6.0, 8.0), strict=True)
+    )
+    source = GaussianBeamSource(
+        center=(5.0, 5.0, 5.0),
+        size=size,
+        direction="+" + axis,
+        source_time=GaussianPulse(freq0=1.0e8, fwidth=1.0e7),
+    )
+    fields = _empty_3d_fields()
+    expected = source.updated_copy(waist_radius=min(x for x in size if x) / 4)
+    inferred = gaussian_beam_field_profile(source, fields, resolution=1.0)
+    explicit = gaussian_beam_field_profile(expected, fields, resolution=1.0)
+    assert inferred.indices == explicit.indices
+    for component, values in inferred.components.items():
+        np.testing.assert_array_equal(values, explicit.components[component])

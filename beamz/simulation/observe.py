@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from functools import partial
 from types import MappingProxyType
 from typing import Any, cast
 
@@ -49,61 +50,42 @@ class SourceNormalization:
     launch_power_ratio: np.ndarray | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(
-            self,
-            "waveform_spectrum",
-            readonly_array(self.waveform_spectrum, dtype=np.complex128),
-        )
+        spectrum = readonly_array(self.waveform_spectrum, dtype=np.complex128)
+        object.__setattr__(self, "waveform_spectrum", spectrum)
         if self.launch_power_ratio is not None:
-            object.__setattr__(
-                self,
-                "launch_power_ratio",
-                readonly_array(self.launch_power_ratio, dtype=float),
-            )
+            power = readonly_array(self.launch_power_ratio, dtype=float)
+            object.__setattr__(self, "launch_power_ratio", power)
 
     @property
     def field_amplitude_norm(self) -> np.ndarray:
         """Return complex field-amplitude normalization by frequency."""
-        spectrum = np.asarray(self.waveform_spectrum, dtype=np.complex128).reshape(-1)
-        power = self.launch_power_ratio
-        if power is None:
-            return spectrum
-        power = np.asarray(power, dtype=float).reshape(-1)
-        if power.shape != spectrum.shape:
-            return spectrum
-        scale = np.ones_like(power)
-        valid = np.isfinite(power) & (power > 1e-24)
-        scale[valid] = np.sqrt(power[valid])
-        return spectrum * scale
+        spectrum = self.waveform_spectrum.reshape(-1)
+        ratio = _launch_ratio(self.launch_power_ratio, spectrum.size)
+        return spectrum if ratio is None else spectrum * np.sqrt(ratio)
 
     @property
     def power_norm(self) -> np.ndarray:
         """Return real power normalization by frequency."""
-        spectrum = np.asarray(self.waveform_spectrum, dtype=np.complex128).reshape(-1)
-        scale = np.abs(spectrum) ** 2
-        power = self.launch_power_ratio
-        if power is None:
-            return scale
-        power = np.asarray(power, dtype=float).reshape(-1)
-        if power.shape == spectrum.shape:
-            valid = np.isfinite(power) & (power > 1e-24)
-            scale[valid] *= power[valid]
+        scale = np.abs(self.waveform_spectrum.reshape(-1)) ** 2
+        ratio = _launch_ratio(self.launch_power_ratio, scale.size)
+        if ratio is not None:
+            scale *= ratio
         return scale
 
 
-def _source_launch_power_ratio(source, freqs, *, fields=None, dt=None):
-    if not isinstance(source, ModeSource):
-        return None
-    power = source.launch_power_normalization_spectrum(freqs, fields=fields, dt=dt)
+def _launch_ratio(
+    power: Any, count: int, *, measured: bool = False
+) -> np.ndarray | None:
+    """Apply unit gain at unusable frequencies and ignore missing calibrations."""
     if power is None:
         return None
-    power = np.asarray(power, dtype=float).reshape(-1)
-    if power.shape != np.asarray(freqs).reshape(-1).shape:
+    ratio = np.asarray(power, dtype=float).reshape(-1)
+    if ratio.size != count:
         return None
-    valid = np.isfinite(power) & (power > 1e-24)
-    if not np.any(valid):
+    valid = np.isfinite(ratio) & (ratio > 1e-24)
+    if measured and not np.any(valid):
         return None
-    return np.where(valid, power, 1.0)
+    return ratio if np.all(valid) else np.where(valid, ratio, 1.0)
 
 
 def _signal_dft_spectrum(signal, sample_times, freqs, *, quadrature=None):
@@ -193,9 +175,13 @@ def _source_normalization(sources, freqs, *, time, fields, dt, is_3d, spectra):
             continue
         spectrum = np.asarray(spectrum, dtype=np.complex128).reshape(-1)
         if spectrum.shape == freqs.shape and np.any(np.abs(spectrum) > 1e-12):
+            power = None
+            if isinstance(source, ModeSource):
+                power = source.launch_power_normalization_spectrum(
+                    freqs, fields=fields, dt=dt
+                )
             return SourceNormalization(
-                spectrum,
-                _source_launch_power_ratio(source, freqs, fields=fields, dt=dt),
+                spectrum, _launch_ratio(power, freqs.size, measured=True)
             )
     return None
 
@@ -275,7 +261,7 @@ def monitor_dft_flux(monitor):
         ) * np.conjugate(field("Hx"))
 
     integration_weights = np.asarray(
-        getattr(monitor, "integration_weights", ()), dtype=float
+        getattr(monitor, "integration_weights", ()), float
     ).reshape(-1)
     if integration_weights.size == component.shape[1]:
         return 0.5 * np.real(
@@ -323,77 +309,58 @@ def _scale_frequency_axis(values, scale):
     )
 
 
+def _normalization_index(source: int | None, count: int) -> int | None:
+    if source is None:
+        return None
+    index = int(source)
+    if not 0 <= index < count:
+        raise ValueError(
+            f"normalization source {index} is invalid for {count} sources."
+        )
+    return index
+
+
 def renormalize_result(result, source: int | None):
     """Return an immutable raw or source-normalized view of a run result."""
-    if source is not None:
-        source = int(source)
-        if source < 0 or source >= len(result.sources):
-            raise ValueError(
-                f"normalization source {source} is invalid for "
-                f"{len(result.sources)} sources."
-            )
-
-    raw_monitors = {
-        name: (
-            replace(
-                monitor,
-                dft_fields=monitor._raw_dft_fields or {},
-                power_spectrum=monitor._raw_power_spectrum,
-            )
-            if (
-                monitor.dft_fields is not monitor._raw_dft_fields
-                or monitor.power_spectrum is not monitor._raw_power_spectrum
-            )
-            else monitor
-        )
-        for name, monitor in result.monitors.items()
-    }
-    raw_result = (
-        result
-        if result.normalization_source is None
-        and all(
-            monitor is result.monitors[name] for name, monitor in raw_monitors.items()
-        )
-        else replace(result, monitors=raw_monitors, normalization_source=None)
-    )
-    if source is None:
-        return raw_result
-
+    source = _normalization_index(source, len(result.sources))
+    # Calibration uses only frequency coordinates and materials. Check every
+    # acquisition first so a missing reference leaves the entire run raw.
     calibrations = {}
-    # Waveforms share one acquisition window; spatial launch calibration remains
-    # monitor-specific. Keep this reuse local to one normalization operation.
-    spectra = {}
-    for name, monitor in raw_monitors.items():
-        if not (monitor.dft_fields or monitor.power_spectrum.size):
-            continue
-        normalization = normalization_from_result(
-            raw_result, monitor, source=source, spectra=spectra
-        )
-        if normalization is None:
-            return raw_result
-        calibrations[name] = normalization
+    if source is not None:
+        spectra = {}
+        for name, monitor in result.monitors.items():
+            if not (monitor._raw_dft_fields or monitor._raw_power_spectrum.size):
+                continue
+            normalization = normalization_from_result(
+                result, monitor, source=source, spectra=spectra
+            )
+            if normalization is None:
+                calibrations.clear()
+                break
+            calibrations[name] = normalization
 
-    if not calibrations:
-        return raw_result
-    normalized = dict(raw_monitors)
-    for name, normalization in calibrations.items():
-        monitor = raw_monitors[name]
-        field_scale = np.asarray(
-            normalization.field_amplitude_norm, dtype=np.complex128
-        )
-        normalized[name] = replace(
-            monitor,
-            dft_fields=_OwnedFields(
+    updates = {}
+    for name, monitor in result.monitors.items():
+        fields, power = monitor._raw_dft_fields, monitor._raw_power_spectrum
+        if name in calibrations:
+            normalization = calibrations[name]
+            scale = np.asarray(normalization.field_amplitude_norm, np.complex128)
+            fields = _OwnedFields(
                 {
-                    component: _scale_frequency_axis(values, field_scale)
-                    for component, values in monitor.dft_fields.items()
+                    component: _scale_frequency_axis(values, scale)
+                    for component, values in fields.items()
                 }
-            ),
-            power_spectrum=_scale_frequency_axis(
-                monitor.power_spectrum, normalization.power_norm
-            ),
-        )
-    return replace(raw_result, monitors=normalized, normalization_source=source)
+            )
+            power = _scale_frequency_axis(power, normalization.power_norm)
+        if fields is not monitor.dft_fields or power is not monitor.power_spectrum:
+            updates[name] = replace(monitor, dft_fields=fields, power_spectrum=power)
+
+    source = source if calibrations else None
+    if not updates and source == result.normalization_source:
+        return result
+    return replace(
+        result, monitors={**result.monitors, **updates}, normalization_source=source
+    )
 
 
 def step_hits_interval(step, interval):
@@ -482,22 +449,14 @@ def monitor_dft_accumulator_dtype():
     return jnp.float64 if bool(jax.config.read("jax_enable_x64")) else jnp.float32
 
 
-MONITOR_FIELDS = (
-    "powers",
-    "timestamps",
-    "counts",
-    "freq_flux_re",
-    "freq_flux_im",
-    "freq_phase_re",
-    "freq_phase_im",
-    "dft_vec_re",
-    "dft_vec_im",
-    "dft_weight_sum",
-    "recorded_fields",
-    "recorded_steps",
-    "recorded_times",
-    "recorded_counts",
-)
+# Monitor state is a contiguous group in the public continuation tuple.
+_state_fields = SimulationState._fields
+MONITOR_FIELDS = _state_fields[_state_fields.index("powers") : _state_fields.index("t")]
+
+
+def _monitor_layout(program) -> dict[str, Any]:
+    """Get allocation shapes and dtypes without allocating any recording history."""
+    return jax.eval_shape(lambda: empty_monitor_values(program))
 
 
 def empty_monitor_values(
@@ -507,58 +466,56 @@ def empty_monitor_values(
     host_recorders: bool = False,
     virtual_dft: bool = False,
 ) -> dict[str, Any]:
-    specs = program.monitors
+    # The public SimulationState.initial() has no compiled monitor plan. Its
+    # placeholder arrays are JAX float32 even when global x64 mode is enabled.
+    specs = () if program is None else program.monitors
     value_count, weight_count = dft_sizes(specs)
-    dft_dtype = monitor_dft_accumulator_dtype()
-    xp = np if virtual_dft or not specs else jnp
+    dft_dtype = jnp.float32 if program is None else monitor_dft_accumulator_dtype()
+    xp = np if virtual_dft or (program is not None and not specs) else jnp
     zeros = np.zeros if host_recorders else jnp.zeros
-    steps = (
-        max(1, int(program.config.num_steps if num_steps is None else num_steps))
-        if specs
-        else 1
-    )
-    frames = [
-        (spec, (steps + spec.record_interval - 1) // spec.record_interval)
-        for spec in specs
-        if spec.recorder_index >= 0
+    steps = 1
+    if program is not None and specs:
+        steps = max(
+            1, int(program.config.num_steps if num_steps is None else num_steps)
+        )
+    capacities = [
+        (m, (steps + m.record_interval - 1) // m.record_interval)
+        for m in specs
+        if m.recorder_index >= 0 or m.accumulate_power
     ]
+    frames = [(m, n) for m, n in capacities if m.recorder_index >= 0]
+    field_dtype = program.grid.Ex.dtype if frames and program is not None else None
     records = max(
-        (
-            (steps + spec.record_interval - 1) // spec.record_interval
-            for spec in specs
-            if spec.accumulate_power
-        ),
-        default=int(bool(specs)),
+        (n for m, n in capacities if m.accumulate_power), default=int(bool(specs))
     )
     history = (len(specs), records)
-    spectral = (len(specs), max((spec.freq_count for spec in specs), default=0))
+    spectral = (len(specs), max((m.freq_count for m in specs), default=0))
 
-    def arena(count):
+    def arena(count: int):
         if virtual_dft:
             return np.broadcast_to(np.asarray(0, dtype=dft_dtype), (count,))
         return xp.zeros((count,), dtype=dft_dtype)
 
-    values = (
-        xp.zeros(history, np.float32),
-        xp.zeros(history, np.float32),
-        xp.zeros(len(specs), np.int32),
-        xp.zeros(spectral, np.float32),
-        xp.zeros(spectral, np.float32),
-        xp.ones(spectral, np.float32),
-        xp.zeros(spectral, np.float32),
-        arena(value_count),
-        arena(value_count),
-        arena(weight_count),
-        tuple(
-            zeros((capacity, *shape), dtype=program.grid.Ex.dtype)
-            for spec, capacity in frames
-            for shape in spec.field_shapes
+    return dict(
+        powers=xp.zeros(history, np.float32),
+        timestamps=xp.zeros(history, np.float32),
+        counts=xp.zeros(len(specs), np.int32),
+        freq_flux_re=xp.zeros(spectral, np.float32),
+        freq_flux_im=xp.zeros(spectral, np.float32),
+        freq_phase_re=xp.ones(spectral, np.float32),
+        freq_phase_im=xp.zeros(spectral, np.float32),
+        dft_vec_re=arena(value_count),
+        dft_vec_im=arena(value_count),
+        dft_weight_sum=arena(weight_count),
+        recorded_fields=tuple(
+            zeros((n, *shape), dtype=field_dtype)
+            for m, n in frames
+            for shape in m.field_shapes
         ),
-        tuple(zeros((capacity,), dtype=jnp.int32) for _, capacity in frames),
-        tuple(zeros((capacity,), dtype=jnp.float32) for _, capacity in frames),
-        tuple(zeros((), dtype=jnp.int32) for _ in frames),
+        recorded_steps=tuple(zeros((n,), dtype=jnp.int32) for _, n in frames),
+        recorded_times=tuple(zeros((n,), dtype=jnp.float32) for _, n in frames),
+        recorded_counts=tuple(zeros((), dtype=jnp.int32) for _ in frames),
     )
-    return dict(zip(MONITOR_FIELDS, values, strict=True))
 
 
 def _update_scalar(state, mon, fields, step, time, dt):
@@ -637,68 +594,40 @@ def _dft_phase_angle(frequencies, time, dtype):
 
 
 def _accumulate_dft(
-    mon,
-    carry,
-    field_arrays,
-    t_phys,
-    dt_scalar,
-    *,
-    sampled_vectors=None,
-    local_offsets=False,
+    mon, carry, field_arrays, t_phys, dt_scalar, *, local_offsets=False, **placement
 ):
     """Gather and accumulate one monitor's compiled field-vector DFT."""
     d_re, d_im, d_w = carry
     dtype = d_re.dtype
     theta = _dft_phase_angle(mon.freq_hz, t_phys, dtype)
     phase_re, phase_im = jnp.cos(theta), jnp.sin(theta)
-    window = jnp.asarray(
+    window = jnp.float32(
         monitor_dft_window_weight(
-            t_phys,
-            mon.dft_t_start,
-            mon.dft_t_end,
-            mon.dft_window_code == 1,
-        ),
-        dtype=jnp.float32,
-    )
-    scale = jnp.asarray(
-        monitor_dft_sample_scale(
-            window,
-            normalization_code=mon.dft_normalization_code,
-            base_dt=dt_scalar,
-            record_interval=mon.dft_record_interval,
-            length_unit=mon.dft_length_unit,
-        ),
-        dtype=dtype,
-    )
-
-    # Compilation has already encoded dimensional colocation in these weighted gathers.
-    vectors = sampled_vectors
-    if vectors is None:
-        vectors = _sample_components(
-            field_arrays,
-            mon.dft_flat_idx,
-            mon.dft_weights,
-            active_mask=np.asarray(mon.dft_component_mask),
-        )
-    component_mask = mon.dft_component_mask.astype(dtype)[:, None, None]
-    vector_re = jnp.real(vectors).astype(dtype)
-    vector_im = jnp.imag(vectors).astype(dtype)
-    delta_re = (
-        scale
-        * component_mask
-        * (
-            jnp.einsum("f,cp->cfp", phase_re, vector_re)
-            - jnp.einsum("f,cp->cfp", phase_im, vector_im)
+            t_phys, mon.dft_t_start, mon.dft_t_end, mon.dft_window_code == 1
         )
     )
-    delta_im = (
-        scale
-        * component_mask
-        * (
-            jnp.einsum("f,cp->cfp", phase_im, vector_re)
-            + jnp.einsum("f,cp->cfp", phase_re, vector_im)
-        )
+    scale = monitor_dft_sample_scale(
+        window,
+        normalization_code=mon.dft_normalization_code,
+        base_dt=dt_scalar,
+        record_interval=mon.dft_record_interval,
+        length_unit=mon.dft_length_unit,
     )
+    mask = mon.dft_component_mask
+    vectors = _sample_components(
+        field_arrays,
+        mon.dft_flat_idx,
+        mon.dft_weights,
+        active_mask=np.asarray(mask),
+        **placement,
+    )
+    # Preserve the einsum transpose used by the modal adjoint. Broadcasting
+    # instead changes the reduction order of its single-precision gradients.
+    outer = partial(jnp.einsum, "f,cp->cfp")
+    re, im = jnp.real(vectors).astype(dtype), jnp.imag(vectors).astype(dtype)
+    gain = jnp.asarray(scale, dtype=dtype) * mask.astype(dtype)[:, None, None]
+    delta_re = gain * (outer(phase_re, re) - outer(phase_im, im))
+    delta_im = gain * (outer(phase_im, re) + outer(phase_re, im))
     values = slice(None) if local_offsets else mon.dft_value_slice
     weights = slice(None) if local_offsets else mon.dft_weight_slice
     return (
@@ -710,67 +639,63 @@ def _accumulate_dft(
 
 def _record_fields(program, state, abs_step, t_phys, fields):
     """Update every compiled FieldRecorder and return replacement state members."""
-    recorded_fields = list(state.recorded_fields)
-    recorded_steps = list(state.recorded_steps)
-    recorded_times = list(state.recorded_times)
-    recorded_counts = list(state.recorded_counts)
+    frames = list(state.recorded_fields)
+    steps, times, counts = map(
+        list, (state.recorded_steps, state.recorded_times, state.recorded_counts)
+    )
     for spec in program.monitors:
-        if spec.recorder_index < 0:
+        i = spec.recorder_index
+        if i < 0:
             continue
-        recorder_index = spec.recorder_index
-        count = recorded_counts[recorder_index]
-        capacity = recorded_steps[recorder_index].shape[0]
-        should_record = monitor_records_on_step(abs_step, spec.record_interval) & (
-            count < capacity
+        enabled = monitor_records_on_step(abs_step, spec.record_interval) & (
+            counts[i] < steps[i].size
         )
-        slot = jnp.minimum(count, capacity - 1)
-        for component, sign, buffer_index, shape, flat_idx, weights in zip(
-            spec.canonical_components,
-            spec.component_signs,
-            spec.field_buffer_indices,
-            spec.field_shapes,
-            spec.field_interp_flat_idx,
-            spec.field_interp_weights,
-            strict=True,
-        ):
-            value = (
-                jnp.sum(
-                    fields[component][
-                        sampling_coordinates(flat_idx, fields[component].shape)
-                    ]
-                    * weights,
-                    axis=-1,
-                ).reshape(shape)
-                if flat_idx.size
-                else fields[component][tuple(slice(0, size) for size in shape)]
+        indices = spec.field_buffer_indices
+        buffers = tuple(frames[j] for j in indices)
+
+        # Guard the interpolation as well as the frame and clock writes.
+        def record(
+            rows: tuple,
+            steps: jax.Array,
+            times: jax.Array,
+            slot: jax.Array,
+            spec: Any = spec,
+        ) -> tuple:
+            updated = []
+            for buffer, name, sign, shape, flat, weights in zip(
+                rows,
+                spec.canonical_components,
+                spec.component_signs,
+                spec.field_shapes,
+                spec.field_interp_flat_idx,
+                spec.field_interp_weights,
+                strict=True,
+            ):
+                field = fields[name]
+                if flat.size:
+                    samples = field[sampling_coordinates(flat, field.shape)]
+                    value = jnp.sum(samples * weights, axis=-1).reshape(shape)
+                else:
+                    value = field[tuple(map(slice, shape))]
+                updated.append(buffer.at[slot].set(value * sign))
+            return (
+                tuple(updated),
+                steps.at[slot].set(abs_step + 1),
+                times.at[slot].set(t_phys),
+                slot + 1,
             )
-            recorded_fields[buffer_index] = jax.lax.cond(
-                should_record,
-                lambda buffer, value=value * sign, slot=slot: buffer.at[slot].set(
-                    value
-                ),
-                lambda buffer: buffer,
-                recorded_fields[buffer_index],
-            )
-        recorded_steps[recorder_index] = jax.lax.cond(
-            should_record,
-            lambda buffer, slot=slot: buffer.at[slot].set(abs_step + 1),
-            lambda buffer: buffer,
-            recorded_steps[recorder_index],
+
+        rows, steps[i], times[i], counts[i] = jax.lax.cond(
+            enabled, record, lambda *args: args, buffers, steps[i], times[i], counts[i]
         )
-        recorded_times[recorder_index] = jax.lax.cond(
-            should_record,
-            lambda buffer, slot=slot: buffer.at[slot].set(t_phys),
-            lambda buffer: buffer,
-            recorded_times[recorder_index],
-        )
-        recorded_counts[recorder_index] = count + should_record.astype(jnp.int32)
-    return {
-        "recorded_fields": tuple(recorded_fields),
-        "recorded_steps": tuple(recorded_steps),
-        "recorded_times": tuple(recorded_times),
-        "recorded_counts": tuple(recorded_counts),
-    }
+        for j, row in zip(indices, rows, strict=True):
+            frames[j] = row
+    return dict(
+        recorded_fields=tuple(frames),
+        recorded_steps=tuple(steps),
+        recorded_times=tuple(times),
+        recorded_counts=tuple(counts),
+    )
 
 
 def update_monitors(
@@ -790,9 +715,9 @@ def update_monitors(
         return state
     fields = (ex, ey, ez, hx, hy, hz)
     carry = state.dft_vec_re, state.dft_vec_im, state.dft_weight_sum
-    segments: list[tuple[Any, ...]] | None = (
-        list(zip(*carry, strict=True)) if isinstance(carry[0], tuple) else None
-    )
+    split = isinstance(carry[0], tuple)
+    # A packed scan updates one shared arena. A split scan owns one per monitor.
+    arenas: list[tuple[Any, ...]] = list(zip(*carry, strict=True)) if split else [carry]
     for position, mon in enumerate(program.monitors):
         if mon.recorder_index >= 0:
             continue
@@ -808,7 +733,8 @@ def update_monitors(
             mon.dft_t_end,
             mon.dft_record_interval,
         )
-        current = carry if segments is None else segments[position]
+        index = position if split else 0
+        current = arenas[index]
 
         def accumulate(values, mon=mon):
             if values[0].ndim == 2:
@@ -816,12 +742,7 @@ def update_monitors(
 
                 return accumulate_dft(program, mon, values, fields, t_phys, dt_scalar)
             return _accumulate_dft(
-                mon,
-                values,
-                fields,
-                t_phys,
-                dt_scalar,
-                local_offsets=segments is not None,
+                mon, values, fields, t_phys, dt_scalar, local_offsets=split
             )
 
         if (
@@ -829,29 +750,19 @@ def update_monitors(
             and mon.dft_t_start == 0.0
             and np.isinf(mon.dft_t_end)
         ):
-            updated = tuple(
+            arenas[index] = tuple(
                 jnp.where(enabled, cast(jax.Array, new), cast(jax.Array, old))
                 for new, old in zip(accumulate(current), current, strict=True)
             )
         else:
-            updated = jax.lax.cond(enabled, accumulate, lambda values: values, current)
-        if segments is None:
-            carry = updated
-        else:
-            segments[position] = tuple(updated)
-
-    real, imag, weights = carry if segments is None else zip(*segments, strict=True)
-    recordings = (
-        _record_fields(
-            program,
-            state,
-            abs_step,
-            t_phys,
-            dict(zip(_FIELD_COMPONENTS, fields, strict=True)),
-        )
-        if state.recorded_counts
-        else {}
-    )
+            arenas[index] = jax.lax.cond(
+                enabled, accumulate, lambda values: values, current
+            )
+    real, imag, weights = zip(*arenas, strict=True) if split else arenas[0]
+    recordings = {}
+    if state.recorded_counts:
+        components = dict(zip(_FIELD_COMPONENTS, fields, strict=True))
+        recordings = _record_fields(program, state, abs_step, t_phys, components)
     return state._replace(
         dft_vec_re=real, dft_vec_im=imag, dft_weight_sum=weights, **recordings
     )
