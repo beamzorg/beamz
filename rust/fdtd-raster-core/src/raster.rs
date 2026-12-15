@@ -1437,10 +1437,10 @@ fn farjadpour_average(
         .zip(fractions)
         .filter(|(_, fraction)| **fraction > 32.0 * f64::EPSILON)
         .map(|(material, _)| property(material));
-    if let Some(first) = participating.next() {
-        if participating.all(|value| value == first) {
-            return first;
-        }
+    if let Some(first) = participating.next()
+        && participating.all(|value| value == first)
+    {
+        return first;
     }
     let basis = interface_basis(normal);
     let mut averaged_tau = [[0.0; 3]; 3];
