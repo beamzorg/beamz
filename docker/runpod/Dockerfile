@@ -1,17 +1,17 @@
 # syntax=docker/dockerfile:1.7
 
-ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.9.7
+ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.15
 ARG RUNPOD_BASE_IMAGE=runpod/base:1.0.2-cuda1281-ubuntu2404
 
 FROM ${UV_IMAGE} AS uv
+FROM rust:1.89-slim-bookworm AS rust
 FROM ${RUNPOD_BASE_IMAGE}
 
-ARG JAX_VERSION=0.9.0
 ARG JUPYTERLAB_VERSION=4.5.9
-ARG IPYKERNEL_VERSION=7.2.0
 
 ENV UV_PROJECT_ENVIRONMENT=/opt/beamz-venv \
-    PATH="/opt/beamz-venv/bin:${PATH}" \
+    RUSTUP_HOME=/usr/local/rustup \
+    PATH="/opt/beamz-venv/bin:/usr/local/cargo/bin:${PATH}" \
     PYTHONPATH=/workspace/beamz \
     BEAMZ_REPO_DIR=/workspace/beamz \
     BEAMZ_REPO_URL=https://github.com/beamzorg/beamz.git \
@@ -21,12 +21,17 @@ ENV UV_PROJECT_ENVIRONMENT=/opt/beamz-venv \
     BEAMZ_RASTER_CACHE_DIR=/workspace/.cache/beamz/raster_cache
 
 COPY --from=uv /uv /uvx /bin/
+COPY --from=rust /usr/local/rustup /usr/local/rustup
+COPY --from=rust /usr/local/cargo/bin /usr/local/cargo/bin
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/beamz-build
 
 # Install the locked BeamZ dependencies without baking a source checkout into the
 # image. The live checkout is kept on RunPod's persistent /workspace volume.
 COPY pyproject.toml uv.lock README.md ./
+COPY cuda/pyproject.toml cuda/
 
 RUN --mount=type=cache,target=/root/.cache/uv \
     UV_CACHE_DIR=/root/.cache/uv \
@@ -48,9 +53,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install \
         --python "${UV_PROJECT_ENVIRONMENT}/bin/python" \
         --constraint /tmp/beamz-constraints.txt \
-        "jax[cuda12-local]==${JAX_VERSION}" \
-        "jupyterlab==${JUPYTERLAB_VERSION}" \
-        "ipykernel==${IPYKERNEL_VERSION}" && \
+        "jax[cuda12-local]" \
+        "jupyterlab==${JUPYTERLAB_VERSION}" && \
     rm /tmp/beamz-constraints.txt
 
 # RunPod's /start.sh executes this hook before starting JupyterLab and SSH.

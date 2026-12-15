@@ -1,7 +1,6 @@
 # BeamZ on RunPod
 
-For the unpushed CUDA optimization branch, including native extensions and the
-RTX3090-to-H100 benchmark workflow, use the [H100 JupyterLab setup](H100.md).
+For native CUDA builds and the RTX 3090 to H100 benchmark workflow, use the [H100 JupyterLab setup](H100.md).
 
 This image provides a reproducible BeamZ notebook and development environment
 for RunPod GPU Pods. It installs the dependencies locked by the repository plus
@@ -10,7 +9,8 @@ CUDA-enabled JAX, JupyterLab, and an IPython kernel.
 The image deliberately does not contain the BeamZ source tree. On first startup,
 RunPod's pre-start hook clones BeamZ into `/workspace/beamz`. Later Pods reuse
 that checkout from the attached volume and never pull or overwrite it
-automatically.
+automatically. The hook installs the checkout in editable mode and builds
+its Rust rasterizer. First startup needs network access and can take several minutes.
 
 ## Build locally
 
@@ -24,10 +24,10 @@ docker build \
   .
 ```
 
-The default build uses Python 3.12, JAX 0.9.0 against the CUDA 12.8.1 and cuDNN
-libraries in the pinned RunPod base image, and the locked BeamZ development and
-test dependencies. When the JAX version in `uv.lock` changes, update the
-`JAX_VERSION` build argument in the Dockerfile at the same time.
+The default image uses Python 3.12 and CUDA-enabled JAX with the system
+CUDA 12.8.1 and cuDNN libraries. The lockfile selects JAX and ipykernel.
+This environment is for JAX GPU simulations. The native BeamZ backend
+has a separate [H100 setup](H100.md).
 
 ## RunPod template
 
@@ -62,6 +62,7 @@ To update an existing checkout explicitly:
 ```bash
 cd /workspace/beamz
 git pull --ff-only
+uv pip install --no-deps --editable . --python "$UV_PROJECT_ENVIRONMENT/bin/python"
 ```
 
 ## Verify a GPU Pod
@@ -69,6 +70,7 @@ git pull --ff-only
 Open a terminal after the Pod starts and run:
 
 ```bash
+beamz doctor
 python - <<'PY'
 import jax
 import beamz

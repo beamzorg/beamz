@@ -5,24 +5,83 @@
 
 ## Install
 
-BeamZ requires Python 3.11–3.14. Python 3.10 is no longer supported because
-the patched Pillow image backend requires Python 3.11 or newer. Upgrade your
-Python environment before installing this version.
+Start with a fresh virtual environment and standard CPython 3.11–3.14.
+The CUDA extra and diagnostic command are new since BeamZ 0.7.0. If pip warns
+about an unknown extra, check the installed version with `python -m pip show beamz`.
+Before the next release, use the [source build](https://github.com/beamzorg/beamz/blob/main/cuda/README.md#build-from-source).
 
-Install BEAMZ using pip:
+### CPU
 
 ```bash
-pip install beamz
+python -m pip install beamz
+beamz doctor
 ```
 
-For development installation, clone the repository and install in editable mode:
+A successful CPU check reports `backend=jax` and a CPU device. Missing NVIDIA
+tools are expected here. The base wheels include the Rust rasterizer on Linux
+x86-64 and Arm64, macOS Apple silicon and Intel, and Windows x86-64.
+On Intel Macs, use Python 3.11–3.13 because jaxlib lacks a Python 3.14 wheel.
+
+### NVIDIA GPU
+
+Use Linux x86-64, glibc 2.35 or newer and a current NVIDIA driver. JAX requires
+at least driver 525 for CUDA 12 on Linux. See the
+[JAX installation guide](https://docs.jax.dev/en/latest/installation.html#nvidia-gpu)
+for driver and library compatibility. The BeamZ wheels target SM80, SM86,
+SM89 and SM90 GPUs, including A100, RTX 3090, RTX 4090 and H100. For other
+GPU generations use JAX or build for your GPU from source. For Windows,
+JAX describes CUDA under WSL2 as
+experimental. Follow the Linux instructions inside WSL2.
 
 ```bash
-git clone https://github.com/quentinwach/beamz
+python -m pip install -U "beamz[cuda]"
+beamz doctor --require-cuda
+```
+
+The extra installs the matching native extension, GPU-enabled JAX and
+pip-managed CUDA libraries. Allow several gigabytes for the download.
+A system CUDA toolkit, nvcc and a C++ compiler
+are unnecessary for a wheel install. JAX can still compile simulation-specific
+operations on the first run.
+
+The doctor command checks the driver, JAX devices, native extension and
+binary interface (ABI), then runs a small 3D simulation. A working native
+installation reports `backend=cuda`. The basic example below is 2D and uses
+JAX even with CUDA installed. For JAX GPU acceleration alone, install base
+BeamZ and follow the [JAX GPU instructions](https://docs.jax.dev/en/latest/installation.html#nvidia-gpu).
+
+### Troubleshooting
+
+- **JAX sees only a CPU.** Check `nvidia-smi` and verify the active environment.
+  When using pip-managed libraries, check whether `LD_LIBRARY_PATH` points
+  to a conflicting toolkit. Restart the notebook kernel after installation.
+- **The GPU is temporarily unavailable.** JAX can print a CUDA initialization
+  error before falling back to CPU. Run `JAX_PLATFORMS=cpu beamz doctor`
+  to check the CPU installation without initializing the GPU.
+- **The extension is missing or its ABI differs.** Run the GPU install command
+  in a clean environment outside the source checkout. Remove stale local build
+  products from the import path and repeat `beamz doctor --require-cuda`.
+- **No matching CUDA wheel.** Check Python, operating system, CPU architecture
+  and glibc. Pip may also select an older BeamZ release and warn about the
+  missing extra. Check `python -m pip show beamz beamz-cuda` and use the
+  base install on other platforms. To build from source,
+  see the [CUDA build guide](https://github.com/beamzorg/beamz/blob/main/cuda/README.md#build-from-source).
+- **The simulation runs on JAX.** Automatic selection falls back to JAX for
+  unsupported problems or unavailable CUDA. Inspect `results.cuda_plan` after
+  a run. Use `simulation.run(backend="cuda")` on an eligible 3D scene to
+  require native execution and get an explicit error if it cannot run.
+
+### Development
+
+Install [uv](https://docs.astral.sh/uv/) and a current stable Rust toolchain
+(1.89 or newer) to build the rasterizer. Then run
+
+```bash
+git clone https://github.com/beamzorg/beamz
 cd beamz
-pip install -e ".[dev]"
+uv sync --locked --extra dev --extra test
+uv run --no-sync beamz doctor
 ```
-
 
 ## Basic Workflow
 

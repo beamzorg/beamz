@@ -9,8 +9,8 @@ help:  ## Show this help message
 install:  ## Install package in development mode
 	uv sync
 
-install-dev:  ## Install package with dev dependencies
-	uv sync --all-extras
+install-dev:  ## Install contributor dependencies without building CUDA
+	uv sync --all-extras --no-extra cuda
 
 test:  ## Run the compact pull-request evidence gate with branch coverage
 	uv run python -m pytest tests/ -m "not slow and not pdk and not hardware" -v --tb=short --cov=beamz --cov-branch --cov-report=xml --cov-report=json:coverage.json --cov-report=term-missing --validation-report=validation-results.json

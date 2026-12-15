@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import json
-import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 from beamz.simulation import _cuda_abi as abi
@@ -50,18 +50,25 @@ def test_cuda_abi_layout_relationships_are_explicit():
     assert abi.CUDA_DEFAULT_FLAGS == abi.CUDA_GRAPH_CACHE
 
 
-def test_private_cuda_component_version_matches_abi_schema():
-    schema = json.loads((ROOT / "cuda" / "abi_layout.json").read_text())
-    wheel_config = (ROOT / "cuda" / "pyproject.toml").read_text()
-    cmake_config = (ROOT / "cuda" / "CMakeLists.txt").read_text()
-    wheel_version = re.search(r'^version = "([^"]+)"$', wheel_config, re.MULTILINE)
+def test_cuda_wheel_matches_release_and_jax_stack():
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    wheel = tomllib.loads((ROOT / "cuda" / "pyproject.toml").read_text())
+    extras = project["optional-dependencies"]
+    assert {name for name in extras if name.startswith("cuda")} == {"cuda"}
+    extra = extras["cuda"]
+    assert wheel["project"]["name"] == "beamz-cuda"
+    assert wheel["project"]["version"] == project["version"]
+    assert wheel["project"]["requires-python"] == project["requires-python"]
+    assert f"beamz-cuda=={project['version']}" in extra
+    jax_pin = next(pin for pin in extra if pin.startswith("jax[cuda12]=="))
+    assert jax_pin.replace("[cuda12]", "") in wheel["build-system"]["requires"]
+    assert jax_pin.replace("[cuda12]", "") in wheel["project"]["dependencies"]
 
-    assert wheel_version is not None
-    assert wheel_version.group(1) == schema["component_version"]
-    assert 'name = "beamz-cuda-component"' in wheel_config
-    assert "Private :: Do Not Upload" in wheel_config
-    assert '"beamz==' not in wheel_config
-    assert re.search(r"nanobind_add_module\(\s*_cuda\b", cmake_config)
+
+def test_cuda_component_version_matches_abi_schema():
+    schema = json.loads((ROOT / "cuda" / "abi_layout.json").read_text())
+    cmake_config = (ROOT / "cuda" / "CMakeLists.txt").read_text()
+    assert schema["component_version"] == abi.CUDA_COMPONENT_VERSION
     assert "install(TARGETS _cuda LIBRARY DESTINATION beamz)" in cmake_config
     assert schema["abi_version"] == abi.CUDA_ABI_VERSION
 
