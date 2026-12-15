@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import fields as dataclass_fields
-from types import SimpleNamespace
 
+import jax
 import numpy as np
 
 from beamz.lattice import _FIELD_COMPONENTS
 
 from ...model import UpdateCoefficients
 from ...results.observe import MONITOR_FIELDS, _monitor_layout
+from ..arrays.material_blocks import MaterialBlocks as _MaterialBlocks
+from ..arrays.tensor_regions import TensorRegion as _TensorRegion
 
 _FIELD_GROUPS = {
     "yee_fields": _FIELD_COMPONENTS,
@@ -43,34 +46,27 @@ _REFERENCED_COEFFICIENTS = {
 
 def _add_memory_arrays(entries, name, value, category, residency="persistent"):
     """Flatten array tuples into stable allocation-report entries."""
-    from ..arrays.material_blocks import MaterialBlocks
-    from ..arrays.tensor_regions import TensorRegion
-
-    if isinstance(value, (MaterialBlocks, TensorRegion)):
+    if isinstance(value, (_MaterialBlocks, _TensorRegion)):
         _add_memory_arrays(entries, name + ".values", value.values, category, residency)
-        if isinstance(value, MaterialBlocks):
+        if isinstance(value, _MaterialBlocks):
             _add_memory_arrays(
                 entries, name + ".headers", value.headers, category, residency
             )
-        return
-    if not hasattr(value, "shape") or not hasattr(value, "dtype"):
-        if isinstance(value, tuple):
-            for index, item in enumerate(value):
-                _add_memory_arrays(
-                    entries, f"{name}[{index}]", item, category, residency
-                )
-        return
-    shape, dtype = tuple(map(int, value.shape)), np.dtype(value.dtype)
-    entries.append(
-        {
-            "name": str(name),
-            "category": str(category),
-            "residency": str(residency),
-            "shape": list(shape),
-            "dtype": str(dtype),
-            "bytes": int(np.prod(shape, dtype=np.int64) * dtype.itemsize),
-        }
-    )
+    elif hasattr(value, "shape") and hasattr(value, "dtype"):
+        shape, dtype = tuple(map(int, value.shape)), np.dtype(value.dtype)
+        entries.append(
+            {
+                "name": str(name),
+                "category": str(category),
+                "residency": str(residency),
+                "shape": list(shape),
+                "dtype": str(dtype),
+                "bytes": math.prod(shape) * dtype.itemsize,
+            }
+        )
+    elif isinstance(value, tuple):
+        for index, item in enumerate(value):
+            _add_memory_arrays(entries, f"{name}[{index}]", item, category, residency)
 
 
 def _memory_summary(entries):
@@ -80,7 +76,7 @@ def _memory_summary(entries):
         category, residency = entry["category"], entry["residency"]
         categories[category] = categories.get(category, 0) + size
         residencies[residency] = residencies.get(residency, 0) + size
-    total = sum(int(entry["bytes"]) for entry in entries)
+    total = sum(categories.values())
     return {
         "total_bytes": total,
         "total_gib": total / 1024**3,
@@ -91,36 +87,35 @@ def _memory_summary(entries):
 
 
 def _compiled_memory_entries(program):
-    from ..arrays.material_blocks import MaterialBlocks
-
     owned, referenced = [], []
     for name, value in program.coefficients._asdict().items():
-        if name in _REFERENCED_COEFFICIENTS and not isinstance(value, MaterialBlocks):
+        if name in _REFERENCED_COEFFICIENTS and not isinstance(value, _MaterialBlocks):
             _add_memory_arrays(
                 referenced, name, value, "compiled_referenced_inputs", "reference"
             )
         else:
             _add_memory_arrays(owned, name, value, "compiled_update_coefficients")
 
-    def add_fields(item, prefix, category, names=None):
-        if names is None:
-            names = (field.name for field in dataclass_fields(item))
-        for name in names:
-            _add_memory_arrays(owned, f"{prefix}.{name}", getattr(item, name), category)
+    def group(items, prefix, category, *, names=None, state=None):
+        for index, item in enumerate(items):
+            keys = names or (f.name for f in dataclass_fields(item))
+            for key in keys:
+                _add_memory_arrays(
+                    owned, f"{prefix}[{index}].{key}", getattr(item, key), category
+                )
+            if state:
+                buffer = jax.ShapeDtypeStruct(item.shape, np.complex64)
+                _add_memory_arrays(
+                    owned, f"{state}[{index}]", buffer, "polarization_state", "runtime"
+                )
 
     dispersion = getattr(program, "dispersion", None)
     if dispersion is not None:
         category = "dispersion_coefficients"
-        for items, prefix, state in (
-            (dispersion.regions, "dispersion", "polarization"),
-            (dispersion.interfaces, "interface", "interface_polarization"),
-        ):
-            for index, item in enumerate(items):
-                add_fields(item, f"{prefix}[{index}]", category)
-                shape = SimpleNamespace(shape=item.shape, dtype=np.complex64)
-                _add_memory_arrays(
-                    owned, f"{state}[{index}]", shape, "polarization_state", "runtime"
-                )
+        group(dispersion.regions, "dispersion", category, state="polarization")
+        group(
+            dispersion.interfaces, "interface", category, state="interface_polarization"
+        )
         for component, *arrays in dispersion.coefficients:
             for name, value in zip(
                 ("ratio", "inverse", "response"), arrays, strict=True
@@ -130,18 +125,15 @@ def _compiled_memory_entries(program):
                 )
 
     cpml, metallic = program.boundary.cpml, program.boundary.metallic
-    for phase, terms in (("h", cpml.h_terms), ("e", cpml.e_terms)):
-        for index, term in enumerate(terms):
-            add_fields(term, f"cpml_{phase}[{index}]", "compiled_static_terms")
+    group(cpml.h_terms, "cpml_h", "compiled_static_terms")
+    group(cpml.e_terms, "cpml_e", "compiled_static_terms")
     for field in dataclass_fields(metallic):
         name = field.name.replace("_mask", "_metal_mask")
         _add_memory_arrays(
             owned, name, getattr(metallic, field.name), "compiled_static_terms"
         )
-    for index, source in enumerate(program.sources):
-        add_fields(source, f"sources[{index}]", "sources", ("coeff", "waveform"))
-    for index, monitor in enumerate(program.monitors):
-        add_fields(monitor, f"monitors[{index}]", "monitors")
+    group(program.sources, "sources", "sources", names=("coeff", "waveform"))
+    group(program.monitors, "monitors", "monitors")
     return owned, referenced
 
 
@@ -190,10 +182,9 @@ def simulation_memory_estimate(
     fields, entries = program.grid, []
     for category, names in _FIELD_GROUPS.items():
         for name in names:
-            if hasattr(fields, name):
-                _add_memory_arrays(
-                    entries, f"fields.{name}", getattr(fields, name), category
-                )
+            _add_memory_arrays(
+                entries, f"fields.{name}", getattr(fields, name, None), category
+            )
     pml_data = getattr(fields, "pml_data", None)
     if isinstance(pml_data, Mapping):
         for name, value in pml_data.items():

@@ -28,9 +28,7 @@ from .scan import (
 )
 from .schedule import (
     _PROGRESS_CHUNK_COUNT,
-    _axis_integration_weights,
     _chunk_lengths,
-    _integration_widths,
     _run_schedule,
     _segments,
     execute_simulation,

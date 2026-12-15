@@ -185,20 +185,20 @@ def solve_modes(
         pml=(int(npml), int(npml)),
         normal_axis=cast(Literal[0, 1, 2], axis_index),
     )
-    # A line's invariant singleton axis has no PEC wall to collocate against.
-    result = collocate_result(
-        result,
-        tangents[: eps_array.ndim],
-        edges[: eps_array.ndim],
-    )
-    fields = _mode_planes(result, axis, axes)
-    order = _mode_order(result.n_complex.values[0], fields, axis, filter_pol)[: int(m)]
-    neffs = np.asarray(result.n_complex.values[0, order], dtype=complex)
+    # Only mirror validation needs new coordinates. For a line, the invariant
+    # singleton axis has no PEC wall to collocate against.
+    project = force_symmetry and is_plane
+    if project:
+        result = collocate_result(result, tangents, edges)
+    fields = _mode_planes(result, axis, axes, center=tangents[: eps_array.ndim])
+    indices = result.n_complex.values[0]
+    order = _mode_order(indices, fields, axis, filter_pol)[: int(m)]
+    neffs = np.asarray(indices[order], dtype=complex)
     # Advanced indexing gives each selected family private storage. Mirror
     # projection may update these planes without mutating solver results.
-    selected = {name: values[order] for name, values in fields.items()}
-    symmetry_diagnostics = {}
-    if len(order) and force_symmetry and is_plane:
+    selection = order if is_plane else (order, ..., 0)
+    selected = {name: values[selection] for name, values in fields.items()}
+    if len(order) and project:
         centers = mirror_center or tuple(
             0.5 * (edge[0] + edge[-1]) for edge in profile_edges
         )
@@ -220,33 +220,28 @@ def solve_modes(
             )
             for name, plane in projected.items():
                 selected[name][i] = plane
-    elif len(order) and diagnostics is not None:
-        symmetry_diagnostics = _symmetry_report(False, (), {})
-    if force_symmetry and not is_plane:
-        symmetry_diagnostics.update(
-            force_symmetry_requested=True,
-            force_symmetry_skipped={
-                axes[0]: "line-profile symmetry projection is unsupported"
-            },
-        )
-    electric, magnetic = (
-        np.stack([selected[kind + a] for a in "xyz"], axis=1) for kind in "EH"
-    )
     if diagnostics is not None:
-        diagnostics.update(symmetry_diagnostics)
+        if len(order):
+            diagnostics.update(
+                symmetry_diagnostics if project else _symmetry_report(False, (), {})
+            )
+        if force_symmetry and not is_plane:
+            diagnostics.update(
+                force_symmetry_requested=True,
+                force_symmetry_skipped={
+                    axes[0]: "line-profile symmetry projection is unsupported"
+                },
+            )
         diagnostics["processing_stage"] = (
             "solver_fields_colocated_before_launch_preparation"
             if is_plane
             else "solver_fields_before_yee_interpolation_and_refinement"
         )
-    if axis_index == 1:
-        magnetic = -magnetic
-    if eps_array.ndim == 1:
-        electric = electric[..., 0]
-        magnetic = magnetic[..., 0]
 
+    electric = np.stack([selected["E" + a] for a in "xyz"], axis=1)
     if return_fields:
-        return neffs, electric, magnetic, axis_index
+        magnetic = np.stack([selected["H" + a] for a in "xyz"], axis=1)
+        return neffs, electric, -magnetic if axis_index == 1 else magnetic, axis_index
 
     vectors = electric.reshape(len(order), 3, -1)
     dominant = np.argmax(np.linalg.norm(vectors, axis=2), axis=1)
@@ -263,9 +258,8 @@ def _mode_order(neffs, fields, axis, polarization):
     second_power = np.sum(np.abs(fields[second]) ** 2, axis=axes)
     fraction = first_power / np.maximum(first_power + second_power, np.finfo(float).eps)
     matching = fraction >= 0.5 if polarization == "te" else fraction < 0.5
-    return np.concatenate(
-        (descending[matching[descending]], descending[~matching[descending]])
-    )
+    ranked = matching[descending]
+    return np.concatenate((descending[ranked], descending[~ranked]))
 
 
 def _plane_extent_by_axis(axis, width, height):
@@ -290,6 +284,7 @@ class _PlaneWindow:
     # Index origins use array order. Physical positions use Cartesian order.
     origin_zyx: tuple[int, ...]
     material_start: tuple[int, ...]
+    material: _YeeWindow
     crop_slices: tuple[slice, ...]
     grid_shape: tuple[int, int, int]
     grid: RectilinearGrid | None
@@ -363,7 +358,7 @@ def _local_mode_plane_spec(
     window = _YeeWindow.from_bounds(spans[name] for name in "zyx")
     shift = tuple(-int(value) for value in material_origin_zyx)
     local = _YeeWindow(_shift_3d_index(window.cells, shift))
-    crop = tuple(local.cells["zyx".index(name)] for name in transverse)
+    crop = tuple(local.cells[_AXIS_POS_3D[name]] for name in transverse)
     if grid is None:
         origin = tuple(index * float(resolution) for index in window.origin[::-1])
         lengths_xyz = tuple(count * resolution for count in window.shape[::-1])
@@ -379,6 +374,7 @@ def _local_mode_plane_spec(
     return _PlaneWindow(
         origin_zyx=window.origin,
         material_start=local.origin,
+        material=local,
         crop_slices=crop,
         grid_shape=window.shape,
         grid=grid,
@@ -389,6 +385,21 @@ def _local_mode_plane_spec(
         solver_bounds={
             a: (offsets[a], float(offsets[a] + lengths[a])) for a in transverse
         },
+    )
+
+
+def _plane_options(materials, spec, snapped):
+    """Use the retained constitutive supports for both excitation and measurement."""
+    direct = getattr(materials, "uses_direct_yee_materials", True)
+    return dict(
+        snapped_region=snapped,
+        yee_materials=getattr(materials, "yee_materials", None) if direct else None,
+        yee_tensors=getattr(materials, "yee_tensors", None),
+        magnetic_tensors=getattr(materials, "magnetic_tensors", None),
+        target_neff=spec.target_neff,
+        force_symmetry=spec.force_symmetry,
+        min_aperture_fraction=spec.min_aperture_fraction,
+        solver_padding_cells=spec.solver_padding_cells,
     )
 
 
@@ -416,9 +427,15 @@ def solve_solver_plane_3d(
     return cast(_SolverMode, mode)
 
 
-def _solve_mode_plane_3d(permittivity, permeability, *, mode_index, **kwargs):
+def _solve_mode_plane_3d(
+    permittivity, permeability, *, mode_index, _family=None, **kwargs
+):
     """Solve one finite 3D mode plane and return globally indexed fields."""
-    solve = _prepare_mode_plane_3d(permittivity, permeability, **kwargs)
+    solve = _family.get("solve") if _family else None
+    if solve is None:
+        solve = _prepare_mode_plane_3d(permittivity, permeability, **kwargs)
+        if _family is not None:
+            _family["solve"] = solve
     return solve(mode_index)
 
 
@@ -434,15 +451,11 @@ def _prepare_mode_plane_3d(
     dt,
     axis,
     direction,
-    width,
-    height,
-    resolution,
     snapped_region,
     polarization,
     target_neff,
     num_modes,
     solver_direction=None,
-    material_origin_zyx=(0, 0, 0),
     solver=solve_beamz_mode,
     force_symmetry=False,
     min_aperture_fraction: float | None = None,
@@ -453,31 +466,25 @@ def _prepare_mode_plane_3d(
     axis_index = _AXIS_POS_3D[axis]
     window = _local_mode_plane_spec(
         axis=axis,
-        width=width,
-        height=height,
-        resolution=resolution,
         snapped_region=snapped_region,
         aperture_pad_cells=solver_padding_cells or 0,
         normal_halo_cells=TENSOR_MODE_NORMAL_HALO
         if yee_tensors or magnetic_tensors
         else 0,
-        material_origin_zyx=material_origin_zyx,
         **geometry,
     )
-    profile_index = window.material_start[axis_index] + window.plane_index
+    origin = window.material_start
+    profile_index = origin[axis_index] + window.plane_index
     profile = np.moveaxis(permittivity, axis_index, 0)[profile_index]
     eps = physical_crop(np.asarray(profile)[window.crop_slices])
 
     def crop(tensors: Any) -> dict:
-        return crop_tensor_support(
-            tensors, origin=window.material_start, shape=window.grid_shape
-        )
+        return crop_tensor_support(tensors, origin=origin, shape=window.grid_shape)
 
     cells = material_tensors or {}
-    electric_support = yee_tensors or (
-        {"epsilon": cells["epsilon"]} if "epsilon" in cells else {}
+    local_tensors = crop(
+        yee_tensors or ({"epsilon": cells["epsilon"]} if "epsilon" in cells else {})
     )
-    local_tensors = crop(electric_support)
     local_magnetic = crop(magnetic_tensors)
     epsilon, mu = _local_component_materials(
         permittivity, permeability, window, yee_materials, local_magnetic
@@ -532,7 +539,7 @@ def _prepare_mode_plane_3d(
     request = ModePlaneSpec(
         scalar_permittivity=eps,
         frequency=frequency,
-        resolution=resolution,
+        resolution=geometry["resolution"],
         dt=dt,
         axis=axis,
         direction=direction,
@@ -548,8 +555,8 @@ def _prepare_mode_plane_3d(
         magnetic_tensors=local_magnetic,
         offdiagonal_permeability=(cross_profiles("mu") if local_magnetic else {}),
         center=window.center,
-        width=float(width),
-        height=float(height),
+        width=float(geometry["width"]),
+        height=float(geometry["height"]),
         plane_index=window.plane_index,
         offset_index=window.offset_index,
         polarization=polarization,
@@ -584,7 +591,7 @@ def _prepare_mode_plane_3d(
 def _diagonal_electric_support(component_permittivity, grid_shape):
     """Packed diagonal electric supports for a port whose only coupling is magnetic."""
     supports = {}
-    for component in ("Ex", "Ey", "Ez"):
+    for i, component in enumerate(("Ex", "Ey", "Ez")):
         values = np.asarray(component_permittivity[component])
         if np.iscomplexobj(values) and np.any(np.imag(values)):
             raise ValueError(
@@ -592,8 +599,8 @@ def _diagonal_electric_support(component_permittivity, grid_shape):
             )
         packed = np.zeros((6, *values.shape))
         packed[:3] = 1.0
-        packed["xyz".index(component[-1].lower())] = np.real(values)
-        supports["eps_" + component[-1].lower()] = packed
+        packed[i] = np.real(values)
+        supports[_TENSOR[component]] = packed
     node = np.zeros((6, *(int(n) + 1 for n in grid_shape)))
     node[:3] = 1.0
     supports["eps_node"] = node
@@ -628,13 +635,9 @@ def _local_component_materials(
 ):
     """Sample local voxel materials on the six Yee component lattices."""
 
-    shape = window.grid_shape
-    support = _YeeWindow.from_bounds(
-        (start, start + size)
-        for start, size in zip(window.material_start, shape, strict=True)
-    )
+    support = window.material
     samples: dict[str, dict[str, np.ndarray]] = {"E": {}, "H": {}}
-    shapes = component_shapes(shape)
+    shapes = component_shapes(window.grid_shape)
     cells = {}
     if yee_materials:
         missing = {_TENSOR[c] for c in shapes} - yee_materials.keys()

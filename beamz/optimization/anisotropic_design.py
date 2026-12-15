@@ -28,7 +28,6 @@ fraction, exactly like the scalar topology binding.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from functools import partial
 from itertools import accumulate
 from operator import mul
 
@@ -43,13 +42,13 @@ from beamz.constitutive import (
     expand_packed,
     inverse_permittivity_components,
 )
+from beamz.design import discretization as _discretization
 from beamz.design.anisotropic import (
     AnisotropicMedium,
     GyrotropicPole,
     TensorPole,
     packed_to_matrix,
 )
-from beamz.design.discretization import _has_cross_terms
 from beamz.design.materials import Material
 
 from ._validation import _density_shape
@@ -87,8 +86,7 @@ def _validate_design_material(material, name: str) -> None:
 
 def _collocate_numpy(values, target, shape):
     return np.asarray(
-        collocate_yee_component(jnp.asarray(values), "Cell", target, shape),
-        dtype=np.float64,
+        collocate_yee_component(values, "Cell", target, shape), dtype=np.float64
     )
 
 
@@ -145,26 +143,22 @@ class AnisotropicDesignBinding:
             )
         self.material_grid = material_grid
         self.mask = np.asarray(mask, dtype=bool)
-        shape = tuple(material_grid.shape)
-        pol = material_grid.polarization or "tm"
-        active = (
-            lattice._FIELD_COMPONENTS if len(shape) == 3 else lattice._ACTIVE_2D[pol]
-        )
-        self.components = tuple(c for c in active if c.startswith("E"))
-        shapes = lattice.component_shapes(shape, pol)
+        shape = material_grid.shape
+        pol = None if len(shape) == 3 else material_grid.polarization or "tm"
+        self.components = _discretization._tensor_components(pol, "permittivity")
+        shapes = _discretization._support_shapes(shape, pol)
         self.shapes = {c: shapes[c] for c in self.components}
-        self.node_shape = tuple(n + 1 for n in shape)
+        self.node_shape = shapes["Node"]
         self.coupled = len(self.components) > 1
         cell = material_grid.tensors.get("epsilon")
         if cell is None:
             cell = np.asarray(material_grid.permittivity)[None]
         self.base_cell = expand_packed(cell)
         self.base_supports, self.mask_supports = {}, {}
-        mask_cells = self.mask.astype(np.float64)
-        sites = dict(self.shapes)
-        if self.coupled:
-            sites["Node"] = self.node_shape
-        for c, extent in sites.items():
+        mask_cells = jnp.asarray(self.mask, dtype=float)
+        sites = (*self.components, "Node") if self.coupled else self.components
+        for c in sites:
+            extent = shapes[c]
             name = lattice._TENSOR[c]
             if name in material_grid.yee_tensors:
                 base = expand_packed(material_grid.yee_tensors[name])
@@ -230,22 +224,16 @@ class AnisotropicDesignBinding:
         return cell
 
     def _cell_tensor(self, rho):
-        mask = self.mask.astype(np.float64)
-        return self.base_cell * (1.0 - mask) + self._design_cell(rho, np) * mask
+        return self.base_cell * ~self.mask + self._design_cell(rho, np) * self.mask
 
     def supports(self, rho):
         """Packed permittivity tensors on each active Yee site (and nodes)."""
         design = self._design_cell(rho, jnp) * jnp.asarray(self.mask, jnp.float32)
+        sample = jax.vmap(collocate_yee_component, in_axes=(0, None, None, None))
         out = {}
         for support, base in self.base_supports.items():
-            sample = partial(
-                collocate_yee_component,
-                source="Cell",
-                target=support,
-                target_shape=base.shape[1:],
-            )
             fixed = jnp.asarray(base) * (1.0 - self.mask_supports[support])
-            out[support] = fixed + jax.vmap(sample)(design)
+            out[support] = fixed + sample(design, "Cell", support, base.shape[1:])
         return out
 
     def _diagonal(self, supports):
@@ -277,7 +265,7 @@ class AnisotropicDesignBinding:
         yee_materials = dict(grid.yee_materials)
         for component, values in self._diagonal(supports):
             yee_materials[lattice._TENSOR[component]] = values
-        full = _has_cross_terms(supports.values())
+        full = _discretization._has_cross_terms(supports.values())
         yee_tensors = dict(grid.yee_tensors)
         if full:
             yee_tensors.update({lattice._TENSOR[c]: v for c, v in supports.items()})

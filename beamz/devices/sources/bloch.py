@@ -3,7 +3,7 @@
 import numpy as np
 
 from beamz.const import EPS_0, LIGHT_SPEED, MU_0
-from beamz.lattice import component_axis_offsets_3d
+from beamz.lattice import _CYCLIC, _edge_samples, component_axis_offsets_3d
 from beamz.lattice import component_material_at as component_material_at
 
 
@@ -13,8 +13,8 @@ def lower_bloch_plane_wave(source, ctx):
     from .compiler import (
         _BEAM_BASIS,
         CompiledInjectionPlan,
+        _in_plane,
         _parse_direction,
-        _sample_axis,
         _validate_plane_wave_background,
     )
 
@@ -39,10 +39,11 @@ def lower_bloch_plane_wave(source, ctx):
     normal_axis, sign = _parse_direction(source.direction)
     normal, t1, t2 = _BEAM_BASIS[normal_axis]
     normal_id = "xyz".index(normal_axis)
-    array_axis = 2 - normal_id
-    transverse = [i for i in range(3) if i != normal_id]
+    transverse = sorted(_CYCLIC[normal_id])
+    widths = []
     for i in transverse:
         edges = grid.axis_edges("xyz"[i])
+        widths.append(edges[-1] - edges[0])
         if (
             source.center[i] - source.size[i] / 2 > edges[0] + 1e-12
             or source.center[i] + source.size[i] / 2 < edges[-1] - 1e-12
@@ -56,64 +57,55 @@ def lower_bloch_plane_wave(source, ctx):
     if oblique:
         omega = 2 * np.pi * pulse.freq0
         magnitude = omega * source.background_index / LIGHT_SPEED
-        wavevector = np.asarray(source.transverse_wavevector)
+        wavevector = np.array(source.transverse_wavevector)
         tangential = np.linalg.norm(wavevector)
         if tangential >= magnitude:
             raise ValueError(
                 "Oblique PlaneWaveSource requires a propagating wavevector below n * omega / c."
             )
-        wavevector = wavevector.copy()
         wavevector[normal_id] = sign * np.sqrt(magnitude**2 - tangential**2)
         khat = wavevector / magnitude
         s = np.cross(normal, khat)
         s /= np.linalg.norm(s)
-        p = np.cross(s, khat)
-        ehat = np.cos(source.pol_angle) * s + np.sin(source.pol_angle) * p
+        ehat = _in_plane(source.pol_angle, s, np.cross(s, khat))
         hhat = np.cross(khat, ehat)
         # Surface equivalence currents use only tangential incident E/H components.
         currents_e = -sign * np.cross(normal, hhat)
-        currents_h = sign * np.cross(normal, ehat)
         cosine = abs(khat[normal_id])
     else:
-        currents_e = np.cos(source.pol_angle) * t1 + np.sin(source.pol_angle) * t2
-        currents_h = np.cross(sign * normal, currents_e)
+        currents_e = ehat = _in_plane(source.pol_angle, t1, t2)
         cosine = 1.0
-    edges = np.asarray(grid.axis_edges(normal_axis))
-    k = int(np.argmin(abs(edges - source.center[normal_id])))
+    currents_h = sign * np.cross(normal, ehat)
+    edges = grid.axis_edges(normal_axis)
+    k = grid.coord_to_edge_index(normal_axis, source.center[normal_id])
     if not 1 <= k < len(edges) - 1:
         name = "Plane-wave injection sheet" if oblique else "PlaneWaveSource"
         raise ValueError(f"{name} must be inside the grid, away from its walls.")
     hi = k - 1 if sign > 0 else k
-    h_coordinate = 0.5 * (edges[hi] + edges[hi + 1])
     impedance = np.sqrt(MU_0 / EPS_0) / source.background_index
-    area = np.prod([np.ptp(grid.axis_edges("xyz"[i])) for i in transverse])
+    area = np.prod(widths)
     amplitude = np.sqrt(2 * source.power * impedance / (area * cosine))
+    # Incident E is on the reference edge. Only H at the adjacent cell
+    # centre needs a propagation delay, in addition to its half time step.
+    distance = 0.5 * (edges[hi] + edges[hi + 1]) - edges[k]
+    delay = (
+        wavevector[normal_id] * distance / omega
+        if oblique
+        else sign * distance * source.background_index / LIGHT_SPEED
+    )
+    h_spacing = edges[hi + 1] - edges[hi]
+    e_spacing = 0.5 * (edges[k + 1] - edges[k - 1])
     entries = []
-    for kind, current, plane, spacing, incident_coordinate, offset in (
-        ("H", currents_h, hi, edges[hi + 1] - edges[hi], edges[k], 0.0),
-        (
-            "E",
-            currents_e,
-            k,
-            0.5 * (edges[k + 1] - edges[k - 1]),
-            h_coordinate,
-            0.5 * ctx.dt,
-        ),
+    support = [slice(None)] * 3
+    power = float(source.power)
+    for kind, current, plane, spacing, offset in (
+        ("H", currents_h, hi, h_spacing, 0.0),
+        ("E", currents_e, k, e_spacing, 0.5 * ctx.dt - delay),
     ):
-        distance = incident_coordinate - edges[k]
-        delay = (
-            wavevector[normal_id] * distance / omega
-            if oblique
-            else sign * distance * source.background_index / LIGHT_SPEED
-        )
         waveform = ctx.waveform(
-            pulse,
-            offset - delay,
-            analytic=oblique,
-            dtype=None if oblique else np.float32,
+            pulse, offset, analytic=oblique, dtype=None if oblique else np.float32
         )
-        support = [slice(None)] * 3
-        support[array_axis] = slice(plane, plane + 1)
+        support[2 - normal_id] = slice(plane, plane + 1)
         index = tuple(support)
         for i, factor in enumerate(current):
             if abs(factor) < 1e-14:
@@ -134,22 +126,12 @@ def lower_bloch_plane_wave(source, ctx):
                 offsets = component_axis_offsets_3d(component)
                 for ti in transverse:
                     axis = "xyz"[ti]
-                    coordinates = _sample_axis(
-                        grid, axis, offsets[axis], slice(None), ctx.resolution
-                    )
+                    coordinates = _edge_samples(grid, axis, offsets[axis])
                     points = np.moveaxis(coordinates[:, None, None], 0, 2 - ti)
-                    phase += source.transverse_wavevector[ti] * (
-                        points - source.center[ti]
-                    )
+                    phase += wavevector[ti] * (points - source.center[ti])
                 value = value * np.exp(1j * phase)
+            values = np.broadcast_to(value, target_shape)
             entries.append(
-                ctx.entry(
-                    component,
-                    kind.lower(),
-                    index,
-                    np.broadcast_to(value, target_shape),
-                    waveform,
-                    power=float(source.power),
-                )
+                ctx.entry(component, kind.lower(), index, values, waveform, power=power)
             )
     return CompiledInjectionPlan(tuple(entries))

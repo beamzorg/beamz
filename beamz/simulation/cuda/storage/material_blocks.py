@@ -15,16 +15,15 @@ from beamz._plane_array import physical_crop, plane_dictionary
 from beamz._region_array import TILE_BYTES, RegionArray, broadcast_base, flat_tiles
 
 BLOCK_SIZE = 32
+_PAGE_BATCH = 1 << 15
 
 
 def _with_electric(coeffs: Any, decays: Sequence, sources: Sequence) -> Any:
-    return coeffs._replace(
-        **{
-            f"e_{kind}_{axis}": value
-            for kind, values in (("decay", decays), ("source", sources))
-            for axis, value in zip("xyz", values, strict=True)
-        }
-    )
+    updates = {}
+    for axis, decay, source in zip("xyz", decays, sources, strict=True):
+        updates[f"e_decay_{axis}"] = decay
+        updates[f"e_source_{axis}"] = source
+    return coeffs._replace(**updates)
 
 
 def _pack_epsilon(epsilon: tuple, dt: float, coefficient_table: Any, max_bytes: int):
@@ -41,6 +40,10 @@ def _pack_epsilon(epsilon: tuple, dt: float, coefficient_table: Any, max_bytes: 
         np.float32(EPS_0),
     )
     return table, headers
+
+
+def _packed_ids(value) -> bool:
+    return value.ndim in (1, 2) and value.dtype == jnp.int32
 
 
 def _pool_indices(codes: Any, size: int):
@@ -61,7 +64,7 @@ def differentiable_coefficients(coeffs, state):
     changes = {}
     for c in "xyz":
         codes = getattr(coeffs, "e_source_" + c)
-        if codes.dtype != jnp.int32 or codes.ndim not in (1, 2):
+        if not _packed_ids(codes):
             continue
         field = getattr(state, "e" + c)
         index = _pool_indices(codes, field.size)
@@ -75,15 +78,13 @@ def unpack_material_blocks(pool, headers, shape):
     """Restore exact coefficients at setup if layout tuning selects a rotation."""
     values = np.asarray(pool)
     headers = np.asarray(headers).ravel()
-    result = np.empty(headers.size * BLOCK_SIZE, np.float32)
+    result = np.empty((headers.size, BLOCK_SIZE), np.float32)
     lanes = np.arange(BLOCK_SIZE, dtype=np.int32)
-    for start in range(0, headers.size, 1 << 15):
-        h = headers[start : start + (1 << 15), None]
-        addresses = np.where(h < 0, ~h, h + lanes)
-        result[start * BLOCK_SIZE : (start + h.size) * BLOCK_SIZE] = values[
-            addresses
-        ].ravel()
-    return result[: np.prod(shape)].reshape(shape)
+    for start in range(0, headers.size, _PAGE_BATCH):
+        span = slice(start, start + _PAGE_BATCH)
+        h = headers[span, None]
+        result[span] = values[np.where(h < 0, ~h, h + lanes)]
+    return result.ravel()[: np.prod(shape)].reshape(shape)
 
 
 def _layer_runs(array):
@@ -109,8 +110,8 @@ def _layer_pages(run, size):
     first, offset = np.divmod(starts, BLOCK_SIZE)
     pages = (size + BLOCK_SIZE - 1) // BLOCK_SIZE
     lengths = np.diff(first, append=pages) - (offset != 0)
-    for begin in range(0, len(bits), 32768):
-        span = slice(begin, begin + 32768)
+    for begin in range(0, len(bits), _PAGE_BATCH):
+        span = slice(begin, begin + _PAGE_BATCH)
         mixed = np.flatnonzero(offset[span])
         rows = np.arange(bits[span].size) + np.cumsum(offset[span] != 0)
         data = np.empty((len(rows) + len(mixed), BLOCK_SIZE), np.uint32)
@@ -136,17 +137,15 @@ def _material_rows(array, dictionary, cache):
             yield index, cache[index]
         return
     for number, region in enumerate(flat_tiles(array.shape, array.dtype)):
-        if number in cache:
-            yield None, cache[number]
-            continue
-        raw = np.asarray(physical_crop(array[region]))
-        base = np.asarray(broadcast_base(raw), np.float32).view(np.uint32)
-        word = base.flat[0]
-        if base.flat[-1] == word and np.all(base == word):
+        if number not in cache:
+            raw = np.asarray(physical_crop(array[region]))
+            base = np.asarray(broadcast_base(raw), np.float32).view(np.uint32)
+            word = base.flat[0]
+            if base.flat[-1] != word or not np.all(base == word):
+                yield None, np.asarray(raw, np.float32).ravel().view(np.uint32)
+                continue
             cache[number] = np.broadcast_to(word, (raw.size,))
-            yield None, cache[number]
-        else:
-            yield None, np.asarray(raw, np.float32).ravel().view(np.uint32)
+        yield None, cache[number]
 
 
 def _block_pages(array, dictionary, run, cache):
@@ -167,10 +166,7 @@ def _block_pages(array, dictionary, run, cache):
         if count:
             key = None if plane is None else (plane, start)
             pages = row[start : row.size - tail].reshape(count, BLOCK_SIZE)
-            if not row.strides[0]:
-                yield key, pages[:1], count
-            else:
-                yield key, pages, None
+            yield (key, pages, None) if row.strides[0] else (key, pages[:1], count)
         carry = row[row.size - tail :].copy()
     if carry.size:
         last = np.pad(carry, (0, BLOCK_SIZE - carry.size), mode="edge")

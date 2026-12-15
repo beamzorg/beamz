@@ -55,6 +55,9 @@ class Polygon:
     def _from_area(cls, area):
         return [cls(vertices, holes) for vertices, holes in _polygon_parts(area)]
 
+    def _offset(self, distance):
+        return self._from_area(self._area().buffer(distance)) if distance else (self,)
+
     def _extrude(self, lower, upper, angle=0.0, reference=0.0):
         if angle:
             return TaperedExtrudedPolygon(self, lower, upper, angle, reference)
@@ -222,9 +225,11 @@ class MeshInspection:
 
 def inspect_mesh(vertices: Any, triangles: Any) -> MeshInspection:
     """Run the exact native checks used when a scene is compiled."""
+    return _inspect_arrays(*_mesh_arrays(vertices, triangles))
 
-    vertex_array, triangle_array = _mesh_arrays(vertices, triangles)
-    report = _native.inspect_mesh(vertex_array.tolist(), triangle_array.tolist())
+
+def _inspect_arrays(vertices: np.ndarray, triangles: np.ndarray) -> MeshInspection:
+    report = _native.inspect_mesh(vertices.tolist(), triangles.tolist())
     return MeshInspection(**json.loads(report))
 
 

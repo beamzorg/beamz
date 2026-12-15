@@ -20,14 +20,13 @@ from beamz.lattice import component_axis_offsets_3d as component_axis_offsets_3d
 def _preview_bounds(mode: _SolverMode | DiscreteMode, grid, axis):
     if not isinstance(mode, _SolverMode):
         index = mode.component_indices["E" + axis]
-        spans = (part for part in index if isinstance(part, slice))
-        return tuple(slice(span.start, span.stop - 1) for span in spans)
-    limits = []
-    for name, edges in zip(plane_axes_3d(axis), mode.grid_edges, strict=True):
-        values = grid.axis_edges(name)
-        lo, hi = (int(np.argmin(abs(values - edge))) for edge in (edges[0], edges[-1]))
-        limits.append(slice(lo, hi))
-    return tuple(limits)
+        return tuple(slice(s.start, s.stop - 1) for s in index if isinstance(s, slice))
+    return tuple(
+        slice(
+            grid.coord_to_edge_index(name, e[0]), grid.coord_to_edge_index(name, e[-1])
+        )
+        for name, e in zip(plane_axes_3d(axis), mode.grid_edges, strict=True)
+    )
 
 
 def solve_tensor_mode_plane(
@@ -42,7 +41,7 @@ def solve_tensor_mode_plane(
     field_representation="solver",
 ):
     from .mode_launch import _source_plane_request, unit_launch_profiles
-    from .solve import _preview_port, _public_edges
+    from .solve import _preview_port, _public_edges, _solver_grid
 
     offset = getattr(simulation, "coordinate_offset", (0.0, 0.0, 0.0))
     if any(offset) and any(plane is src for src in getattr(simulation, "sources", ())):
@@ -51,8 +50,7 @@ def solve_tensor_mode_plane(
     port = _preview_port(plane, spec, direction, offset)
     axis = port.axis
     if grid is None:
-        # Match compilation's solver-local frame for imported, translated grids.
-        grid = materials.grid.translated(tuple(-v for v in materials.grid.origin))
+        grid = _solver_grid(materials.grid)
     transverse = plane_axes_3d(axis)
     snapped, request = _source_plane_request(
         port, grid.shape_zyx, simulation.resolution, grid
@@ -60,12 +58,11 @@ def solve_tensor_mode_plane(
     material_origin = (0, 0, 0)
     normal_dim = "zyx".index(axis)
     if materials is None:
-        count = grid.shape_zyx[normal_dim]
         # Include one smoothing neighbour outside the solver halo on each face.
         start, stop = mode_plane_normal_bounds(
             snapped.plane_index,
             snapped.companion_index,
-            count,
+            grid.shape_zyx[normal_dim],
             TENSOR_MODE_NORMAL_HALO + 1,
         )
         materials = simulation._material_window(axis, start, stop)
@@ -79,28 +76,30 @@ def solve_tensor_mode_plane(
     index = snapped.plane_index - material_origin[normal_dim]
     plane_slice = (slice(None),) * normal_dim + (index,)
     eps = np.asarray(materials.permittivity)
-    background = eps[plane_slice]
     corrections = []
     if materials.tensor_dispersion:
         from beamz.simulation.compile.physics.anisotropic import validate_mode_ports
 
         validate_mode_ports(materials, [port], [])
         base = materials.tensors.get("epsilon", eps[None])
-        background = base[(slice(3), *plane_slice)].mean(axis=0, dtype=float)
+        background = base[:3, *plane_slice].mean(axis=0, dtype=float)
         for medium, fraction in materials.tensor_dispersion:
             weight = fraction[plane_slice]
             active = weight > 0
             if medium.electric_poles and np.any(active):
                 corrections.append((medium, active, weight[active]))
+    else:
+        background = eps[plane_slice]
 
     solver_only = field_representation == "solver"
     folding = mode_port_folding(materials, port)
     frequencies = np.asarray(frequencies)
     # Static planes share their immutable backing across frequencies.
-    eps = np.broadcast_to(background, (len(frequencies), *background.shape))
+    count = len(frequencies)
+    eps = np.broadcast_to(background, (count, *background.shape))
     if corrections:
         eps = eps.copy()
-    neffs = np.empty((len(frequencies), spec.num_modes), complex)
+    neffs = np.empty((count, spec.num_modes), complex)
     diagnostics = []
     samples = None
     crop: tuple[slice, ...] = ()
@@ -159,7 +158,7 @@ def solve_tensor_mode_plane(
         neffs=neffs,
         e_fields=samples[:, :, :3],
         h_fields=samples[:, :, 3:],
-        eps_profiles=eps[(slice(None), *crop)],
+        eps_profiles=eps[:, *crop],
         eps_profile_fulls=eps,
         resolution=simulation.resolution,
         solver_direction=str(

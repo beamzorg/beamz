@@ -115,6 +115,19 @@ def test_codebook_blocks_match_dense_encoding_with_late_values_and_padding(monke
     assert _pack_cuda_coefficient_ids(values, max_values=4) is None
 
 
+def test_late_codebook_rejection_never_writes_discarded_ids(monkeypatch):
+    from beamz.simulation.compile.arrays import coefficients as compiler
+
+    def unexpected_write(*args, **kwargs):
+        raise AssertionError("A byte buffer was emitted before all three tables fit")
+
+    monkeypatch.setattr(compiler, "_byte_ids", unexpected_write)
+    first = np.arange(256, dtype=np.float32).reshape(1, 16, 16)
+    last = np.arange(257, dtype=np.float32).reshape(1, 1, -1)
+    sources = (first, first[:, :, ::-1], last)
+    assert _pack_cuda_lossless_e_coefficients((1.0,) * 3, sources) is None
+
+
 def test_codebook_rejects_more_than_256_values_across_blocks(monkeypatch):
     import importlib
 

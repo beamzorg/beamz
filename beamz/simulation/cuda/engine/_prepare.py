@@ -6,10 +6,13 @@ from typing import Any
 
 import numpy as np
 
+from beamz import _region_array
+from beamz.devices.monitors.compiler import _has_dft
 from beamz.simulation.compile.resources import _cuda_abi as abi
 
 from ..storage.material_blocks import (
     _pack_epsilon,
+    _packed_ids,
     _with_electric,
     pack_material_blocks,
 )
@@ -22,9 +25,7 @@ _RECORDING_STAGING_BYTES = 64 << 20
 
 
 def _encode_diagnostic_material(material, shape=None):
-    from beamz._region_array import RegionArray, flat_tiles
-
-    if not isinstance(material, RegionArray):
+    if not isinstance(material, _region_array.RegionArray):
         material = np.asarray(material)
         if material.size == 1 or not any(material.strides):
             return {"values": np.asarray([material.flat[0]], np.float32), "ends": np.empty(0, np.int32)}
@@ -35,7 +36,7 @@ def _encode_diagnostic_material(material, shape=None):
     starts, values = [], []
     cursor = run_count = 0
     last = None
-    for region in flat_tiles(material.shape, material.dtype, budget=4 << 20):
+    for region in _region_array.flat_tiles(material.shape, material.dtype, budget=4 << 20):
         flat = np.asarray(material[region]).reshape(-1)
         changes = np.flatnonzero(flat[1:] != flat[:-1]) + 1
         if last is None or last != flat[0]:
@@ -62,60 +63,47 @@ def _encode_diagnostic_material(material, shape=None):
 
 
 def _diagnostic_inputs(program, partition=None, *, tensor=False):
-    from beamz.simulation.execute import _axis_integration_weights, _integration_widths
+    from beamz.simulation.execute.schedule import _energy_supports
 
+    fields, nodes, domain_measure, cells = _energy_supports(program, map(str.capitalize, _FIELDS))
     materials, axes = [], []
-    def region(shape):
-        if partition is None: return (slice(None),)*3
+
+    def support(widths, *, mask_halo=tensor):
+        if partition is None:
+            return (slice(None),) * 3, widths
         axis = partition.axis
-        span = partition.interval(shape[axis], owned=not tensor)
-        return (slice(None),)*axis + (span,) + (slice(None),)*(2-axis)
+        size = widths[axis].size
+        span = partition.interval(size, owned=not tensor)
+        values = widths[axis][span]
+        if mask_halo:
+            owned = partition.interval(size, owned=True)
+            values = values.copy()
+            values[:owned.start - partition.lo] = 0
+            values[owned.stop - partition.lo:] = 0
+        crop = (slice(None),) * axis + (span,) + (slice(None),) * (2 - axis)
+        return crop, (*widths[:axis], values, *widths[axis + 1:])
 
-    def measure(shape, crop, component=None):
-        axes = _integration_widths(program.grid.geometry, shape, component)
-        widths = [v[sl] for v, sl in zip(axes, crop, strict=True)]
-        if tensor and partition is not None:
-            axis = partition.axis
-            owned = partition.interval(shape[axis], owned=True)
-            local = widths[axis].copy()
-            local[:owned.start - partition.lo] = 0
-            local[owned.stop - partition.lo:] = 0
-            widths[axis] = local
-        return tuple(widths)
-
-    for name in _FIELDS:
-        component = name.capitalize()
-        shape = getattr(program.grid, component).shape
-        crop = region(shape)
-        material = getattr(program.grid, ("eps_" if name[0] == "e" else "mu_") + name)
+    for _, material, shape, widths in fields:
+        crop, local = support(widths)
         if partition is not None and material.size != 1:
             if material.shape != shape:
                 material = np.broadcast_to(np.asarray(material), shape)
             material = material[crop]
         materials.append(_encode_diagnostic_material(material, shape if partition is None else None))
-        axes.append(measure(shape, crop, component))
-    if getattr(program.grid.material_grid, "uses_full_permittivity", False):
+        axes.append(local)
+    interpolation = ()
+    if nodes is not None:
         if partition is not None and not tensor:
             raise _Unsupported("Native tensor diagnostics require complete local Yee supports")
-        nodes = program.grid.material_grid.yee_tensors["eps_node"]
-        crop = region(nodes.shape[1:])
-        node_widths = measure(nodes.shape[1:], crop)
-        for entry in nodes[3:6]:
+        entries, widths = nodes
+        crop, node_widths = support(widths)
+        for entry in entries[3:6]:
             materials.append(_encode_diagnostic_material(np.asarray(entry[crop])))
             axes.append(node_widths)
-    if tensor and partition is not None and len(materials) == 9:
-        selection = region(program.grid.geometry.shape_zyx)
-        interpolation = tuple(
-            _axis_integration_weights(
-                getattr(program.grid.geometry, "zyx"[2 - component] + "_edges"),
-                0.5,
-                getattr(program.grid, "E" + "xyz"[component]).shape[2 - component],
-            )[selection[2 - component]]
-            for component in range(3)
-        )
-    else:
-        interpolation = ()
-    domain_measure = float(np.prod(program.grid.geometry.extent))
+        if partition is not None:
+            # Interpolation needs the halo widths even where the energy measure is zero.
+            _, local = support(cells[::-1], mask_halo=False)
+            interpolation = local[::-1]
     # Bound device partials and kernel bookkeeping before selecting a schedule.
     required = sum(a.nbytes for spec in materials for a in spec.values()) + sum(a.nbytes for weights in axes for a in weights) + (1 << 20)
     result = materials, axes, domain_measure, required + sum(a.nbytes for a in interpolation)
@@ -133,8 +121,16 @@ def _coefficient_table(simulation, module):
     return module.electric_coefficient_table
 
 
-def _compile(simulation: Any = "", module: Any = "", *, steps: int = 0, memory_budget: int = -1, cuda=None) -> Any:
+def _native_program(simulation, steps, cuda, *, native_preparation=True):
     from beamz.simulation.compile import compile_program
+
+    return compile_program(
+        simulation, num_steps=steps, backend="cuda_streamed",
+        native_options=cuda, native_preparation=native_preparation,
+    )
+
+
+def _compile(simulation: Any = "", module: Any = "", *, steps: int = 0, memory_budget: int = -1, cuda=None) -> Any:
     from beamz.simulation.compile.backend import (
         CudaBackendUnavailable,
         _CudaOptions,
@@ -149,12 +145,8 @@ def _compile(simulation: Any = "", module: Any = "", *, steps: int = 0, memory_b
     # packet before execution. This is preparation only, with no FFI execution.
     exact_coefficients = getattr(module, "compiled_electric_coefficient_math", "") == "cuda_fast_divide_f32"
     try:
-        program = compile_program(
-            simulation,
-            num_steps=steps,
-            backend="cuda_streamed",
-            native_options=cuda or _CudaOptions.from_env(),
-            native_preparation=exact_coefficients,
+        program = _native_program(
+            simulation, steps, cuda or _CudaOptions.from_env(), native_preparation=exact_coefficients,
         )
     except CudaBackendUnavailable as error:
         # Capability rejection occurs before native allocation or launch. Let the
@@ -173,7 +165,7 @@ def _pack_electric(coeffs, state):
 
     material = tuple(map(np.asarray, phase_materials(coeffs, 1)))
     decay, source = material[:3], material[3:]
-    if all(value.dtype == np.int32 and value.ndim in (1, 2) for value in source):
+    if all(map(_packed_ids, source)):
         return coeffs
     if not all(value.dtype == np.float32 and np.isfinite(value).all() for value in material):
         raise ValueError("Native CUDA requires finite FP32 electric coefficients")
@@ -298,20 +290,24 @@ def _recorder_inputs(program, state, *, minimum_chunk=1):
 
 def _host_buffers(module, arguments, attributes, zeroable, *, known_zero=False):
     """Use virtual zero storage without discarding signed zero or restored inputs."""
+    def all_zero(host):
+        # Inspect native 32-bit words in place, even on strided Yee supports.
+        data = _region_array.broadcast_base(host)
+        bits = data.view(np.uint32) if data.itemsize == 4 else np.ascontiguousarray(data).view(np.uint8)
+        return not np.any(bits)
+
     buffers = []
     for index, value in enumerate(arguments):
         host = np.asarray(value)
-        if host.ndim and index in zeroable:
-            if known_zero or not host.size:
-                empty = True
-            else:
-                data = host if any(host.strides) else np.asarray([host.flat[0]], dtype=host.dtype)
-                empty = not np.any(np.ascontiguousarray(data).view(np.uint8))
-            if empty:
-                buffers.append(module.ZeroBuffer(list(host.shape), host.dtype.name))
-                continue
-        buffers.append(np.ascontiguousarray(host) if host.ndim else host)
+        if host.ndim and index in zeroable and (known_zero or all_zero(host)):
+            buffers.append(module.ZeroBuffer(list(host.shape), host.dtype.name))
+        else:
+            buffers.append(np.asarray(host, order="C"))
     return tuple(buffers), {key: value.item() if hasattr(value, "item") else value for key, value in attributes.items()}
+
+
+def _virtual_zeros(shapes, dtype=np.float32):
+    return {name: np.broadcast_to(np.asarray(0, dtype), shape) for name, shape in shapes}
 
 
 def _initial_state(simulation, program, *, logical=None):
@@ -324,7 +320,7 @@ def _initial_state(simulation, program, *, logical=None):
         cpml = program.boundary.cpml
         magnetic, electric = cpml.h_terms, cpml.e_terms
     else:
-        fields = {name: np.broadcast_to(zero, shape) for name, shape in logical.items()}
+        fields = _virtual_zeros(logical.items())
         magnetic = electric = ()
     return SimulationState(
         **fields,
@@ -336,7 +332,7 @@ def _initial_state(simulation, program, *, logical=None):
 
 
 def _spectral(program):
-    return tuple(m for m in program.monitors if m.dft_enabled and m.freq_count and m.dft_point_count)
+    return tuple(m for m in program.monitors if _has_dft(m))
 
 
 def _resident_inputs(module, program, *, state=None, temporal=()):
@@ -377,8 +373,7 @@ def _host_program(module, state, ctx, coeffs, graph, sources, specs, steps, *,
         specs, host=True, ragged=getattr(module, "compiled_ragged_dft_gather", False),
     ) if specs else None
     if ownership:
-        fields = (np.broadcast_to(np.zeros((), field.dtype), field.shape) for field in rt._fields(state))
-        graph.inout(fields)
+        graph.inout(np.broadcast_to(np.zeros((), field.dtype), field.shape) for field in rt._fields(state))
     mutable = len(graph.banks)
     if ownership:
         graph.inout((np.empty(0, np.float32),) * abi.FIELD_COUNT)
@@ -421,9 +416,7 @@ def _capture(module, program, state, steps, *, minimum_recorder_chunk=1):
 
 def _lossless_axes(grid: Any) -> frozenset[str]:
     """Inspect each global electric support once, before partitioning."""
-    from beamz._region_array import any_nonzero
-
-    return frozenset(a for a in "xyz" if not any_nonzero(getattr(grid, "sig_" + a)))
+    return frozenset(a for a in "xyz" if not _region_array.any_nonzero(getattr(grid, "sig_" + a)))
 
 
 def _lower_coefficients(program, module, coefficient_table):

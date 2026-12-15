@@ -34,10 +34,13 @@ class ModeLineContext:
     # for nonmagnetic lines.
     mu: np.ndarray | None = None
 
+    def _aperture_widths(self):
+        return np.diff(self.edges[self.aperture.start : self.aperture.stop + 1])
+
 
 def cell_permeability(material_grid):
     """Packed cell permeability of a magnetic grid or region, else ``None``."""
-    if material_grid is None or not getattr(material_grid, "magnetic_tensors", None):
+    if not getattr(material_grid, "magnetic_tensors", None):
         return None
     tensors = getattr(material_grid, "tensors", None)
     if tensors is None:
@@ -107,9 +110,9 @@ def prepare_mode_line(
     span = slice(local_lo, local_hi)
     selection = (span, normal) if axis == "x" else (normal, span)
     edges = (
-        np.asarray(grid.axis_edges(transverse))
+        np.asarray(grid.axis_edges(transverse))[lo : hi + 1]
         if grid is not None
-        else np.arange(shape[transverse_dim] + 1) * resolution
+        else np.arange(lo, hi + 1) * resolution
     )
     mu = None
     if permeability is not None:
@@ -127,7 +130,7 @@ def prepare_mode_line(
         permittivity[selection],
         slice(lo, hi),
         slice(int(interval.start) - lo, int(interval.stop) - lo),
-        edges[lo : hi + 1],
+        edges,
         snapped,
         transverse,
         mu,

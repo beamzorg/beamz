@@ -19,6 +19,7 @@ from beamz.simulation.results import (
     _convert,
     _member,
 )
+from beamz.simulation.results.observe import _dft_flux
 
 
 def static_fields(value):
@@ -30,6 +31,20 @@ def static_fields(value):
     if callable(compile_simulation):
         return cast(Any, compile_simulation()).grid
     raise TypeError(f"{type(value).__name__} does not provide field metadata.")
+
+
+def _snapshot_region(region):
+    # MaterialRegion already detaches all grids when constructed. Only its
+    # optional dispersion model needs a separate recursive snapshot.
+    if (
+        type(region) is MaterialRegion
+        and region.permittivity.dtype != object
+        and region.permeability.dtype != object
+    ):
+        return replace(
+            region, dispersion_folding=immutable_snapshot(region.dispersion_folding)
+        )
+    return immutable_snapshot(region)
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,10 +67,9 @@ class AnalysisData:
                 "AnalysisData.monitor_geometry must be a canonical monitor."
             )
         object.__setattr__(self, "fields", immutable_snapshot(dict(self.fields)))
-        _convert(self, immutable_snapshot, "materials", "monitor_geometry")
-        object.__setattr__(
-            self, "frequencies", readonly_array(self.frequencies, dtype=float)
-        )
+        _convert(self, _snapshot_region, "materials")
+        _convert(self, immutable_snapshot, "monitor_geometry")
+        _convert(self, readonly_array, "frequencies", dtype=float)
 
     name = property(lambda self: getattr(self.monitor_geometry, "name", None))
     dt = property(lambda self: self.coordinates.dt)
@@ -71,7 +85,7 @@ class AnalysisData:
 
 
 def _lower_monitor(
-    metadata: SimulationMetadata, result: MonitorResults
+    metadata: SimulationMetadata, result: MonitorResults, *, fields_only=False
 ) -> AnalysisData:
     sample_times = (
         result.field_times if result.field_times.size else result.power_timestamps
@@ -80,19 +94,27 @@ def _lower_monitor(
         replace(metadata, time=sample_times) if sample_times.size else metadata
     )
     fields = dict(result.fields)
-    for component in result.dft_fields:
-        fields[component] = result.get_dft_component(component)
+    for name in result.dft_fields:
+        fields[name] = result.get_dft_component(name)
     frequencies = result.get_dft_frequencies()
-    has_dft_flux_fields = bool(result.dft_fields) and isinstance(
-        result.monitor, (FluxMonitor, ModeMonitor)
-    )
-    if frequencies.size and (result.power_spectrum.size or has_dft_flux_fields):
-        fields["flux"] = result.get_dft_flux()
+    if frequencies.size and (
+        result.power_spectrum.size
+        or (
+            result.dft_fields and isinstance(result.monitor, (FluxMonitor, ModeMonitor))
+        )
+    ):
+        fields["flux"] = (
+            _dft_flux(result, fields.__getitem__)
+            if type(result) is MonitorResults
+            else result.get_dft_flux()
+        )
     if result.power_history.size:
         fields["power"] = result.power_history
     if result.field_steps.size:
         fields["step"] = result.field_steps
-    materials = result.material_region or metadata.fields.materials
+    materials = (
+        None if fields_only else result.material_region or metadata.fields.materials
+    )
     return AnalysisData(coordinates, fields, materials, frequencies, result.monitor)
 
 
@@ -101,11 +123,9 @@ def analysis_inputs(value) -> Mapping[str, AnalysisData]:
     if isinstance(value, SimulationResults):
         meta = value.metadata
         if value.monitors:
-            inputs = {
-                name: _lower_monitor(meta, result)
-                for name, result in value.monitors.items()
-            }
-            return MappingProxyType(inputs)
+            return MappingProxyType(
+                {k: _lower_monitor(meta, v) for k, v in value.monitors.items()}
+            )
         value = AnalysisData(meta, {}, meta.fields.materials, np.empty(0), None)
     if isinstance(value, AnalysisData):
         return MappingProxyType({value.name or "analysis": value})
@@ -121,14 +141,28 @@ def analysis_inputs(value) -> Mapping[str, AnalysisData]:
 
 def analysis_data(value, name: str | None = None) -> AnalysisData:
     """Return one named contract, or the sole available contract."""
-    if name is not None and isinstance(value, SimulationResults) and value.monitors:
-        return _lower_monitor(value.metadata, value.monitors[str(name)])
-    inputs = analysis_inputs(value)
-    if name is not None:
-        return inputs[str(name)]
-    if len(inputs) != 1:
+    return _one_monitor(value, name, fields_only=False)
+
+
+def _one_monitor(value, name=None, *, fields_only, select=None):
+    """Select a packed acquisition before copying fields or material grids."""
+    if isinstance(value, SimulationResults):
+        if not value.monitors and fields_only:
+            return AnalysisData(value.metadata, {}, None, np.empty(0), None)
+        records = value.monitors or analysis_inputs(value)
+    else:
+        records = analysis_inputs(value)
+    if select is not None:
+        item = select(records.values())
+    elif name is not None:
+        item = records[str(name)]
+    elif len(records) == 1:
+        (item,) = records.values()
+    else:
         raise ValueError("name is required when multiple monitor results are present.")
-    return next(iter(inputs.values()))
+    if isinstance(item, AnalysisData):
+        return item
+    return _lower_monitor(value.metadata, item, fields_only=fields_only)
 
 
 __all__ = ["AnalysisData", "analysis_data", "analysis_inputs"]

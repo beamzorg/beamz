@@ -6,6 +6,7 @@ provide the harmonic normal response through a coupled constituent-field ADE.
 """
 
 from dataclasses import replace
+from itertools import chain
 
 import numpy as np
 
@@ -73,15 +74,14 @@ def rasterize_dispersion(
     reference_frequency=None,
     periodic_axes=(),
 ):
-    native = None
+    compiled = None
     if isinstance(scene, CompiledScene):
-        native, scene = scene._native, scene._scene
+        compiled, scene = scene, scene._scene
     options = RasterOptions(
         metal_smoothing=metal_smoothing, reference_frequency=reference_frequency
     )
     metals = staircase_materials(scene, options)
-    interfaces = []
-    normal_weights = {}
+    interfaces: dict[str, list[DispersiveInterface]] = {}
     if smoothing == "farjadpour_full":
         raise ValueError(
             "Dispersive full-tensor interfaces are not supported; use farjadpour_diagonal or volume."
@@ -89,9 +89,7 @@ def rasterize_dispersion(
     if smoothing == "farjadpour_diagonal":
         # Geometry integration classifies laminar supports even when all material
         # epsilon-infinity values are equal. No permittivity-gradient normal guess.
-        if native is None:
-            native = compile_scene(scene)._native
-        samples = native.interface_samples(
+        samples = (compiled or compile_scene(scene))._native.interface_samples(
             tuple(e.tolist() for e in grid.edges),
             quality,
             "all" if kind == "3d" else f"two_dimensional_{polarization}",
@@ -107,16 +105,16 @@ def rasterize_dispersion(
             )
             normals = np.asarray(record["normal_squared"])
             # A 2D electric support uses the first of the identical extruded z planes.
-            mask = np.zeros(shapes[component], dtype=float)
+            interfaces[component] = []
             groups = {}
-            for row in np.flatnonzero(indices < mask.size):
+            for row in np.flatnonzero(indices < np.prod(shapes[component])):
                 owners = tuple(np.flatnonzero(fractions[row] > 1e-12))
                 if len(owners) > 1 and any(
                     isinstance(scene.materials[j], PoleResidue) for j in owners
                 ):
                     groups.setdefault(owners, []).append(row)
             for owners, rows in groups.items():
-                weights = fractions[rows][:, owners].T
+                weights = fractions.T[np.ix_(owners, rows)]
                 weights /= weights.sum(axis=0)
                 interface = DispersiveInterface(
                     component,
@@ -125,9 +123,7 @@ def rasterize_dispersion(
                     normals[rows],
                     tuple(scene.materials[j] for j in owners),
                 )
-                interfaces.append(interface)
-                mask.flat[interface.indices] = interface.normal_squared
-            normal_weights[component] = mask
+                interfaces[component].append(interface)
     regions = []
     plane = _indicator_plane(kind, polarization, resolution)
 
@@ -144,13 +140,16 @@ def rasterize_dispersion(
             diagonal = _support_diagonal(
                 result.yee_tensors[spec.raster], spec.diagonal, plane
             )
-            weight = np.clip(diagonal, 0.0, 1.0)
             component = spec.component
-            if component in normal_weights:
-                weight = weight * (1 - normal_weights[component])
+            # Each native support appears once. Apply the normal correction
+            # only there, preserving the original float64 weighted result.
+            dtype = float if component in interfaces else diagonal.dtype
+            weight = np.clip(diagonal, 0.0, 1.0, dtype=dtype)
+            for interface in interfaces.get(component, ()):
+                weight.flat[interface.indices] *= 1 - interface.normal_squared
             supports[component] = weight
         regions.append((medium, supports))
-    return tuple(regions), tuple(interfaces)
+    return tuple(regions), tuple(chain.from_iterable(interfaces.values()))
 
 
 def rasterize_tensor_dispersion(

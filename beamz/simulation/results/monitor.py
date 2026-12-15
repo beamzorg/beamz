@@ -12,14 +12,15 @@ import numpy as np
 from beamz import lattice
 from beamz.devices._immutable import _convert, immutable_snapshot, readonly_array
 from beamz.devices._placement import SnappedRegion
-from beamz.devices.monitors.compiler import CompiledMonitorSpec
+from beamz.devices.monitors.compiler import CompiledMonitorSpec, _has_dft
 from beamz.devices.monitors.monitors import _Monitor
 
+from ..model import SimulationState as _SimulationState
 from . import observe
 from .metadata import MaterialRegion, _member, _optional_float
 
 
-class _MonitorBuffers(Protocol):
+class _MonitorArrays(Protocol):
     """Packed monitor arrays consumed when detaching a run."""
 
     powers: Any
@@ -36,6 +37,11 @@ class _MonitorBuffers(Protocol):
     recorded_counts: Any
 
 
+# Native buffer adapters can expose mutable attributes. A JAX checkpoint is a
+# named tuple, so its fields are read-only even when the buffers are donated.
+_MonitorBuffers = _SimulationState | _MonitorArrays
+
+
 class _RunConfigLike(Protocol):
     """Execution values needed to decode packed monitor arrays."""
 
@@ -50,13 +56,16 @@ def _raw_dft_fields(
     spec: CompiledMonitorSpec, state: _MonitorBuffers, config: _RunConfigLike
 ) -> dict[str, np.ndarray]:
     """Detach cumulative DFT vectors with public component names and signs."""
-    if not spec.dft_enabled or spec.freq_count <= 0 or spec.dft_point_count <= 0:
+    if not _has_dft(spec):
         return {}
     packed = spec.dft_packed_components
     components = range(6) if packed is None else packed
     mask = np.asarray(spec.dft_component_mask, dtype=np.float32)
-    real = np.asarray(spec.dft_view(state.dft_vec_re))
-    imag = np.asarray(spec.dft_view(state.dft_vec_im))
+    # Only transfer this monitor's samples. Reshaping on the host avoids an
+    # extra JAX compilation for each distinct acquisition shape.
+    span, shape = spec.dft_value_slice, spec.dft_shape
+    real = np.asarray(state.dft_vec_re[span]).reshape(shape)
+    imag = np.asarray(state.dft_vec_im[span]).reshape(shape)
     planar = () if config.is_3d else lattice._ACTIVE_2D[config.polarization_2d]
     fields = {}
     for slot, component in enumerate(components):

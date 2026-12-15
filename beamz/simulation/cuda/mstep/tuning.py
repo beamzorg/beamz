@@ -28,14 +28,23 @@ import jax
 import numpy as np
 
 from beamz._cache_tokens import cache_token
+from beamz._region_array import any_nonzero as _any_nonzero
 from beamz.devices.monitors.compiler import vector_dft_only
+from beamz.simulation.compile.backend import _ORDERS, _SHELLS, _cuda_choice
 from beamz.simulation.compile.resources import _cuda_abi as abi
+from beamz.simulation.cuda.storage import _AXES
+from beamz.simulation.cuda.storage.material_blocks import (
+    _with_electric,
+)
+from beamz.simulation.cuda.storage.material_blocks import (
+    unpack_material_blocks as _unpack_material_blocks,
+)
 
 from .schedule import normalize_expected_runs
 
 _SCHEMA = 2
-_AXES = ((0, 1, 2), (1, 2, 0), (2, 0, 1))
 _TILES = ("64x4", "32x8")
+_POLICIES = {mode: mode for mode in ("auto", "off", "calibrate", "refresh")}
 _REPORTS = OrderedDict()
 _TUNING_LOCK = threading.RLock()
 _GEOMETRY_MODEL = "cpml12-queue-v1"
@@ -60,9 +69,7 @@ _LAYOUT_COSTS = (
 
 def tuning_policy_from_env():
     """Include manual overrides and tuning policy in the program cache key."""
-    mode = os.environ.get("BEAMZ_CUDA_AUTOTUNE", "auto").strip().lower()
-    if mode not in {"auto", "off", "calibrate", "refresh"}:
-        raise ValueError("BEAMZ_CUDA_AUTOTUNE must be auto, off, calibrate, or refresh")
+    mode = _cuda_choice("BEAMZ_CUDA_AUTOTUNE", _POLICIES, "auto")
     overrides = (
         (key, value)
         for key, value in os.environ.items()
@@ -86,8 +93,7 @@ def _remember(program, report):
 
 
 def _apply(program, choice):
-    axes = tuple(choice["axes"])
-    tile = choice["shell_tile"]
+    axes, tile = tuple(choice["axes"]), choice["shell_tile"]
     if (
         any(type(axis) is not int for axis in axes)
         or axes not in _AXES
@@ -95,39 +101,29 @@ def _apply(program, choice):
     ):
         raise ValueError("Invalid cached CUDA layout")
     flags = program.config.cuda_flags & ~(abi.CUDA_SHELL32X8 | abi.CUDA_SHELL32X4)
-    if tile == "32x8":
-        flags |= abi.CUDA_SHELL32X8
-    coefficients = program.coefficients
-    source = getattr(coefficients, "e_source_x", None)
-    if axes != (0, 1, 2) and getattr(source, "ndim", None) == 2:
+    config = replace(
+        program.config, cuda_storage_axes=axes, cuda_flags=flags | _SHELLS[tile]
+    )
+    coeffs = program.coefficients
+    source = getattr(coeffs, "e_source_x", None)
+    if axes != _AXES[0] and getattr(source, "ndim", None) == 2:
         # Selection runs after coefficient compilation. Preserve the existing
         # rotated-layout fast path by restoring its byte-ID/dense encoding once,
         # at setup; no block expansion occurs inside a timed invocation.
         from beamz.simulation.compile import _pack_cuda_lossless_e_coefficients
-        from beamz.simulation.cuda.storage.material_blocks import (
-            _with_electric,
-            unpack_material_blocks,
-        )
+        from beamz.simulation.compile.physics.kernels import phase_materials
 
         shapes = program.boundary.logical_component_shapes
+        electric = phase_materials(coeffs, 1)
+        components = zip(electric[:3], electric[3:], "xyz", strict=True)
         sources = tuple(
-            jax.numpy.asarray(
-                unpack_material_blocks(
-                    getattr(coefficients, "e_decay_" + c),
-                    getattr(coefficients, "e_source_" + c),
-                    shapes["E" + c],
-                )
-            )
-            for c in "xyz"
+            jax.numpy.asarray(_unpack_material_blocks(pool, ids, shapes["E" + axis]))
+            for pool, ids, axis in components
         )
         decays = (jax.numpy.float32(1),) * 3
         packed = _pack_cuda_lossless_e_coefficients(decays, sources)
-        coefficients = _with_electric(coefficients, *(packed or (decays, sources)))
-    return replace(
-        program,
-        coefficients=coefficients,
-        config=replace(program.config, cuda_storage_axes=axes, cuda_flags=flags),
-    )
+        coeffs = _with_electric(coeffs, *(packed or (decays, sources)))
+    return replace(program, coefficients=coeffs, config=config)
 
 
 def predict_layout(shape) -> dict[str, Any]:
@@ -152,7 +148,7 @@ def predict_layout(shape) -> dict[str, Any]:
     # CPML12 queues partition the z, y and x faces, then the interior.
     # Count inactive lanes too: every 64x4 block issues 256 thread slots.
     candidates: dict[str, dict[str, Any]] = {}
-    for axes in _AXES:
+    for name, axes in _ORDERS.items():
         z, y, x = stored = tuple(shape[a] for a in axes)
         columns = (x + 1 + 63) // 64
         inner_rows = (y - 24 + 3) // 4
@@ -160,7 +156,7 @@ def predict_layout(shape) -> dict[str, Any]:
         # 25 boundary cells occupy seven rows of tiles or one column.
         shell = 256 * (z_faces + (z - 24) * (7 * columns + inner_rows))
         core = 256 * ((x - 24 + 63) // 64) * inner_rows * (z - 24)
-        candidates["".join(map(str, axes))] = dict(
+        candidates[name] = dict(
             stored_shape=stored,
             shell_slots=shell,
             core_slots=core,
@@ -173,7 +169,7 @@ def predict_layout(shape) -> dict[str, Any]:
     selected = best if reduction >= _MINIMUM_WORK_REDUCTION else "012"
     return dict(
         model=_GEOMETRY_MODEL,
-        choice=dict(axes=tuple(map(int, selected)), shell_tile="64x4"),
+        choice=dict(axes=_ORDERS[selected], shell_tile=_TILES[0]),
         logical_shape=shape,
         candidate_work=candidates,
         minimum_work_reduction=_MINIMUM_WORK_REDUCTION,
@@ -197,18 +193,13 @@ def predict_layout_time_to_result(shape, steps, expected_runs=1):
     except ValueError as exc:
         raise ValueError("steps and expected_runs must be positive integers") from exc
     report = predict_layout(shape)
-    candidate = report["choice"]
-    report["candidate_choice"] = candidate
+    candidate = report["candidate_choice"] = report["choice"]
     report["choice"] = dict(axes=_AXES[0], shell_tile=_TILES[0])
     z, y, x = report["logical_shape"]
-    if candidate["axes"] == (0, 1, 2):
+    axes = candidate["axes"]
+    if axes == _AXES[0]:
         return report
-    if not (
-        candidate["axes"] == (1, 2, 0)
-        and 512 <= z <= 1024
-        and y == 256
-        and 63 <= x <= 65
-    ):
+    if not (axes == _AXES[1] and 512 <= z <= 1024 and y == 256 and 63 <= x <= 65):
         return {**report, "reason": "Rotated layout has no measured startup model"}
     cells = z * y * x
     small, large = _LAYOUT_COSTS
@@ -251,18 +242,21 @@ def choose_winner(samples, *, minimum_gain=0.03):
     """Keep baseline unless a candidate wins both balanced timing halves."""
     baseline = samples[_BASELINE]
     median = statistics.median
-    eligible = [_BASELINE]
+    winner, best = _BASELINE, median(baseline)
+    limit = best * (1 - minimum_gain)
+    half = len(baseline) // 2
     for key, values in samples.items():
-        if len(values) != len(baseline) or len(values) < 4:
+        if half < 2 or len(values) != len(baseline):
             continue
-        half = len(values) // 2
+        duration = median(values)
         if (
-            median(values) <= median(baseline) * (1 - minimum_gain)
+            duration <= limit
+            and duration < best
             and median(values[:half]) < median(baseline[:half])
             and median(values[half:]) < median(baseline[half:])
         ):
-            eligible.append(key)
-    return min(eligible, key=lambda key: median(samples[key]))
+            winner, best = key, duration
+    return winner
 
 
 @lru_cache(maxsize=1)
@@ -297,28 +291,26 @@ def _cache_path(signature, device, policy, hardware=None):
         hardware=hardware,
     )
     key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-    base = policy[1] or str(
-        Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+    base = (
+        policy[1]
+        or Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
         / "beamz/cuda-tuning"
     )
-    return Path(base) / (key + ".json"), key
+    return Path(base) / f"{key}.json", key
 
 
 def _write_record(path, record):
-    try:
+    # An unwritable cache must not prevent simulation execution.
+    with suppress(OSError):
         path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            mode="w", dir=path.parent, delete=False
-        ) as handle:
-            tmp = Path(handle.name)
-            json.dump(record, handle, indent=2)
-            handle.write("\n")
-        os.replace(tmp, path)
-    except OSError:
-        # An unwritable cache must not prevent simulation execution.
-        if "tmp" in locals():
-            with suppress(OSError):
-                tmp.unlink(missing_ok=True)
+        fd, temporary = tempfile.mkstemp(dir=path.parent)
+        try:
+            with os.fdopen(fd, "w") as handle:
+                json.dump(record, handle, indent=2)
+                handle.write("\n")
+            os.replace(temporary, path)
+        except OSError:
+            os.unlink(temporary)
 
 
 def _gpu_status() -> dict[str, Any] | None:
@@ -390,7 +382,7 @@ def _eligible(program):
             for term in (*cpml.h_terms, *cpml.e_terms)
         )
         and not program.coefficients.e_inverse_offdiagonal.size
-        and not np.any(np.asarray(program.grid.conductivity) != 0)
+        and not _any_nonzero(program.grid.conductivity)
         and all(np.ndim(value) == 0 and float(value) == 1.0 for value in decay)
         and all(source.is_slab for source in program.sources)
         and all(map(vector_dft_only, program.monitors))
@@ -403,7 +395,9 @@ def _state_hashes(state):
         value = np.asarray(jax.device_get(leaf))
         if not np.isfinite(value).all():
             raise FloatingPointError("Nonfinite calibration state")
-        hashes.append(hashlib.sha256(value.tobytes()).hexdigest())
+        hashes.append(
+            hashlib.sha256(np.ascontiguousarray(value).view(np.uint8).data).hexdigest()
+        )
     return hashes
 
 
@@ -469,54 +463,44 @@ def _select_program(program, signature, policy):
                 selected = _apply(program, record["choice"])
                 return _remember(selected, dict(record, cache_hit=True))
 
-    from beamz.simulation.execute import (
-        CUDA_GRAPH_MAX_STEPS,
-        build_scan,
-        initial_program_state,
-    )
+    from beamz.simulation import execute
+    from beamz.simulation.execute import runtime
     from beamz.simulation.execute.sharding import placement as sharding
-    from beamz.simulation.results import observe
 
     if not _safe_headroom():
         return skip("Insufficient GPU headroom; calibration skipped")
     started = time.perf_counter()
     # Long executions replay native chunks of this size. Profile one chunk with
     # the real source/monitor plans, then retain the original execution horizon.
-    calibration_steps = min(program.config.num_steps, CUDA_GRAPH_MAX_STEPS)
-    probe = replace(
-        program,
-        config=replace(
-            program.config, num_steps=calibration_steps, cuda_schedule="streamed"
-        ),
+    cfg = program.config
+    calibration_steps = min(cfg.num_steps, execute.CUDA_GRAPH_MAX_STEPS)
+    probe_cfg = replace(cfg, num_steps=calibration_steps, cuda_schedule="streamed")
+    probe = replace(program, config=probe_cfg)
+    state = execute.initial_program_state(
+        program, t=signature.t0, current_step=0, monitor_steps=cfg.num_steps
     )
-    state = initial_program_state(
-        program, t=signature.t0, current_step=0, monitor_steps=program.config.num_steps
-    )
-    state = sharding.prepare_state(
-        program, state, replicated_fields=(*observe.MONITOR_FIELDS, "t", "current_step")
-    )
-    coefficients = sharding.place_tree(program, program.coefficients)
+    state = runtime._place_state(program, state)
+    inputs = state, sharding.place_tree(program, program.coefficients)
     jax.block_until_ready(state)
     choices = {
-        "".join(map(str, axes)) + "/" + tile: dict(axes=axes, shell_tile=tile)
-        for axes in _AXES
+        f"{name}/{tile}": dict(axes=axes, shell_tile=tile)
+        for name, axes in _ORDERS.items()
         for tile in _TILES
     }
-    executables = {}
-    rejected = {}
+    executables, rejected = {}, {}
     reference = None
     for name, choice in choices.items():
         if not _safe_headroom():
             return skip("Calibration stopped for GPU headroom")
         candidate = _apply(probe, choice)
         try:
-            executable = build_scan(candidate).lower(state, coefficients).compile()
+            executable = execute.build_scan(candidate).lower(*inputs).compile()
         except ValueError as exc:
             if name == _BASELINE:
                 raise
             rejected[name] = str(exc)
             continue
-        result = jax.block_until_ready(executable(state, coefficients))
+        result = jax.block_until_ready(executable(*inputs))
         try:
             hashes = _state_hashes(result)
         except FloatingPointError:
@@ -524,14 +508,15 @@ def _select_program(program, signature, policy):
                 return skip("Nonfinite baseline calibration state", validated=False)
             rejected[name] = "Nonfinite calibration state"
             continue
-        del result
+        finally:
+            del result
         if reference is None:
             reference = hashes
         elif hashes != reference:
             rejected[name] = "Complete state differs from baseline"
             continue
         for _ in range(2):
-            jax.block_until_ready(executable(state, coefficients))
+            jax.block_until_ready(executable(*inputs))
         executables[name] = executable
     names = list(executables)
     samples = {name: [] for name in names}
@@ -544,7 +529,7 @@ def _select_program(program, signature, policy):
             return skip("Calibration stopped for GPU headroom")
         for name in order:
             start = time.perf_counter()
-            result = jax.block_until_ready(executables[name](state, coefficients))
+            result = jax.block_until_ready(executables[name](*inputs))
             samples[name].append(time.perf_counter() - start)
             del result
     winner = choose_winner(samples)
@@ -560,7 +545,7 @@ def _select_program(program, signature, policy):
         timing_orders=orders,
         cache_hit=False,
         calibration_steps=calibration_steps,
-        requested_steps=program.config.num_steps,
+        requested_steps=cfg.num_steps,
         scope="RTX3090 lossless CPML12; long runs calibrated on one native chunk",
     )
     _write_record(path, record)

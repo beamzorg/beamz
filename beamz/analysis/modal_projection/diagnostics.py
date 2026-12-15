@@ -48,31 +48,37 @@ def _modal_projection_reconstruction_diagnostics_from_matrix(
         return result
     recon = matrix[: target.size, : amplitudes.size] @ amplitudes
     result["residual"] = _relative_residual(target, recon)
-    balanced = recon.copy()
-    parts: dict[str, list[np.ndarray]] = {"E": [], "H": []}
+    parts: dict[str, list[slice]] = {"E": [], "H": []}
     for name, start, stop in component_slices:
         family = str(name)[:1]
         lo, hi = max(0, int(start)), min(int(stop), target.size)
         if family in parts and lo < hi:
-            parts[family].append(np.arange(lo, hi))
+            # The usual E/E/H/H layout needs just two views, even on large planes.
+            spans = parts[family]
+            if spans and spans[-1].stop == lo:
+                lo = spans.pop().start
+            spans.append(slice(lo, hi))
 
-    # Fit electric and magnetic gains separately. Keep the unscaled samples
-    # in the balanced reconstruction when the fitted gain is undefined.
+    # Fit both gains before updating the reconstruction, even for overlapping spans.
+    gains = []
     for family, indices in parts.items():
         label = family.lower()
         result[f"residual_{label}_scaled"] = np.nan
         if not indices:
             continue
-        mask = np.concatenate(indices)
+        mask = indices[0] if len(indices) == 1 else np.r_[tuple(indices)]
         measured, predicted = target[mask], recon[mask]
         result[f"residual_{label}"] = _relative_residual(measured, predicted)
         power = np.vdot(predicted, predicted)
         if 1e-30 < abs(power) < np.inf:
             scale = np.vdot(predicted, measured) / power
             result[f"{label}_scale"] = scale
-            fit = scale * predicted
-            result[f"residual_{label}_scaled"] = _relative_residual(measured, fit)
+            result[f"residual_{label}_scaled"] = _relative_residual(
+                measured, scale * predicted
+            )
             if np.isfinite(abs(scale)):
-                balanced[mask] *= scale
-    result["residual_balanced"] = _relative_residual(target, balanced)
+                gains.append((mask, scale))
+    for mask, scale in gains:
+        recon[mask] *= scale
+    result["residual_balanced"] = _relative_residual(target, recon)
     return result

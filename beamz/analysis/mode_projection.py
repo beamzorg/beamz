@@ -1,4 +1,5 @@
 from collections.abc import Mapping
+from copy import copy as _copy
 from dataclasses import replace
 
 import numpy as np
@@ -10,6 +11,7 @@ from beamz.analysis.modal_projection.diagnostics import (
 )
 from beamz.analysis.modal_projection.geometry import (
     _modal_projection_plane_delay_s,
+    _modal_projection_spatial_phase,
     _mode_components_for_port,
     _monitor_analysis_plane_3d,
 )
@@ -22,9 +24,12 @@ from beamz.devices.modes.spatial.discrete import (
 from beamz.devices.modes.spatial.fields import (
     _TANGENTIAL_COMPONENTS,
     _modal_overlap,
-    _normalize_profiles,
 )
-from beamz.devices.modes.spatial.plane import solve_mode_plane_3d, solve_modes
+from beamz.devices.modes.spatial.plane import (
+    _plane_options,
+    solve_mode_plane_3d,
+    solve_modes,
+)
 from beamz.devices.modes.specs import ModeSpec
 from beamz.devices.monitors.monitors import ModeMonitor
 from beamz.devices.ports import Port
@@ -97,6 +102,7 @@ def _build_discrete_port_projection_3d(
     direction_sign,
     analysis_coords0,
     analysis_coords1,
+    family=None,
 ):
     if not isinstance(monitor, ModeMonitor):
         raise TypeError("3D modal projection requires a canonical ModeMonitor.")
@@ -129,18 +135,18 @@ def _build_discrete_port_projection_3d(
 
     mode_spec = monitor.mode_spec
     num_modes = max(int(mode_spec.num_modes or 0), int(spec.mode_index) + 1)
+    if family and num_modes != mode_spec.num_modes:
+        # A higher index can require a different candidate count.
+        family.pop("solve", None)
+        family = None
     center, size = monitor.center, monitor.size_spec
     width, height = (value for a, value in zip("xyz", size, strict=True) if a != axis)
 
-    # The scalar raster alone cannot reproduce smoothed or anisotropic Yee
-    # coefficients. Use the same retained constitutive data as the source solve.
     discrete_mode = solve_mode_plane_3d(
         materials.permittivity,
         materials.permeability,
         material_tensors=materials.material_tensors,
-        yee_materials=materials.yee_materials,
-        yee_tensors=materials.yee_tensors,
-        magnetic_tensors=materials.magnetic_tensors,
+        **_plane_options(materials, mode_spec, snapped_region),
         frequency=frequency,
         resolution=sim.resolution,
         dt=sim.dt,
@@ -154,16 +160,15 @@ def _build_discrete_port_projection_3d(
         direction=spec.projection_direction,
         mode_index=spec.mode_index,
         polarization=spec.polarization,
-        target_neff=mode_spec.target_neff,
-        force_symmetry=mode_spec.force_symmetry,
-        min_aperture_fraction=mode_spec.min_aperture_fraction,
-        solver_padding_cells=mode_spec.solver_padding_cells,
         num_modes=num_modes,
-        snapped_region=snapped_region,
         material_origin_zyx=materials.origin,
         solver=solve_beamz_mode,
         grid=metric_grid,
+        _family=family,
     )
+    if family and family["last"] is spec:
+        # Release the material window before allocating the final measured basis.
+        family.clear()
     proj_components = tuple(parts.get("projection_components_3d", ()))
     if not proj_components:
         raise ValueError(f"Port axis {axis!r} has no 3D projection components.")
@@ -176,42 +181,20 @@ def _build_discrete_port_projection_3d(
     else:
         integration_weights = float(d_area)
 
-    def measured(profiles: dict, direction: int) -> dict:
-        fields = colocation._discrete_mode_samples(
-            sim,
-            discrete_mode,
-            profiles,
-            axis,
-            proj_components,
-            (analysis_coords0, analysis_coords1),
-        )
-        if discrete_mode.diagnostics.get("full_tensor_operator", False):
-            # Launch and DFT both use exp(+i omega t), so the measured phasor
-            # is the conjugate of the launch phasor.
-            fields = {k: np.conjugate(v) for k, v in fields.items()}
-        _normalize_profiles(
-            fields,
-            axis=axis,
-            measure=integration_weights,
-            direction_sign=float(direction_sign),
-            max_scale=1e6,
-        )
-        # Keep the directional interpolation response and the source's flux watt.
-        return colocation._sample_modal_basis_normal_3d(
-            fields,
-            axis=axis,
-            plane_position=center["xyz".index(axis)],
-            wave_number=discrete_mode.k_num_axis,
-            direction=direction,
-            direction_sign=float(direction_sign),
-            measure=integration_weights,
-            grid_shape=full_shape,
-            resolution=sim.resolution,
-            grid=grid,
-        )
-
-    plus = measured(discrete_mode.backward_profiles, -1)
-    minus = measured(discrete_mode.profiles, 1)
+    plus, minus = colocation._discrete_mode_samples(
+        sim,
+        discrete_mode,
+        proj_components,
+        (analysis_coords0, analysis_coords1),
+        metric_grid,
+        axis=axis,
+        plane_position=center["xyz".index(axis)],
+        direction_sign=float(direction_sign),
+        measure=integration_weights,
+        grid_shape=full_shape,
+        resolution=sim.resolution,
+        grid=grid,
+    )
     if axis == "z" and discrete_mode.diagnostics.get("canonical_axis_rotation", False):
         # The canonical x-frame solver carries +z in its forward profiles.
         plus, minus = minus, plus
@@ -237,9 +220,7 @@ def _build_discrete_port_projection_3d(
         "d_area": float(d_area),
         "integration_weights": integration_weights,
         "discrete_contract": DISCRETE_MODE_CONTRACT,
-        "modal_plane_delay_s": _modal_projection_plane_delay_s(
-            sim, spec, frequency, mode_neff
-        ),
+        "modal_plane_delay_s": 0.0,
         "analysis_coords0": np.asarray(analysis_coords0, dtype=np.float64),
         "analysis_coords1": np.asarray(analysis_coords1, dtype=np.float64),
     }
@@ -264,15 +245,10 @@ def _build_port_projection_2d(sim, *, spec, monitor, frequency, parts):
     # Material eigenmodes live on cell centres. Sample those modes at the
     # acquisition points without changing the aperture or solver padding.
     centers = 0.5 * (context.edges[:-1] + context.edges[1:])
-    grid = sim.coordinates.grid
-    if grid is not None and grid.metric_kind_for(("x", "y")) != "isotropic_uniform":
+    if line.metric_grid(sim.coordinates.grid) is not None:
         # Metric monitors acquire one sample per cell in the unpadded aperture.
-        span = context.aperture
-        targets = centers[span]
-        start = context.crop.start
-        weights = grid.cell_widths(context.transverse_axis)[
-            start + span.start : start + span.stop
-        ]
+        targets = centers[context.aperture]
+        weights = context._aperture_widths()
         valid = True
     else:
         points = monitor.get_grid_points_2d(sim.resolution, sim.resolution)
@@ -312,7 +288,9 @@ def _build_port_projection_2d(sim, *, spec, monitor, frequency, parts):
     # Fit the two waves on the acquired Yee supports. Their E-to-H spatial
     # phases have opposite signs; a single phase applied to measured E assumes
     # a forward-only field and invents reflection for a backward wave.
-    phase = np.exp(1j * 2.0 * np.pi * float(frequency) * plane_delay)
+    phase = _modal_projection_spatial_phase(
+        parts["e_component"], frequency, plane_delay
+    )[0]
     mode_matrix = np.block(
         [[e_forward / phase, h_forward], [e_forward * phase, -h_forward]]
     ).T
@@ -345,7 +323,7 @@ def _build_port_projection_2d(sim, *, spec, monitor, frequency, parts):
     return projection
 
 
-def _build_port_projection(sim, spec, monitor, frequency, cache):
+def _build_port_projection(sim, spec, monitor, frequency, cache, family=None):
     key = (
         spec.name,
         monitor.name,
@@ -356,24 +334,28 @@ def _build_port_projection(sim, spec, monitor, frequency, cache):
     if cached is not None:
         return cached
 
-    materials = getattr(sim, "materials", None)
-    if materials is not None and materials.dispersion_folding is not None:
-        # Tensor-pole media: the mode at this frequency sees eps_inf + Re chi(f).
-        sim = replace(sim, materials=materials.at_frequency(frequency))
-    parts = _mode_components_for_port(spec)
-    inputs = dict(spec=spec, monitor=monitor, frequency=frequency, parts=parts)
+    # Members share the monitor, frequency, axis and polarization. Prepare
+    # their inputs lazily so an entirely cached group does no material work.
+    inputs: dict | None = family.get("inputs") if family else None
+    if inputs is None:
+        materials = getattr(sim, "materials", None)
+        if materials is not None and materials.dispersion_folding is not None:
+            sim = _copy(sim)
+            object.__setattr__(sim, "materials", materials.at_frequency(frequency))
+        parts = _mode_components_for_port(spec)
+        inputs = dict(sim=sim, monitor=monitor, frequency=frequency, parts=parts)
+        if sim.is_3d:
+            a, b = _monitor_analysis_plane_3d(sim, monitor, parts["axis"])
+            inputs.update(direction_sign=1.0, analysis_coords0=a, analysis_coords1=b)
+        if family is not None:
+            family["inputs"] = inputs
+
     if sim.is_3d:
-        coords = _monitor_analysis_plane_3d(sim, monitor, parts["axis"])
         projection = _build_discrete_port_projection_3d(
-            sim,
-            **inputs,
-            direction_sign=1.0,
-            analysis_coords0=coords[0],
-            analysis_coords1=coords[1],
+            spec=spec, family=family, **inputs
         )
     else:
-        projection = _build_port_projection_2d(sim, **inputs)
-
+        projection = _build_port_projection_2d(spec=spec, **inputs)
     cache[key] = projection
     return projection
 
@@ -434,7 +416,7 @@ def _coupled_system(projections):
     system = rows @ basis
     if not np.isfinite(system).all():
         raise ValueError("Invalid 3D modal overlap system.")
-    return system, rows, basis, spans
+    return system, rows, basis, spans, float(np.linalg.cond(system))
 
 
 def _solve_overlap(system: np.ndarray, rhs: np.ndarray, condition: float) -> np.ndarray:
@@ -449,21 +431,20 @@ def _modal_coefficient_rows_3d(projections):
     Rows multiply concatenated, colocated tangential E/H samples. Keeping this
     reduction explicit lets optimization differentiate the same modal measurement.
     """
-    system, rows, _, _ = _coupled_system(projections)
-    return _solve_overlap(system, rows, float(np.linalg.cond(system)))
+    system, rows, _, _, condition = _coupled_system(projections)
+    return _solve_overlap(system, rows, condition)
 
 
-def _project_modal_coefficients_3d_group(field_components, projections):
+def _project_modal_coefficients_3d_group(field_components, projections, coupled=None):
     """Project one 3D monitor field onto a coupled forward/backward mode set."""
     projections = tuple(projections)
     if not projections:
         return [], np.nan, np.nan, {}
-    system, rows, basis, spans = _coupled_system(projections)
+    system, rows, basis, spans, condition = coupled or _coupled_system(projections)
     field = np.concatenate(
         [np.ravel(field_components[name]) for name in spans], dtype=np.complex128
     )
     rhs = rows @ field
-    condition = float(np.linalg.cond(system))
     if not np.isfinite(rhs).all() or not np.isfinite(condition):
         raise ValueError("Invalid grouped 3D modal overlap system.")
     coeff = _solve_overlap(system, rhs, condition)

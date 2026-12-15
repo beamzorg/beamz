@@ -32,6 +32,15 @@ def check_density(values, shape, name="Density"):
         raise ValueError(f"{name} must match shape {shape} and be finite in [0, 1].")
 
 
+def _pin_density(values, solid, void, xp):
+    """Use the same solid and void assignments on traced and exported densities."""
+    if solid is not None:
+        values = xp.where(solid, 1.0, values)
+    if void is not None:
+        values = xp.where(void, 0.0, values)
+    return values
+
+
 def fixed_density_masks(solid, void, shape):
     """Copy optional, disjoint boolean constraints on physical density cells."""
 

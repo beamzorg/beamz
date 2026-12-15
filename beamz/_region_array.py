@@ -7,6 +7,7 @@ region; explicit NumPy/JAX conversion materializes it for small-grid diagnostics
 from collections.abc import Iterator
 from dataclasses import dataclass
 from itertools import product
+from math import prod
 from typing import Callable
 
 import numpy as np
@@ -27,20 +28,25 @@ def active_bounds(active: np.ndarray) -> tuple[tuple[int, int], ...]:
     return tuple(bounds)
 
 
+def _tile_capacity(dtype, budget):
+    budget = TILE_BYTES if budget is None else budget
+    size = np.dtype(dtype).itemsize
+    if budget < size:
+        raise ValueError("Tile budget must fit at least one element")
+    return budget // size if size else np.iinfo(np.intp).max
+
+
 def tiles(shape, dtype, budget=None):
     """Yield rectangular tiles, bounding all dimensions (including large planes)."""
-    budget = TILE_BYTES if budget is None else budget
-    if budget < np.dtype(dtype).itemsize:
-        raise ValueError("Tile budget must fit at least one element")
+    capacity = _tile_capacity(dtype, budget)
     if not all(shape):
         return
     extent = list(shape)
-    while np.prod(extent, dtype=np.int64) * np.dtype(dtype).itemsize > budget:
-        axis = int(np.argmax(extent))
+    while prod(extent) > capacity:
+        axis = extent.index(max(extent))
         extent[axis] = (extent[axis] + 1) // 2
-    for starts in product(
-        *(range(0, n, k) for n, k in zip(shape, extent, strict=True))
-    ):
+    ranges = (range(0, n, k) for n, k in zip(shape, extent, strict=True))
+    for starts in product(*ranges):
         yield tuple(
             slice(i, min(i + k, n))
             for i, k, n in zip(starts, extent, shape, strict=True)
@@ -49,30 +55,25 @@ def tiles(shape, dtype, budget=None):
 
 def flat_tiles(shape, dtype, budget=None):
     """Yield bounded contiguous ranges in the logical C-order traversal."""
-    elements = (TILE_BYTES if budget is None else budget) // np.dtype(dtype).itemsize
-    if elements < 1:
-        raise ValueError("Tile budget must fit at least one element")
+    elements = _tile_capacity(dtype, budget)
     if not shape or not all(shape):
         return
-    stride = 1
     axis = len(shape) - 1
-    while axis > 0 and stride * shape[axis] <= elements:
-        stride *= shape[axis]
+    while axis > 0 and shape[axis] <= elements:
+        elements //= shape[axis]
         axis -= 1
-    size = max(1, elements // stride)
     suffix = (slice(None),) * (len(shape) - axis - 1)
+    stop = shape[axis]
     for prefix in np.ndindex(shape[:axis]):
-        for start in range(0, shape[axis], size):
-            yield (*prefix, slice(start, min(start + size, shape[axis])), *suffix)
+        for start in range(0, stop, elements):
+            yield (*prefix, slice(start, min(start + elements, stop)), *suffix)
 
 
 def broadcast_base(array):
     """Select one physical sample on every repeated axis, preserving rank."""
     if 0 not in array.strides:
         return array
-    return array[
-        tuple(slice(0, 1) if stride == 0 else slice(None) for stride in array.strides)
-    ]
+    return array[tuple(slice(1 if s == 0 else None) for s in array.strides)]
 
 
 def _material_tiles(value: object) -> Iterator[np.ndarray]:
@@ -106,11 +107,12 @@ def uniform_value(value):
     if not array.size:
         return None
     first = np.asarray(array[(0,) * array.ndim])
-    return (
-        first
-        if all(np.all(block == first) for block in _material_tiles(array))
-        else None
-    )
+    uniform = all(np.all(block == first) for block in _material_tiles(array))
+    return first if uniform else None
+
+
+def _region_shape(index):
+    return tuple(s.stop - (s.start or 0) for s in index)
 
 
 @dataclass(frozen=True, eq=False)
@@ -120,7 +122,7 @@ class RegionArray:
     reader: Callable
 
     def __post_init__(self):
-        object.__setattr__(self, "shape", tuple(int(n) for n in self.shape))
+        object.__setattr__(self, "shape", tuple(map(int, self.shape)))
         object.__setattr__(self, "dtype", np.dtype(self.dtype))
 
     @property
@@ -129,12 +131,12 @@ class RegionArray:
 
     @property
     def size(self):
-        return int(np.prod(self.shape, dtype=np.int64))
+        return prod(self.shape)
 
     def __getitem__(self, key):
         key = key if isinstance(key, tuple) else (key,)
-        if any(k is Ellipsis for k in key):
-            at = next(i for i, k in enumerate(key) if k is Ellipsis)
+        at = next((i for i, k in enumerate(key) if k is Ellipsis), None)
+        if at is not None:
             key = key[:at] + (slice(None),) * (self.ndim - len(key) + 1) + key[at + 1 :]
         key = key + (slice(None),) * (self.ndim - len(key))
         if len(key) != self.ndim or any(k is None for k in key):
@@ -145,24 +147,17 @@ class RegionArray:
                 # A strided slice is an arithmetic progression. Its endpoints
                 # give the read window without allocating an array of indices.
                 selected = range(*k.indices(n))
-                if not selected:
-                    bounds.append(slice(0, 0))
-                    local.append(slice(None))
-                    continue
-                lo, hi = sorted((selected[0], selected[-1]))
+                lo, hi = sorted((selected[0], selected[-1])) if selected else (0, -1)
                 local.append(slice(None, None, selected.step))
             else:
                 indices = np.asarray(k)
                 if indices.dtype.kind not in "iu":
                     raise IndexError("Region array indices must be integers")
                 indices = np.where(indices < 0, indices + n, indices)
-                if np.any((indices < 0) | (indices >= n)):
+                lo = int(indices.min()) if indices.size else 0
+                hi = int(indices.max()) if indices.size else -1
+                if lo < 0 or hi >= n:
                     raise IndexError("Region array index out of bounds")
-                lo, hi = (
-                    (int(indices.min()), int(indices.max()))
-                    if indices.size
-                    else (0, -1)
-                )
                 local.append(indices - lo)
             bounds.append(slice(lo, hi + 1))
         value = np.asarray(self.reader(tuple(bounds)), dtype=self.dtype)
@@ -187,14 +182,14 @@ class RegionArray:
             return self
 
         def read(index):
-            out = np.full(tuple(s.stop - s.start for s in index), fill, self.dtype)
+            out = np.full(_region_shape(index), fill, self.dtype)
             clipped = tuple(
                 slice(min(s.start, n), min(s.stop, n))
                 for s, n in zip(index, self.shape, strict=True)
             )
-            lengths = tuple(s.stop - s.start for s in clipped)
+            lengths = _region_shape(clipped)
             if all(lengths):
-                out[tuple(slice(0, n) for n in lengths)] = self[clipped]
+                out[tuple(map(slice, lengths))] = self[clipped]
             return out
 
         return RegionArray(shape, self.dtype, read)
@@ -216,10 +211,10 @@ def place_region_array(value, target):
     arrays = []
     for device, index in target.addressable_devices_indices_map(value.shape).items():
         index = tuple(
-            slice(0 if s.start is None else s.start, n if s.stop is None else s.stop)
+            slice(s.start or 0, n if s.stop is None else s.stop)
             for s, n in zip(index, value.shape, strict=True)
         )
-        shape = tuple(s.stop - s.start for s in index)
+        shape = _region_shape(index)
         placement = jax.sharding.SingleDeviceSharding(device)
         out = jax.jit(
             lambda shape=shape: jnp.zeros(shape, dtype=value.dtype),
@@ -253,11 +248,10 @@ class SeparableMask(RegionArray):
             profile.setflags(write=False)
 
         def read(region):
-            result = np.zeros(tuple(s.stop - s.start for s in region), bool)
+            result = np.zeros(_region_shape(region), bool)
             for axis, (profile, part) in enumerate(zip(profiles, region, strict=True)):
-                view = [1] * len(profiles)
-                view[axis] = part.stop - part.start
-                result |= profile[part].reshape(view)
+                trailing = (1,) * (len(profiles) - axis - 1)
+                result |= profile[part].reshape(-1, *trailing)
             return result
 
         super().__init__(shape, np.dtype(bool), read)
@@ -267,6 +261,6 @@ class SeparableMask(RegionArray):
         profiles = []
         for old, size in zip(self.profiles, shape, strict=True):
             new = np.full(size, fill, bool)
-            new[: min(size, old.size)] = old[:size]
+            new[: old.size] = old[:size]
             profiles.append(new)
         return SeparableMask(profiles)

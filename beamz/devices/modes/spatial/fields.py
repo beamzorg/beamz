@@ -9,7 +9,7 @@ from typing import Literal, cast, get_args
 import numpy as np
 
 from beamz.const import LIGHT_SPEED
-from beamz.lattice import component_axis_offsets_3d, plane_axes_3d
+from beamz.lattice import _CYCLIC, component_axis_offsets_3d, plane_axes_3d
 
 AxisName = Literal["x", "y", "z"]
 DirectionName = Literal["+x", "-x", "+y", "-y", "+z", "-z"]
@@ -17,9 +17,7 @@ ComponentIndex = tuple[slice | int, slice | int, slice | int]
 SIGNED_AXES = frozenset(get_args(DirectionName))
 AXES: tuple[AxisName, AxisName, AxisName] = ("x", "y", "z")
 CYCLIC_AXES: dict[AxisName, tuple[AxisName, AxisName]] = {
-    "x": ("y", "z"),
-    "y": ("z", "x"),
-    "z": ("x", "y"),
+    axis: (AXES[a], AXES[b]) for axis, (a, b) in zip(AXES, _CYCLIC, strict=True)
 }
 
 _TANGENTIAL_COMPONENTS = {
@@ -35,6 +33,10 @@ def solver_axes(axis: str) -> tuple[AxisName, AxisName]:
 
 def _direction_sign(direction: str) -> float:
     return 1.0 if str(direction).startswith("+") else -1.0
+
+
+def _complex_profiles(profiles: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
+    return {name: np.asarray(value, complex) for name, value in profiles.items()}
 
 
 def _dominant_phase(field: np.ndarray) -> float:
@@ -95,7 +97,8 @@ def _modal_overlap(
     measure,
     direction_sign: float = 1.0,
 ) -> np.complex128:
-    names = _TANGENTIAL_COMPONENTS[axis]
+    e1, e2, h2, h1 = _TANGENTIAL_COMPONENTS[axis]
+    by_component = isinstance(measure, Mapping)
 
     def paired_term(e_name, h_name, sign):
         entries = (fields, e_name), (mode, h_name), (mode, e_name), (fields, h_name)
@@ -109,7 +112,6 @@ def _modal_overlap(
         ef, hm, em, hf = (
             np.zeros(size, complex) if a is None else a[:size] for a in arrays
         )
-        by_component = isinstance(measure, Mapping)
         weights = np.asarray(measure[e_name] if by_component else measure, float)
         if by_component or weights.ndim:
             weights = weights.reshape(-1)[:size]
@@ -117,17 +119,14 @@ def _modal_overlap(
             np.sum(weights * sign * (ef * np.conjugate(hm) + np.conjugate(em) * hf))
         )
 
-    overlap = paired_term(names[0], names[2], 1.0) + paired_term(
-        names[1], names[3], -1.0
-    )
+    overlap = paired_term(e1, h2, 1.0) + paired_term(e2, h1, -1.0)
     return np.complex128(0.25 * float(direction_sign) * overlap)
 
 
 def _modal_power(
     profiles: Mapping[str, np.ndarray], axis: str, measure, direction_sign: float = 1.0
 ) -> float:
-    overlap = _modal_overlap(profiles, profiles, axis, measure, direction_sign)
-    return float(overlap.real)
+    return float(_modal_overlap(profiles, profiles, axis, measure, direction_sign).real)
 
 
 _TINY = float(np.finfo(float).tiny)
@@ -151,8 +150,8 @@ def _normalize_profiles(
     max_scale: float | None = None,
 ) -> float:
     power = _modal_power(profiles, axis, measure, direction_sign)
-    scale = _unit_amplitude(power, max_scale=max_scale)
-    if np.finfo(float).tiny < abs(power) < np.inf:
+    if _TINY < abs(power) < np.inf:
+        scale = _unit_amplitude(power, max_scale=max_scale)
         for name, values in profiles.items():
             profiles[name] = np.asarray(values, dtype=np.complex128) * scale
     return power

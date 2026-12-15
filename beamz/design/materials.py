@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite as _isfinite
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
@@ -18,6 +19,19 @@ class MaterialProtocol(Protocol):
 
 
 _UNSET = object()
+_RASTER_NAMES = {
+    "permittivity": "epsilon_r",
+    "permeability": "mu_r",
+    "conductivity": "conductivity",
+}
+_FIELDS = _RASTER_NAMES.keys() | _RASTER_NAMES.values()
+
+
+def _check_names(
+    names, allowed, label: str, error: type[Exception] = ValueError
+) -> None:
+    if extra := names - allowed:
+        raise error(f"{label}: {', '.join(sorted(extra))}.")
 
 
 def _frequency_range(values):
@@ -35,16 +49,23 @@ def _frequencies(values):
 
 
 def _static_values(material, defaults=(None, None, None)):
-    names = ("permittivity", "permeability", "conductivity")
     return tuple(
         getattr(material, name, fallback)
-        for name, fallback in zip(names, defaults, strict=True)
+        for name, fallback in zip(_RASTER_NAMES, defaults, strict=True)
     )
 
 
 # Both static materials and frequency-dependent poles store xx, yy, zz, xy, xz, yz.
 _PACKED_ENTRIES = ((0, 1, 2, 0, 0, 1), (0, 1, 2, 1, 2, 2))
 _MATRIX_INDEX = np.array(((0, 3, 4), (3, 1, 5), (4, 5, 2)))
+_EIGENVALUE_RTOL = 64.0 * np.finfo(float).eps
+
+
+def _tensor_scale(values, name: str, floor: float) -> float:
+    scale = float(np.abs(values).max(initial=floor))
+    if not _isfinite(scale):
+        raise ValueError(f"{name} must contain finite values.")
+    return scale
 
 
 def _packed_from_any(value: Any, name: str, *, scaled: bool = True) -> np.ndarray:
@@ -66,33 +87,27 @@ def _packed_from_any(value: Any, name: str, *, scaled: bool = True) -> np.ndarra
     )
 
 
-def _tensor(
-    value: Any,
-    name: str,
-    *,
-    positive_definite: bool = True,
-) -> tuple[float, float, float, float, float, float]:
+def _tensor(value: Any, name: str) -> tuple[float, float, float, float, float, float]:
     """Normalize scalar, diagonal, packed, or matrix constitutive input."""
 
+    if value is _UNSET and name != "conductivity":
+        return (1.0, 1.0, 1.0, 0.0, 0.0, 0.0)
     packed = _packed_from_any(value, name, scaled=False)
-    if not np.isfinite(packed).all():
-        raise ValueError(f"{name} must contain finite values.")
+    tolerance = _EIGENVALUE_RTOL * _tensor_scale(packed, name, 1.0)
     minimum = np.linalg.eigvalsh(packed[_MATRIX_INDEX])[0]
-    tolerance = 64.0 * np.finfo(float).eps * np.abs(packed).max(initial=1.0)
-    if positive_definite and minimum <= tolerance:
+    if name == "conductivity":
+        if minimum < -tolerance:
+            raise ValueError(f"{name} must be positive semidefinite.")
+    elif minimum <= tolerance:
         raise ValueError(f"{name} must be positive definite.")
-    if not positive_definite and minimum < -tolerance:
-        raise ValueError(f"{name} must be positive semidefinite.")
     return tuple(packed.tolist())
 
 
 def _compact(tensor: tuple[float, ...]):
+    if tensor[3:] != (0.0, 0.0, 0.0):
+        return tensor
     diagonal = tensor[:3]
-    if tensor[3:] == (0.0, 0.0, 0.0):
-        if diagonal[0] == diagonal[1] == diagonal[2]:
-            return diagonal[0]
-        return diagonal
-    return tensor
+    return diagonal[0] if diagonal[0] == diagonal[1] == diagonal[2] else diagonal
 
 
 @dataclass(frozen=True, init=False)
@@ -125,12 +140,9 @@ class Material:
             raise TypeError("Pass only one of permeability or mu_r.")
         eps = permittivity if epsilon_r is _UNSET else epsilon_r
         mu = permeability if mu_r is _UNSET else mu_r
-        epsilon = _tensor(1.0 if eps is _UNSET else eps, "permittivity")
-        magnetic = _tensor(1.0 if mu is _UNSET else mu, "permeability")
-        object.__setattr__(self, "_epsilon_r", epsilon)
-        object.__setattr__(self, "_mu_r", magnetic)
-        sigma = _tensor(conductivity, "conductivity", positive_definite=False)
-        object.__setattr__(self, "_conductivity", sigma)
+        object.__setattr__(self, "_epsilon_r", _tensor(eps, "permittivity"))
+        object.__setattr__(self, "_mu_r", _tensor(mu, "permeability"))
+        object.__setattr__(self, "_conductivity", _tensor(conductivity, "conductivity"))
 
     @property
     def permittivity(self):
@@ -192,14 +204,8 @@ class Material:
 
     def updated_copy(self, **changes):
         """Return a material with selected coefficients replaced."""
-        aliases = {"permittivity": "epsilon_r", "permeability": "mu_r"}
-        unknown = (
-            changes.keys() - aliases.keys() - set(aliases.values()) - {"conductivity"}
-        )
-        if unknown:
-            raise TypeError(f"Unknown Material field(s): {', '.join(sorted(unknown))}.")
-        for name, alias in aliases.items():
-            if alias not in changes:
-                changes.setdefault(name, getattr(self, name))
-        changes.setdefault("conductivity", self.conductivity)
+        _check_names(changes.keys(), _FIELDS, "Unknown Material field(s)", TypeError)
+        for name, alias in _RASTER_NAMES.items():
+            if name not in changes and alias not in changes:
+                changes[name] = getattr(self, name)
         return type(self)(**changes)

@@ -7,6 +7,8 @@ import numpy as np
 from beamz.design.dispersion import PoleResidue
 from beamz.devices._immutable import readonly_array
 
+_ELECTRIC = frozenset(("Ex", "Ey", "Ez"))
+
 
 @dataclass(frozen=True)
 class DispersiveInterface:
@@ -20,26 +22,19 @@ class DispersiveInterface:
         indices = np.asarray(self.indices, dtype=np.int64)
         fractions = np.asarray(self.fractions, dtype=float)
         normal = np.asarray(self.normal_squared, dtype=float)
-        if self.component not in {"Ex", "Ey", "Ez"}:
+        if self.component not in _ELECTRIC:
             raise ValueError("Interface component must be electric.")
-        if (
-            indices.ndim != 1
-            or np.any(indices < 0)
-            or len(np.unique(indices)) != len(indices)
-        ):
+        count = indices.size
+        if indices.ndim != 1 or np.any(indices < 0) or np.unique(indices).size != count:
             raise ValueError("Interface indices must be unique nonnegative integers.")
-        if (
-            fractions.shape != (len(self.materials), len(indices))
-            or normal.shape != indices.shape
-        ):
+        expected = (len(self.materials), count)
+        if fractions.shape != expected or normal.shape != indices.shape:
             raise ValueError("Interface arrays have incompatible shapes.")
-        if (
-            not np.isfinite(fractions).all()
-            or np.any(fractions < 0)
-            or not np.allclose(fractions.sum(axis=0), 1, atol=1e-8)
+        if not (fractions >= 0).all() or not np.allclose(
+            fractions.sum(axis=0), 1, atol=1e-8
         ):
             raise ValueError("Interface fractions must sum to one.")
-        if not np.isfinite(normal).all() or np.any((normal < 0) | (normal > 1)):
+        if not (normal.min(initial=0) >= 0 and normal.max(initial=1) <= 1):
             raise ValueError("Interface normal weights must be in [0,1].")
         if any(
             np.ndim(m.permittivity) or np.ndim(m.conductivity) or m.conductivity != 0
@@ -52,13 +47,11 @@ class DispersiveInterface:
             raise ValueError(
                 "A dispersive interface requires at least one pole-residue medium."
             )
-        for name, value in (
-            ("indices", indices),
-            ("fractions", fractions),
-            ("normal_squared", normal),
-        ):
-            object.__setattr__(self, name, readonly_array(value))
-        object.__setattr__(self, "materials", tuple(self.materials))
+        assign = object.__setattr__
+        assign(self, "indices", readonly_array(indices))
+        assign(self, "fractions", readonly_array(fractions))
+        assign(self, "normal_squared", readonly_array(normal))
+        assign(self, "materials", tuple(self.materials))
 
     def cache_spec(self):
         return (

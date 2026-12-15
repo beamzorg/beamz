@@ -97,8 +97,7 @@ def _radius(static, other, poles, family, dt, spacings, polarization) -> float:
     size = stop + 3 * edot
     r = slice(stop, size)
     slots = tuple(slice(start, start + 3) for start in range(6, stop, 3))
-    # Write explicit pole increments into their final matrix rows. Only the
-    # aggregate tensor increment and the implicit half-steps need scratch space.
+    # Write explicit pole increments into their final matrix rows.
     matrix = np.zeros((len(phase), size, size), dtype=complex)
     tensor_delta = np.zeros((len(phase), 3, size), dtype=complex)
     for pole, p, q in zip(poles, slots[:count], slots[count:], strict=True):
@@ -123,30 +122,28 @@ def _radius(static, other, poles, family, dt, spacings, polarization) -> float:
             if edot:
                 row[:, :, r] = _collocated(pole.edot_matrix, cos) * (step / (2 * c * d))
             tensor_delta += row
-    # E^{n+1} - E^n before the gyrotropic correction: the change every CCPR
-    # pole's implicit B term sees.
-    change = np.zeros_like(tensor_delta)
-    change[:, :, 0:3] = -(step**2) * solve @ curl @ other_m @ curl
-    change[:, :, 3:6] = step * solve @ curl
-    change -= solve @ tensor_delta
-    matrix[:, :3] = change
-    matrix[:, :3, :3] += eye
+    # Form the field increment in place. CCPR stores it before the identity
+    # and gyrotropic correction turn these rows into the updated field.
+    field = matrix[:, :3]
+    field[:, :, :3] = -(step**2) * solve @ curl @ other_m @ curl
+    field[:, :, 3:6] = step * solve @ curl
+    field -= solve @ tensor_delta
+    if edot:
+        matrix[:, r] = field
+    field[:, :, :3] += eye
     matrix[:, 3:6, :3] = -step * other_m @ curl
     matrix[:, 3:6, 3:6] = eye
     for pole, p in zip(poles, slots[:count], strict=True):
         if isinstance(pole, media_types.GyrotropicPole):
-            matrix[:, :3] -= plain @ matrix[:, p]
+            field -= plain @ matrix[:, p]
         elif edot:
-            matrix[:, p] += matrix[:, p, r] @ change
+            matrix[:, p] += matrix[:, p, r] @ matrix[:, r]
         matrix[:, p, p] += eye
-    if edot:
-        matrix[:, r, :] = change
     if polarization is not None:
         # In 2D the TE and TM systems decouple; keep the simulated one. The
         # family's own components are in-plane for E/TE and H/TM.
         in_plane = (polarization == "te") == (family == "E")
-        own = (0, 1) if in_plane else (2,)
-        other_axes = (2,) if in_plane else (0, 1)
+        own, other_axes = ((0, 1), (2,)) if in_plane else ((2,), (0, 1))
         keep = [*own, *(3 + a for a in other_axes)]
         keep.extend(start + axis for start in range(6, size, 3) for axis in own)
         matrix = matrix[:, *np.ix_(keep, keep)]

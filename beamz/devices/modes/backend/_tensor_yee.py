@@ -47,7 +47,7 @@ def _extend(count, weights=None):
     return _adjacent_nodes(sparse, count, right[:-1], left[1:]).T.tocsc()
 
 
-def _inverse_family(profiles, indices, tensors, grid, *, magnetic: bool):
+def _inverse_family(profiles, indices, tensors, weights, *, magnetic: bool):
     """Factor out the material and transverse sampling shared by all beta probes."""
     names = _H_COMPONENTS if magnetic else _E_COMPONENTS
     nz, ny = profiles[names[0]].shape
@@ -56,13 +56,12 @@ def _inverse_family(profiles, indices, tensors, grid, *, magnetic: bool):
         diagonal, cross = constitutive.magnetic_tensor_coefficients(tensors)
         if profiles["Hy"].shape != (nz, ny + 1) or profiles["Hz"].shape != (nz + 1, ny):
             raise ValueError("Tensor magnetic profiles do not share one cell aperture")
-        if grid is not None and profiles["Ex"].shape != (nz + 1, ny + 1):
+        if weights is not None and profiles["Ex"].shape != (nz + 1, ny + 1):
             raise ValueError("Tensor magnetic profiles do not match the node aperture")
         z, y, x = site
         site = z, y, min(int(x), np.asarray(cross).shape[2] - 1)
     else:
         diagonal, cross = constitutive.electric_tensor_coefficients(tensors)
-    weights = (None, None) if grid is None else transverse_metrics(indices, grid)[1]
     values = np.asarray(cross[site])
     if values.shape != (nz, ny, 3):
         kind = "cell" if magnetic else "node"
@@ -77,9 +76,10 @@ def _inverse_family(profiles, indices, tensors, grid, *, magnetic: bool):
 
     # Nodes and cells reverse the roles of the two interpolation operators.
     ey, ez = ny + int(magnetic), nz + int(magnetic)
+    wz, wy = weights or (None, None)
     expand = (
-        sparse.kron(sparse.eye(nz), _extend(ey, weights[1])),
-        sparse.kron(_extend(ez, weights[0]), sparse.eye(ny)),
+        sparse.kron(sparse.eye(nz), _extend(ey, wy)),
+        sparse.kron(_extend(ez, wz), sparse.eye(ny)),
     )
     shrink = (
         sparse.kron(sparse.eye(nz), _average(ey)),
@@ -89,14 +89,15 @@ def _inverse_family(profiles, indices, tensors, grid, *, magnetic: bool):
     xy, xz, yz = (sparse.diags(v.ravel()) for v in np.moveaxis(values, -1, 0))
     y_from_z = from_site[0] @ yz @ to_site[1]
     z_from_y = from_site[1] @ yz @ to_site[0]
+    y_from_x, z_from_x = from_site[0] @ xy, from_site[1] @ xz
 
     def at_beta(beta: float, spacing: float):
         normal = np.cos(0.5 * beta * spacing) * sparse.eye(nz * ny)
         return sparse.bmat(
             [
                 [direct[0], normal @ xy @ to_site[0], normal @ xz @ to_site[1]],
-                [from_site[0] @ xy @ normal, direct[1], y_from_z],
-                [from_site[1] @ xz @ normal, z_from_y, direct[2]],
+                [y_from_x @ normal, direct[1], y_from_z],
+                [z_from_x @ normal, z_from_y, direct[2]],
             ],
             format="csc",
         )
@@ -106,7 +107,8 @@ def _inverse_family(profiles, indices, tensors, grid, *, magnetic: bool):
 
 def inverse_operator(profiles, indices, tensors, *, beta, spacing, grid=None):
     """Assemble E <- inverse-epsilon curl(H) on an x-normal cross section."""
-    return _inverse_family(profiles, indices, tensors, grid, magnetic=False)(
+    _, weights = transverse_metrics(indices, grid)
+    return _inverse_family(profiles, indices, tensors, weights, magnetic=False)(
         beta, spacing
     )
 
@@ -119,7 +121,8 @@ def inverse_magnetic_operator(profiles, indices, tensors, *, beta, spacing, grid
     centers by transverse node-to-cell averaging, and return with the
     cell-to-node extension used by the propagation.
     """
-    return _inverse_family(profiles, indices, tensors, grid, magnetic=True)(
+    _, weights = transverse_metrics(indices, grid)
+    return _inverse_family(profiles, indices, tensors, weights, magnetic=True)(
         beta, spacing
     )
 
@@ -148,14 +151,14 @@ def refine_tensor_mode(
     omega_d = _discrete_frequency(omega, dt)
     target = (omega_d / LIGHT_SPEED) ** 2
     sign = float(direction_sign)
-    metrics = None if grid is None else transverse_metrics(indices, grid)[0]
+    metrics, weights = transverse_metrics(indices, grid)
 
     base_e, base_h, e_beta, h_beta = _yee_curl_operators(
         sparse, profiles, resolution=spacing, delta=0.0, transverse_metrics=metrics
     )
-    epsilon = _inverse_family(profiles, indices, tensors, grid, magnetic=False)
+    epsilon = _inverse_family(profiles, indices, tensors, weights, magnetic=False)
     mu = (
-        _inverse_family(profiles, indices, magnetic_tensors, grid, magnetic=True)
+        _inverse_family(profiles, indices, magnetic_tensors, weights, magnetic=True)
         if magnetic_tensors
         else None
     )

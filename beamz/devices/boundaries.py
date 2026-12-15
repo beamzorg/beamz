@@ -23,21 +23,21 @@ def _normalize_absorber(spec: PML | Absorber) -> None:
         value = getattr(spec, name)
         if value is not None:
             value = float(value)
-            if not np.isfinite(value) or value < 0:
+            if not 0 <= value < np.inf:
                 raise ValueError(f"{name} must be non-negative and finite.")
             object.__setattr__(spec, name, value)
     kappa = float(spec.kappa_max)
-    if not np.isfinite(kappa) or kappa < 1:
+    if not 1 <= kappa < np.inf:
         raise ValueError("kappa_max must be finite and at least 1.")
     order = float(spec.m)
-    if not np.isfinite(order) or order < 1 or not order.is_integer():
+    if order < 1 or not order.is_integer():
         raise ValueError("m must be a positive integer.")
     target = float(spec.target_reflection)
     if not 0 < target < 1:
         raise ValueError("target_reflection must lie strictly between 0 and 1.")
     if isinstance(spec, Absorber) or spec.thickness is not None:
         thickness = float(cast(float, spec.thickness))
-        if not np.isfinite(thickness) or thickness < 0:
+        if not 0 <= thickness < np.inf:
             raise ValueError(
                 f"{type(spec).__name__} thickness must be a non-negative finite value."
             )
@@ -56,7 +56,7 @@ def _selection(
         return "all"
     if isinstance(values, set):
         values = tuple(sorted(values))
-    if not isinstance(values, (list, tuple)):
+    elif not isinstance(values, (list, tuple)):
         values = (values,)
     normalized = tuple(str(item).lower() for item in values)
     if invalid := set(normalized).difference(allowed):
@@ -75,8 +75,7 @@ def edges_for_dimension(edges: BoundaryEdges, is_3d: bool) -> tuple[str, ...]:
     if edges == "all":
         return allowed
     resolved = tuple(edges)
-    invalid = set(resolved).difference(allowed)
-    if invalid:
+    if invalid := set(resolved).difference(allowed):
         raise ValueError(
             f"Boundary edges {sorted(invalid)} are only available in 3D simulations."
         )
@@ -281,6 +280,9 @@ class Periodic(_BoundarySpec):
             raise ValueError("Periodic axes must be unique.")
         object.__setattr__(self, "axes", normalized)
 
+    def _selected_axes(self, active):
+        return active if self.axes == "all" else self.axes
+
 
 @dataclass(frozen=True, slots=True)
 class Bloch(Periodic):
@@ -296,10 +298,8 @@ class Bloch(Periodic):
     def __post_init__(self) -> None:
         Periodic.__post_init__(self)
         vector = _wavevector(self.wavevector, "Bloch wavevector")
-        selected = _AXES if self.axes == "all" else self.axes
-        if any(
-            k and axis not in selected for axis, k in zip(_AXES, vector, strict=True)
-        ):
+        selected = self._selected_axes(_AXES)
+        if any(k and _AXES[i] not in selected for i, k in enumerate(vector)):
             raise ValueError("Bloch wavevector must be zero outside its selected axes.")
         object.__setattr__(self, "wavevector", vector)
 
@@ -315,14 +315,14 @@ def bloch_wavevector(boundaries, *, is_3d: bool, plane_2d: str = "xy"):
         if not isinstance(boundary, Periodic):
             continue
         vector = boundary.wavevector if isinstance(boundary, Bloch) else (0.0,) * 3
-        for axis in active if boundary.axes == "all" else boundary.axes:
+        for axis in boundary._selected_axes(active):
             k = vector[_AXES.index(axis)]
             if axis in owners and owners[axis] != k:
                 raise ValueError(
                     f"Conflicting periodic/Bloch wavevectors on axis {axis}."
                 )
             owners[axis] = k
-        if any(vector[_AXES.index(axis)] != 0 for axis in _AXES if axis not in active):
+        if any(k and _AXES[i] not in active for i, k in enumerate(vector)):
             raise ValueError("Bloch wavevector must be zero on inactive physical axes.")
     return tuple(owners.get(axis, 0.0) for axis in _AXES)
 
@@ -331,14 +331,11 @@ def bloch_storage_phases(boundaries, geometry, *, is_3d, plane_2d="xy"):
     """Compile forward seam phases in canonical storage-axis order."""
     vector = bloch_wavevector(boundaries, is_3d=is_3d, plane_2d=plane_2d)
     physical = active_physical_axes(is_3d, plane_2d)
-    phases = []
-    for axis, grid_axis in zip(physical, _AXES, strict=False):
+    phases: list[complex | float] = [1.0] * len(physical)
+    for i, axis in enumerate(physical):
         k = vector[_AXES.index(axis)]
-        phases.append(
-            complex(np.exp(1j * k * np.ptp(geometry.axis_edges(grid_axis))))
-            if k
-            else 1.0
-        )
+        if k:
+            phases[i] = complex(np.exp(1j * k * np.ptp(geometry.axis_edges(_AXES[i]))))
     return tuple(reversed(phases))
 
 
@@ -356,20 +353,18 @@ def periodic_storage_axes(
     boundaries, *, is_3d: bool, plane_2d: str = "xy"
 ) -> frozenset[int]:
     """Resolve periodic physical axes to canonical array-axis indices."""
-    physical = active_physical_axes(bool(is_3d), plane_2d)
-    requested: set[str] = set()
-    for boundary in normalize_boundaries(boundaries):
-        if not isinstance(boundary, Periodic):
-            continue
-        requested.update(physical if boundary.axes == "all" else boundary.axes)
-    inactive = requested.difference(physical)
-    if inactive:
+    storage = active_physical_axes(bool(is_3d), plane_2d)[::-1]
+    requested = {
+        axis
+        for boundary in normalize_boundaries(boundaries)
+        if isinstance(boundary, Periodic)
+        for axis in boundary._selected_axes(storage)
+    }
+    if inactive := requested.difference(storage):
         raise ValueError(
             f"Periodic axes {sorted(inactive)} are not active in a {plane_2d} simulation."
         )
-    return frozenset(
-        i for i, axis in enumerate(reversed(physical)) if axis in requested
-    )
+    return frozenset(map(storage.index, requested))
 
 
 def validate_boundary_compatibility(
@@ -382,15 +377,12 @@ def validate_boundary_compatibility(
     if not periodic:
         return
     storage = "zyx" if is_3d else "yx"
-    periodic_edges = {edge for axis in periodic for edge in _AXIS_FACES[storage[axis]]}
-    conflicts = {
-        face
-        for boundary in normalized
-        if isinstance(boundary, _Wall)
-        for face in edges_for_dimension(boundary.edges, is_3d)
-        if face in periodic_edges
-    }
-    if conflicts:
+    periodic_edges = {edge for i in periodic for edge in _AXIS_FACES[storage[i]]}
+    walls = set()
+    for boundary in normalized:
+        if isinstance(boundary, _Wall):
+            walls.update(edges_for_dimension(boundary.edges, is_3d))
+    if conflicts := periodic_edges & walls:
         raise ValueError(
             "Periodic axes cannot also use PEC, PML, or Absorber faces; "
             f"conflicting edges: {sorted(conflicts)}."

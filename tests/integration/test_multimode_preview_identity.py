@@ -7,9 +7,11 @@ import numpy as np
 import pytest
 
 import beamz as bz
+from beamz.analysis import mode_projection, sparameters
+from beamz.analysis.data import analysis_data
 from beamz.design.discretization import MaterialGrid
 from beamz.design.grid import RectilinearGrid
-from beamz.devices.modes import discrete
+from beamz.devices.modes import discrete, plane
 from beamz.devices.modes._sampling import collocate_result
 from beamz.devices.modes.plane import solve_mode_plane_3d
 
@@ -239,6 +241,51 @@ def test_unrestricted_preview_retains_radiation_candidates_for_inspection(
     )
 
 
+def test_single_basis_sweep_reuses_one_overlap_system(preview_fixture):
+    sim, source = preview_fixture(num_modes=2, confinement=0.5)
+    freqs = source.frequency * np.array([1.02, 1, 0.98])
+    monitor = bz.ModeMonitor(
+        center=source.center,
+        size=source.size,
+        freqs=freqs,
+        name="sweep",
+        mode_spec=source.mode_spec,
+    )
+    result = sim.updated_copy(monitors=[monitor]).run(backend="jax", progress=False)
+    data = analysis_data(result, "sweep")
+    rng = np.random.default_rng(411)
+    # The short run gives the physical sampling plane. Exercise nonzero complex
+    # spectra independently of the source's turn-on time.
+    data = replace(
+        data,
+        fields={
+            name: rng.normal(size=v.shape) + 1j * rng.normal(size=v.shape)
+            for name, v in data.fields.items()
+        },
+    )
+    ports = mode_projection._monitor_ports(monitor, "sweep", source.mode_spec)
+    with patch.object(
+        mode_projection, "_coupled_system", wraps=mode_projection._coupled_system
+    ) as build:
+        actual = sparameters._extract_port_waves_dft(
+            data, ports, freqs, mode_strategy="single"
+        )
+    assert build.call_count == 1
+    # Compare against projecting each frequency independently with the same basis.
+    projections = sparameters._projection_group(data, ports, source.frequency, {})
+    fields = sparameters._projection_samples(data, projections[0], freqs, {})
+    for i in range(len(freqs)):
+        frame = {name: samples[i] for name, samples in fields.items()}
+        expected, *_ = mode_projection._project_modal_coefficients_3d_group(
+            frame, projections
+        )
+        for port, (plus, minus) in zip(ports, expected, strict=True):
+            np.testing.assert_allclose(actual[port.name]["a_plus"][i], plus, atol=1e-14)
+            np.testing.assert_allclose(
+                actual[port.name]["a_minus"][i], minus, atol=1e-14
+            )
+
+
 @pytest.mark.parametrize("padding", [None, (2, 4)])
 @pytest.mark.parametrize("axis,direction", [("x", "+"), ("y", "-")])
 def test_preview_launch_and_projection_share_the_mode_family(
@@ -295,8 +342,14 @@ def test_preview_launch_and_projection_share_the_mode_family(
         projected.append(mode)
         return mode
 
-    with patch("beamz.analysis.mode_projection.solve_mode_plane_3d", projection):
+    with (
+        patch("beamz.analysis.mode_projection.solve_mode_plane_3d", projection),
+        patch.object(
+            plane, "_prepare_mode_plane_3d", wraps=plane._prepare_mode_plane_3d
+        ) as prepare,
+    ):
         result.mode("review")
+    assert prepare.call_count == 1
     assert len(projected) == 3
     for mode in projected:
         assert (

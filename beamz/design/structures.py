@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from itertools import pairwise
+from itertools import chain, pairwise, repeat
+from math import isfinite as _isfinite
 from typing import Any
 
 import numpy as np
@@ -12,17 +13,21 @@ DEFAULT_COLOR = "#6699cc"
 
 
 def _position(value, z=None):
-    values = tuple(value)
-    if len(values) == 2:
-        values = (*values, 0.0)
-    if len(values) != 3:
+    coords = tuple(value)
+    if len(coords) not in (2, 3):
         raise ValueError("Position must be (x,y) or (x,y,z)")
-    if z is not None:
-        values = (values[0], values[1], z)
-    result = tuple(float(v) for v in values)
-    if not all(np.isfinite(result)):
+    if z is None:
+        z = coords[2] if len(coords) == 3 else 0.0
+    result = float(coords[0]), float(coords[1]), float(z)
+    if not all(map(_isfinite, result)):
         raise ValueError(f"Position must be finite, got {value!r}")
     return result
+
+
+def _box_corner(center, size, scale: float) -> tuple[float, float, float]:
+    x, y, z = center
+    dx, dy, dz = size
+    return x + scale * dx, y + scale * dy, z + scale * dz
 
 
 def _vertices(values, z=0.0, *, ccw=True):
@@ -32,11 +37,12 @@ def _vertices(values, z=0.0, *, ccw=True):
             vertex = (*vertex, z)
         if len(vertex) != 3:
             raise ValueError(f"Vertex must have 2 or 3 coordinates, got {len(vertex)}")
-        result.append(tuple(map(float, vertex)))
+        x, y, height = vertex
+        result.append((float(x), float(y), float(height)))
     if ccw and len(result) >= 3:
         area = sum(
             left[0] * right[1] - right[0] * left[1]
-            for left, right in pairwise((*result, result[0]))
+            for left, right in pairwise(chain(result, (result[0],)))
         )
         if area < 0:
             result.reverse()
@@ -56,8 +62,7 @@ def _outline(shape):
 
 def _positive(name, value, *, allow_zero=False):
     value = float(value)
-    valid = np.isfinite(value) and (value >= 0.0 if allow_zero else value > 0.0)
-    if not valid:
+    if not (_isfinite(value) and (value >= 0.0 if allow_zero else value > 0.0)):
         qualifier = "non-negative" if allow_zero else "positive"
         raise ValueError(f"{name} must be finite and {qualifier}, got {value}")
     return value
@@ -133,7 +138,7 @@ class PlanarStructure(Structure):
     def _transform(self, transform, *, depth: float) -> Polygon:
         return Polygon(
             vertices=transform(self.vertices),
-            interiors=tuple(transform(p) if p else () for p in self.interiors),
+            interiors=(transform(p) if p else () for p in self.interiors),
             material=self.material,
             color=self.color,
             optimize=self.optimize,
@@ -165,24 +170,27 @@ class PlanarStructure(Structure):
     def rotate(self, angle, axis="z", point=None):
         if not self.vertices:
             return self
-        cx, cy, cz = _path_center(self.vertices) if point is None else _position(point)
+        center = _path_center(self.vertices) if point is None else _position(point)
         radians = np.radians(float(angle))
         c, s = np.cos(radians), np.sin(radians)
+        # In ascending coordinate order only the xz plane reverses orientation.
+        if axis == "z":
+            i, j = 0, 1
+        elif axis == "x":
+            i, j = 1, 2
+        elif axis == "y":
+            i, j, s = 0, 2, -s
+        else:
+            raise ValueError(
+                f"Invalid rotation axis {axis!r}; expected 'x', 'y', or 'z'."
+            )
 
-        def rotated(path: tuple) -> tuple:
-            x, y, z = np.asarray(path).T
-            dx, dy, dz = x - cx, y - cy, z - cz
-            if axis == "z":
-                x, y = cx + dx * c - dy * s, cy + dx * s + dy * c
-            elif axis == "x":
-                y, z = cy + dy * c - dz * s, cz + dy * s + dz * c
-            elif axis == "y":
-                x, z = cx + dx * c + dz * s, cz - dx * s + dz * c
-            else:
-                raise ValueError(
-                    f"Invalid rotation axis {axis!r}; expected 'x', 'y', or 'z'."
-                )
-            return tuple(zip(x, y, z, strict=True))
+        def rotated(path: tuple) -> list:
+            points = np.array(path, dtype=float, copy=True)
+            dx, dy = points[:, i] - center[i], points[:, j] - center[j]
+            points[:, i] = center[i] + dx * c - dy * s
+            points[:, j] = center[j] + dx * s + dy * c
+            return points.tolist()
 
         return self._transform(rotated, depth=self.depth)
 
@@ -204,19 +212,19 @@ class Polygon(PlanarStructure):
         object.__setattr__(self, "z", z)
         self._normalize_depth(0.0 if self.depth is None else self.depth)
         object.__setattr__(self, "vertices", _vertices(self.vertices, z))
-        holes = (_vertices(path, z, ccw=False) for path in self.interiors or ())
-        object.__setattr__(self, "interiors", tuple(holes))
+        holes = tuple(_vertices(path, z, ccw=False) for path in self.interiors or ())
+        object.__setattr__(self, "interiors", holes)
         _normalize_common(self)
 
     def shift(self, x, y, z=0):
         dx, dy, dz = float(x), float(y), float(z)
 
         def shifted(path):
-            return tuple((vx + dx, vy + dy, vz + dz) for vx, vy, vz in path)
+            return ((vx + dx, vy + dy, vz + dz) for vx, vy, vz in path)
 
         return self.updated_copy(
             vertices=shifted(self.vertices),
-            interiors=tuple(map(shifted, self.interiors)),
+            interiors=map(shifted, self.interiors),
             z=self.z + dz,
         )
 
@@ -258,12 +266,19 @@ class Rectangle(PlanarStructure):
 def _arc(position: tuple, radius: float, theta: np.ndarray) -> tuple:
     x, y, z = position
     xs, ys = x + radius * np.cos(theta), y + radius * np.sin(theta)
-    return tuple((px, py, z) for px, py in zip(xs, ys, strict=True))
+    return tuple(zip(xs, ys, repeat(z, len(xs)), strict=True))
 
 
-def _circle_angles(points: int) -> np.ndarray:
-    if points < 3:
-        raise ValueError(f"points must be at least 3, got {points}")
+def _arc_angles(shape) -> np.ndarray:
+    points = int(shape.points)
+    object.__setattr__(shape, "points", points)
+    minimum = 2 if isinstance(shape, CircularBend) else 3
+    if points < minimum:
+        raise ValueError(f"points must be at least {minimum}, got {points}")
+    if isinstance(shape, CircularBend):
+        return np.linspace(0.0, np.radians(float(shape.angle)), points) + np.radians(
+            float(shape.rotation)
+        )
     return np.linspace(0.0, 2.0 * np.pi, points, endpoint=False)
 
 
@@ -284,8 +299,7 @@ class Circle(PlanarStructure):
 
     def __post_init__(self):
         self._normalize_profile("radius")
-        object.__setattr__(self, "points", int(self.points))
-        vertices = _arc(self.position, self.radius, _circle_angles(self.points))
+        vertices = _arc(self.position, self.radius, _arc_angles(self))
         object.__setattr__(self, "vertices", vertices)
 
     def scale(self, s_x, s_y=None, s_z=None):
@@ -298,21 +312,28 @@ class Circle(PlanarStructure):
         return diameter, diameter, self.depth or None
 
 
+@dataclass(frozen=True, eq=False, slots=True, init=False)
 class _AnnularStructure(PlanarStructure):
     """Shared operations for shapes described by inner and outer radii."""
 
-    __slots__ = ()
-    inner_radius: float
-    outer_radius: float
-    points: int
+    position: Any = (0.0, 0.0)
+    inner_radius: float = 1.0
+    outer_radius: float = 2.0
 
-    def _normalize_annulus(self) -> None:
+    def __post_init__(self):
         self._normalize_profile("inner_radius", "outer_radius")
         if self.outer_radius <= self.inner_radius:
             raise ValueError(
                 f"outer_radius ({self.outer_radius}) must be greater than inner_radius ({self.inner_radius})"
             )
-        object.__setattr__(self, "points", int(self.points))
+        theta = _arc_angles(self)
+        outer = _arc(self.position, self.outer_radius, theta)
+        inner = _arc(self.position, self.inner_radius, theta[::-1])
+        if isinstance(self, CircularBend):
+            object.__setattr__(self, "vertices", outer + inner)
+        else:
+            object.__setattr__(self, "vertices", outer)
+            object.__setattr__(self, "interiors", (inner,))
 
     def scale(self, s_x, s_y=None, s_z=None):
         if s_y is not None and not np.isclose(float(s_x), float(s_y)):
@@ -329,9 +350,6 @@ class _AnnularStructure(PlanarStructure):
 
 @dataclass(frozen=True, eq=False, slots=True)
 class Ring(_AnnularStructure):
-    position: Any = (0.0, 0.0)
-    inner_radius: float = 1.0
-    outer_radius: float = 2.0
     material: Any = None
     color: str = field(default=DEFAULT_COLOR, metadata={"beamz_cache": False})
     optimize: bool = False
@@ -343,21 +361,9 @@ class Ring(_AnnularStructure):
     vertices: tuple = field(init=False)
     interiors: tuple = field(init=False)
 
-    def __post_init__(self):
-        self._normalize_annulus()
-        theta = _circle_angles(self.points)
-        object.__setattr__(
-            self, "vertices", _arc(self.position, self.outer_radius, theta)
-        )
-        hole = _arc(self.position, self.inner_radius, theta[::-1])
-        object.__setattr__(self, "interiors", (hole,))
-
 
 @dataclass(frozen=True, eq=False, slots=True)
 class CircularBend(_AnnularStructure):
-    position: Any = (0.0, 0.0)
-    inner_radius: float = 1.0
-    outer_radius: float = 2.0
     angle: float = 90.0
     rotation: float = 0.0
     material: Any = None
@@ -371,17 +377,6 @@ class CircularBend(_AnnularStructure):
     vertices: tuple = field(init=False)
     interiors: tuple = field(init=False, default=())
 
-    def __post_init__(self):
-        self._normalize_annulus()
-        if self.points < 2:
-            raise ValueError(f"points must be at least 2, got {self.points}")
-        theta = np.linspace(
-            0.0, np.radians(float(self.angle)), self.points
-        ) + np.radians(float(self.rotation))
-        outer = _arc(self.position, self.outer_radius, theta)
-        inner = _arc(self.position, self.inner_radius, theta[::-1])
-        object.__setattr__(self, "vertices", outer + inner)
-
     @property
     def color(self):
         return DEFAULT_COLOR if self.facecolor is None else str(self.facecolor)
@@ -392,9 +387,7 @@ class CircularBend(_AnnularStructure):
         return Structure.updated_copy(self, **changes)
 
     def rotate(self, angle, axis="z", point=None):
-        if axis == "z" and (
-            point is None or tuple(_position(point)) == tuple(self.position)
-        ):
+        if axis == "z" and (point is None or _position(point) == self.position):
             return self.updated_copy(rotation=(self.rotation + float(angle)) % 360.0)
         return PlanarStructure.rotate(self, angle, axis, point)
 
@@ -444,46 +437,42 @@ class Box(Structure):
             size = (*size, 0.0)
         if len(size) != 3:
             raise ValueError("Box center and size must be 2D or 3D coordinate tuples.")
-        size = tuple(float(value) for value in size)
-        if any(np.isnan(value) or value < 0.0 for value in size):
+        size = tuple(map(float, size))
+        if not all(value >= 0.0 for value in size):
             raise ValueError(f"Box sizes must be non-negative, got {size!r}.")
         object.__setattr__(self, "center", center)
         object.__setattr__(self, "size", size)
         _normalize_common(self)
 
-    @property
-    def lower(self):
-        return tuple(c - 0.5 * s for c, s in zip(self.center, self.size, strict=True))
-
-    @property
-    def upper(self):
-        return tuple(c + 0.5 * s for c, s in zip(self.center, self.size, strict=True))
-
+    lower = property(lambda self: _box_corner(self.center, self.size, -0.5))
+    upper = property(lambda self: _box_corner(self.center, self.size, 0.5))
     position = property(lambda self: self.lower)
     width = property(lambda self: self.size[0])
     height = property(lambda self: self.size[1])
     depth = property(lambda self: self.size[2])
     is_3d = property(lambda self: bool(self.size[2] != 0.0))
 
+    def _offset_center(self, offset):
+        return tuple(c + d for c, d in zip(self.center, offset, strict=True))
+
     def shifted(self, offset):
-        return self.updated_copy(
-            center=tuple(c + d for c, d in zip(self.center, offset, strict=True))
-        )
+        return self.updated_copy(center=self._offset_center(offset))
 
     def shift(self, x, y, z=0):
         return self.shifted((float(x), float(y), float(z)))
 
     def to_rectangle(self, offset=(0.0, 0.0, 0.0), material=None):
-        shifted = self.shifted(offset)
-        if not all(np.isfinite(value) for value in (*shifted.lower, *shifted.size)):
+        center = _position(self._offset_center(offset))
+        lower = _box_corner(center, self.size, -0.5)
+        if not all(map(_isfinite, lower)):
             raise ValueError(
                 "Infinite Box sizes must be clipped by Simulation(domain=...) before rasterization."
             )
         return Rectangle(
-            position=shifted.lower,
-            width=max(shifted.width, np.finfo(float).eps),
-            height=max(shifted.height, np.finfo(float).eps),
-            depth=max(shifted.depth, 0.0),
+            position=lower,
+            width=max(self.width, np.finfo(float).eps),
+            height=max(self.height, np.finfo(float).eps),
+            depth=self.depth,
             material=self.material if material is None else material,
         )
 
@@ -525,5 +514,4 @@ class Sphere(Structure):
         return self.updated_copy(radius=self.radius * float(s_x))
 
     def _mesh_feature_sizes(self):
-        diameter = 2.0 * self.radius
-        return diameter, diameter, diameter
+        return (self.depth,) * 3

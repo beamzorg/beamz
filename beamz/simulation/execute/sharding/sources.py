@@ -11,11 +11,10 @@ from .exchange import MESH_AXIS, field_spec, mask_axis, shard_map
 
 def _clamped_starts(value, group):
     # slice.indices resolves negative positions and clips each origin to the field.
-    bounds = tuple(zip(value.shape, group.max_sizes, strict=True))
     return tuple(
         tuple(
             min(slice(i, None).indices(n)[0], n - width)
-            for i, (n, width) in zip(row, bounds, strict=True)
+            for i, n, width in zip(row, value.shape, group.max_sizes, strict=True)
         )
         for row in group.starts_tuple
     )
@@ -32,10 +31,8 @@ def requires_local_injection(value, group, plan):
     axis = plan.layout.axis
     extent = value.shape[axis] // plan.layout.num_devices
     width = group.max_sizes[axis]
-    return any(
-        start[axis] // extent != (start[axis] + width - 1) // extent
-        for start in _clamped_starts(value, group)
-    )
+    starts = (row[axis] for row in _clamped_starts(value, group))
+    return any(start // extent != (start + width - 1) // extent for start in starts)
 
 
 def sources_are_interior(state, batches, plan):
@@ -79,8 +76,7 @@ def apply_batched_slabs(value, abs_step, group, plan):
             scaled = patch * waveforms[source, safe_step]
             addition = jnp.asarray(mask_axis(scaled, valid, axis), dtype=local.dtype)
             target = tuple(
-                jnp.asarray(local_start if d == axis else i, dtype=jnp.int32)
-                for d, i in enumerate(start)
+                jnp.int32(local_start if d == axis else i) for d, i in enumerate(start)
             )
             if local.size > 2**31 - 1:
                 # Keep multidimensional indexing when a flat FP32-mode JAX
@@ -90,14 +86,10 @@ def apply_batched_slabs(value, abs_step, group, plan):
                 continue
             # Flat scatter avoids XLA transposing the entire shard for thin patches.
             offsets = jnp.indices(addition.shape, dtype=jnp.int32, sparse=True)
-            indices = tuple(t + d for t, d in zip(target, offsets, strict=True))
-            flat_indices = jnp.ravel_multi_index(indices, local.shape, mode="clip")
-            local = (
-                local.reshape(-1)
-                .at[flat_indices.reshape(-1)]
-                .add(addition.reshape(-1), unique_indices=True)
-                .reshape(local.shape)
-            )
+            coords = tuple(t + d for t, d in zip(target, offsets, strict=True))
+            indices = jnp.ravel_multi_index(coords, local.shape, mode="clip")
+            flat = local.ravel().at[indices.ravel()]
+            local = flat.add(addition.ravel(), unique_indices=True).reshape(local.shape)
         return local
 
     return inject(value, abs_step, group.coeffs, group.waveforms)

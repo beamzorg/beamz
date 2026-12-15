@@ -6,6 +6,7 @@ import jax
 import jax.numpy as jnp
 from jax.scipy.signal import convolve2d
 
+from ._validation import _pin_density
 from .projections import project_density, smoothed_heaviside  # noqa: F401
 
 _TRANSFORM_STATIC_ARGS = (
@@ -144,12 +145,7 @@ def masked_morphological_filter(
 
 def apply_fixed_density(density, fixed_solid=None, fixed_void=None):
     """Apply hard material constraints with zero gradients at fixed cells."""
-    density = jnp.asarray(density)
-    if fixed_solid is not None:
-        density = jnp.where(fixed_solid, 1.0, density)
-    if fixed_void is not None:
-        density = jnp.where(fixed_void, 0.0, density)
-    return density
+    return _pin_density(jnp.asarray(density), fixed_solid, fixed_void, jnp)
 
 
 @partial(jax.jit, static_argnames=_TRANSFORM_STATIC_ARGS)
@@ -229,20 +225,9 @@ def compute_parameter_gradient_vjp(
     Supports both morphological and conic filters with hard boundary masking (literature-standard).
     """
 
-    transform = partial(
-        transform_density,
-        mask=mask,
-        beta=beta,
-        eta=eta,
-        radius=radius,
-        filter_type=filter_type,
-        morphology_operation=morphology_operation,
-        morphology_tau=morphology_tau,
-        fixed_structure_mask=fixed_structure_mask,
-        projection_type=projection_type,
-        ssp_smoothing_radius=ssp_smoothing_radius,
-        fixed_solid=fixed_solid,
-        fixed_void=fixed_void,
-    )
-    _, pullback = jax.vjp(transform, density)
+    return _density_vjp(**locals())
+
+
+def _density_vjp(density, grad_physical, **options):
+    _, pullback = jax.vjp(partial(transform_density, **options), density)
     return pullback(grad_physical)[0]

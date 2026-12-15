@@ -25,6 +25,25 @@ Layer = tuple[int, int]
 
 
 @dataclass(frozen=True, slots=True)
+class _ImportView:
+    bounds: tuple[Sequence[float], Sequence[float]] | None
+    padding: tuple[float, float]
+    port_overlap: float
+    validate_source: bool = False
+
+    def __post_init__(self):
+        if self.bounds is not None:
+            from .raster.importers.gdsfactory import _validate_bounds
+
+            if any(self.padding):
+                raise ValueError(
+                    "Choose bounds or padding, not both; "
+                    "use zero padding with explicit bounds."
+                )
+            object.__setattr__(self, "bounds", _validate_bounds(self.bounds))
+
+
+@dataclass(frozen=True, slots=True)
 class _ImportSource:
     render: Callable[..., tuple[Design, tuple[Port, ...], tuple, tuple]]
     bounds: Any
@@ -78,15 +97,14 @@ def _gdsfactory(*, activate_pdk=True):
             "GDS support requires BeamZ's optional layout dependency. "
             "Install it with `pip install beamz[gds]`."
         ) from exc
-    if not activate_pdk:
-        return gf
-    try:
-        gf.get_active_pdk()
-    except ValueError:
-        generic_pdk = getattr(getattr(gf, "gpdk", None), "get_generic_pdk", None)
-        if generic_pdk is None:
-            raise
-        generic_pdk().activate()
+    if activate_pdk:
+        try:
+            gf.get_active_pdk()
+        except ValueError:
+            generic_pdk = getattr(getattr(gf, "gpdk", None), "get_generic_pdk", None)
+            if generic_pdk is None:
+                raise
+            generic_pdk().activate()
     return gf
 
 
@@ -105,10 +123,9 @@ def _polygons_on_layer(component: Any, layer: Layer) -> tuple[np.ndarray, ...]:
         for points in polygons_by_layer.get(tuple(layer), ())
     )
     if not polygons:
-        available = sorted(polygons_by_layer)
         raise ValueError(
             f"Layer {tuple(layer)} is absent from component {component.name!r}; "
-            f"available layers: {available}."
+            f"available layers: {sorted(polygons_by_layer)}."
         )
     return polygons
 
@@ -145,24 +162,22 @@ def _component_ports(component: Any) -> tuple[_PortDatum, ...]:
         orientation = float(port.orientation) % 360.0
         if not np.isfinite(orientation):
             raise ValueError(f"Port {port.name!r} orientation must be finite.")
-        rounded = int(round(orientation / 90.0) * 90) % 360
-        if abs((orientation - rounded + 180) % 360 - 180) > 1e-6:
+        quadrant = round(orientation / 90.0) % 4
+        if abs((orientation - 90 * quadrant + 180) % 360 - 180) > 1e-6:
             raise ValueError(
                 f"Port {port.name!r} has unsupported orientation {orientation}; "
                 "BeamZ requires axis-aligned ports."
             )
         info = component.kcl.layout.get_info(port.layer)
-        center_um = getattr(port, "dcenter", port.center)
-        width_um = getattr(port, "dwidth", port.width)
-        center = (float(center_um[0]) * µm, float(center_um[1]) * µm)
+        center = getattr(port, "dcenter", port.center)
         ports.append(
             _PortDatum(
                 str(port.name),
                 (info.layer, info.datatype),
-                center,
-                float(width_um) * µm,
-                0 if rounded in (0, 180) else 1,
-                "+" if rounded in (180, 270) else "-",
+                (float(center[0]) * µm, float(center[1]) * µm),
+                float(getattr(port, "dwidth", port.width)) * µm,
+                quadrant % 2,
+                "-" if quadrant < 2 else "+",
             )
         )
     return tuple(ports)
@@ -178,46 +193,29 @@ def _extend_stack_polygon(polygon, ports, bounds):
     from shapely.ops import unary_union
 
     area = polygon._area()
+    limits = area.bounds
     additions = [area]
     for port in ports:
         i = port.axis
         plane = port.center[i] + bounds[0][i]
         edge = bounds[0 if port.direction == "+" else 1][i]
-        if plane == edge or not area.bounds[i] <= plane <= area.bounds[i + 2]:
+        if plane == edge or not limits[i] <= plane <= limits[i + 2]:
             continue
         # Intersect at the actual port datum so extensions never bridge gaps.
-        start, stop = sorted((plane, edge))
+        span = sorted((plane, edge))
         line = LineString([(plane, p[1]) if i == 0 else (p[0], plane) for p in bounds])
         section = area.intersection(line)
         for part in getattr(section, "geoms", (section,)):
             if part.geom_type == "LineString" and not part.is_empty:
-                low, high = part.bounds[1 - i :: 2]
+                rectangle = list(part.bounds)
+                low, high = rectangle[1 - i :: 2]
                 if high > low:
-                    additions.append(
-                        box(start, low, stop, high)
-                        if i == 0
-                        else box(low, start, high, stop)
-                    )
+                    rectangle[i::2] = span
+                    additions.append(box(*rectangle))
     return polygon._from_area(unary_union(additions))
 
 
-def _import_stack(
-    levels,
-    ports,
-    *,
-    material_map,
-    bounds,
-    port_levels,
-    padding,
-    extend_ports,
-    port_overlap,
-    unify,
-):
-    from .raster.importers.gdsfactory import _resolve_levels
-
-    groups, report, bounds = _resolve_levels(
-        levels, material_map=material_map, bounds=bounds, padding=padding
-    )
+def _stack_ports(ports, port_levels, groups, bounds):
     origin = bounds[0]
     extent = np.subtract(bounds[1], origin)
     ports = tuple(port.local(origin) for port in ports)
@@ -247,6 +245,45 @@ def _import_stack(
         low, high = winner.z_bounds
         center = 0.5 * ((low - origin[2]) + (high - origin[2]))
         optical.append(port.optical(center, 0, extent[2]))
+    return ports, tuple(optical), associations
+
+
+def _stack_source(component, stack, material_map, fill_levels, port_levels, unify=True):
+    if material_map is None:
+        raise ValueError("layer_stack requires an explicit material_map.")
+    from .raster.importers.gdsfactory import _read_stack
+
+    levels = _read_stack(component, stack, fill_levels=fill_levels)
+    locate = partial(_stack_ports, _component_ports(component), dict(port_levels or {}))
+    return partial(_import_stack, levels, dict(material_map), locate, unify)
+
+
+def _import_stack(
+    levels, material_map, locate, unify, view: _ImportView, *, extend_ports
+):
+    from .raster.importers.gdsfactory import _resolve_levels, _validate_bounds
+
+    resolve = partial(_resolve_levels, levels, material_map=material_map)
+    check = view.validate_source and any(view.padding)
+    refill = check and any(level.background for level in levels)
+    groups, report, bounds = resolve(
+        bounds=view.bounds,
+        padding=(0.0, 0.0) if check else view.padding,
+        collect_report=not refill,
+    )
+    if check:
+        # Validate ports before padding. Only fills depend on the padded domain.
+        locate(groups, bounds)
+        if refill:
+            del groups, report
+            groups, report, bounds = resolve(padding=view.padding)
+        else:
+            xy, z = view.padding
+            offsets = np.outer((-1, 1), (xy, xy, z))
+            bounds = _validate_bounds(np.add(bounds, offsets))
+    assert bounds is not None  # The design path always supplies padding.
+    origin = bounds[0]
+    ports, optical, associations = locate(groups, bounds)
     structures = []
     for level, material, shapes in sorted(groups, key=lambda group: group[0].priority):
         group = tuple(
@@ -260,21 +297,21 @@ def _import_stack(
         )
         # Unify only within a process level: merging across priorities changes ownership.
         structures.extend(_unify_polygons(group) if unify else group)
-    design = Design(*extent, background=Material(), structures=structures)
+    design = Design(*np.subtract(bounds[1], origin), structures=structures)
     records = tuple(
         MappingProxyType(dict(entry, ports=tuple(associations.get(entry["name"], ()))))
         for entry in report
     )
-    return design, tuple(optical), origin, records
+    return design, optical, origin, records
 
 
 def _local_polygon(polygon, shape, origin, material):
     def ring(points):
-        return tuple((x - origin[0], y - origin[1]) for x, y in points)
+        return ((x - origin[0], y - origin[1]) for x, y in points)
 
     return Polygon(
         vertices=ring(polygon.exterior),
-        interiors=tuple(ring(hole) for hole in polygon.holes),
+        interiors=map(ring, polygon.holes),
         z=shape.z_min - origin[2],
         depth=shape.z_max - shape.z_min,
         material=material,
@@ -359,20 +396,11 @@ def import_component(
     ):
         if not np.isfinite(value) or value < 0:
             raise ValueError(f"{name} must be finite and nonnegative.")
-    bounds = _view_bounds(bounds, xy_padding, z_padding)
+    view = _ImportView(bounds, (xy_padding, z_padding), port_overlap)
     component = _resolve_component(component, settings)
     if layer_stack is not None:
-        if material_map is None:
-            raise ValueError("layer_stack requires an explicit material_map.")
-        from .raster.importers.gdsfactory import _read_stack
-
-        render = partial(
-            _import_stack,
-            _read_stack(component, layer_stack, fill_levels=fill_levels),
-            _component_ports(component),
-            unify=unify,
-            material_map=dict(material_map),
-            port_levels=dict(port_levels or {}),
+        render = _stack_source(
+            component, layer_stack, material_map, fill_levels, port_levels, unify
         )
     else:
         if material_map is not None:
@@ -391,55 +419,23 @@ def import_component(
             layers=tuple(map(float, (clad_below, core_thickness, clad_above))),
         )
 
-    return _render_import(
-        render,
-        str(component.name),
-        xy_padding=xy_padding,
-        z_padding=z_padding,
-        bounds=bounds,
-        port_overlap=port_overlap,
-        extend_ports=extend_ports,
-    )
+    return _render_import(render, str(component.name), view, extend_ports=extend_ports)
 
 
-def _view_bounds(bounds, xy_padding, z_padding):
-    if bounds is not None:
-        from .raster.importers.gdsfactory import _validate_bounds
-
-        if xy_padding or z_padding:
-            raise ValueError(
-                "Choose bounds or padding, not both; use zero padding with explicit bounds."
-            )
-        return _validate_bounds(bounds)
-    return None
-
-
-def _render_import(render, name, *, xy_padding, z_padding, bounds, **extensions):
-    design, ports, origin, report = render(
-        padding=(xy_padding, z_padding), bounds=bounds, **extensions
-    )
+def _render_import(render, name, view: _ImportView, *, extend_ports):
+    design, ports, origin, report = render(view, extend_ports=extend_ports)
     world = (-0.5 * design.width, -0.5 * design.height, float(origin[2]))
-    source = _ImportSource(render, bounds, design)
+    source = _ImportSource(render, view.bounds, design)
     return ImportedComponent(design, ports, name, world, origin, report, source)
 
 
 def _import_simple(
-    polygons,
-    ports,
-    *,
-    core,
-    cladding,
-    layers,
-    padding,
-    extend_ports,
-    port_overlap,
-    unify,
-    bounds,
+    polygons, ports, view: _ImportView, *, core, cladding, layers, unify, extend_ports
 ):
-    if bounds is not None:
+    if view.bounds is not None:
         raise ValueError("bounds requires layer_stack.")
 
-    xy_padding, z_padding = padding
+    xy_padding, z_padding = view.padding
     below, thickness, above = layers
     points = np.vstack(polygons)
     lower = points.min(axis=0)
@@ -453,15 +449,15 @@ def _import_simple(
     # Collect the simple extrusion and any extensions before freezing a Design.
     profile = dict(z=z, depth=top - z, material=core)
     structures: list[Polygon | Rectangle] = [
-        Polygon(tuple(map(tuple, (path - lower) * µm + float(xy_padding))), **profile)
+        Polygon(((path - lower) * µm + float(xy_padding)).tolist(), **profile)
         for path in polygons
     ]
     if extend_ports:
+        overlap = float(view.port_overlap)
         for port in ports:
             axis = port.axis
             position = list(port.center)
             size = [port.width] * 2
-            overlap = float(port_overlap)
             edge, offset = (
                 (0.0, overlap) if port.direction == "+" else (extent[axis], -overlap)
             )
@@ -470,12 +466,13 @@ def _import_simple(
             position[1 - axis] -= 0.5 * port.width
             size[axis] = abs(edge - start)
             structures.append(Rectangle(position, *size, **profile))
-    design = Design(*extent, depth=depth, background=cladding, structures=structures)
+    group = _unify_polygons(tuple(structures)) if unify else structures
+    design = Design(*extent, depth=depth, background=cladding, structures=group)
     center = 0.5 * (z + top)
     optical = tuple(
         port.optical(center, z_padding, depth - z_padding) for port in ports
     )
-    return design.unified_polygons() if unify else design, optical, (*origin, -z), ()
+    return design, optical, (*origin, -z), ()
 
 
 def import_gds(path: str | Path, **kwargs: Any) -> ImportedComponent:
@@ -496,18 +493,19 @@ def _add_polygon(cell, structure, layer_index, *, kdb, precision):
     vertices = getattr(structure, "vertices", ())
     if not vertices:
         raise TypeError(f"GDS export does not support {type(structure).__name__}.")
-    rings = [vertices, *getattr(structure, "interiors", ())]
-    points = []
-    for ring in rings:
+    limit = precision * (np.iinfo(np.int32).max - 1)
+
+    def points(ring):
         xy = np.asarray(ring, dtype=float)[:, :2]
         if not np.isfinite(xy).all():
             raise ValueError("GDS coordinates must be finite.")
-        if np.any(np.abs(xy) > precision * (np.iinfo(np.int32).max - 1)):
+        if np.any(np.abs(xy) > limit):
             raise ValueError("GDS precision is too fine for the exported coordinates.")
-        points.append([kdb.DPoint(float(x / µm), float(y / µm)) for x, y in xy])
-    polygon = kdb.DPolygon(points[0])
-    for hole in points[1:]:
-        polygon.insert_hole(hole)
+        return [kdb.DPoint(float(x / µm), float(y / µm)) for x, y in xy]
+
+    polygon = kdb.DPolygon(points(vertices))
+    for hole in getattr(structure, "interiors", ()):
+        polygon.insert_hole(points(hole))
     cell.shapes(layer_index).insert(polygon)
 
 

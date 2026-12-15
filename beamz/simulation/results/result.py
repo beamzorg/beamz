@@ -25,6 +25,17 @@ from .metadata import (
 from .monitor import MonitorResults
 
 
+def _snapshot_source(source):
+    # GaussianSource already copies its numeric waveform in __post_init__.
+    if (
+        type(source) is observe.GaussianSource
+        and isinstance(source.signal, np.ndarray)
+        and not source.signal.dtype.hasobject
+    ):
+        return replace(source)
+    return immutable_snapshot(source)
+
+
 @dataclass(frozen=True)
 class SimulationResults:
     """Read-only acquisitions returned by :meth:`Simulation.run`.
@@ -96,7 +107,7 @@ class SimulationResults:
                     f"MonitorResults; got {type(result).__name__}."
                 )
         object.__setattr__(self, "monitors", MappingProxyType(dict(self.monitors)))
-        object.__setattr__(self, "sources", immutable_snapshot(tuple(self.sources)))
+        object.__setattr__(self, "sources", tuple(map(_snapshot_source, self.sources)))
         launch_powers = tuple(self.source_launch_powers) or (None,) * len(self.sources)
         if len(launch_powers) != len(self.sources):
             raise ValueError(
@@ -340,13 +351,9 @@ class SimulationResults:
             raise TypeError("SimulationResults.from_run requires Simulation.")
         if not isinstance(runtime_fields, CompiledGrid):
             raise TypeError("SimulationResults.from_run requires CompiledGrid.")
-        metadata = SimulationMetadata.from_simulation(
-            simulation,
-            runtime_fields=runtime_fields,
-            store_full_materials=store_full_materials,
+        metadata = SimulationMetadata._snapshot(
+            simulation, runtime_fields, store_full_materials, completed_steps
         )
-        if completed_steps is not None and completed_steps != simulation.num_steps:
-            metadata = replace(metadata, time=simulation.time[: int(completed_steps)])
         regions, monitors = {}, dict(monitor_results)
         for name, result in monitors.items():
             region = material_region_for_monitor(
@@ -361,8 +368,16 @@ class SimulationResults:
             source_launch_powers=source_launch_powers,
             performance=performance,
         )
-        source = simulation.normalize_source
-        return result.renormalize(None if not result.sources else source)
+        source = simulation.normalize_source if result.sources else None
+        if cls is not SimulationResults:
+            return result.renormalize(source)
+        # Finish the new snapshot before publishing it. Replacing the result here
+        # would detach the same source waveforms twice.
+        monitors, source = observe._normalized_monitors(result, source)
+        if monitors is not result.monitors:
+            object.__setattr__(result, "monitors", MappingProxyType(monitors))
+            object.__setattr__(result, "normalization_source", source)
+        return result
 
 
 @dataclass(frozen=True, slots=True)

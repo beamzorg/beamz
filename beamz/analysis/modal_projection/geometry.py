@@ -91,16 +91,6 @@ def _modal_projection_plane_delay_s(sim, spec, frequency, mode_neff):
     return 0.5 * d_axis * neff / LIGHT_SPEED
 
 
-def _apply_modal_projection_spatial_phase(component, values, frequency, projection):
-    delay = float(projection.get("modal_plane_delay_s", 0.0))
-    samples = np.asarray(values, dtype=np.complex128)
-    return (
-        samples * _modal_projection_spatial_phase(component, frequency, delay)[0]
-        if delay
-        else samples
-    )
-
-
 def _projection_components(projection):
     return projection.get("components") or (
         projection["e_component"],
@@ -155,15 +145,16 @@ def _monitor_indices(sim: Any, monitor: Any, component: str) -> tuple:
 def _indexed_coordinates(
     sim: Any, component: str, index: tuple, axis: str, grid: Any
 ) -> tuple[np.ndarray, np.ndarray]:
-    coords = lattice._component_coordinates_m(
-        component, _grid_shape(sim), sim.resolution, grid
-    )
+    shape = _grid_shape(sim)
+    offsets = lattice.component_axis_offsets_3d(component)
+
+    def samples(name):
+        span = index["zyx".index(name)]
+        return lattice._axis_samples_m(
+            offsets[name], name, shape, sim.resolution, grid, span
+        )
+
     first, second = lattice.plane_axes_3d(axis)
-
-    def samples(name: str) -> np.ndarray:
-        values = coords[name][index["zyx".index(name)]]
-        return np.asarray(values, dtype=float).ravel()
-
     return samples(first), samples(second)
 
 
@@ -197,17 +188,15 @@ def _monitor_analysis_plane_3d(
             )
             if snapped is None:
                 raise ValueError(f"Monitor '{monitor.name}' has no snapped 3D region.")
-            coords = []
-            for name in lattice.plane_axes_3d(axis):
-                span = snapped.axis_interval(name)
-                if span is None:
-                    raise ValueError(
-                        f"Monitor '{monitor.name}' is missing tangential intervals for axis '{axis}'."
-                    )
-                coords.append(
+            try:
+                a, b = (
                     (np.arange(span.start, span.stop, dtype=float) + 0.5) * step
+                    for _, _, span in lattice._plane_spans(axis, snapped)
                 )
-            a, b = coords
+            except ValueError as exc:
+                raise ValueError(
+                    f"Monitor '{monitor.name}' is missing tangential intervals for axis '{axis}'."
+                ) from exc
         else:
             a, b = _indexed_coordinates(sim, component, indices[component], axis, grid)
         # Clamped tangential slices already encode the two plane dimensions.

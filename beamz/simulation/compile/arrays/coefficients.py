@@ -13,6 +13,7 @@ from beamz.design.discretization import MaterialGrid
 
 from ...model import CompiledGrid, RunConfig, SimulationRequest, UpdateCoefficients
 from . import region_materials
+from .material_blocks import _byte_ids
 
 
 def _elide_zero_conductivity_grid(value):
@@ -74,7 +75,23 @@ def _permeable_h_coefficients(
 _CUDA_CODEBOOK_CHUNK_CELLS = 1 << 20
 
 
-def _pack_cuda_coefficient_ids(value, *, max_values: int = 256):
+def _cuda_codebook(value, limit):
+    """Discover the sorted FP32 table without a full-volume inverse or sort."""
+    array = np.asarray(value, dtype=np.float32)
+    if array.ndim != 3 or not array.size:
+        return None
+    flat = array.ravel()
+    chunk = _CUDA_CODEBOOK_CHUNK_CELLS
+    table = np.empty(0, dtype=np.float32)
+    for start in range(0, array.size, chunk):
+        values = np.unique(flat[start : start + chunk])
+        table = np.union1d(table, values) if start else values
+        if table.size > min(limit, 256):
+            return None
+    return table
+
+
+def _pack_cuda_coefficient_ids(value, *, max_values: int = 256, table=None):
     """Pack four low-cardinality FP32 coefficient IDs into each int32 word.
 
     The CUDA streamed kernel recognizes the resulting one-dimensional S32 array
@@ -82,66 +99,53 @@ def _pack_cuda_coefficient_ids(value, *, max_values: int = 256):
     compile time avoids carrying three dense material coefficient grids through
     DRAM on every electric update.
     """
-
-    array = np.asarray(value, dtype=np.float32)
-    if array.ndim != 3 or array.size == 0:
-        return None
-    # Discover the small sorted table without full-volume int64 inverse/sort
-    # arrays. A second bounded pass writes directly into the final packed buffer.
-    # This is setup-only chunking; the time-stepping executable is unchanged.
-    flat = array.ravel()
-    chunk = _CUDA_CODEBOOK_CHUNK_CELLS
-    table = np.empty(0, dtype=np.float32)
-    for start in range(0, flat.size, chunk):
-        table = np.union1d(table, np.unique(flat[start : start + chunk]))
-        if table.size > min(max_values, 256):
+    if table is None:
+        table = _cuda_codebook(value, max_values)
+        if table is None:
             return None
-    # CUDA reads byte IDs from the low to high byte of each int32.
-    ids = np.empty((flat.size + 3) & ~3, dtype=np.uint8)
-    ids[flat.size :] = 0
-    for start in range(0, flat.size, chunk):
-        block = flat[start : start + chunk]
-        ids[start : start + block.size] = np.searchsorted(table, block)
+    ids = _byte_ids(np.asarray(value, np.float32), table, alignment=4)
     words = ids.view("<i4").astype(np.int32, copy=False)
     return jnp.asarray(table), jnp.asarray(words)
 
 
-def _pack_below_byte_bound(sources):
+def _pack_below_byte_bound(sources, *, tables=None):
     from ...cuda.storage.material_blocks import pack_material_blocks
 
-    # A byte encoding needs at least one four-byte table entry plus one
-    # byte per sample, rounded to int32 words. If blocks beat even this
-    # lower bound, their selection is already certain: avoid constructing
-    # and then discarding three domain-sized byte-ID buffers.
-    byte_lower_bound = sum(4 + 4 * ((value.size + 3) // 4) for value in sources)
-    return pack_material_blocks(sources, max_bytes=0.75 * byte_lower_bound)
+    # A byte codebook needs at least one entry per support. Use that lower
+    # bound before discovering tables, then price their actual sizes.
+    words = sum((source.size + 3) // 4 for source in sources)
+    entries = len(sources) if tables is None else sum(t.size for t in tables)
+    return pack_material_blocks(sources, max_bytes=0.75 * 4 * (entries + words))
 
 
 def _pack_cuda_lossless_e_coefficients(decays, sources, *, blocks=False):
     """Return table/ID material buffers for a lossless low-cardinality E update."""
-
     if not all(np.ndim(d) == 0 and np.float32(d) == 1 for d in decays):
         return None
     if blocks and (tiled := _pack_below_byte_bound(sources)) is not None:
         return tiled
 
-    # A CUDA launch uses a single encoding. Stop building codebooks as soon
-    # as a stagger cannot be encoded and compare blocks with dense storage.
-    encoded = []
+    # A launch requires one common encoding. Allocate IDs only after every
+    # stagger fits and the block layout has lost the size comparison.
+    tables = []
     for source in sources:
-        pair = _pack_cuda_coefficient_ids(source)
-        if pair is None:
-            encoded.clear()
-            break
-        encoded.append(pair)
-    if blocks:
-        from ...cuda.storage.material_blocks import pack_material_blocks
+        table = _cuda_codebook(source, 256)
+        if table is None:
+            if not blocks:
+                return None
+            from ...cuda.storage.material_blocks import pack_material_blocks
 
-        buffers = (v for pair in encoded for v in pair) if encoded else sources
-        budget = 0.75 * sum(v.nbytes for v in buffers)
-        if (tiled := pack_material_blocks(sources, max_bytes=budget)) is not None:
-            return tiled
-    return tuple(zip(*encoded, strict=True)) if encoded else None
+            return pack_material_blocks(
+                sources, max_bytes=0.75 * sum(s.nbytes for s in sources)
+            )
+        tables.append(table)
+    if blocks and (tiled := _pack_below_byte_bound(sources, tables=tables)) is not None:
+        return tiled
+    encoded = (
+        _pack_cuda_coefficient_ids(s, table=t)
+        for s, t in zip(sources, tables, strict=True)
+    )
+    return tuple(zip(*encoded, strict=True)) if tables else None
 
 
 def _magnetic_kernel_permeability(materials, fields):

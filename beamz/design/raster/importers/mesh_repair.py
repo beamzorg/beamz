@@ -5,7 +5,7 @@ from typing import Any
 
 import numpy as np
 
-from ..schema import Mesh, MeshInspection, _mesh_arrays, inspect_mesh
+from ..schema import Mesh, MeshInspection, _inspect_arrays, _mesh_arrays, inspect_mesh
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,7 +89,7 @@ def repair_mesh(
 
     options = MeshRepairOptions() if options is None else options
     source_vertices, source_triangles = _mesh_arrays(vertices, triangles)
-    before = inspect_mesh(source_vertices, source_triangles)
+    before = _inspect_arrays(source_vertices, source_triangles)
     tolerance = _repair_tolerance(source_vertices, options.tolerance)
     try:
         import trimesh  # type: ignore[import-not-found]
@@ -119,22 +119,20 @@ def repair_mesh(
         if merged_vertices:
             actions.append(f"merged {merged_vertices} coincident vertices")
 
-    removed = {"degenerate": 0, "duplicate": 0}
-    for kind, enabled in (
-        ("degenerate", options.remove_degenerate),
-        ("duplicate", options.remove_duplicate_faces),
-    ):
-        if not enabled:
-            continue
-        mask = (
-            _nondegenerate_faces(repaired, tolerance)
-            if kind == "degenerate"
-            else repaired.unique_faces()
-        )
-        count = removed[kind] = int(len(mask) - np.count_nonzero(mask))
+    def remove_faces(kind: str, mask: np.ndarray) -> int:
+        count = int(len(mask) - np.count_nonzero(mask))
         if count:
             repaired.update_faces(mask)
             actions.append(f"removed {count} {kind} triangles")
+        return count
+
+    degenerate = duplicate = 0
+    if options.remove_degenerate:
+        degenerate = remove_faces(
+            "degenerate", _nondegenerate_faces(repaired, tolerance)
+        )
+    if options.remove_duplicate_faces:
+        duplicate = remove_faces("duplicate", repaired.unique_faces())
     removed_unreferenced = 0
     if options.remove_unreferenced_vertices:
         repaired.remove_unreferenced_vertices()
@@ -166,8 +164,10 @@ def repair_mesh(
         if normals_fixed:
             actions.append("oriented connected components outward")
 
-    repaired_vertices = np.asarray(repaired.vertices, dtype=np.float64).copy()
-    repaired_triangles = np.asarray(repaired.faces, dtype=np.uint32).copy()
+    repaired_vertices = np.array(
+        repaired.vertices, dtype=np.float64, order="C", copy=True
+    )
+    repaired_triangles = np.array(repaired.faces, dtype=np.uint32, order="C", copy=True)
     repaired_vertices.setflags(write=False)
     repaired_triangles.setflags(write=False)
     mesh = Mesh(repaired_vertices, repaired_triangles)
@@ -185,8 +185,8 @@ def repair_mesh(
         after=after,
         tolerance=tolerance,
         merged_vertices=merged_vertices,
-        removed_degenerate_triangles=removed["degenerate"],
-        removed_duplicate_triangles=removed["duplicate"],
+        removed_degenerate_triangles=degenerate,
+        removed_duplicate_triangles=duplicate,
         removed_unreferenced_vertices=removed_unreferenced,
         filled_triangles=filled_triangles,
         winding_or_normals_fixed=normals_fixed,

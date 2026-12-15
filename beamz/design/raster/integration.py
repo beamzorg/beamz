@@ -73,26 +73,25 @@ def _rasterize_design(
             raise ValueError("Design raster grids must start at the design origin.")
         lengths = (design.width, design.height, design.depth)
         extent = native_grid.extent
+        spacing = np.inf
         for axis, required in enumerate(map(float, lengths[:dimensions])):
             tolerance = 64.0 * np.finfo(float).eps * max(1.0, abs(required))
             padding = extent[axis] - required
-            maximum_padding = float(np.max(native_grid.cell_widths(axis)))
-            if padding < -tolerance or padding >= maximum_padding + tolerance:
+            widths = native_grid.cell_widths(axis)
+            if padding < -tolerance or padding >= float(widths.max()) + tolerance:
                 raise ValueError(
                     "Design raster grids must cover the design with less than one "
                     "terminal cell of padding per active axis."
                 )
-        representative_resolution = min(native_grid.min_spacings[:dimensions])
+            spacing = min(spacing, float(widths.min()))
+            del widths
     else:
-        representative_resolution = float(resolution)
+        spacing = float(resolution)
         native_grid = _realize_uniform_grid(
-            design,
-            representative_resolution,
-            dimensions=dimensions,
-            resolution_z=resolution_z,
+            design, spacing, dimensions=dimensions, resolution_z=resolution_z
         )
+        extent = native_grid.extent
 
-    extent = native_grid.extent
     scene = (
         from_beamz(design, padded_size=extent)
         if dimensions == 3
@@ -116,11 +115,10 @@ def _rasterize_design(
     if _mode_window is not None:
         axis, start, stop = _mode_window
         dim = "xyz".index(axis)
-        count = native_grid.shape[dim]
         # Wrap only across true domain faces. Preserve whole-grid validation
         # and tensor metadata when the port cannot determine them locally.
         if (
-            (axis in periodic_axes and (start == 0 or stop == count))
+            (axis in periodic_axes and (start == 0 or stop == native_grid.shape[dim]))
             or any(isinstance(m, PoleResidue) for m in scene.materials)
             or has_tensor_dispersion(scene)
             or (smoothing == "farjadpour_full" and len(scene.materials) > 1)
@@ -159,7 +157,7 @@ def _rasterize_design(
         options,
         dimensions,
         polarization,
-        resolution=representative_resolution,
+        resolution=spacing,
         cache_directory=cache_directory,
     )
 

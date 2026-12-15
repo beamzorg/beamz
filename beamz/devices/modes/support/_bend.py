@@ -33,13 +33,13 @@ def bend_materials(
     # Match the supplied raster material sampling and Result's cell centers.
     metric = (edge_metric[:-1] + edge_metric[1:]) / 2
     metric = metric[:, None] if axis == "x" else metric[None, :]
-    metric = np.broadcast_to(metric, materials.shape)
-    factor = np.ones((3, 3, *materials.shape))
+    # Curvature varies along one axis. Broadcast the tensor factors over the other.
+    factor = np.ones((3, 3, *metric.shape))
     factor[:2, :2] = metric
     factor[2, 2] = 1.0 / metric
     return (
         Materials(
             materials.grid, materials.eps_tensor * factor, materials.mu_tensor * factor
         ),
-        metric,
+        np.broadcast_to(metric, materials.shape),
     )

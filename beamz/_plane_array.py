@@ -32,19 +32,13 @@ def physical_crop(value):
     inner = tuple(i for i in range(value.ndim) if i not in outer)
     shape = tuple(value.shape[i] for i in inner)
     strides = tuple(value.strides[i] if value.shape[i] > 1 else 0 for i in inner)
-    lo = sum(min(0, (n - 1) * s) for n, s in zip(shape, strides, strict=True))
-    hi = (
-        sum(max(0, (n - 1) * s) for n, s in zip(shape, strides, strict=True))
-        + value.itemsize
-    )
+    spans = [(n - 1) * s for n, s in zip(shape, strides, strict=True)]
     start = position % pitch
+    low = start + sum(min(0, span) for span in spans)
+    high = start + sum(max(0, span) for span in spans) + value.itemsize
     # Operations such as flattening adjacent contiguous z planes can merge
     # axes. Ordinary NumPy indexing remains correct for such uncommon views.
-    if (
-        start + lo < 0
-        or start + hi > pitch
-        or any(value.strides[i] % pitch for i in outer)
-    ):
+    if low < 0 or high > pitch or any(value.strides[i] % pitch for i in outer):
         return value
 
     def read(offset):
@@ -71,7 +65,7 @@ def plane_dictionary(array):
     owner = plane_owner(array)
     if owner is None or array.ndim != 3 or array.dtype != np.float32 or not array.size:
         return None
-    _, _, _, nx = owner.logical_shape
+    nx = owner.logical_shape[-1]
     pitch = owner.pitch
     if array.strides != (pitch, nx * 4, 4):
         return None
@@ -80,19 +74,17 @@ def plane_dictionary(array):
         return None
     ids = owner.plane_ids()[first : first + array.shape[0]]
     raw = owner.physical_planes()
-    bank = np.ndarray(
-        (raw.shape[0], *array.shape[1:]), array.dtype, raw, within, (pitch, nx * 4, 4)
-    )
+    shape = (raw.shape[0], *array.shape[1:])
+    bank = np.ndarray(shape, array.dtype, raw, within, array.strides)
     return bank, ids
 
 
 def _plane_dictionaries(arrays):
     dictionaries = []
-    for array in arrays:
-        dictionary = plane_dictionary(array)
-        if dictionary is None:
+    for pair in map(plane_dictionary, arrays):
+        if pair is None:
             return None
-        dictionaries.append(dictionary)
+        dictionaries.append(pair)
     return dictionaries
 
 
@@ -100,8 +92,7 @@ def material_planes(value, *, unique=False):
     """Iterate material in logical C-order or visit each physical plane once."""
     if plane_owner(value) is None or value.ndim not in (3, 4):
         return None
-    arrays = value if value.ndim == 4 else (value,)
-    dictionaries = _plane_dictionaries(arrays)
+    dictionaries = _plane_dictionaries(value if value.ndim == 4 else (value,))
     if dictionaries is None:
         return None
     return (
@@ -128,14 +119,14 @@ def detached_planes(value):
     """Own a compact independent snapshot when the selected planes repeat."""
     if plane_owner(value) is None or value.ndim not in (3, 4) or value.nbytes < 1 << 20:
         return None
-    rows = value if value.ndim == 4 else (value,)
-    parts = _plane_dictionaries(rows)
+    parts = _plane_dictionaries(value if value.ndim == 4 else (value,))
     if not parts:
         return None
-    physical = parts[0][0]
-    if any(bank.ctypes.data != physical.ctypes.data for bank, _ in parts):
+    banks, indices = zip(*parts, strict=True)
+    physical = banks[0]
+    if any(bank.ctypes.data != physical.ctypes.data for bank in banks):
         return None
-    ids = np.stack([index for _, index in parts])
+    ids = np.stack(indices)
     observed, inverse = np.unique(ids, return_inverse=True)
     if 2 * observed.size >= ids.size:
         return None

@@ -15,7 +15,7 @@ import numpy as np
 from beamz.const import LIGHT_SPEED
 from beamz.devices._immutable import readonly_array
 from beamz.devices.modes.spatial.fields import _TANGENTIAL_COMPONENTS
-from beamz.devices.monitors.compiler import dft_sizes
+from beamz.devices.monitors.compiler import _has_dft, dft_sizes
 from beamz.devices.monitors.monitors import _line_integral_scale_2d, _line_normal_2d
 from beamz.devices.sources.specs import GaussianBeamSource, GaussianSource, ModeSource
 from beamz.lattice import _FIELD_COMPONENTS, sampling_coordinates, yee_flux
@@ -97,10 +97,12 @@ def _signal_dft_spectrum(signal, sample_times, freqs, *, quadrature=None):
     times = np.asarray(sample_times, dtype=float).reshape(-1)
     signal = np.asarray(signal, dtype=float).reshape(-1)
     n = min(times.size, signal.size)
-    if freqs.size == 0 or n == 0:
+    if not freqs.size or not n:
         return None
     times, signal = times[:n], signal[:n]
     if quadrature is None:
+        if not (signal[0] or signal.any()):
+            return None
         spectrum = (2.0 / n) * _discrete_spectrum(signal, times, freqs)
     else:
         # BeamZ monitors use the positive-exponent DFT. The injected forward
@@ -114,6 +116,8 @@ def _sampled_source_spectrum(source, freqs, *, time, dt=None, is_3d=True):
     time = np.asarray(time, dtype=float).reshape(-1)
     if time.size == 0:
         return None
+    if isinstance(source, GaussianSource):
+        return _signal_dft_spectrum(source.signal, time, freqs)
     taper = source.band_taper if isinstance(source, ModeSource) else None
     sampled_dt = float(np.median(np.diff(time))) if time.size > 1 else 0.0
     if taper is not None:
@@ -128,16 +132,12 @@ def _sampled_source_spectrum(source, freqs, *, time, dt=None, is_3d=True):
             half_step=not is_3d,
         )
         return _signal_dft_spectrum(signal, times, freqs, quadrature=quadrature)
-    if isinstance(source, GaussianSource):
-        signal = source.signal
-    elif isinstance(source, (ModeSource, GaussianBeamSource)) and sampled_dt > 0.0:
-        times = float(time[0]) + np.arange(time.size, dtype=np.float64) * sampled_dt
-        signal, _ = source.source_time.sample(times)
-        sample_dtype = np.float64 if jax.config.read("jax_enable_x64") else np.float32
-        signal = np.asarray(signal, dtype=sample_dtype).reshape(-1)
-    else:
+    if not isinstance(source, (ModeSource, GaussianBeamSource)) or not sampled_dt > 0:
         return None
-    return _signal_dft_spectrum(signal, time, freqs)
+    times = float(time[0]) + np.arange(time.size, dtype=np.float64) * sampled_dt
+    signal, _ = source.source_time.sample(times)
+    dtype = np.float64 if jax.config.read("jax_enable_x64") else np.float32
+    return _signal_dft_spectrum(np.asarray(signal, dtype=dtype), time, freqs)
 
 
 def source_normalization(
@@ -217,6 +217,11 @@ def monitor_dft_component(monitor, component):
 
 
 def monitor_dft_flux(monitor):
+    return _dft_flux(monitor, partial(monitor_dft_component, monitor))
+
+
+def _dft_flux(monitor, component_at):
+    """Use normalized phasors already in hand when lowering an acquisition."""
     dx = float(monitor.resolution or 1.0)
     config = monitor.monitor
     if 0 <= monitor.normal_axis <= 2:
@@ -236,24 +241,24 @@ def monitor_dft_flux(monitor):
 
     def field(name):
         if name not in fields:
-            return np.zeros_like(monitor_dft_component(monitor, next(iter(fields))))
-        samples = monitor_dft_component(monitor, name)
+            return np.broadcast_to(0j, component_at(next(iter(fields))).shape)
+        samples = component_at(name)
         return samples * phase if name[0] == "H" and phase is not None else samples
 
-    electric, other, magnetic, dual = map(field, _TANGENTIAL_COMPONENTS[axis])
-    component = electric * np.conjugate(magnetic) - other * np.conjugate(dual)
+    def product(e, h):
+        return field(e) * np.conjugate(field(h))
 
-    integration_weights = np.asarray(
-        getattr(monitor, "integration_weights", ()), float
-    ).reshape(-1)
-    if integration_weights.size == component.shape[1]:
-        return 0.5 * np.real(
-            np.sum(sign * component * integration_weights[None, :], axis=1)
-        )
+    e1, e2, h1, h2 = _TANGENTIAL_COMPONENTS[axis]
+    component = product(e1, h1) - product(e2, h2)
+    component *= sign
+    weights = np.asarray(getattr(monitor, "integration_weights", ()), float).ravel()
+    if weights.size == component.shape[1]:
+        component *= weights
+        return 0.5 * np.real(np.sum(component, axis=1))
     measure = float(monitor.power_scale)
     if not measure:
         measure = dx * dx if config.is_3d else _line_integral_scale_2d(axis, dx, dx)
-    return 0.5 * np.real(np.sum(sign * component, axis=1)) * measure
+    return 0.5 * np.real(np.sum(component, axis=1)) * measure
 
 
 def normalization_from_result(results, result, *, source=None, spectra=None):
@@ -303,8 +308,7 @@ def _normalization_index(source: int | None, count: int) -> int | None:
     return index
 
 
-def renormalize_result(result, source: int | None):
-    """Return an immutable raw or source-normalized view of a run result."""
+def _normalized_monitors(result, source):
     source = _normalization_index(source, len(result.sources))
     # Calibration uses only frequency coordinates and materials. Check every
     # acquisition first so a missing reference leaves the entire run raw.
@@ -338,12 +342,16 @@ def renormalize_result(result, source: int | None):
         if fields is not monitor.dft_fields or power is not monitor.power_spectrum:
             updates[name] = replace(monitor, dft_fields=fields, power_spectrum=power)
 
-    source = source if calibrations else None
-    if not updates and source == result.normalization_source:
+    monitors = {**result.monitors, **updates} if updates else result.monitors
+    return monitors, source if calibrations else None
+
+
+def renormalize_result(result, source: int | None):
+    """Return an immutable raw or source-normalized view of a run result."""
+    monitors, source = _normalized_monitors(result, source)
+    if monitors is result.monitors and source == result.normalization_source:
         return result
-    return replace(
-        result, monitors={**result.monitors, **updates}, normalization_source=source
-    )
+    return replace(result, monitors=monitors, normalization_source=source)
 
 
 def step_hits_interval(step, interval):
@@ -397,15 +405,15 @@ def _sample_components(
     weights,
     *,
     active_mask=None,
+    components=None,
     global_shapes=None,
     local_axis=None,
     shard_index: int | jax.Array = 0,
 ):
     """Gather on spatial axes, masking neighbors owned by other shards."""
     vectors = []
-    for component, (field, flat, weight) in enumerate(
-        zip(fields, indices, weights, strict=True)
-    ):
+    for component in range(len(fields)) if components is None else components:
+        field, flat, weight = fields[component], indices[component], weights[component]
         if active_mask is not None and not active_mask[component]:
             vectors.append(jnp.zeros(flat.shape[:-1], dtype=field.dtype))
             continue
@@ -597,13 +605,17 @@ def _accumulate_dft(
         length_unit=mon.dft_length_unit,
     )
     mask = mon.dft_component_mask
+    packed = mon.dft_packed_components
     vectors = _sample_components(
         field_arrays,
         mon.dft_flat_idx,
         mon.dft_weights,
         active_mask=np.asarray(mask),
+        components=packed,
         **placement,
     )
+    if packed is not None:
+        mask = np.asarray(mask)[list(packed)]
     # Preserve the einsum transpose used by the modal adjoint. Broadcasting
     # instead changes the reduction order of its single-precision gradients.
     outer = partial(jnp.einsum, "f,cp->cfp")
@@ -706,7 +718,7 @@ def update_monitors(
             continue
         if mon.accumulate_power or mon.accumulate_frequency:
             state = _update_scalar(state, mon, fields, abs_step, t_phys, dt_scalar)
-        if not (mon.dft_enabled and mon.freq_count and mon.dft_point_count):
+        if not _has_dft(mon):
             continue
         enabled = monitor_dft_should_accumulate(
             True,

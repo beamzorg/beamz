@@ -49,6 +49,21 @@ def _token_module(value: object) -> str:
     return _TOKEN_MODULES.get(name, name)
 
 
+def _canonical_identity(cls):
+    """Compare and hash frozen specifications by the same array-aware token."""
+
+    def __eq__(self, other):
+        if not isinstance(other, cls):
+            return NotImplemented
+        return cache_token(self.canonical_spec()) == cache_token(other.canonical_spec())
+
+    def __hash__(self):
+        return hash(cache_token(self.canonical_spec()))
+
+    cls.__eq__, cls.__hash__ = __eq__, __hash__
+    return cls
+
+
 def object_kind(obj: object) -> str:
     return f"{_token_module(obj.__class__)}.{obj.__class__.__qualname__}"
 
@@ -57,31 +72,24 @@ def array_cache_token(value: object) -> HashToken | None:
     arr = np.asarray(value)
     if arr.dtype == object:
         return None
-    physical = material_planes(arr)
-    if physical is not None:
-        digest = hashlib.blake2b(digest_size=16)
-        for plane in physical:
-            digest.update(np.ascontiguousarray(plane).view(np.uint8).data)
-    elif arr.flags.c_contiguous:
+    chunks = material_planes(arr)
+    if chunks is None and arr.flags.c_contiguous:
         raw = arr.reshape(-1).view(np.uint8)
         digest = hashlib.blake2b(raw.data, digest_size=16)
     else:
         # Preserve the dense C-order digest for strided or broadcast material
         # volumes while bounding the temporary used for each noncontiguous slice.
         digest = hashlib.blake2b(digest_size=16)
-        for chunk in np.nditer(
-            arr,
-            flags=["buffered", "external_loop", "zerosize_ok"],
-            order="C",
-            buffersize=max(1, (1 << 20) // max(1, arr.itemsize)),
-        ):
+        if chunks is None:
+            chunks = np.nditer(
+                arr,
+                flags=["buffered", "external_loop", "zerosize_ok"],
+                order="C",
+                buffersize=max(1, (1 << 20) // max(1, arr.itemsize)),
+            )
+        for chunk in chunks:
             digest.update(np.ascontiguousarray(chunk).view(np.uint8).data)
-    return (
-        "array",
-        tuple(int(v) for v in arr.shape),
-        str(arr.dtype),
-        digest.hexdigest(),
-    )
+    return "array", arr.shape, str(arr.dtype), digest.hexdigest()
 
 
 def cache_token(value: object, *, legacy_defaults: bool = False) -> HashToken:
@@ -91,28 +99,18 @@ def cache_token(value: object, *, legacy_defaults: bool = False) -> HashToken:
     if value is None or isinstance(value, bool | int | float | str):
         return value
     if isinstance(value, slice):
-        return ("slice", tuple(int(v) for v in value.indices(2**63 - 1)))
+        return "slice", value.indices(2**63 - 1)
     if hasattr(value, "shape") and hasattr(value, "dtype"):
         token = array_cache_token(value)
         if token is not None:
             return token
     if isinstance(value, Mapping):
-        mapping = cast(Mapping[object, object], value)
-        return tuple(
-            sorted(
-                ((tokenize(k), tokenize(v)) for k, v in mapping.items()),
-                key=repr,
-            )
-        )
+        pairs = ((tokenize(k), tokenize(v)) for k, v in value.items())
+        return tuple(sorted(pairs, key=repr))
     if isinstance(value, tuple | list):
-        return tuple(tokenize(v) for v in cast(Iterable[object], value))
+        return tuple(map(tokenize, cast(Iterable[object], value)))
     if isinstance(value, set | frozenset):
-        return tuple(
-            sorted(
-                (tokenize(v) for v in cast(Iterable[object], value)),
-                key=repr,
-            )
-        )
+        return tuple(sorted(map(tokenize, value), key=repr))
     if callable(value):
         return (
             "callable",

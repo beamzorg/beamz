@@ -69,9 +69,9 @@ def project_mode_symmetry(
             ):
                 skipped[axis] = "component supports are not mirror closed"
                 continue
+            # A reflection flips normal E and tangential H.
             signs = {
-                name: (-1 if name[1].lower() == axis else 1)
-                * (-1 if name.startswith("H") else 1)
+                name: -1 if (name[1].lower() == axis) != name.startswith("H") else 1
                 for name in out
             }
             # Normalize each vector family in this overlap so SI impedance
@@ -82,8 +82,7 @@ def project_mode_symmetry(
                 for name, values in out.items():
                     if name[0] == family:
                         norm += float(np.vdot(values, values).real)
-                        reflected = np.flip(values, index)
-                        dot = np.vdot(values, reflected)
+                        dot = np.vdot(values, np.flip(values, index))
                         correlation += signs[name] * float(dot.real)
                 if norm > 0:
                     overlap += correlation / norm

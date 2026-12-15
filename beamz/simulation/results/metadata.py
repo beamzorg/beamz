@@ -11,7 +11,8 @@ from typing import Any
 import numpy as np
 
 from beamz import lattice
-from beamz._cache_tokens import cache_token
+from beamz._cache_tokens import _canonical_identity
+from beamz._cache_tokens import cache_token as cache_token
 from beamz._helpers import positive_float
 from beamz.design.grid import RectilinearGrid
 from beamz.devices._immutable import _convert, immutable_snapshot, readonly_array
@@ -384,6 +385,7 @@ class FieldMetadata:
         return None if self.materials is None else self.materials.permeability
 
 
+@_canonical_identity
 @dataclass(frozen=True, slots=True, eq=False)
 class SimulationMetadata:
     """Keep the grid and time context needed for analysis after the simulation is gone.
@@ -476,14 +478,6 @@ class SimulationMetadata:
             self.grid,
         )
 
-    def __eq__(self, other):
-        if not isinstance(other, SimulationMetadata):
-            return NotImplemented
-        return cache_token(self.canonical_spec()) == cache_token(other.canonical_spec())
-
-    def __hash__(self):
-        return hash(cache_token(self.canonical_spec()))
-
     @classmethod
     def from_simulation(
         cls,
@@ -519,6 +513,10 @@ class SimulationMetadata:
             raise TypeError("Result metadata requires a canonical Simulation.")
         if not isinstance(runtime_fields, CompiledGrid):
             raise TypeError("Result metadata requires a canonical CompiledGrid.")
+        return cls._snapshot(simulation, runtime_fields, store_full_materials)
+
+    @classmethod
+    def _snapshot(cls, simulation, runtime_fields, store_full_materials, steps=None):
         design = simulation.design
         shape = runtime_fields.permittivity.shape
         shapes = runtime_fields.component_shapes
@@ -537,7 +535,7 @@ class SimulationMetadata:
             is_3d=simulation.is_3d,
             plane_2d=simulation.plane_2d,
             coordinate_offset=simulation.coordinate_offset,
-            time=simulation.time,
+            time=simulation.time if steps is None else simulation.time[: int(steps)],
             width=design.width,
             height=design.height,
             depth=design.depth,

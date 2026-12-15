@@ -16,7 +16,7 @@ import numpy as np
 import beamz as bz
 from beamz import PML, Design, Material, Rectangle, Simulation
 from beamz.const import µm
-from beamz.simulation import execute
+from beamz.simulation.execute import schedule
 
 design = Design(width=4 * µm, height=2 * µm, depth=1 * µm, material=Material(1.44**2))
 design += Rectangle(position=(0, 0.75 * µm, 0.39 * µm), width=4 * µm,
@@ -27,15 +27,15 @@ sim = Simulation(design=design, sources=[], monitors=[],
                  time=np.arange(40) * 0.99 * dx / (3e8 * 3**0.5), resolution=dx)
 
 captured = []
-diagnostics = execute._field_diagnostics
+diagnostics = schedule._field_diagnostics
 def capture(state, plan):
     captured.append((state, plan))
     return diagnostics(state, plan)
-execute._field_diagnostics = capture
+schedule._field_diagnostics = capture
 sim.run(termination=bz.AutoTermination(field_decay=1e-5, chunk_steps=20),
         sharding={'axis': 'x', 'num_devices': 2, 'backend': 'cpu'},
         backend='jax', progress=False)
-execute._field_diagnostics = diagnostics
+schedule._field_diagnostics = diagnostics
 
 state, plan = captured[0]
 rng = np.random.default_rng(0)
@@ -52,7 +52,7 @@ sharded = state._replace(**{
     n: jax.device_put(v, getattr(state, n).sharding) for n, v in fields.items()})
 single = state._replace(**{n: jax.device_put(v, jax.devices()[0]) for n, v in fields.items()})
 program = sim.compile(num_steps=20, backend='jax')
-expected = diagnostics(single, execute._energy_terms(program))
+expected = diagnostics(single, schedule._energy_terms(program))
 actual = diagnostics(sharded, plan)
 np.testing.assert_allclose(actual[0], expected[0], rtol=1e-6)
 assert actual[1:] == expected[1:]

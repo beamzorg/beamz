@@ -5,20 +5,21 @@ from __future__ import annotations
 import operator
 from dataclasses import replace
 
+_BACKEND_SCHEDULE = {
+    "cuda_streamed": "streamed",
+    "cuda_mstep": "mstep",
+    "cuda-mstep": "mstep",
+}
+
 
 def normalize_schedule_request(backend, schedule, expected_runs):
-    aliases = {
-        "cuda_streamed": "streamed",
-        "cuda_mstep": "mstep",
-        "cuda-mstep": "mstep",
-    }
-    default = aliases.get(backend, "auto")
+    default = _BACKEND_SCHEDULE.get(backend, "auto")
     requested = default if schedule is None else str(schedule).strip().lower()
     if requested not in {"auto", "streamed", "mstep"}:
         raise ValueError("schedule must be auto, streamed, or mstep")
-    if backend in aliases and requested != aliases[backend]:
+    if default != "auto" and requested != default:
         raise ValueError(
-            f"backend={backend!r} requires schedule={aliases[backend]!r}; use backend='cuda' to choose another schedule"
+            f"backend={backend!r} requires schedule={default!r}; use backend='cuda' to choose another schedule"
         )
     if backend == "jax" and requested != "auto":
         raise ValueError("CUDA schedules require backend='cuda' or 'auto'")
@@ -46,7 +47,7 @@ def choose_execution_schedule(
     low_memory=False,
 ):
     """Select the binding's schedule and account for exactly its workspace."""
-    from beamz.simulation.compile.resources.memory import cuda_workspace_estimate
+    from beamz.simulation.compile.resources import memory
 
     cfg = program.config
     requested = "mstep" if cfg.backend == "cuda_mstep" else cfg.cuda_schedule
@@ -80,7 +81,6 @@ def choose_execution_schedule(
             "ordinary CUDA interoperability; native planning owns temporal selection"
         )
     else:
-        from beamz.simulation.compile.resources.memory import check_mstep_workspace
         from beamz.simulation.cuda.mstep import build_mstep_geometry, build_mstep_plan
         from beamz.simulation.cuda.mstep.mstep_config import variant_summary
         from beamz.simulation.cuda.storage import mstep_plan_inputs
@@ -90,7 +90,7 @@ def choose_execution_schedule(
         if geometry.core_cells:
             plan = build_mstep_plan(*inputs, _geometry=geometry)
             plan = replace(plan, _allocation=plan.allocation)
-            required, available = check_mstep_workspace(
+            required, available = memory.check_mstep_workspace(
                 program, plan, donate_state=donate_state
             )
             target, scratch = plan.allocation
@@ -112,7 +112,7 @@ def choose_execution_schedule(
         decision,
         reason=reason,
         capacity_schedule=capacity,
-        workspace_bytes=cuda_workspace_estimate(
+        workspace_bytes=memory.cuda_workspace_estimate(
             program, donate_state=donate_state, low_memory=capacity
         ),
     )

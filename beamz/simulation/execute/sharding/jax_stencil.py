@@ -7,12 +7,10 @@ from functools import partial
 import jax
 import jax.numpy as jnp
 
-from beamz.lattice import CURL_TERMS
+from beamz.lattice import _EDGES, CURL_TERMS
 
 from ...compile.physics.kernels import StepUpdateKernel, phase_inputs, replace_phase
 from . import exchange as distributed
-
-_EDGES = (("front", "back"), ("bottom", "top"), ("left", "right"))
 
 
 def supported(program, *, differentiable=False):
@@ -42,6 +40,7 @@ def _phase(state, ctx, coeffs, *, phase):
         padded = tuple(jnp.pad(source, padding) for source in halos)
         fields, next_memories = [], []
         for component, target in enumerate(targets):
+            loss, source_scale = materials[component], materials[3 + component]
             shape = target.shape
             physical = shapes[component]
             coords = list(jnp.indices(shape, sparse=True))
@@ -55,50 +54,44 @@ def _phase(state, ctx, coeffs, *, phase):
                     if _EDGES[d][1] in edges:
                         constrained = constrained | (coordinate == physical[d] - 1)
             curl = jnp.zeros_like(target)
-            for which, (source_component, derivative_axis) in enumerate(
-                CURL_TERMS[component]
-            ):
-                source = padded[source_component]
+            for which, (source_id, d) in enumerate(CURL_TERMS[component]):
+                source = padded[source_id]
                 center = jax.lax.dynamic_slice(source, (1, 1, 1), shape)
                 neighbor = [1, 1, 1]
-                neighbor[derivative_axis] = 2 if phase == 0 else 0
+                neighbor[d] = 2 if phase == 0 else 0
                 adjacent = jax.lax.dynamic_slice(source, neighbor, shape)
                 derivative = (
                     adjacent - center if phase == 0 else center - adjacent
                 ) / ctx.resolution
-                coordinate = coords[derivative_axis]
-                source_stop = shapes[3 + source_component][derivative_axis]
+                coordinate = coords[d]
+                source_stop = shapes[3 + source_id][d]
                 if phase == 0:
                     allowed = coordinate + 1 < source_stop
                 else:
-                    low, high = _EDGES[derivative_axis]
+                    low, high = _EDGES[d]
                     allowed = (coordinate >= int(low not in edges)) & (
                         coordinate < source_stop + int(high in edges)
                     )
                 derivative = jnp.where(allowed, derivative, 0)
-                term_index = 2 * component + which
                 if not terms:
-                    curl = curl + (1 if which == 0 else -1) * derivative
+                    curl = curl + (1, -1)[which] * derivative
                     continue
-                term = terms[term_index]
-                original = memories[term_index]
+                i = 2 * component + which
+                term, original = terms[i], memories[i]
                 memory = distributed.unpack_psi(original)
-                lo, hi = term.slab.low, term.slab.high
-                stop = physical[term.axis]
-                positions = jnp.concatenate(
-                    (jnp.arange(lo), jnp.arange(stop - hi, stop))
+                indices, owned = distributed._slab_indices(
+                    term.slab, physical[d], origin if d == axis else 0, shape[d]
                 )
-                indices = positions - (origin if term.axis == axis else 0)
-                owned = (indices >= 0) & (indices < shape[term.axis])
-                selected = jnp.take(derivative, indices, axis=term.axis, mode="clip")
+                selected = jnp.take(derivative, indices, axis=d, mode="clip")
                 updated = term.b * memory + term.a * selected
-                masked = distributed.mask_axis(updated, owned, term.axis)
-                next_memory = masked.astype(memory.dtype)
+                next_memory = distributed.mask_axis(updated, owned, d).astype(
+                    memory.dtype
+                )
                 correction = selected * (term.inv_kappa - 1) + next_memory
                 # Positive out-of-range indices are dropped; negative indices must
                 # never wrap around and modify the opposite physical boundary.
-                indices = jnp.where(owned, indices, shape[term.axis])
-                index = (slice(None),) * term.axis + (indices,)
+                indices = jnp.where(owned, indices, shape[d])
+                index = (slice(None),) * d + (indices,)
                 derivative = derivative.at[index].add(correction, mode="drop")
                 curl = curl + term.sign * derivative
                 next_memories.append(
@@ -106,11 +99,9 @@ def _phase(state, ctx, coeffs, *, phase):
                 )
             signed_curl = -curl if phase == 0 else curl
             next_field = (
-                materials[component] * target + materials[3 + component] * signed_curl
+                loss * target + source_scale * signed_curl
                 if native_coefficients
-                else target
-                + materials[3 + component]
-                * (signed_curl - materials[component] * target)
+                else target + source_scale * (signed_curl - loss * target)
             )
             fields.append(jnp.where(valid & ~constrained, next_field, 0))
         return (*fields, *next_memories)

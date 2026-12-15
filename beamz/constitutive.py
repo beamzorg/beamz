@@ -44,10 +44,8 @@ def _inverse_at(values, support, xp=np):
 
 def _lossless_coefficients(tensors, family, shared):
     def inverse(component):
-        values = tensors[_TENSOR[component]]
-        if family == "H":
-            values = expand_packed(values)
-        return _inverse_at(values, component)
+        data = tensors[_TENSOR[component]]
+        return _inverse_at(expand_packed(data) if family == "H" else data, component)
 
     return tuple(inverse(family + axis) for axis in "xyz"), inverse(shared)
 
@@ -69,10 +67,14 @@ def magnetic_tensor_coefficients(tensors):
 
 def expand_packed(values) -> np.ndarray:
     """Expand compact ``(1|3|6, ...)`` symmetric tensors to six components."""
+    return _packed_array(values, copy=False)
 
+
+def _packed_array(values, *, copy):
+    """Only an already full tensor needs a separate copy for in-place updates."""
     values = np.asarray(values, dtype=np.float64)
     if values.shape[0] == 6:
-        return values
+        return values.copy() if copy else values
     packed = np.zeros((6, *values.shape[1:]))
     packed[:3] = values
     return packed
@@ -91,10 +93,10 @@ def lossy_tensor_inverse(support, shared_tensor, losses, shared):
     ``({component: inverse diagonal}, inverse cross terms (..., 3))``.
     """
 
+    losses = losses or {}
+
     def inverse(tensor, target):
-        if not losses:
-            return _inverse_at(expand_packed(tensor), target)
-        out = expand_packed(tensor).copy()
+        out = _packed_array(tensor, copy=bool(losses))
         for component, loss in losses.items():
             loss = np.asarray(loss, dtype=np.float64)
             if loss.ndim:
@@ -142,10 +144,8 @@ def periodic_seams(periodic_axes, periodic_phases, ndim: int) -> tuple:
 
 def _support_offsets(support: str) -> dict[str, float]:
     """Yee offsets of a field component, a primal node, or a cell center."""
-    if support == "Node":
-        return {"z": 0.0, "y": 0.0, "x": 0.0}
-    if support == "Cell":
-        return {"z": 0.5, "y": 0.5, "x": 0.5}
+    if support in ("Node", "Cell"):
+        return dict.fromkeys("zyx", 0.0 if support == "Node" else 0.5)
     return component_axis_offsets_3d(support)
 
 
@@ -172,22 +172,19 @@ def collocate_yee_component(
     source_offsets = _support_offsets(source)
     target_offsets = _support_offsets(target)
     for axis_index, axis in enumerate(axes):
-        source_offset = source_offsets[axis]
-        target_offset = target_offsets[axis]
-        if source_offset == target_offset:
+        if source_offsets[axis] == target_offsets[axis]:
             continue
         # Work along the leading axis so widths and boundaries share one stencil.
         samples = jnp.moveaxis(out, axis_index, 0)
         low, high = samples[:-1], samples[1:]
-        if source_offset == 0.0:
+        if source_offsets[axis] == 0.0:
             out = jnp.moveaxis(0.5 * (low + high), 0, axis_index)
             continue
 
         first, last = samples[:1], samples[-1:]
         widths = None if cell_widths is None else cell_widths["xyz".index(axis)]
-        if widths is not None and (jnp.ndim(widths) == 0 or jnp.size(widths) == 0):
+        if widths is None or jnp.ndim(widths) == 0 or jnp.size(widths) == 0:
             widths = None
-        if widths is None:
             middle = 0.5 * (low + high)
         else:
             widths = jnp.asarray(widths, dtype=out.real.dtype)
@@ -239,14 +236,7 @@ def advance_e_tensor_dense(
 
 
 def apply_tensor_dense(
-    values,
-    diagonals,
-    offdiagonal,
-    components,
-    shared,
-    *,
-    cell_widths=None,
-    seams=(),
+    values, diagonals, offdiagonal, components, shared, *, cell_widths=None, seams=()
 ):
     """Apply a packed symmetric tensor to one Yee vector field.
 
@@ -261,9 +251,8 @@ def apply_tensor_dense(
         for value, source in zip(values, components, strict=True)
     )
     out = []
-    for row, (value, diagonal, target) in enumerate(
-        zip(values, diagonals, components, strict=True)
-    ):
+    rows = zip(values, diagonals, components, strict=True)
+    for row, (value, diagonal, target) in enumerate(rows):
         coupled = diagonal * value
         for column, shared_value in enumerate(centered):
             if row == column:

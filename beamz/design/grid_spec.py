@@ -5,14 +5,14 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from itertools import pairwise
-from typing import Any, cast
+from typing import Any, Iterable, cast
 
 import numpy as np
 
 from beamz.const import LIGHT_SPEED
 from beamz.design.grid import _AXES, RectilinearGrid
 from beamz.design.mesher import _cell_count, _GradedMesher, _unique_coordinates
-from beamz.design.structures import Polygon, Structure, _outline, _positive
+from beamz.design.structures import Polygon, Structure, _box_corner, _outline, _positive
 
 _AXIS_NORMAL_THRESHOLD = 0.2
 _EQUIVALENT_ENVELOPE_RATIO = 1.05
@@ -20,16 +20,12 @@ _EQUIVALENT_ENVELOPE_RATIO = 1.05
 
 def _xyz(values: Any, name: str, *, fill: float | None = None) -> tuple:
     """Extend planar overrides and snapping points to three physical axes."""
-    axes = (
-        tuple(map(float, values))
-        if fill is not None
-        else tuple(None if v is None else float(v) for v in values)
+    axes = tuple(
+        float(v) if fill is not None or v is not None else None for v in values
     )
-    if len(axes) == 2:
-        return (*axes, fill)
-    if len(axes) != 3:
+    if len(axes) not in (2, 3):
         raise ValueError(f"{name} must contain two or three values.")
-    return axes
+    return axes if len(axes) == 3 else (*axes, fill)
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,17 +45,17 @@ class MeshOverride:
     def __post_init__(self) -> None:
         center = _xyz(self.center, "MeshOverride center", fill=0.0)
         size = _xyz(self.size, "MeshOverride size", fill=np.inf)
-        if not np.all(np.isfinite(center)):
+        if not all(map(math.isfinite, center)):
             raise ValueError("MeshOverride center must be finite.")
-        if any(np.isnan(value) or value <= 0.0 for value in size):
+        if not all(value > 0.0 for value in size):
             raise ValueError("MeshOverride size must contain positive values.")
         spacing = (
             (float(cast(float, self.dl)),) * 3
             if np.isscalar(self.dl)
             else _xyz(self.dl, "MeshOverride dl")
         )
-        if all(value is None for value in spacing) or any(
-            value is not None and (not 0.0 < value < np.inf) for value in spacing
+        if spacing == (None, None, None) or any(
+            value is not None and not 0.0 < value < np.inf for value in spacing
         ):
             raise ValueError("MeshOverride dl must contain a positive spacing.")
         object.__setattr__(self, "center", center)
@@ -70,9 +66,9 @@ class MeshOverride:
     @property
     def bounds(self) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
         return (
-            tuple(c - 0.5 * s for c, s in zip(self.center, self.size, strict=True)),
-            tuple(c + 0.5 * s for c, s in zip(self.center, self.size, strict=True)),
-        )  # type: ignore[return-value]
+            _box_corner(self.center, self.size, -0.5),
+            _box_corner(self.center, self.size, 0.5),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,11 +156,7 @@ class GridSpec:
             if isinstance(value, (bool, np.bool_)) or integer != value or integer <= 0:
                 raise ValueError(f"GridSpec {name} must be a positive integer or None.")
             object.__setattr__(self, name, integer)
-        if (
-            self.dl_min is not None
-            and self.dl_max is not None
-            and self.dl_min > self.dl_max
-        ):
+        if (self.dl_min or 0.0) > (self.dl_max or np.inf):
             raise ValueError("GridSpec dl_min cannot exceed dl_max.")
         overrides = tuple(self.overrides)
         if any(not isinstance(value, MeshOverride) for value in overrides):
@@ -172,7 +164,7 @@ class GridSpec:
         points = tuple(
             _xyz(p, "GridSpec snapping points") for p in self.snapping_points
         )
-        if any(v is not None and not np.isfinite(v) for point in points for v in point):
+        if not all(v is None or math.isfinite(v) for p in points for v in p):
             raise ValueError("GridSpec snapping points must be finite.")
         object.__setattr__(self, "overrides", overrides)
         object.__setattr__(self, "snapping_points", points)
@@ -294,13 +286,13 @@ def _validate_grid_shape_budget(
     active_shape = shape[:dims]
     total_cells = math.prod(active_shape)
     axis_limit, total_limit = spec.max_cells_per_axis, spec.max_total_cells
-    oversized = [
-        f"{axis}={count:,}"
-        for axis, count in zip(_AXES, active_shape, strict=False)
-        if axis_limit is not None and count > axis_limit
-    ]
     violations = []
-    if oversized:
+    if axis_limit is not None and max(active_shape) > axis_limit:
+        oversized = (
+            f"{axis}={count:,}"
+            for axis, count in zip(_AXES, active_shape, strict=False)
+            if count > axis_limit
+        )
         violations.append(
             f"axis limit {axis_limit:,} exceeded by {', '.join(oversized)}"
         )
@@ -371,22 +363,22 @@ def _realize_uniform_grid(
 
 
 def _structure_bounds(structure):
-    if hasattr(structure, "lower") and hasattr(structure, "upper"):
-        return structure.lower, structure.upper
-    if hasattr(structure, "radius") and not getattr(structure, "vertices", ()):
+    lower, upper = getattr(structure, "lower", None), getattr(structure, "upper", None)
+    if lower is not None and upper is not None:
+        return lower, upper
+    points = getattr(structure, "vertices", ())
+    if hasattr(structure, "radius") and not points:
         center = np.asarray(structure.center, dtype=float)
         return center - structure.radius, center + structure.radius
-    vertices = np.asarray(getattr(structure, "vertices", ()), dtype=float)
+    vertices = np.asarray(points, dtype=float)
     if vertices.ndim != 2 or len(vertices) < 3:
         raise TypeError(f"Cannot derive meshing bounds for {type(structure).__name__}.")
     xy = vertices[:, :2]
     base = getattr(structure, "z", None)
     if base is None:
         base = vertices[:, 2].min() if vertices.shape[1] > 2 else 0.0
-    return (*xy.min(axis=0), base), (
-        *xy.max(axis=0),
-        base + getattr(structure, "depth", 0.0),
-    )
+    top = base + getattr(structure, "depth", 0.0)
+    return (*xy.min(axis=0), base), (*xy.max(axis=0), top)
 
 
 def _polygon_opposing_features(structure: Polygon):
@@ -446,21 +438,21 @@ def _polygon_opposing_features(structure: Polygon):
         with np.errstate(divide="ignore", invalid="ignore"):
             ray_distances = cross(offsets, vectors) / denominators
             segment_positions = cross(offsets, normal) / denominators
-        same_ring = ring_ids == ring_ids[index]
         local_delta = np.abs(local_ids - local_ids[index])
         ring_size = len(rings[ring_ids[index]]) - 1
-        adjacent = same_ring & ((local_delta <= 1) | (local_delta >= ring_size - 1))
-        valid = ~adjacent
+        # Skip the edge itself and its two neighbors, including the ring seam.
+        valid = (ring_ids != ring_ids[index]) | (
+            (local_delta > 1) & (local_delta < ring_size - 1)
+        )
         valid &= np.einsum("ij,j->i", inward_normals, normal) < -0.95
         valid &= np.abs(denominators) > tolerance
         valid &= np.abs(ray_distances) > tolerance
         valid &= segment_positions >= -1e-12
         valid &= segment_positions <= 1.0 + 1e-12
-        candidates = np.flatnonzero(valid)
-        order = np.argsort(np.abs(ray_distances[candidates]), kind="stable")
+        distances = ray_distances[valid]
         first_point = midpoints[index]
-        for other in candidates[order]:
-            signed_distance = float(ray_distances[other])
+        for other in np.argsort(np.abs(distances), kind="stable"):
+            signed_distance = float(distances[other])
             distance = abs(signed_distance)
             second_point = first_point + signed_distance * normal
             connector = LineString((first_point, second_point))
@@ -469,7 +461,7 @@ def _polygon_opposing_features(structure: Polygon):
                 and connector.intersection(geometry).length > tolerance
             ):
                 continue
-            points = np.vstack(
+            points = np.asarray(
                 (start_array[index], end_array[index], first_point, second_point)
             )
             lower = points.min(axis=0) - 0.5 * distance
@@ -481,6 +473,24 @@ def _polygon_opposing_features(structure: Polygon):
 
 
 _Interval = tuple[float, float, float]  # lower, upper, spacing
+_Span = tuple[float, float, float, bool]  # interval plus enforced override flag
+
+
+def _interval_limits(
+    coords: np.ndarray, spans: Iterable[_Span], default: float
+) -> np.ndarray:
+    """Apply spacing limits in order, including both endpoints of each span."""
+    midpoints = 0.5 * (coords[:-1] + coords[1:])
+    limits = np.full(midpoints.shape, default, dtype=np.float64)
+    for lo, hi, spacing, enforced in spans:
+        start = midpoints.searchsorted(lo)
+        stop = midpoints.searchsorted(hi, side="right")
+        cells = limits[start:stop]
+        if enforced:
+            cells.fill(spacing)
+        else:
+            np.minimum(cells, spacing, out=cells)
+    return limits
 
 
 def _spacing_envelope(intervals: list[_Interval]) -> list[_Interval]:
@@ -494,11 +504,13 @@ def _spacing_envelope(intervals: list[_Interval]) -> list[_Interval]:
             clusters.append([])
         clusters[-1].append(point)
 
+    centers = (c[0] if len(c) == 1 else np.mean(c) for c in clusters)
+    coords = np.fromiter(centers, dtype=float, count=len(clusters))
+    limits = _interval_limits(coords, ((*span, False) for span in intervals), np.inf)
     envelope = []
-    for lo, hi in pairwise(float(np.mean(c)) for c in clusters):
-        mid = 0.5 * (lo + hi)
-        step = min((h for a, b, h in intervals if a <= mid <= b), default=None)
-        if step is None or hi <= lo:
+    endpoints = pairwise(map(float, coords))
+    for (lo, hi), step in zip(endpoints, map(float, limits), strict=True):
+        if step == np.inf or hi <= lo:
             continue
         if envelope:
             a, b, h = envelope[-1]
@@ -513,12 +525,13 @@ def _polygon_spans(structure: Polygon, material_spacing: float, spec: GridSpec):
     projections: list[list[_Interval]] = [[], []]
     lower = np.full(2, np.inf)
     upper = np.full(2, -np.inf)
+    threshold = material_spacing * (1.0 - 64.0 * np.finfo(float).eps)
     for start, stop, width, normal in _polygon_opposing_features(structure):
         target = _clamp_spacing(width / spec.min_feature_cells, spec)
-        if target >= material_spacing * (1.0 - 64.0 * np.finfo(float).eps):
+        if target >= threshold:
             continue
-        lower = np.minimum(lower, start)
-        upper = np.maximum(upper, stop)
+        np.minimum(lower, start, out=lower)
+        np.maximum(upper, stop, out=upper)
         direction = np.abs(normal)
         active = np.flatnonzero(direction >= _AXIS_NORMAL_THRESHOLD)
         for axis in active if active.size else (np.argmax(direction),):
@@ -550,7 +563,7 @@ def _clamp_spacing(value: float, spec: GridSpec) -> float:
 def _geometry_spans(design, spec: GridSpec, extents, offset):
     dimensions = len(extents)
     axes = range(dimensions)
-    spans = [[] for _ in axes]
+    spans: list[list[_Span]] = [[] for _ in axes]
 
     def clip(bounds):
         start, stop = bounds
@@ -559,14 +572,17 @@ def _geometry_spans(design, spec: GridSpec, extents, offset):
         upper = np.minimum(extents[:count], stop[:count] + offset[:count])
         return lower, upper
 
-    materials = []
+    def constrain(axis, lo, hi, value, enforced=False):
+        if value is not None:
+            spans[axis].append((lo, hi, _clamp_spacing(value, spec), enforced))
+
+    boxes = []
     for structure in getattr(design, "structures", ()):
         lower, upper = clip(_structure_bounds(structure))
-        if np.any(upper <= lower):
+        if (upper <= lower).any():
             continue
-        materials.append((lower, upper))
-        target = spec._target_spacing(max_index=_material_index(structure.material))
-        step = _clamp_spacing(target, spec)
+        boxes.append((lower, upper))
+        step = spec._target_spacing(max_index=_material_index(structure.material))
         sizes = structure._mesh_feature_sizes()
         if sizes is None:
             sizes = Structure._mesh_feature_sizes(structure)
@@ -574,21 +590,22 @@ def _geometry_spans(design, spec: GridSpec, extents, offset):
             size = sizes[axis]
             spacing = step
             if size is not None and 0 < size < np.inf:
-                spacing = _clamp_spacing(min(step, size / spec.min_feature_cells), spec)
-            spans[axis].append((lower[axis], upper[axis], spacing, False))
+                spacing = min(step, size / spec.min_feature_cells)
+            constrain(axis, lower[axis], upper[axis], spacing)
         if isinstance(structure, Polygon) and spec.min_feature_cells > 1.0:
-            for axis, start, stop, spacing in _polygon_spans(structure, step, spec):
+            features = _polygon_spans(structure, _clamp_spacing(step, spec), spec)
+            for axis, start, stop, spacing in features:
                 local, end = clip((start, stop))
                 if abs(local[axis] - lower[axis]) < spacing:
                     local[axis] = lower[axis]
                 if abs(end[axis] - upper[axis]) < spacing:
                     end[axis] = upper[axis]
-                if np.all(end > local):
+                if (end > local).all():
                     spans[axis].append((local[axis], end[axis], spacing, False))
 
     # A gap is local to one axis only when the transverse spans overlap.
-    boxes = np.asarray(materials)
-    for index, (lower, upper) in enumerate(materials[:-1], start=1):
+    boxes = np.asarray(boxes)
+    for index, (lower, upper) in enumerate(boxes[:-1], start=1):
         starts = np.minimum(upper, boxes[index:, 1])
         stops = np.maximum(lower, boxes[index:, 0])
         separated = starts <= stops
@@ -596,18 +613,14 @@ def _geometry_spans(design, spec: GridSpec, extents, offset):
             axis = separated[row].argmax()
             start, stop = starts[row, axis], stops[row, axis]
             gap = (stop - start) / spec.min_feature_cells
-            spans[axis].append((start, stop, _clamp_spacing(gap, spec), False))
+            constrain(axis, start, stop, gap)
 
     # Stable ordering keeps the last enforced override in overlapping cells.
     for override in sorted(spec.overrides, key=lambda rule: rule.enforced):
         lower, upper = clip(override.bounds)
-        if np.all(upper > lower):
+        if (upper > lower).all():
             for axis, value in enumerate(cast(tuple, override.dl)[:dimensions]):
-                if value is not None:
-                    step = _clamp_spacing(value, spec)
-                    spans[axis].append(
-                        (lower[axis], upper[axis], step, override.enforced)
-                    )
+                constrain(axis, lower[axis], upper[axis], value, override.enforced)
     return spans
 
 
@@ -617,8 +630,9 @@ def _realize_graded_grid(design: Any, spec: GridSpec) -> RectilinearGrid:
     extents = np.asarray(size[:dimensions], dtype=float)
     centered = getattr(design, "_centered_coordinates", False)
     coordinate_offset = 0.5 * extents if centered else np.zeros(dimensions)
-    target = spec._target_spacing(max_index=_material_index(design.background))
-    background_spacing = _clamp_spacing(target, spec)
+    background_spacing = spec._target_spacing(
+        max_index=_material_index(design.background)
+    )
     constraints = []
     predicted_counts = [1, 1, 1]
     minimum_spacing = np.inf
@@ -632,16 +646,9 @@ def _realize_graded_grid(design: Any, spec: GridSpec) -> RectilinearGrid:
         ]
         points.extend(edge for start, stop, _, _ in spans for edge in (start, stop))
         coords = _unique_coordinates(points, extent)
-        midpoints = 0.5 * (coords[:-1] + coords[1:])
         limit = min(background_spacing, extent / spec.min_steps_per_sim_size)
-        limits = np.full(midpoints.shape, limit, dtype=np.float64)
-        for lo, hi, spacing, enforced in spans:
-            # Search only the covered interval, including both endpoints.
-            start = midpoints.searchsorted(lo)
-            stop = midpoints.searchsorted(hi, side="right")
-            cells = limits[start:stop]
-            cells[:] = spacing if enforced else np.minimum(cells, spacing)
-        np.clip(limits, spec.dl_min or 0.0, spec.dl_max or np.inf, out=limits)
+        # Every projected span already respects the global bounds.
+        limits = _interval_limits(coords, spans, _clamp_spacing(limit, spec))
         constraints.append((coords, limits))
         minimum_spacing = min(minimum_spacing, float(np.min(limits)))
         predicted_counts[axis] = sum(

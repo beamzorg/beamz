@@ -49,12 +49,10 @@ class InverseDesign(Specification):
         if not np.allclose(bounds, cells, rtol=0, atol=1e-6):
             raise ValueError("Design-region bounds must align to the simulation grid.")
         starts, counts = cells.astype(int)[:, ::-1]
-        if np.any(starts < 0) or np.any(starts + counts > shape):
+        stops = starts + counts
+        if np.any(starts < 0) or np.any(stops > shape):
             raise ValueError("The design region must lie inside the simulation.")
-        slices = tuple(
-            slice(start, start + count)
-            for start, count in zip(starts, counts, strict=True)
-        )
+        slices = tuple(map(slice, starts, stops))
         mask = np.zeros(shape, dtype=bool)
         mask[slices] = True
         available = tuple(m.name for m in sim.monitors if isinstance(m, ModeMonitor))
@@ -131,7 +129,7 @@ class InverseDesign(Specification):
         from beamz.design.materials import Material
         from beamz.design.structures import Rectangle
 
-        from .polygonize import _extrude, density_to_shapely_geometry
+        from .polygonize import _layer_polygons
 
         self.design_region.check_params(params)
         if not 0 < threshold < 1:
@@ -164,8 +162,11 @@ class InverseDesign(Specification):
             return mask[index] if volumetric and mask is not None else mask
 
         for i, layer in enumerate(density if volumetric else density[None]):
-            geometry = density_to_shapely_geometry(
+            polygons = _layer_polygons(
                 layer,
+                material=solid,
+                z=z + i * step,
+                depth=step,
                 level=threshold,
                 x0=low[0],
                 y0=low[1],
@@ -175,7 +176,7 @@ class InverseDesign(Specification):
                 fixed_solid=layer_mask(region.fixed_solid, i),
                 fixed_void=layer_mask(region.fixed_void, i),
             )
-            structures.extend(_extrude(geometry, solid, z=z + i * step, depth=step))
+            structures.extend(polygons)
         return design.updated_copy(structures=structures)
 
     def to_simulation_data(self, params, *, beta=None):

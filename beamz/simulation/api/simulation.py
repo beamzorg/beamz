@@ -10,7 +10,7 @@ from typing import Any, Literal
 import numpy as np
 
 from beamz import lattice
-from beamz._cache_tokens import cache_token
+from beamz._cache_tokens import _canonical_identity, cache_token
 from beamz._helpers import positive_float
 from beamz.const import μm
 from beamz.design.core import Design
@@ -44,6 +44,7 @@ _MAX_MATERIAL_GRIDS = 4
 _MATERIAL_GRID_CACHE = OrderedDict()
 
 
+@_canonical_identity
 @dataclass(frozen=True, init=False, eq=False)
 class Simulation:
     """Define an immutable FDTD simulation.
@@ -342,14 +343,6 @@ class Simulation:
             for f in fields(Simulation)
             if f.name not in derived
         }
-
-    def __eq__(self, other):
-        if not isinstance(other, Simulation):
-            return NotImplemented
-        return cache_token(self.canonical_spec()) == cache_token(other.canonical_spec())
-
-    def __hash__(self):
-        return hash(cache_token(self.canonical_spec()))
 
     def updated_copy(self, **changes):
         """Validate changes and return a new specification.

@@ -20,6 +20,26 @@ def problem():
     return make_problem()
 
 
+def test_binding_skips_zero_spectra_but_preserves_custom_objective_inputs(problem):
+    for record in problem._binding_results.monitors.values():
+        assert not record.dft_fields
+        np.testing.assert_array_equal(
+            record.get_dft_frequencies(), record.monitor.freqs
+        )
+        assert record.material_region is not None
+
+    captured = []
+
+    class CustomPower(ModePower):
+        def bind(self, results, program, cache=None):
+            captured.append(results[self.monitor].get_dft_component("Ez"))
+            return super().bind(results, program, cache)
+
+    TopologyProblem(problem.simulation, problem.topology, CustomPower("output"))
+    assert len(captured) == 1 and captured[0].size
+    np.testing.assert_array_equal(captured[0], 0)
+
+
 def test_optimization_resume_and_independent_export(problem, tmp_path):
     mask = problem.topology.region_mask
     density = problem.topology.initial_state().density.copy()
@@ -228,6 +248,22 @@ def test_rejects_moving_ports_and_absorber_overlap(problem):
             replace(problem.topology, region_mask=mask),
             problem.objective,
         )
+
+
+def test_3d_topology_rejects_overlap_on_each_cpml_axis():
+    problem = make_3d_design(run_time=100e-15)._problem
+    assert "mask" not in problem.program.grid.pml_data
+    for axis in range(3):
+        mask = problem.topology.region_mask.copy()
+        point = [n // 2 for n in mask.shape]
+        point[axis] = 1
+        mask[tuple(point)] = True
+        with pytest.raises(ValueError, match="must not overlap the absorber"):
+            TopologyProblem(
+                problem.simulation,
+                replace(problem.topology, region_mask=mask),
+                output_monitor_names=["output"],
+            )
 
 
 def test_rejects_invalid_objective_and_density(problem):

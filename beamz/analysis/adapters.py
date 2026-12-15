@@ -8,12 +8,14 @@ from typing import Any
 
 import numpy as np
 
+from beamz.analysis import data as _data
 from beamz.analysis._coordinates import _field_coordinates
-from beamz.analysis.data import AnalysisData, analysis_data, analysis_inputs
+from beamz.analysis.data import AnalysisData, analysis_data
+from beamz.analysis.data import analysis_inputs as analysis_inputs
 from beamz.const import LIGHT_SPEED
 from beamz.devices._immutable import readonly_array
 from beamz.devices.monitors.monitors import ModeMonitor
-from beamz.simulation.results import SimulationResults
+from beamz.simulation.results import SimulationResults as SimulationResults
 
 
 def mode_data_to_dataframe(modes):
@@ -114,22 +116,21 @@ def to_xarray(results):
     if isinstance(results, xr.Dataset):
         return results
     skip = {"power", "flux", "step"}
-    raw = isinstance(results, SimulationResults) and bool(results.monitors)
-    inputs = results.monitors if raw else analysis_inputs(results)
-    selected = next(iter(inputs))
-    for name, item in inputs.items():
-        if not item.fields.keys() - skip:
-            continue
-        if isinstance(item, AnalysisData):
-            freqs = item.frequencies
-        else:
-            freqs = item.get_dft_frequencies()
-        if not freqs.size:
-            selected = name
-            break
-    data = inputs[selected]
-    if not isinstance(data, AnalysisData):
-        data = analysis_data(results, selected)
+
+    def recorder(records):
+        for item in records:
+            if not item.fields.keys() - skip:
+                continue
+            freqs = (
+                item.frequencies
+                if isinstance(item, AnalysisData)
+                else item.get_dft_frequencies()
+            )
+            if not freqs.size:
+                return item
+        return next(iter(records))
+
+    data = _data._one_monitor(results, fields_only=True, select=recorder)
     meta = data.coordinates
     attrs = dict(
         coordinate_frame="public",
@@ -161,7 +162,7 @@ def monitor_to_xarray(result):
     """Return one canonical analysis contract as an xarray Dataset."""
     import xarray as xr
 
-    data = analysis_data(result)
+    data = _data._one_monitor(result, fields_only=True)
     variables = {
         name: _field_array(data, name, values)
         for name, values in data.fields.items()

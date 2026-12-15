@@ -45,6 +45,16 @@ def test_exact_values_and_actual_storage(dtype, encoding):
     assert len(entries) == 2
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_strided_byte_ids_preserve_signed_zero_and_c_order_across_chunks(dtype):
+    values = np.resize(np.array([-0.0, 0.0, 1.0, 1.5], dtype), (37, 43, 29))
+    view = values[::-1].transpose(2, 0, 1)
+    packed = compact_material(view)
+    assert isinstance(packed, MaterialBlocks)
+    assert packed.headers.dtype == np.uint8
+    assert np.asarray(packed.values)[packed.headers].tobytes() == view.tobytes()
+
+
 def test_uniform_scalar_and_incompressible_fallback():
     value = np.full((8, 9, 10), 3, np.float32)
     scalar = compact_material(value)
