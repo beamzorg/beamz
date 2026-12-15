@@ -2,18 +2,18 @@
 requires = [
   "scikit-build-core>=0.10",
   "nanobind>=2.4",
-  "jax==0.9.0",
+  "jax==0.10.2",
 ]
 build-backend = "scikit_build_core.build"
 
 [project]
-name = "beamz-cuda-component"
-version = "0.32.0"
-description = "Private optional CUDA component built from the BeamZ source tree"
-requires-python = ">=3.11"
-classifiers = ["Private :: Do Not Upload"]
+name = "beamz-cuda12"
+version = "0.7.0"
+description = "Native CUDA 12 backend for BeamZ. Install via beamz[cuda12]."
+requires-python = ">=3.11,<3.15"
+license = "Apache-2.0"
 dependencies = [
-  "jax==0.9.0",
+  "jax==0.10.2",
 ]
 
 [tool.scikit-build]

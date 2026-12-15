@@ -286,12 +286,51 @@ def register_cuda_ffi_targets(module: ModuleType | None = None) -> tuple[str, ..
     return tuple(registrations)
 
 
+def _require_cuda_architecture(extension, capability: int) -> None:
+    """Reject missing kernel images before allocating a native session."""
+    targets = getattr(extension, "cuda_architectures", "")
+    if not targets or not capability:
+        return  # Older components or devices without capability metadata.
+    for target in targets.split(","):
+        arch, _, kind = target.partition("-")
+        if not arch.isdecimal():
+            return  # CMake selectors such as 'native' are resolved at build time.
+        sm = int(arch)
+        # The device linker can drop PTX for separately compiled kernels.
+        # Only promise a complete backend where we shipped compatible cubins.
+        if kind != "virtual" and capability >= sm and capability // 10 == sm // 10:
+            return
+    raise CudaBackendUnavailable(
+        f"CUDA extension built for {targets} cannot run on SM{capability}. "
+        "Use JAX or build the extension for this GPU."
+    )
+
+
+def _require_native_device(extension, device) -> None:
+    capability = 10 * int(device.get("major", 0)) + int(device.get("minor", 0))
+    _require_cuda_architecture(extension, capability)
+
+
 def _available_status(extension, devices, capabilities, register):
+    version = str(getattr(extension, "__version__", "unknown"))
+    try:
+        for capability in capabilities:
+            _require_cuda_architecture(extension, capability)
+    except CudaBackendUnavailable as exc:
+        return CudaBackendStatus(
+            False,
+            version,
+            getattr(extension, "__abi_version__", None),
+            (),
+            devices,
+            capabilities,
+            str(exc),
+        )
     targets = register_cuda_ffi_targets if register else _validated_registrations
     registrations = tuple(targets(extension))
     return CudaBackendStatus(
         True,
-        str(getattr(extension, "__version__", "unknown")),
+        version,
         CUDA_ABI_VERSION,
         registrations,
         devices,
@@ -345,7 +384,7 @@ def resolve_backend(backend: str | None) -> ResolvedBackend:
             return "jax"
         raise CudaBackendUnavailable(
             f"CUDA execution backend was requested but is unavailable: {status.reason}. "
-            "Build BeamZ's optional CUDA component, or use backend='jax'."
+            "Run `beamz doctor` for installation help, or use backend='jax'."
         )
     if requested == "cuda_mstep":
         from ._cuda_abi import CUDA_MSTEP_TARGET

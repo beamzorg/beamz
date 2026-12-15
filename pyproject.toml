@@ -39,6 +39,9 @@ dependencies = [
     "xarray>=2024.0.0",
 ]
 
+[project.scripts]
+beamz = "beamz.cli:main"
+
 [project.urls]
 Homepage = "https://github.com/beamzorg/beamz"
 Repository = "https://github.com/beamzorg/beamz"
@@ -46,6 +49,7 @@ Documentation = "https://www.beamz.tech/docs/index"
 "Bug Tracker" = "https://github.com/beamzorg/beamz/issues"
 
 [project.optional-dependencies]
+cuda12 = ["beamz-cuda12==0.7.0", "jax[cuda12]==0.10.2"]
 mma = ["nlopt>=2.7,<3"]
 gds = [
     "gdsfactory>=8.0; python_version < '3.14'",
@@ -103,6 +107,10 @@ gds-json = ["meteorjson[orjson]>=3.13,<4"]
 [tool.uv]
 default-groups = ["gds-json"]
 exclude-dependencies = ["orjson"]
+
+[tool.uv.sources]
+# Develop against this checkout. Published metadata resolves the matching wheel.
+beamz-cuda12 = { path = "cuda" }
 
 [tool.coverage.run]
 # CPU sharding contracts initialize JAX devices in fresh Python processes.

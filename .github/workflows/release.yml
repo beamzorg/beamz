@@ -95,8 +95,14 @@ jobs:
           name: python-wheel-${{ matrix.target }}
           path: dist/*.whl
 
+  cuda:
+    needs: build-wheels
+    uses: ./.github/workflows/cuda.yml
+    with:
+      release: true
+
   build:
-    needs: [build-sdist, build-wheels]
+    needs: [build-sdist, build-wheels, cuda]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -110,6 +116,16 @@ jobs:
           merge-multiple: true
       - name: Inspect distribution contents
         run: python scripts/check_distributions.py
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: cuda-wheel-*
+          path: dist
+          merge-multiple: true
+      - name: Require each supported CPython wheel
+        run: |
+          for abi in 311 312 313 314; do
+            test -f dist/beamz_cuda12-*-cp${abi}-cp${abi}-*manylinux*x86_64.whl
+          done
       - name: Store distributions
         uses: actions/upload-artifact@v7
         with:
@@ -174,16 +190,32 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-  pypi-publish:
+  pypi-cuda:
     needs: github-release
     runs-on: ubuntu-latest
     steps:
-      - name: Download distributions
+      - name: Download the qualified CUDA wheels
+        uses: actions/download-artifact@v8
+        with:
+          pattern: cuda-wheel-*
+          merge-multiple: true
+          path: dist/
+      - name: Publish matching CUDA wheels before exposing the extra
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          password: ${{ secrets.PYPI_CUDA_API_TOKEN || secrets.PYPI_API_TOKEN }}
+
+  pypi-publish:
+    needs: pypi-cuda
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the BeamZ wheel and source distributions
         uses: actions/download-artifact@v8
         with:
           name: python-package-distributions
-          path: dist/
-      - name: Publish to PyPI
+          path: packages/
+      - run: mkdir dist && mv packages/beamz-* dist/
+      - name: Publish BeamZ to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           password: ${{ secrets.PYPI_API_TOKEN }}

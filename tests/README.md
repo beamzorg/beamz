@@ -187,7 +187,7 @@ To reproduce the Python audit, choose a supported interpreter and run:
 
 ```bash
 uv lock --check
-uv export --frozen --all-extras --no-emit-project --no-hashes --output-file /tmp/beamz-audit-requirements.txt
+uv export --frozen --all-extras --no-emit-project --no-emit-package beamz-cuda12 --no-hashes --output-file /tmp/beamz-audit-requirements.txt
 uv tool run --python 3.11 pip-audit==2.10.1 --requirement /tmp/beamz-audit-requirements.txt --no-deps --disable-pip
 ```
 

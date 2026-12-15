@@ -72,28 +72,30 @@ BeamZ is used by several other OSS packages as an FDTD engine and integrates wit
 
 ## Installation
 
-BeamZ requires Python 3.11–3.14. Python 3.10 is no longer supported because
-the patched Pillow image backend requires Python 3.11 or newer. Upgrade your
-Python environment before installing this version.
+Use a fresh environment with **Python 3.11–3.14**. BeamZ 0.7.0 and earlier
+lack the CUDA extra and `beamz doctor`. If your release lacks these features,
+follow the [source build instructions](https://github.com/beamzorg/beamz/blob/main/cuda/README.md#build-from-source).
 
-Install BeamZ using pip:
-
-```bash
-pip install beamz
-```
-
-Development uses [uv](https://docs.astral.sh/uv/). Clone the repository and sync
-the package with its contributor dependencies:
+For CPU use or a first simulation on a laptop, run
 
 ```bash
-git clone https://github.com/beamzorg/beamz
-cd beamz
-uv sync --extra dev --extra test
+python -m pip install beamz
+beamz doctor
 ```
 
-For a ready-to-use CUDA and Jupyter development environment, see the
-[Docker and RunPod guide](docker/runpod/README.md).
+For **NVIDIA GPUs on Linux x86-64** with a compatible driver, use the CUDA 12 extra instead.
 
+```bash
+python -m pip install -U "beamz[cuda12]"
+beamz doctor --require-cuda
+```
+
+This installs GPU-enabled JAX, CUDA libraries and the matching precompiled BeamZ extension.
+The check runs a small 3D simulation and reports the backend it used.
+
+See [Getting Started](https://www.beamz.tech/docs/getting-started/#install) for supported systems and
+troubleshooting, [Contributing](https://github.com/beamzorg/beamz/blob/main/CONTRIBUTING.md#set-up-your-environment) for
+source builds, and [RunPod](https://github.com/beamzorg/beamz/blob/main/docker/runpod/README.md) for GPU notebooks.
 
 ## Mission
 
