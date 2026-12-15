@@ -1,14 +1,12 @@
 """Physical-state parity for opt-in cyclic CUDA storage layouts."""
 
-from types import SimpleNamespace
-
 import jax
 import numpy as np
 import pytest
 
 from beamz.simulation.backend import cuda_backend_status
 from beamz.simulation.execute import build_scan, initial_program_state
-from scripts.cuda_workload import build_simulation
+from tests.performance.cuda_workload import build_simulation
 
 STATUS = cuda_backend_status()
 pytestmark = pytest.mark.skipif(
@@ -40,16 +38,10 @@ def test_cyclic_graph(axes, material, workload, schedule, monkeypatch):
     monkeypatch.setenv("BEAMZ_CUDA_FIELD_PADDING", "none")
     monkeypatch.setenv("BEAMZ_CUDA_CPML_CORE_FUSION", "0")
     sim = build_simulation(
-        SimpleNamespace(
-            shape=(37, 49, 65),
-            steps=35,
-            pml=12,
-            monitors=2,
-            frequencies=3,
-            material=material,
-            source="mode",
-            monitor_type="mode" if workload == "mode" else "field",
-        )
+        (37, 49, 65),
+        35,
+        material=material,
+        monitor_type="mode" if workload == "mode" else "field",
     )
     if workload in ("sources", "plain"):
         sim = sim.updated_copy(monitors=[])
@@ -130,18 +122,7 @@ def test_cyclic_public_single_step(monkeypatch):
     monkeypatch.setenv("BEAMZ_CUDA_TEMPORAL_STEPS", "2")
     monkeypatch.setenv("BEAMZ_CUDA_CPML_TEMPORAL", "1")
     monkeypatch.setenv("BEAMZ_CUDA_CPML_PAIR_TILE", "oriented")
-    sim = build_simulation(
-        SimpleNamespace(
-            shape=(37, 49, 65),
-            steps=5,
-            pml=12,
-            monitors=2,
-            frequencies=3,
-            material="binary",
-            source="mode",
-            monitor_type="mode",
-        )
-    )
+    sim = build_simulation((37, 49, 65), 5, monitor_type="mode")
     program = sim.compile(backend="cuda_streamed")
     state = initial_program_state(program, t=0, current_step=0, monitor_steps=5)
     rng = np.random.default_rng(20260918)

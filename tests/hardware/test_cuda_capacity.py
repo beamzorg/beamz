@@ -11,8 +11,8 @@ import pytest
 from beamz.simulation import sharding
 from beamz.simulation.backend import cuda_backend_status
 from beamz.simulation.execute import build_scan
-from scripts.cuda_workload import build_simulation
-from tests.hardware.test_cuda_backends import _assert_state_close, _copy_state
+from tests.cuda_cases import assert_cuda_state_close, copy_state
+from tests.performance.cuda_workload import build_simulation
 
 STATUS = cuda_backend_status()
 pytestmark = pytest.mark.skipif(
@@ -30,18 +30,7 @@ def test_donating_capacity_schedule_matches_jax(axis, material, policy, monkeypa
     if axis is None and material == "smooth":
         monkeypatch.setenv("BEAMZ_CUDA_FIELD_PADDING", "64x8")
         monkeypatch.setenv("BEAMZ_CUDA_TEMPORAL_STEPS", "2")
-    sim = build_simulation(
-        Namespace(
-            shape=(37, 41, 49),
-            steps=48,
-            pml=12,
-            monitors=2,
-            frequencies=3,
-            material=material,
-            source="mode",
-            monitor_type="mode",
-        )
-    )
+    sim = build_simulation((37, 41, 49), 48, material=material, monitor_type="mode")
     state = sim.initial_state()
     rng = np.random.default_rng(288)
     state = state._replace(
@@ -51,14 +40,14 @@ def test_donating_capacity_schedule_matches_jax(axis, material, policy, monkeypa
         }
     )
     reference = sim.advance(
-        state=_copy_state(state), num_steps=48, backend="jax", performance=False
+        state=copy_state(state), num_steps=48, backend="jax", performance=False
     ).state
     cfg = None if axis is None else dict(axis=axis, num_devices=1, backend="gpu")
     with patch.object(
         sharding, "_jax_devices_for_config", lambda _: (jax.devices("gpu")[0],)
     ):
         first = sim.advance(
-            state=_copy_state(state),
+            state=copy_state(state),
             num_steps=17,
             backend="cuda_streamed",
             sharding=cfg,
@@ -73,7 +62,7 @@ def test_donating_capacity_schedule_matches_jax(axis, material, policy, monkeypa
             donate_state=True,
             performance=False,
         ).state
-    _assert_state_close(reference, actual)
+    assert_cuda_state_close(reference, actual)
     assert int(actual.current_step) == 48
     assert np.all(np.asarray(actual.dft_weight_sum) == 48)
     if axis is None:
@@ -96,7 +85,7 @@ def test_donating_capacity_schedule_matches_jax(axis, material, policy, monkeypa
 
 @pytest.mark.parametrize("axis", ["none", "x"])
 def test_prepared_capacity_fixture_matches_jax(axis):
-    from scripts.benchmark_compile_capacity import prepare
+    from tests.performance.benchmark_compile_capacity import prepare
 
     args = Namespace(side=48, steps=48, axis=axis, workload="prepared", backend="jax")
     device = jax.devices("gpu")[0]
@@ -115,7 +104,7 @@ def test_prepared_capacity_fixture_matches_jax(axis):
         np.testing.assert_array_equal(before, after)
     # The sharp pulse accumulates cancellation error in CPML derivatives: at
     # 48 steps the measured FP32 discrepancy is 2.3 ppm of a slab's peak.
-    _assert_state_close(reference, actual, dynamic_atol_scale=3e-6)
+    assert_cuda_state_close(reference, actual, dynamic_atol_scale=3e-6)
     # Also check physical fields against each triplet's scale, avoiding the
     # helper's absolute floor for this deliberately small-amplitude fixture.
     for names in (("ex", "ey", "ez"), ("hx", "hy", "hz")):

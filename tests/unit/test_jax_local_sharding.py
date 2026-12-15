@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import os
-import subprocess
-import sys
 from unittest.mock import patch
 
 import jax
@@ -14,12 +11,12 @@ import pytest
 
 from beamz.simulation import sharding
 from beamz.simulation.execute import build_scan, runtime_inputs
-from tests.unit.test_cuda_sharded_features import assert_state_close, mode_simulation
-from tests.unit.test_cuda_sharding import seed_state
+from tests.cpu_devices import run_on_cpu_devices
+from tests.cuda_cases import assert_sharded_state_close, mode_simulation, seed_state
 
 
 def check(case, conductivity=0.0):
-    from tests.hardware.test_cuda_backends import _feature_simulation
+    from tests.cuda_cases import feature_simulation
     from tests.performance.h100_workloads import H100Workload
 
     if case == "device_continuation":
@@ -67,13 +64,13 @@ def check(case, conductivity=0.0):
         assert [event.step for event in events] == [1, 2, 3, 4]
         assert crop.call_count == 1
         reference = sim.advance(state=seed_state(sim), **options)
-        assert_state_close(reference.state, observed.state)
+        assert_sharded_state_close(reference.state, observed.state)
         return
 
     sim = (
         mode_simulation()
         if case in {"mode", "local_dft", "dft_gradient"}
-        else _feature_simulation(case)
+        else feature_simulation(case)
         if case != "gradient"
         else H100Workload(
             name="gradient",
@@ -110,7 +107,7 @@ def check(case, conductivity=0.0):
                     actual = sim.advance(
                         state=state, num_steps=steps, backend="jax", sharding=cfg
                     ).state
-                    assert_state_close(reference, actual)
+                    assert_sharded_state_close(reference, actual)
                     for name in ("ex", "ey", "ez", "hx", "hy", "hz"):
                         field = getattr(actual, name)
                         if any(size % count == 0 for size in field.shape):
@@ -129,7 +126,7 @@ def check(case, conductivity=0.0):
                     continued = sim.advance(
                         state=first, num_steps=steps // 2, backend="jax", sharding=cfg
                     ).state
-                    assert_state_close(actual, continued)
+                    assert_sharded_state_close(actual, continued)
             return
         results = []
         for cfg in (None, dict(axis="x", num_devices=4, backend="cpu")):
@@ -201,21 +198,11 @@ def check(case, conductivity=0.0):
     ],
 )
 def test_local_jax_contract(case, conductivity):
-    subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import sys; from tests.unit.test_jax_local_sharding import check; "
-            "check(sys.argv[1], float(sys.argv[2]))",
-            case,
-            str(conductivity),
-        ],
-        env=dict(
-            os.environ,
-            XLA_FLAGS="--xla_force_host_platform_device_count="
-            + ("8" if case == "local_dft" else "4"),
-            JAX_PLATFORMS="cpu",
-        ),
-        check=True,
+    run_on_cpu_devices(
+        8 if case == "local_dft" else 4,
+        "import sys; from tests.unit.test_jax_local_sharding import check; "
+        "check(sys.argv[1], float(sys.argv[2]))",
+        case,
+        str(conductivity),
         timeout=300,
     )

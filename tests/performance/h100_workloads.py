@@ -138,6 +138,41 @@ class H100Workload:
         )
 
 
+@dataclass(frozen=True)
+class ModalWorkload:
+    name: str = "modal_cpml12"
+    shape_zyx: tuple[int, int, int] = (128, 256, 384)
+    timesteps: int = 256
+    frequencies: int = 3
+    resolution_nm: float = 80.0
+
+    def resized(self, *, shape_zyx=None, timesteps=None):
+        return replace(
+            self,
+            shape_zyx=shape_zyx or self.shape_zyx,
+            timesteps=self.timesteps if timesteps is None else timesteps,
+        )
+
+    @property
+    def feature_labels(self):
+        return {
+            "boundaries": ("CPML(all,12 cells)",),
+            "sources": ("ModeSource(TE)",),
+            "monitors": (f"ModeMonitor(2 planes,{self.frequencies} frequencies)",),
+        }
+
+    def build(self):
+        from tests.performance.cuda_workload import build_simulation
+
+        return build_simulation(
+            self.shape_zyx,
+            self.timesteps,
+            frequencies=self.frequencies,
+            monitor_type="mode",
+            resolution_nm=self.resolution_nm,
+        )
+
+
 H100_WORKLOADS = {
     "bare_3d": H100Workload(
         name="bare_3d",

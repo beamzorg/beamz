@@ -5,14 +5,13 @@ from pathlib import Path
 import pytest
 
 from beamz import (
-    LIGHT_SPEED,
     Design,
     Material,
     Rectangle,
     calc_optimal_fdtd_params,
-    um,
 )
 from tests.evidence import PRIMARY_EVIDENCE_MARKERS, evidence_markers_for_path
+from tests.utils import TEST_WAVELENGTH
 
 TESTS_ROOT = Path(__file__).parent
 pytest_plugins = ("tests.validation.plugin",)
@@ -57,31 +56,6 @@ def pytest_runtest_makereport(item, call):
         )
 
 
-# =============================================================================
-# Constants (exposed via fixtures)
-# =============================================================================
-TEST_WAVELENGTH = 1.0 * um  # Standard test wavelength (1 micron)
-TEST_FREQUENCY = LIGHT_SPEED / TEST_WAVELENGTH
-
-
-# =============================================================================
-# Basic Fixtures
-# =============================================================================
-@pytest.fixture
-def test_wavelength():
-    """Standard wavelength for physics tests (1 um)."""
-    return TEST_WAVELENGTH
-
-
-@pytest.fixture
-def test_frequency():
-    """Standard frequency for physics tests."""
-    return TEST_FREQUENCY
-
-
-# =============================================================================
-# Domain Fixtures
-# =============================================================================
 @pytest.fixture
 def vacuum_domain_small():
     """Small vacuum domain for quick propagation tests.

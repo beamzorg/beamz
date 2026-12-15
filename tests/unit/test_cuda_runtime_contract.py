@@ -9,7 +9,6 @@ import numpy as np
 import pytest
 
 from beamz.simulation import _cuda_abi as abi
-from beamz.simulation import backend as backend_runtime
 from beamz.simulation import kernels
 from beamz.simulation.compile import _elide_uniform_grid
 from beamz.simulation.cuda import runtime as cuda_runtime
@@ -19,59 +18,7 @@ from beamz.simulation.execute import (
     initial_program_state,
 )
 from beamz.simulation.model import UpdateCoefficients
-from tests.performance.h100_workloads import H100Workload
-
-
-def _program_and_state(
-    *, cpml: bool, source: bool = False, monitor: bool = False, shape=(8, 10, 12)
-):
-    workload = H100Workload(
-        name="cuda_contract",
-        shape_zyx=shape,
-        timesteps=3,
-        resolution=100e-9,
-        pml_cells=2,
-        heterogeneous=True,
-        cpml=cpml,
-        source=source,
-        monitor=monitor,
-    )
-    simulation = workload.build()
-    program = simulation.compile(backend="jax")
-    # This CPU fixture emulates CUDA coefficients, which do not use JAX blocks.
-    from beamz.simulation.material_blocks import MaterialBlocks, material_values
-
-    program = replace(
-        program,
-        coefficients=jax.tree.map(
-            material_values,
-            program.coefficients,
-            is_leaf=lambda value: isinstance(value, MaterialBlocks),
-        ),
-    )
-    state = initial_program_state(
-        program,
-        t=float(simulation.time[0]),
-        current_step=0,
-        monitor_steps=3,
-    )
-    config = replace(
-        program.config,
-        backend="cuda_streamed",
-        cuda_memory_policy="speed",
-        cuda_flags=backend_runtime.CUDA_DEFAULT_FLAGS,
-    )
-    context = kernels.CompiledStepContext(
-        config=config,
-        boundary=program.boundary,
-        source_batches={},
-        metrics=program.metrics,
-        resolution=config.resolution,
-        dt=config.dt,
-        dt_scalar=jnp.asarray(config.dt, dtype=jnp.float32),
-        is_3d=True,
-    )
-    return program, state, context
+from tests.cuda_cases import program_and_state
 
 
 def test_cuda_boundary_code_packs_only_uniform_two_sided_cpml():
@@ -89,7 +36,7 @@ def test_cuda_boundary_code_packs_only_uniform_two_sided_cpml():
 
 
 def test_cuda_program_boundary_code_requires_matching_h_and_e_cpml_slabs():
-    _program, _state, context = _program_and_state(cpml=True)
+    _program, _state, context = program_and_state(cpml=True)
     uniform_h = tuple(
         SimpleNamespace(slab=SimpleNamespace(low=4, high=4)) for _ in range(6)
     )
@@ -145,7 +92,7 @@ def test_cuda_program_boundary_code_requires_matching_h_and_e_cpml_slabs():
 
 
 def test_cuda_cpml_continuation_upcasts_legacy_auxiliary_state():
-    program, state, _context = _program_and_state(cpml=True)
+    program, state, _context = program_and_state(cpml=True)
     cuda_program = replace(
         program, config=replace(program.config, backend="cuda_streamed")
     )
@@ -176,7 +123,7 @@ def test_cuda_cpml_continuation_upcasts_legacy_auxiliary_state():
 
 
 def test_cuda_ffi_phase_packs_cpml_and_aliases_state(monkeypatch):
-    program, state, context = _program_and_state(cpml=True)
+    program, state, context = program_and_state(cpml=True)
     captured = []
 
     def fake_ffi_call(target, result_metadata, **options):
@@ -222,7 +169,7 @@ def test_cuda_ffi_phase_packs_cpml_and_aliases_state(monkeypatch):
 
 
 def test_cuda_ffi_phase_supports_non_cpml_yee_update(monkeypatch):
-    program, state, context = _program_and_state(cpml=False)
+    program, state, context = program_and_state(cpml=False)
     captured = []
 
     def fake_ffi_call(target, result_metadata, **options):
@@ -246,7 +193,7 @@ def test_cuda_ffi_phase_supports_non_cpml_yee_update(monkeypatch):
 
 
 def test_cuda_multi_step_ffi_aliases_all_fields(monkeypatch):
-    program, state, context = _program_and_state(cpml=False)
+    program, state, context = program_and_state(cpml=False)
     coefficients = program.coefficients._replace(
         **{
             name: jnp.asarray(1.0, dtype=jnp.float32)
@@ -311,7 +258,7 @@ def test_cuda_multi_step_ffi_aliases_all_fields(monkeypatch):
 
 
 def test_cuda_scan_replays_one_bounded_graph_and_advances_chunk_clocks(monkeypatch):
-    program, state, _context = _program_and_state(cpml=False)
+    program, state, _context = program_and_state(cpml=False)
     requested_steps = 2 * CUDA_GRAPH_MAX_STEPS + 7
     program = replace(
         program,
@@ -344,7 +291,7 @@ def test_cuda_scan_replays_one_bounded_graph_and_advances_chunk_clocks(monkeypat
 
 
 def test_cuda_scan_routes_sources_to_grouped_graph(monkeypatch):
-    program, state, _context = _program_and_state(cpml=True, source=True)
+    program, state, _context = program_and_state(cpml=True, source=True)
     program = replace(
         program,
         config=replace(program.config, backend="cuda_streamed"),
@@ -373,7 +320,7 @@ def test_cuda_scan_routes_sources_to_grouped_graph(monkeypatch):
 def test_cuda_scan_routes_monitors_to_general_program_graph(
     monkeypatch, record_interval
 ):
-    program, state, _context = _program_and_state(cpml=True, source=True, monitor=True)
+    program, state, _context = program_and_state(cpml=True, source=True, monitor=True)
     program = replace(
         program,
         config=replace(program.config, backend="cuda_streamed"),
@@ -400,7 +347,7 @@ def test_cuda_scan_routes_monitors_to_general_program_graph(
 
 
 def test_cuda_cpml_multi_step_ffi_aliases_fields_and_psi(monkeypatch):
-    program, state, context = _program_and_state(cpml=True)
+    program, state, context = program_and_state(cpml=True)
     captured = []
 
     def fake_ffi_call(target, result_metadata, **options):
@@ -462,7 +409,7 @@ def _capture_temporal_cpml(monkeypatch, program):
 
 
 def test_cuda_cpml_multi_step_reuses_temporal_empty_source_graph(monkeypatch):
-    program, state, context = _program_and_state(cpml=True)
+    program, state, context = program_and_state(cpml=True)
     coefficients, captured = _capture_temporal_cpml(monkeypatch, program)
 
     next_state = cuda_runtime.run_steps(state, context, coefficients, 3)
@@ -481,7 +428,7 @@ def test_cuda_cpml_multi_step_reuses_temporal_empty_source_graph(monkeypatch):
 
 
 def test_cuda_source_group_graph_packs_all_phases_and_aliases_state(monkeypatch):
-    program, state, context = _program_and_state(cpml=True)
+    program, state, context = program_and_state(cpml=True)
     captured = []
 
     def fake_ffi_call(target, result_metadata, **options):
@@ -555,7 +502,7 @@ def test_cuda_source_schedule_proves_only_nonoverlapping_batches_are_disjoint():
 
 
 def test_cuda_schedule_plan_requires_all_combined_cpml_capabilities():
-    program, state, context = _program_and_state(cpml=True)
+    program, state, context = program_and_state(cpml=True)
     packed = program.coefficients._replace(
         h_decay_x=jnp.asarray(1.0, dtype=jnp.float32),
         h_decay_y=jnp.asarray(1.0, dtype=jnp.float32),
@@ -584,7 +531,7 @@ def test_cuda_schedule_plan_requires_all_combined_cpml_capabilities():
 @pytest.mark.parametrize("dense", [False, True])
 @pytest.mark.parametrize("dense_h", [False, True])
 def test_cuda_cpml_core_schedule_does_not_require_material_codebooks(dense, dense_h):
-    program, state, context = _program_and_state(cpml=True)
+    program, state, context = program_and_state(cpml=True)
     values = {
         name: jnp.asarray(1.0, dtype=jnp.float32)
         for name in (
@@ -624,7 +571,7 @@ def test_cuda_cpml_core_schedule_does_not_require_material_codebooks(dense, dens
 
 
 def test_cuda_source_group_graph_uses_temporal_cpml_field_banks(monkeypatch):
-    program, state, context = _program_and_state(cpml=True)
+    program, state, context = program_and_state(cpml=True)
     coefficients, captured = _capture_temporal_cpml(monkeypatch, program)
 
     next_state = cuda_runtime.run_source_group_steps(
@@ -653,7 +600,7 @@ def test_cuda_source_group_graph_uses_temporal_cpml_field_banks(monkeypatch):
 
 
 def test_cuda_source_group_graph_requires_all_phase_component_slots():
-    program, state, context = _program_and_state(cpml=False)
+    program, state, context = program_and_state(cpml=False)
 
     with np.testing.assert_raises_regex(ValueError, "nine phase/component groups"):
         cuda_runtime.run_source_group_steps(
@@ -665,7 +612,7 @@ def test_cuda_source_group_graph_requires_all_phase_component_slots():
 def test_cuda_program_graph_packs_monitor_batch_and_aliases_accumulators(
     monkeypatch, batch_dft_phases
 ):
-    program, state, context = _program_and_state(cpml=True, source=True, monitor=True)
+    program, state, context = program_and_state(cpml=True, source=True, monitor=True)
     captured = []
 
     def fake_ffi_call(target, result_metadata, **options):
@@ -721,7 +668,7 @@ def test_cuda_program_graph_packs_monitor_batch_and_aliases_accumulators(
 
 
 def test_native_gathers_pack_active_monitor_rows_in_canonical_order():
-    program, _, _ = _program_and_state(cpml=True, monitor=True)
+    program, _, _ = program_and_state(cpml=True, monitor=True)
 
     def monitor(points, components):
         index = np.arange(2 * points, dtype=np.int32).reshape(points, 2)
@@ -759,7 +706,7 @@ def test_native_gathers_pack_active_monitor_rows_in_canonical_order():
 
 
 def test_cuda_program_graph_uses_temporal_cpml_field_banks(monkeypatch):
-    program, state, context = _program_and_state(cpml=True, source=True, monitor=True)
+    program, state, context = program_and_state(cpml=True, source=True, monitor=True)
     coefficients, captured = _capture_temporal_cpml(monkeypatch, program)
     source_group = SimpleNamespace(
         coeffs=jnp.ones((1, 2, 3, 4), dtype=jnp.float32),
@@ -809,7 +756,7 @@ def test_cuda_program_graph_uses_temporal_cpml_field_banks(monkeypatch):
 def test_paired_cpml_restores_unpadded_fields_and_monitor_banks(
     monkeypatch, steps, field_start, psi_start
 ):
-    program, state, context = _program_and_state(
+    program, state, context = program_and_state(
         cpml=True, monitor=True, shape=(12, 14, 16)
     )
     flags = abi.CUDA_TEMPORAL_PAIR | abi.CUDA_CPML_PAIR | abi.CUDA_FIELD_PAD32
@@ -859,7 +806,7 @@ def test_paired_cpml_restores_unpadded_fields_and_monitor_banks(
 
 
 def test_cuda_backend_selects_hybrid_jax_orchestration_kernel():
-    _program, _state, context = _program_and_state(cpml=True)
+    _program, _state, context = program_and_state(cpml=True)
 
     selected = kernels.select_update_kernel(context)
 
@@ -913,7 +860,7 @@ def test_pair_publication_mask_staggered_arbitrary_gathers():
 @pytest.mark.parametrize("loop_kind", ["scan", "fori"])
 def test_long_scan_observation_clock_uses_run_origin(monkeypatch, loop_kind):
     """A continuation's entry time is authoritative; optical phase must not drift."""
-    program, state, _ = _program_and_state(cpml=False)
+    program, state, _ = program_and_state(cpml=False)
     steps = 14570
     dt = np.float32(6.863669437257166e-17)
     origin = np.float32(2.1e-13)
@@ -955,7 +902,7 @@ def test_long_scan_observation_clock_uses_run_origin(monkeypatch, loop_kind):
 def test_capacity_context_disables_temporal_workspace(cpml):
     from beamz.const import EPS_0, MU_0
 
-    _, state, context = _program_and_state(cpml=cpml)
+    _, state, context = program_and_state(cpml=cpml)
     coefficients = UpdateCoefficients(
         *(
             jnp.asarray(context.dt / (MU_0 if name.startswith("h_") else EPS_0))
@@ -976,7 +923,7 @@ def test_capacity_context_disables_temporal_workspace(cpml):
 
 @pytest.mark.parametrize("backend", ["jax", "cuda_streamed"])
 def test_scan_compiler_policy_covers_both_backends(monkeypatch, backend):
-    program, _, _ = _program_and_state(cpml=True)
+    program, _, _ = program_and_state(cpml=True)
     program = replace(program, config=replace(program.config, backend=backend))
     calls = []
 
@@ -990,7 +937,7 @@ def test_scan_compiler_policy_covers_both_backends(monkeypatch, backend):
 
 
 def test_scan_compiler_policy_preserves_older_jax(monkeypatch):
-    program, _, _ = _program_and_state(cpml=True)
+    program, _, _ = program_and_state(cpml=True)
     program = replace(program, config=replace(program.config, backend="cuda_streamed"))
     calls = []
 
@@ -1007,7 +954,7 @@ def test_scan_compiler_policy_preserves_older_jax(monkeypatch):
 def test_mstep_degenerate_runs_never_allocate_pair_workspace(monkeypatch, steps):
     from beamz.simulation.cuda import mstep
 
-    program, state, context = _program_and_state(cpml=True)
+    program, state, context = program_and_state(cpml=True)
     program = replace(
         program, config=replace(context.config, backend="cuda_mstep", num_steps=steps)
     )
@@ -1051,7 +998,7 @@ def scalar_coefficients():
 def test_auto_cpml_bank_requires_usable_fusion(
     monkeypatch, shape, policy, override, temporal, expected, scalar_coefficients
 ):
-    _, state, ctx = _program_and_state(cpml=True)
+    _, state, ctx = program_and_state(cpml=True)
     if override is None:
         monkeypatch.delenv("BEAMZ_CUDA_CPML_CORE_FUSION", raising=False)
     else:
@@ -1077,7 +1024,7 @@ def test_auto_cpml_bank_requires_usable_fusion(
 
 def test_cpml_bank_core_and_pair_use_distinct_extents(monkeypatch, scalar_coefficients):
     monkeypatch.delenv("BEAMZ_CUDA_CPML_CORE_FUSION", raising=False)
-    _, state, ctx = _program_and_state(cpml=True)
+    _, state, ctx = program_and_state(cpml=True)
     config = replace(ctx.config, cuda_memory_policy="auto", cuda_flags=0)
     large = jax.ShapeDtypeStruct((128, 256, 384), np.float32)
     state = state._replace(ex=large, ey=large, ez=large, hx=large, hy=large, hz=large)
@@ -1105,7 +1052,7 @@ def test_cpml_bank_core_and_pair_use_distinct_extents(monkeypatch, scalar_coeffi
 
 @pytest.mark.parametrize("phase", ["h", "e"])
 def test_dense_damping_uses_general_yee_schedule(phase, scalar_coefficients):
-    _, _, ctx = _program_and_state(cpml=False)
+    _, _, ctx = program_and_state(cpml=False)
     assert cuda_runtime._temporal_yee_supported(ctx, scalar_coefficients, 4)
     coefficients = scalar_coefficients._replace(
         **{f"{phase}_decay_x": jnp.ones((4, 5, 6), dtype=jnp.float32)}

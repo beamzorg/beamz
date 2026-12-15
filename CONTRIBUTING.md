@@ -17,7 +17,7 @@ The same review, testing, and quality standards apply to all contributions.
 
 ## Set up your environment
 
-BeamZ supports Python 3.10 through 3.14 and uses
+BeamZ supports Python 3.11 through 3.14 and uses
 [uv](https://docs.astral.sh/uv/) for environments and dependencies. The default
 development version is defined in `.python-version`.
 
@@ -62,13 +62,14 @@ Run the smallest relevant test while iterating:
 ```bash
 uv run python -m pytest tests/validation/invariants/test_physics_energy.py -v
 uv run python -m pytest \
-  tests/validation/invariants/test_physics_energy.py::test_energy_conservation -v
+  tests/validation/invariants/test_physics_energy.py -k recorded_total_energy_decays -v
 make test-single FILE=validation/invariants/test_physics_energy.py
 ```
 
 Tests belong in `tests/`, use `test_*.py` names, and should reuse existing
-fixtures where appropriate. Existing markers include `slow`, `design`, and
-`simulation`.
+fixtures where appropriate. See the [testing guide](tests/README.md) for
+evidence classes and the [benchmark guide](tests/performance/README.md)
+for standalone measurements.
 
 ## Run the contributor checks
 
@@ -172,7 +173,8 @@ beamz/          Main package
   devices/      Sources, monitors, and boundaries
   analysis/     Results, modal analysis, and plotting
   optimization/ Topology and inverse-design tools
-tests/          Test suite and architecture contracts
+tests/          Test suite, validation cases and performance runners
+scripts/        Build, packaging and maintenance tools
 examples/       Scripts and notebooks
 docs/           Documentation work area
 ```

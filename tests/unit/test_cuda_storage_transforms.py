@@ -14,7 +14,7 @@ from beamz.simulation.cuda.storage import (
     wrap_program_call,
     wrap_sharded_phase,
 )
-from tests.unit.test_cuda_runtime_contract import _program_and_state
+from tests.cuda_cases import program_and_state
 
 
 @dataclass
@@ -73,7 +73,7 @@ def test_canonical_wrapper_preserves_clock_arguments():
 )
 @pytest.mark.parametrize("packed", [False, True])
 def test_rotated_native_boundary_preserves_physical_samples(axes, components, packed):
-    program, state, context = _program_and_state(cpml=True)
+    program, state, context = program_and_state(cpml=True)
     names = ("ex", "ey", "ez", "hx", "hy", "hz")
     # Distinguishable Yee components and coordinates reveal component swaps.
     fields = {
@@ -265,7 +265,7 @@ def test_rotated_native_boundary_preserves_physical_samples(axes, components, pa
 
 @pytest.mark.parametrize("axes", [(0, 1, 2), (1, 2, 0), (2, 0, 1)])
 def test_plain_and_source_entries_restore_state_without_monitors(axes):
-    program, state, context = _program_and_state(cpml=True)
+    program, state, context = program_and_state(cpml=True)
     calls = []
 
     def native(s, ctx, coeffs, *args):
@@ -291,7 +291,7 @@ def test_plain_and_source_entries_restore_state_without_monitors(axes):
     "axes,components", [((1, 2, 0), (2, 0, 1)), ((2, 0, 1), (1, 2, 0))]
 )
 def test_shard_rotation_preserves_face_pairs_geometry_and_curl_mode(axes, components):
-    _, state, context = _program_and_state(cpml=True)
+    _, state, context = program_and_state(cpml=True)
     geometry = (
         jnp.arange(21, dtype=jnp.int32).reshape(7, 3).at[0].set(jnp.array([2, 17, 1]))
     )
@@ -338,7 +338,7 @@ def test_shard_rotation_preserves_face_pairs_geometry_and_curl_mode(axes, compon
 def test_storage_rejects_reflections_and_unsupported_geometry():
     with pytest.raises(ValueError, match="right-handed"):
         wrap_program_call(None, (2, 1, 0))
-    program, state, context = _program_and_state(cpml=True)
+    program, state, context = program_and_state(cpml=True)
     call = wrap_program_call(
         lambda *args: pytest.fail("Native call reached"), (1, 2, 0)
     )
@@ -366,7 +366,7 @@ def test_storage_rejects_reflections_and_unsupported_geometry():
 @pytest.mark.parametrize("axes", [(0, 1, 2), (1, 2, 0), (2, 0, 1)])
 @pytest.mark.parametrize("monitor", [False, True])
 def test_plan_metadata_without_cpml_or_sources(axes, monitor):
-    program, state, _ = _program_and_state(cpml=False)
+    program, state, _ = program_and_state(cpml=False)
     program = replace(program, config=replace(program.config, cuda_storage_axes=axes))
     groups = (None,) * 9
     monitors = (np.zeros((1, 6), np.int32),) if monitor else None

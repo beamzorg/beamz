@@ -104,9 +104,9 @@ def test_explicit_speed_cannot_bypass_capacity_sized_budget(monkeypatch):
 
 def test_native_capture_does_not_apply_interop_bank_admission(monkeypatch):
     from beamz.simulation import execute
-    from tests.unit.test_cuda_runtime_contract import _program_and_state
+    from tests.cuda_cases import program_and_state
 
-    program, _, _ = _program_and_state(cpml=True)
+    program, _, _ = program_and_state(cpml=True)
     monkeypatch.setattr(
         execute,
         "cuda_capacity_schedule",

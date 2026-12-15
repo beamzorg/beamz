@@ -3,9 +3,6 @@
 from __future__ import annotations
 
 import os
-import subprocess
-import sys
-from contextlib import contextmanager
 from itertools import product
 from unittest.mock import patch
 
@@ -14,48 +11,9 @@ import numpy as np
 import pytest
 
 import beamz as bz
-from beamz.design import MaterialGrid
-from beamz.simulation import backend
-from beamz.simulation.cuda import sharding
-from tests.unit.cuda_host_contract import register_host_sharded_ffi
-from tests.unit.test_cuda_sharding import seed_state
-
-
-@contextmanager
-def native_cpu_backend():
-    register_host_sharded_ffi()
-    with (
-        patch.object(
-            backend,
-            "resolve_backend",
-            lambda name: (
-                "cuda_streamed" if name in {"cuda", "cuda_streamed"} else "jax"
-            ),
-        ),
-        patch.object(sharding, "_validate_devices", lambda _: None),
-    ):
-        yield
-
-
-def assert_state_close(expected, actual, *, tolerance=2e-6):
-    for name in expected._fields:
-        refs = jax.tree_util.tree_leaves(getattr(expected, name))
-        values = jax.tree_util.tree_leaves(getattr(actual, name))
-        assert len(refs) == len(values), name
-        for ref, value in zip(refs, values, strict=True):
-            ref, value = np.asarray(ref), np.asarray(value)
-            assert ref.shape == value.shape, (name, ref.shape, value.shape)
-            if ref.dtype.kind in "iu":
-                np.testing.assert_array_equal(value, ref, err_msg=name)
-            else:
-                scale = float(np.max(np.abs(ref.astype(np.float32)), initial=0))
-                np.testing.assert_allclose(
-                    value.astype(np.float32),
-                    ref.astype(np.float32),
-                    rtol=3e-5,
-                    atol=max(1e-12, tolerance * scale),
-                    err_msg=name,
-                )
+from tests.cpu_devices import run_on_cpu_devices
+from tests.cuda_cases import assert_sharded_state_close, mode_simulation, seed_state
+from tests.unit.cuda_host_contract import native_cpu_backend
 
 
 def compare(sim, *, state=None, steps=None, counts=(4,), continuation=False):
@@ -74,7 +32,7 @@ def compare(sim, *, state=None, steps=None, counts=(4,), continuation=False):
                 sharding=cfg,
                 progress=False,
             ).state
-            assert_state_close(reference, actual)
+            assert_sharded_state_close(reference, actual)
             if continuation:
                 first = sim.advance(
                     num_steps=steps // 2,
@@ -93,60 +51,20 @@ def compare(sim, *, state=None, steps=None, counts=(4,), continuation=False):
                     sharding=cfg,
                     progress=False,
                 ).state
-                assert_state_close(actual, continued)
+                assert_sharded_state_close(actual, continued)
                 resumed_jax = sim.advance(
                     num_steps=steps - steps // 2,
                     state=first,
                     backend="jax",
                     progress=False,
                 ).state
-                assert_state_close(reference, resumed_jax)
-
-
-def mode_simulation():
-    resolution = 100e-9
-    shape = (12, 12, 20)
-    eps = np.ones(shape, dtype=np.float32)
-    eps[4:8, 4:8, :] = 4.0
-    grid = MaterialGrid(eps, np.float32(0), np.float32(1), resolution, shape)
-    dt = 0.8 * resolution / (bz.LIGHT_SPEED * np.sqrt(3.0))
-    freq = bz.LIGHT_SPEED / 1.55e-6
-    time = np.arange(24) * dt
-    source = bz.ModeSource(
-        center=(0.6e-6, 0.6e-6, 0.6e-6),
-        size=(0.0, 0.8e-6, 0.8e-6),
-        source_time=bz.SampledSignal(
-            np.sin(2 * np.pi * freq * time).astype(np.float32), dt=dt, freq0=freq
-        ),
-        direction="+",
-        mode_spec=bz.ModeSpec(polarization="te"),
-    )
-    plane = dict(center=(1.3e-6, 0.6e-6, 0.6e-6), size=(0.0, 0.8e-6, 0.8e-6))
-    monitors = [
-        bz.ModeMonitor(
-            **plane,
-            freqs=np.asarray([freq]),
-            name="mode",
-            mode_spec=bz.ModeSpec(polarization="te"),
-        ),
-        bz.FluxMonitor(**plane, freqs=np.asarray([freq]), name="flux"),
-        bz.FieldRecorder(
-            **plane, components=("Ey", "Hz"), interval=3, name="recording"
-        ),
-    ]
-    return bz.Simulation(
-        material_grid=grid,
-        sources=[source],
-        monitors=monitors,
-        boundaries=[bz.PML(thickness=2 * resolution, formulation="cpml")],
-        time=time,
-    )
+                assert_sharded_state_close(reference, resumed_jax)
 
 
 def run_case(case):
-    from tests.hardware.test_cuda_backends import (
-        _feature_simulation,
-        _nonuniform_simulation,
+    from tests.cuda_cases import (
+        feature_simulation,
+        nonuniform_simulation,
     )
     from tests.performance.h100_workloads import H100Workload
 
@@ -178,15 +96,15 @@ def run_case(case):
                 "cpml_multiple_monitors",
             ):
                 print(profile, flush=True)
-                compare(_feature_simulation(profile))
+                compare(feature_simulation(profile))
             # More than two slabs use the dynamic-batch path in the reference.
             # Include an overlapping third source to check additive ownership.
-            sim = _feature_simulation("multiple_sources")
+            sim = feature_simulation("multiple_sources")
             compare(sim.updated_copy(sources=(*sim.sources, sim.sources[0])))
         elif case == "nonuniform":
             for metric in ("axis_uniform", "rectilinear"):
                 for cpml in (False, True):
-                    sim, state = _nonuniform_simulation(metric_kind=metric, cpml=cpml)
+                    sim, state = nonuniform_simulation(metric_kind=metric, cpml=cpml)
                     compare(sim, state=state, continuation=cpml)
         elif case == "tensor":
             from tests.unit.test_execution_backend import _full_tensor_3d_simulation
@@ -256,11 +174,11 @@ def run_case(case):
                         sharding=cfg,
                         progress=False,
                     ).state
-                    assert_state_close(reference, actual)
+                    assert_sharded_state_close(reference, actual)
                     results.append(actual)
             assert len({id(program) for program in programs}) == 3
             for result in results[1:]:
-                assert_state_close(results[0], result)
+                assert_sharded_state_close(results[0], result)
         else:
             raise AssertionError(case)
 
@@ -278,20 +196,10 @@ def run_case(case):
     ],
 )
 def test_native_sharded_feature_parity_on_cpu(case):
-    env = dict(
-        os.environ,
-        XLA_FLAGS="--xla_force_host_platform_device_count=4",
-        JAX_PLATFORMS="cpu",
-    )
-    subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import sys; from tests.unit.test_cuda_sharded_features import run_case; run_case(sys.argv[1])",
-            case,
-        ],
-        check=True,
-        env=env,
+    run_on_cpu_devices(
+        4,
+        "import sys; from tests.unit.test_cuda_sharded_features import run_case; run_case(sys.argv[1])",
+        case,
         timeout=300,
     )
 
@@ -340,17 +248,8 @@ def check_normal_cpml_placement():
 
 
 def test_normal_cpml_slabs_remain_replicated_between_native_phases():
-    subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "from tests.unit.test_cuda_sharded_features import check_normal_cpml_placement; check_normal_cpml_placement()",
-        ],
-        check=True,
-        env=dict(
-            os.environ,
-            XLA_FLAGS="--xla_force_host_platform_device_count=4",
-            JAX_PLATFORMS="cpu",
-        ),
+    run_on_cpu_devices(
+        4,
+        "from tests.unit.test_cuda_sharded_features import check_normal_cpml_placement; check_normal_cpml_placement()",
         timeout=120,
     )

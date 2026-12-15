@@ -1,16 +1,12 @@
 """Sharded automatic termination keeps its energy integrands on the field devices."""
 
-import os
-import subprocess
-import sys
+from tests.cpu_devices import run_on_cpu_devices
 
 
 def test_sharded_energy_terms_follow_field_sharding():
-    subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            """
+    run_on_cpu_devices(
+        2,
+        """
 import jax
 import numpy as np
 import beamz as bz
@@ -57,12 +53,5 @@ actual = diagnostics(sharded, plan)
 np.testing.assert_allclose(actual[0], expected[0], rtol=1e-6)
 assert actual[1:] == expected[1:]
 """,
-        ],
-        env=dict(
-            os.environ,
-            XLA_FLAGS="--xla_force_host_platform_device_count=2",
-            JAX_PLATFORMS="cpu",
-        ),
-        check=True,
         timeout=300,
     )

@@ -1,74 +1,72 @@
-# Performance evidence
+# Performance tests and runners
 
-Performance tests record rasterization, tracing, compilation, warm execution,
-memory, result extraction, and monitor overhead separately. Hard regression
-gates belong on controlled hardware; shared runners should publish measurements
-without making noisy pass/fail claims.
+Read [Performance](../../docs/performance.md) for historical results and their
+limitations. Run the commands below from the checkout root in a development
+environment. The `benchmark_*.py` modules are explicit commands. Pytest collects
+only `test_*.py`. Use a fresh directory under the ignored `results/` tree for
+each run. Store raw results as CI artifacts or attach them to a release.
 
-`benchmark_schema.py` defines the portable record and comparison policy. Every
-record includes the BeamZ/JAX/JAXLIB/Python versions, resolved backend, processor
-or accelerator, device count, field and CPML-state precision, native CUDA component
-version and ABI, immutable CUDA flags, grid, timestep count, boundaries, sources,
-monitors, compilation time, multiple warm samples, and peak memory. A comparison deliberately
-returns an ungated result unless the caller declares that it ran on controlled
-hardware. Both the compiled executable and the full public execution path are timed;
-the record derives GCUPS from each median using
-``prod(grid_dimensions) * timesteps`` cell updates.
+## Compare matched workloads
 
-`h100_workloads.py` owns the two canonical 3D profiles. `bare_3d` isolates the
-field stencil. `realistic_3d` includes heterogeneous material, six-face CPML,
-source injection, and a plane DFT monitor. Run either from the repository root:
+Use one process per backend with the same device visibility, grid, steps,
+precision, boundary conditions, sources and monitors. Record the revision,
+native ABI, driver, GPU model, clock settings and topology. To repeat the
+[single-device comparison](../../docs/performance.md#measuring-a-new-build)
+with four devices, run
 
-```console
-python scripts/benchmark_h100.py --workload realistic_3d \
-  --backend jax \
-  --output benchmarks/realistic-h100.json
+```sh
+for backend in jax cuda_streamed; do
+  python -m tests.performance.benchmark_h100 --workload realistic_3d \
+    --backend "$backend" --devices 4 --shard-axis auto --output "results/$backend-4.json"
+done
 ```
 
-Pass `--devices 4 --shard-axis auto` for a four-device JAX or explicit
-`cuda_streamed` record. The runner derives device identity, count, and peak
-memory only from devices that own the placed field state, so unrelated visible GPUs
-do not change the record.
+`bare_3d` isolates the stencil. `realistic_3d` includes a heterogeneous guide,
+six-face CPML, a Gaussian source and a plane DFT monitor. Both default to
+128 × 256 × 384 cells (z, y, x), 500 steps and five warm samples.
+The record distinguishes tracing,
+compilation, warm kernel time, warm public API time and peak memory.
+Use `compare_benchmarks` in [benchmark_schema.py](benchmark_schema.py) for
+same-backend changes and `compare_backend_speedup` for matched backends.
+Only controlled hardware can establish a regression.
 
-Use `compare_benchmarks()` for same-backend regression gates and
-`compare_backend_speedup()` to compare JAX and streamed CUDA records for the
-same physical workload and hardware.
+## Other measurements
 
-`RTX3090.md` documents the controlled PR-versus-`origin/main` harness. Unlike the
-H100 schema records, it deliberately checks out `origin/main` and emits a table,
-raw JSON statistics, and a graph for the custom CUDA-kernel decision on one RTX
-3090.
+Run `python -m tests.performance.<module> --help` for options.
 
-`benchmark_rtx3090_capacity.py` holds the physical 3D silicon waveguide fixed and
-shrinks its regular-grid resolution until the first GPU out-of-memory result. Each
-resolution runs in a fresh process with XLA preallocation disabled. The realistic
-curve includes a solved mode source, heterogeneous material, and six-face CPML; a
-matched source-free PEC curve exposes the CUDA field-update ceiling. The runner
-emits raw JSON, a CSV table, a Markdown report with bootstrap intervals and a
-static PNG plot:
+| Question | Module |
+| --- | --- |
+| How do two revisions or CUDA schedules compare? | `benchmark_cuda_revision`, `benchmark_cuda_realistic` |
+| How does the workload scale across H100s? | `benchmark_h100_backends`, `benchmark_modal_scaling`, `summarize_modal_scaling` |
+| How long does propagation take? | `benchmark_device_completion`, `validate_modal_scaling`, `compare_modal_scaling` |
+| What fits in memory? | `benchmark_public_preparation`, `benchmark_compile_capacity` |
+| How expensive are gradients? | `benchmark_cuda_fdtd`, `benchmark_cuda_inverse_design`, `benchmark_cuda_checkpoint_adjoint` |
+| How fast is mesh import? | `benchmark_mesh_import`, `benchmark_raster_ownership`, `inspect_raster_ownership` |
 
-```console
-python scripts/benchmark_rtx3090_capacity.py \
-  --output-dir benchmarks/results/rtx3090-capacity
+`benchmark_rtx3090_cuda` compares the checkout with JAX on `origin/main` in
+isolated processes. Use `--profile matrix` for the 18-case feature sweep
+(64 × 96 × 128 cells, 160 steps, three warmups and 11 samples by default).
+The single-case hardware test requires `BEAMZ_RUN_RTX3090_BENCHMARK=1`.
+Run `benchmark_rtx3090_capacity` and `benchmark_cosine_h100` only on a dedicated
+device. Both intentionally probe the GPU allocation limit.
+
+For `benchmark_raster_ownership`, pass `--benchmark-root .` for the local
+crossing case or the path to a checkout at `372143da` for the original adapter.
+
+## Replay and provenance
+
+```sh
+JAX_PLATFORMS=cpu python -m tests.performance.analyze_cuda_layout_prediction
 ```
 
-The deliberate OOM bounds local capacity, so this is an exploratory hardware run,
-not a shared CI gate. Use representative points from its measured throughput
-plateau for recurring regression tests.
+[Layout samples](fixtures/rtx3090-layout.json) contain the 13 original profiles
+in replay order. Each `source` is relative to the [archived checkout](https://github.com/beamzorg/beamz/tree/4ce904f163da62551f1c2345993c9beff6aa3779).
+The fixture preserves all 468 timings used for medians. Replaying a predictor
+against its calibration data cannot establish performance on unseen shapes.
+The [four-domain comparison](fixtures/rtx3090-comparison.json) accompanies
+the [RunPod instructions](../../docker/runpod/H100.md).
 
-The default `(nz, ny, nx) = (128, 256, 384)` grid and 500 timesteps are part of
-the workload identity. Regression records with different features, precision,
-backend policy, hardware, device count, shape, or timestep count are deliberately
-not comparable.
-See `H100.md` for measurement protocol and the pre-harness observations that
-motivate the CUDA work.
-
-[CUDA_AUTODIFF.md](CUDA_AUTODIFF.md) records matched RTX 3090 GPU benchmarks for
-ordinary FDTD and complete checkpointed reverse-mode inverse design, including
-before/after timings, correctness checks, retained and rejected optimizations,
-raw samples, memory estimates, and reproduction commands.
-For the realistic cosine-crossing resolution sweep, see [the cosine-crossing report](../../benchmarks/reports/COSINE_H100.md).
-
-Historical GPU experiment reports and compact result tables live in
-[`benchmarks/reports/`](../../benchmarks/reports/README.md); generated run artifacts
-belong in the ignored `benchmarks/results/` directory.
+For retired experiments use the [reports](https://github.com/beamzorg/beamz/tree/4ce904f163da62551f1c2345993c9beff6aa3779/benchmarks/reports),
+[CUDA reviews](https://github.com/beamzorg/beamz/tree/4ce904f163da62551f1c2345993c9beff6aa3779/docs/reviews), [performance logs](https://github.com/beamzorg/beamz/tree/4ce904f163da62551f1c2345993c9beff6aa3779/tests/performance)
+and [scripts](https://github.com/beamzorg/beamz/tree/4ce904f163da62551f1c2345993c9beff6aa3779/scripts) at their pinned revisions. Some older reports
+describe local-only artifacts. Only tracked files are available in these snapshots.

@@ -1,11 +1,9 @@
 """Distributed reverse-mode contracts; run separately from static-only review."""
 
-import os
-import subprocess
-import sys
-
 import numpy as np
 import pytest
+
+from tests.cpu_devices import run_on_cpu_devices
 
 
 def _exercise(axis, cpml, count, backend="jax"):
@@ -188,18 +186,8 @@ def _exercise(axis, cpml, count, backend="jax"):
 @pytest.mark.parametrize("cpml", (False, True))
 @pytest.mark.parametrize("count", (2, 3))
 def test_cpu_device_sharded_gradients(axis, cpml, count):
-    environment = dict(
-        os.environ,
-        JAX_PLATFORMS="cpu",
-        XLA_FLAGS=f"--xla_force_host_platform_device_count={count}",
-    )
     code = f"from tests.hardware.test_sharded_differentiation import _exercise; _exercise({axis!r}, {cpml!r}, {count})"
-    subprocess.run(
-        [sys.executable, "-c", code],
-        env=environment,
-        check=True,
-        text=True,
-    )
+    run_on_cpu_devices(count, code)
 
 
 @pytest.mark.parametrize("axis", ("x", "y", "z"))
@@ -249,14 +237,4 @@ with tempfile.TemporaryDirectory() as directory:
     resumed = distributed.run(steps=2, resume=path)
 np.testing.assert_allclose(resumed.final_params, full.final_params, rtol=0, atol=1e-7)
 """
-    environment = dict(
-        os.environ,
-        JAX_PLATFORMS="cpu",
-        XLA_FLAGS="--xla_force_host_platform_device_count=2",
-    )
-    subprocess.run(
-        [sys.executable, "-c", code],
-        env=environment,
-        check=True,
-        text=True,
-    )
+    run_on_cpu_devices(2, code)

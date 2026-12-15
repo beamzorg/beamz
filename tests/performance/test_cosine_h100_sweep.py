@@ -6,7 +6,7 @@ from argparse import Namespace
 import numpy as np
 import pytest
 
-from scripts import benchmark_cosine_h100 as benchmark
+from tests.performance import benchmark_cosine_h100 as benchmark
 
 
 def options(tmp_path):

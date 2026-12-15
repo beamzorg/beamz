@@ -43,7 +43,7 @@ from beamz.devices.sources.time import gaussian_band_pulse
 # Fixed example hyperparameters. Match the gsim/meep reference geometry and
 # domain sizing directly, while using the currently best-performing BeamZ
 # source-port spacing from the local #106 benchmark harness.
-OUT_DIR = Path("benchmarks/results/tiny_beamz_crossing")
+OUT_DIR = Path("results/tiny_beamz_crossing")
 COMPONENT_NAME = "ebeam_crossing4"
 UBC_PDK_REQUIREMENT = "ubcpdk==2.7.0"
 NUM_FREQS = 16

@@ -7,14 +7,14 @@ from datetime import datetime, timezone
 
 import pytest
 
-from scripts.benchmark_rtx3090_capacity import (
+from tests.performance.benchmark_rtx3090_capacity import (
     _child_environment,
     _load_checkpoint,
     _looks_like_gpu_oom,
     _waveguide_simulation,
     _write_checkpoint,
 )
-from scripts.rtx3090_capacity import (
+from tests.performance.rtx3090_capacity import (
     BARE_WORKLOAD,
     MODAL_WORKLOAD,
     CapacityFailure,

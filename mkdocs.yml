@@ -9,6 +9,7 @@ theme:
 
 nav:
   - Getting Started: getting-started.md
+  - Performance: performance.md
   - Material Library: material-library.md
   - Anisotropic, Hyperbolic, and Gyrotropic Media: anisotropic-media.md
   - Bloch Boundaries and Meta-atoms: bloch-boundaries.md

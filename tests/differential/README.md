@@ -122,7 +122,11 @@ checks for normalization or passivity problems across the wavelength band.
 
 ## Investigation controls and interpretation (PR #245)
 
-The three new device builders accept `ExperimentOptions` for explicit duration,
+Use `python -m tests.differential.passive_soi.investigate_passive_soi` to record
+an experiment and `python -m tests.differential.passive_soi.reproject_passive_soi`
+to reanalyze retained fields. Both commands accept `--help`.
+
+The three device builders accept `ExperimentOptions` for explicit duration,
 monitor offset/aperture, absorber thickness, source-profile count, frequency
 sampling, and smoothing experiments. Defaults preserve the pinned setup;
 6/10/15/20/25 PPW are now supported for controlled refinement runs. Enabling a

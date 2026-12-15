@@ -34,6 +34,7 @@ def main():
     inputs = (
         *source,
         "examples",
+        "docs/performance.md",
         "Cargo.toml",
         "Cargo.lock",
         "pyproject.toml",
@@ -43,8 +44,6 @@ def main():
         "LICENSE",
         "release_version.py",
         ".gitignore",
-        "docs/reviews/cuda-random-final-comparison-2026-09-18.md",
-        "docs/reviews/rtx3090-2026-09-18-*/*.json",
     )
     names = set(git("ls-files", "-z", "--", *inputs).decode().split("\0"))
     extra = git("ls-files", "-z", "--others", "--exclude-standard", "--", *source)

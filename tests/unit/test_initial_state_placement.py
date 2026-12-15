@@ -1,16 +1,12 @@
 """Fresh state copying preserves an explicit setup device after its context ends."""
 
-import os
-import subprocess
-import sys
+from tests.cpu_devices import run_on_cpu_devices
 
 
 def test_fresh_field_copies_preserve_setup_device_and_ownership():
-    subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            """
+    run_on_cpu_devices(
+        2,
+        """
 import jax
 import numpy as np
 from beamz.simulation.model import SimulationState, _copy_initial_field
@@ -37,12 +33,5 @@ for state in (SimulationState.initial(program.grid, t=0),
         np.testing.assert_array_equal(original, expected)
         np.testing.assert_array_equal(result, expected + 1)
 """,
-        ],
-        env=dict(
-            os.environ,
-            XLA_FLAGS="--xla_force_host_platform_device_count=2",
-            JAX_PLATFORMS="cpu",
-        ),
-        check=True,
         timeout=120,
     )

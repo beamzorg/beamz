@@ -330,7 +330,7 @@ cargo test --release -p fdtd-raster-core write_spatial_ownership_diagnostics -- 
 
 Each output record gives support bounds, material fractions, the resolved normal,
 smoothing status, fallback reason, and epsilon. The crossing-specific
-`scripts/inspect_raster_ownership.py` selects XY/XZ supports, validates fractions
+`tests/performance/inspect_raster_ownership.py` selects XY/XZ supports, validates fractions
 against GEOS, and plots the physical nonuniform support widths. See
 [issue #242 evidence](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/tests/differential/results/issue-242/README.md)
 for the selection, denominators, measured S parameters, and reproduction commands.

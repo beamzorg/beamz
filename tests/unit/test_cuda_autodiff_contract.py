@@ -341,9 +341,9 @@ def test_native_step_eligibility(native_model):
 )
 def test_cuda_execution_plan(monkeypatch, available, interval, forward):
     from beamz.simulation.differentiation import DifferentiableSimulation
-    from tests.unit.test_cuda_runtime_contract import _program_and_state
+    from tests.cuda_cases import program_and_state
 
-    program, _, ctx = _program_and_state(cpml=True)
+    program, _, ctx = program_and_state(cpml=True)
     config = ctx.config if available else replace(ctx.config, backend="cuda_mstep")
     monkeypatch.setattr(diff, "_load_extension", SimpleNamespace)
     solver = DifferentiableSimulation(
@@ -516,9 +516,9 @@ def test_target_cotangent_applies_pec_faces(phase, component):
 @pytest.mark.parametrize("cpml", [False, True])
 @pytest.mark.parametrize("axes", [(False, False, False), (True, False, True)])
 def test_material_transpose_ffi_layout(monkeypatch, cpml, axes):
-    from tests.unit.test_cuda_runtime_contract import _program_and_state
+    from tests.cuda_cases import program_and_state
 
-    program, state, ctx = _program_and_state(cpml=cpml)
+    program, state, ctx = program_and_state(cpml=cpml)
     nterms = len(ctx.boundary.cpml.h_terms)
     banks = tuple(
         jnp.stack((v, v)) for v in (*state.cpml_psi_h_terms, *state.cpml_psi_e_terms)
@@ -592,9 +592,9 @@ def test_material_transpose_rejects_mismatched_cpml():
 def test_replay_tape_and_chunk_transpose_ffi_layout(
     monkeypatch, record_curl, record_decay
 ):
-    from tests.unit.test_cuda_runtime_contract import _program_and_state
+    from tests.cuda_cases import program_and_state
 
-    program, state, ctx = _program_and_state(cpml=True, monitor=True)
+    program, state, ctx = program_and_state(cpml=True, monitor=True)
     calls = []
 
     def ffi(target, results, aliases):

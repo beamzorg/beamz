@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import replace
+from unittest.mock import Mock
 
 import pytest
 
-from scripts.rtx3090_benchmark import (
+from tests.performance import benchmark_rtx3090_cuda as runner
+from tests.performance.rtx3090_benchmark import (
     BackendMeasurement,
     RTX3090Comparison,
     RTX3090Matrix,
@@ -111,3 +114,27 @@ def test_matrix_report_writes_profile_statistics_and_graph(tmp_path):
     assert payload["profiles"]["uniform_pec"]["runtime_speedup"] == pytest.approx(2.1)
     assert "heterogeneous_cpml" in paths["markdown"].read_text()
     assert paths["graph"].read_bytes().startswith(b"\x89PNG")
+
+
+def test_matrix_command_keeps_sweep_defaults(monkeypatch, tmp_path):
+    compare = Mock()
+    compare.return_value.runtime_speedup = 1.0
+    write = Mock(return_value={})
+    monkeypatch.setattr(runner, "run_comparison", compare)
+    monkeypatch.setattr(runner.benchmark, "write_matrix_artifacts", write)
+    monkeypatch.setattr(
+        sys, "argv", ["runner", "--profile", "matrix", "--output-dir", str(tmp_path)]
+    )
+    runner.main()
+
+    cases = [call.args[0] for call in compare.call_args_list]
+    assert tuple(case.profile for case in cases) == runner.MATRIX_PROFILES
+    assert len(cases) == 18
+    for case in cases:
+        assert case.shape == (64, 96, 128)
+        assert (case.timesteps, case.warmups, case.samples) == (160, 3, 11)
+        assert case.backend == "cuda_streamed"
+    write.assert_called_once()
+    matrix, output = write.call_args.args
+    assert output == tmp_path
+    assert tuple(name for name, _ in matrix.comparisons) == runner.MATRIX_PROFILES

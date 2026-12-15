@@ -1,23 +1,19 @@
 """The capacity fixture must use true partitioned arrays and crossing pulses."""
 
-import os
-import subprocess
-import sys
+from tests.cpu_devices import run_on_cpu_devices
 
 
 def test_rectangular_two_rank_fixture_matches_jax():
-    subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            """
+    run_on_cpu_devices(
+        2,
+        """
 from argparse import Namespace
 import jax
 import numpy as np
-from scripts.benchmark_compile_capacity import prepare
+from tests.performance.benchmark_compile_capacity import prepare
 from beamz.simulation.execute import build_scan
-from tests.unit.test_cuda_sharded_features import native_cpu_backend
-from tests.hardware.test_cuda_backends import _assert_state_close
+from tests.unit.cuda_host_contract import native_cpu_backend
+from tests.cuda_cases import assert_cuda_state_close
 
 for axis in ('x', 'z'):
     args = Namespace(side=None, shape=(40,42,46), devices=2, steps=16,
@@ -34,7 +30,7 @@ for axis in ('x', 'z'):
         args.backend = 'cuda_streamed'
         p, state, coefficients = prepare(args, jax.devices()[0])
         actual = build_scan(p, donate_state=True)(state, coefficients)
-        _assert_state_close(reference, actual, dynamic_atol_scale=3e-6)
+        assert_cuda_state_close(reference, actual, dynamic_atol_scale=3e-6)
         # Match the existing prepared-fixture hardware gate, including the
         # stricter field-triplet bound near cancellation zeros.
         for names in (('ex', 'ey', 'ez'), ('hx', 'hy', 'hz')):
@@ -47,12 +43,5 @@ for axis in ('x', 'z'):
         assert int(actual.current_step) == 16
         assert p.coefficients.e_source_x.shape == coefficients.e_source_x.shape
 """,
-        ],
-        env=dict(
-            os.environ,
-            JAX_PLATFORMS="cpu",
-            XLA_FLAGS="--xla_force_host_platform_device_count=2",
-        ),
-        check=True,
         timeout=180,
     )

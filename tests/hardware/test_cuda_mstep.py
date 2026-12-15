@@ -1,7 +1,6 @@
 """Full-state gates for whole-column two-step CUDA execution."""
 
 from dataclasses import replace
-from types import SimpleNamespace
 
 import jax
 import numpy as np
@@ -23,38 +22,10 @@ pytestmark = pytest.mark.skipif(
 def _simulation(
     material="binary", boundary="all", shape=(37, 65, 97), steps=33, source="gaussian"
 ):
-    from scripts.cuda_workload import build_simulation
+    from tests.performance.cuda_workload import build_simulation
 
-    sim = build_simulation(
-        SimpleNamespace(
-            shape=shape,
-            steps=max(2, steps),
-            pml=4,
-            monitors=2,
-            frequencies=3,
-            material=material,
-            source=source,
-            monitor_type="field",
-        )
-    )
-    if boundary == "all":
-        return sim
-    boundaries = (
-        [bz.PEC(edges="all")]
-        if boundary == "pec"
-        else [bz.PML(edges="all", thickness=4 * 80e-9, formulation="sponge")]
-        if boundary == "sponge"
-        else [
-            bz.PML(edges=["right"], thickness=4 * 80e-9, formulation="cpml"),
-            bz.PEC(edges=["left", "top", "bottom", "front", "back"]),
-        ]
-    )
-    return bz.Simulation(
-        material_grid=sim._material_grid(progress=False),
-        sources=sim.sources,
-        monitors=sim.monitors,
-        boundaries=boundaries,
-        time=sim.time,
+    return build_simulation(
+        shape, max(2, steps), pml=4, material=material, source=source, boundary=boundary
     )
 
 

@@ -10,6 +10,7 @@ from beamz._region_array import RegionArray, place_region_array, tiles
 from beamz.lattice import component_shapes, sample_voxel_grid_at_component_3d
 from beamz.simulation.kernels import precompute_e_update_coefficients
 from beamz.simulation.region_materials import electric_coefficients, sample_material
+from tests.cpu_devices import run_on_cpu_devices
 
 
 @pytest.mark.parametrize("component", ["Ex", "Ey", "Ez", "Hx", "Hy", "Hz"])
@@ -151,21 +152,17 @@ def test_empty_wall_masks_use_axis_storage_without_volume_allocation(
 
 
 def test_public_partitioned_pipeline_without_recipe_materialization():
-    import os
-    import subprocess
-    import sys
 
-    subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            """
+    run_on_cpu_devices(
+        2,
+        """
 import jax
 import numpy as np
 from unittest.mock import patch
 from beamz._region_array import RegionArray, SeparableMask
 from beamz.simulation.execute import initial_program_state
-from tests.unit.test_cuda_sharded_features import mode_simulation, native_cpu_backend, assert_state_close
+from tests.cuda_cases import mode_simulation, assert_sharded_state_close
+from tests.unit.cuda_host_contract import native_cpu_backend
 sim = mode_simulation()
 reference = sim.advance(num_steps=12, backend="jax", performance=False).state
 with native_cpu_backend():
@@ -185,7 +182,7 @@ with native_cpu_backend():
                 assert all(isinstance(v, jax.Array) for v in program.coefficients)
                 first = sim.advance(num_steps=6, backend=backend, sharding=cfg, performance=False)
                 final = sim.advance(state=first.state, num_steps=6, backend=backend, sharding=cfg, performance=False)
-            assert_state_close(reference, final.state)
+            assert_sharded_state_close(reference, final.state)
 print("public mode source/monitor preparation and continuation passed")
 
 # With PEC even the zero loss is a lazy sample recipe. Neither validating
@@ -203,13 +200,6 @@ with patch.object(RegionArray, "__array__", side_effect=AssertionError("global m
         key = "e_permittivity_" + axis
         np.testing.assert_array_equal(getattr(fixed, key), getattr(bound, key))
 """,
-        ],
-        env=dict(
-            os.environ,
-            JAX_PLATFORMS="cpu",
-            XLA_FLAGS="--xla_force_host_platform_device_count=2",
-        ),
-        check=True,
         timeout=180,
     )
 

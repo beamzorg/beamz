@@ -1,7 +1,6 @@
 """Seeded state preservation and exact candidate validation for CUDA tuning."""
 
 from dataclasses import dataclass
-from types import SimpleNamespace
 
 import jax
 import numpy as np
@@ -10,7 +9,7 @@ import pytest
 from beamz.simulation import execute
 from beamz.simulation.backend import cuda_backend_status
 from beamz.simulation.cuda import tuning
-from scripts.cuda_workload import build_simulation
+from tests.performance.cuda_workload import build_simulation
 
 STATUS = cuda_backend_status()
 pytestmark = pytest.mark.skipif(
@@ -43,18 +42,7 @@ def test_seeded_candidate_parity_and_persistent_lookup(
     monkeypatch, tmp_path, setup_device, steps
 ):
     monkeypatch.setenv("BEAMZ_CUDA_AUTOTUNE", "off")
-    sim = build_simulation(
-        SimpleNamespace(
-            shape=(37, 49, 65),
-            steps=steps,
-            pml=12,
-            monitors=2,
-            frequencies=3,
-            material="smooth",
-            source="mode",
-            monitor_type="mode",
-        )
-    )
+    sim = build_simulation((37, 49, 65), steps, material="smooth", monitor_type="mode")
     sim = sim.updated_copy(setup_device=setup_device)
     program = sim.compile(num_steps=steps, backend="cuda_streamed")
     original_initial = execute.initial_program_state
@@ -105,16 +93,7 @@ def test_predictive_selection_preserves_seeded_complete_state(
 ):
     monkeypatch.setenv("BEAMZ_CUDA_AUTOTUNE", "off")
     sim = build_simulation(
-        SimpleNamespace(
-            shape=shape,
-            steps=steps,
-            pml=12,
-            monitors=2,
-            frequencies=3,
-            material="smooth",
-            source="mode",
-            monitor_type="mode",
-        )
+        shape, steps, material="smooth", monitor_type="mode"
     ).updated_copy(setup_device=setup_device)
     program = sim.compile(num_steps=steps, backend="cuda_streamed")
     # Numerical regression at small scale; no performance conclusions from this test.
