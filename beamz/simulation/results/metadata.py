@@ -20,7 +20,8 @@ from beamz.devices._placement import (
     snap_rectilinear_cell_center,
 )
 from beamz.devices.monitors.monitors import _Monitor
-from beamz.simulation.model import CompiledGrid
+
+from ..model import CompiledGrid, _set_count
 
 
 def _member(owner: Any, name: str, expected: type, *, optional: bool = False) -> None:
@@ -36,15 +37,7 @@ def _optional_float(value) -> float | None:
 
 def _counts(owner: Any, *names: str, positive: bool = False) -> None:
     for name in names:
-        value = getattr(owner, name)
-        if (
-            isinstance(value, (bool, np.bool_))
-            or int(value) != value
-            or int(value) < int(positive)
-        ):
-            kind = "positive" if positive else "non-negative"
-            raise ValueError(f"{type(owner).__name__}.{name} must be a {kind} integer.")
-        object.__setattr__(owner, name, int(value))
+        _set_count(owner, name, positive=positive)
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,13 +132,9 @@ class RunTermination:
 
 @dataclass(frozen=True, slots=True)
 class RunProgress:
-    """Describe execution progress after one completed chunk of timesteps.
-
-    Instances are passed to the ``progress_callback`` of :meth:`Simulation.run`
-    and :meth:`Simulation.advance`. They are created on the host after the
-    chunk has finished on the device, so ``step`` counts completed timesteps.
-    With automatic termination, the final event's diagnostics match the
-    termination report.
+    """Host callback event after a completed :meth:`Simulation.run` or
+    :meth:`Simulation.advance` chunk. The last event of an adaptive run
+    matches its termination report.
 
     Attributes
     ----------
@@ -374,32 +363,30 @@ class FieldMetadata:
 
     @property
     def permittivity(self):
-        """Return stored relative permittivity, if available.
+        """Read the retained relative permittivity.
 
         Returns
         -------
         numpy.ndarray or None
-            Read-only material-region permittivity, or ``None`` when material data
-            was not retained.
+            Read-only data, or ``None`` if omitted.
         """
         return None if self.materials is None else self.materials.permittivity
 
     @property
     def permeability(self):
-        """Return stored relative permeability, if available.
+        """Read the retained relative permeability.
 
         Returns
         -------
         numpy.ndarray or None
-            Read-only material-region permeability, or ``None`` when material data
-            was not retained.
+            Read-only data, or ``None`` if omitted.
         """
         return None if self.materials is None else self.materials.permeability
 
 
 @dataclass(frozen=True, slots=True, eq=False)
 class SimulationMetadata:
-    """Store compact immutable context required to analyze results.
+    """Keep the grid and time context needed for analysis after the simulation is gone.
 
     Attributes
     ----------
@@ -422,12 +409,6 @@ class SimulationMetadata:
     grid : RectilinearGrid, optional
         Exact physical grid used by the simulation. Older manually constructed
         metadata may omit it and fall back to ``resolution``.
-
-    Notes
-    -----
-    Metadata intentionally contains values needed for interpretation rather than a
-    reference to the originating ``Simulation``. Results therefore remain usable
-    after the simulation object is deleted.
     """
 
     dt: float
@@ -531,13 +512,8 @@ class SimulationMetadata:
         ------
         TypeError
             If either input is not a canonical BeamZ simulation or compiled grid.
-
-        Notes
-        -----
-        Execution uses this constructor internally. Normal applications read the
-        ``metadata`` attribute of ``SimulationResults``.
         """
-        from beamz.simulation.api import Simulation
+        from ..api import Simulation
 
         if not isinstance(simulation, Simulation):
             raise TypeError("Result metadata requires a canonical Simulation.")

@@ -12,11 +12,9 @@ from beamz._region_array import active_bounds
 from beamz.const import EPS_0
 from beamz.constitutive import _as_material
 from beamz.lattice import _YeeWindow
-from beamz.simulation.compile.physics import anisotropic, interface_dispersion
-from beamz.simulation.compile.physics.interface_dispersion import (
-    _seam_widths,
-    _trapezoid,
-)
+
+from . import anisotropic, interface_dispersion
+from .interface_dispersion import _seam_widths, _trapezoid
 
 
 @dataclass(frozen=True)

@@ -14,16 +14,12 @@ from jax.core import Tracer
 
 from beamz.const import EPS_0, MU_0
 from beamz.devices.monitors.compiler import vector_dft_only
-from beamz.simulation.compile.arrays.boundary_masks import compact_boundary_masks
-from beamz.simulation.compile.physics import kernels as update_runtime
-from beamz.simulation.compile.resources.memory import cuda_capacity_schedule
-from beamz.simulation.execute.step import compiled_source_batches, forward_step
-from beamz.simulation.model import (
-    CompiledProgram,
-    RunConfig,
-    SimulationState,
-    UpdateCoefficients,
-)
+
+from ..compile.arrays.boundary_masks import compact_boundary_masks
+from ..compile.physics import kernels as update_runtime
+from ..compile.resources.memory import cuda_capacity_schedule
+from ..model import CompiledProgram, RunConfig, SimulationState, UpdateCoefficients
+from .step import compiled_source_batches, forward_step
 
 # Native CUDA calls capture one graph node sequence per step. Keep captures small
 # enough to instantiate predictably, then replay the same executable from an XLA loop.
@@ -120,11 +116,11 @@ def _scan_layout(
 ) -> SimulationState:
     """Convert the two independent recorder and absorber banks at scan boundaries."""
     if cpml:
-        from beamz.simulation.execute.sharding.exchange import scan_local_cpml
+        from .sharding.exchange import scan_local_cpml
 
         state = scan_local_cpml(state, program, assemble=assemble)
     if dft:
-        from beamz.simulation.execute.sharding.monitors import scan_local_dft
+        from .sharding.monitors import scan_local_dft
 
         state = scan_local_dft(state, program, assemble=assemble)
     return state
@@ -169,11 +165,11 @@ def _scan_schedule(program, context, donate_state):
     )
     monitors = None
     if native and program.monitors:
-        from beamz.simulation.cuda import pack_dft_monitors
+        from ..cuda import pack_dft_monitors
 
         monitors = pack_dft_monitors(program.monitors)
     groups = tuple(group for group, _ in batches) if native else ()
-    from beamz.simulation.cuda.mstep.schedule import choose_execution_schedule
+    from ..cuda.mstep.schedule import choose_execution_schedule
 
     plan, decision = choose_execution_schedule(
         program,
@@ -198,14 +194,10 @@ def _scan_schedule(program, context, donate_state):
     if not native:
         return context, None, plan, decision
 
-    from beamz.simulation.cuda import (
-        run_program_steps,
-        run_source_group_steps,
-        run_steps,
-    )
-    from beamz.simulation.cuda.mstep import run_mstep
-    from beamz.simulation.cuda.runtime import run_native_steps
-    from beamz.simulation.cuda.storage import wrap_native_calls, wrap_program_call
+    from ..cuda import run_program_steps, run_source_group_steps, run_steps
+    from ..cuda.mstep import run_mstep
+    from ..cuda.runtime import run_native_steps
+    from ..cuda.storage import wrap_native_calls, wrap_program_call
 
     if plan is not None:
 
@@ -287,10 +279,7 @@ def _material_scales(context, coeffs):
         and cfg.metric_kind == "isotropic_uniform"
         and not coeffs.e_inverse_offdiagonal.size
     ):
-        from beamz.simulation.compile.arrays.material_blocks import (
-            MaterialBlocks,
-            material_values,
-        )
+        from ..compile.arrays.material_blocks import MaterialBlocks, material_values
 
         dt_mu, dt_eps = context.dt_scalar / MU_0, context.dt_scalar / EPS_0
         scales = {}
@@ -324,7 +313,7 @@ def _observation_clock(state, context):
 
 
 def _step_kernel(program, context, *, differentiable=False):
-    from beamz.simulation.execute.sharding import jax_stencil as jax_sharding
+    from .sharding import jax_stencil as jax_sharding
 
     if jax_sharding.supported(program, differentiable=differentiable):
         return jax_sharding.select_kernel(), True
@@ -350,7 +339,7 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
 
     cfg = program.config
     context = build_step_context(program, donate_state=donate_state)
-    from beamz.simulation.execute.sharding import monitors as distributed_monitors
+    from .sharding import monitors as distributed_monitors
 
     update_kernel, sharded = _step_kernel(program, context)
     layout = partial(
@@ -406,7 +395,7 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
     if options:
         scan = _BoundedCompileScan(run_scan, scan)
     if mstep_plan is not None:
-        from beamz.simulation.cuda.mstep import bind_plan_buffers
+        from ..cuda.mstep import bind_plan_buffers
 
         scan = bind_plan_buffers(scan, mstep_plan)
     scan.cuda_schedule_decision = schedule_decision

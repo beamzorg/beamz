@@ -1,66 +1,43 @@
 """Import and checkpoint compatibility for reorganized packages."""
 
-import importlib
 import pickle
+from importlib import import_module
 from pathlib import Path
 
 import pytest
 
 from beamz._cache_tokens import cache_token
 
-
-@pytest.mark.parametrize(
-    ("group", "names"),
-    [
-        ("backend", "_ordering _scipy _tensor_yee _yee constants solver"),
-        ("spatial", "_sampling discrete fields line plane"),
-        ("support", "_bend _cache _symmetry constitutive policy"),
-    ],
-)
-def test_mode_module_aliases(group, names):
-    for name in names.split():
-        old = importlib.import_module(f"beamz.devices.modes.{name}")
-        new = importlib.import_module(f"beamz.devices.modes.{group}.{name}")
-        assert old is new
-
-
-def test_mode_identity_survives_move():
-    from beamz.devices.modes import solve_grid
-    from beamz.devices.modes.spatial.discrete import ModePlaneSpec
-
-    assert (
-        pickle.loads(b"cbeamz.devices.modes.discrete\nModePlaneSpec\n.")
-        is ModePlaneSpec
-    )
-    assert cache_token(solve_grid) == (
-        "callable",
-        "beamz.devices.modes.solver",
-        "solve_grid",
-    )
+MODES = "beamz.devices.modes"
+SIM = "beamz.simulation"
 
 
 @pytest.mark.parametrize(
-    ("group", "names"),
+    "package,group,names",
     [
-        ("compile", "backend"),
+        (MODES, "backend", "_ordering _scipy _tensor_yee _yee constants solver"),
+        (MODES, "spatial", "_sampling discrete fields line plane"),
+        (MODES, "support", "_bend _cache _symmetry constitutive policy"),
+        (SIM, "compile", "backend"),
         (
+            SIM,
             "compile.arrays",
             "boundary_masks material_blocks region_materials tensor_regions",
         ),
         (
+            SIM,
             "compile.physics",
             "anisotropic ccpr dispersion interface_dispersion kernels pole_stability",
         ),
-        ("compile.resources", "_cuda_abi memory preparation_trace"),
-        ("execute.gradients", "host_checkpoint spectral_adjoint"),
-        ("results", "observe result_io"),
+        (SIM, "compile.resources", "_cuda_abi memory preparation_trace"),
+        (SIM, "execute.gradients", "host_checkpoint spectral_adjoint"),
+        (SIM, "results", "observe result_io"),
     ],
 )
-def test_simulation_module_aliases(group, names):
+def test_module_aliases(package, group, names):
     for name in names.split():
-        old = importlib.import_module(f"beamz.simulation.{name}")
-        new = importlib.import_module(f"beamz.simulation.{group}.{name}")
-        assert old is new
+        original = import_module(f"{package}.{name}")
+        assert original is import_module(f"{package}.{group}.{name}")
 
 
 @pytest.mark.parametrize(
@@ -77,27 +54,36 @@ def test_simulation_module_aliases(group, names):
     ],
 )
 def test_renamed_execution_modules(old, new):
-    assert importlib.import_module(
-        f"beamz.simulation.{old}"
-    ) is importlib.import_module(f"beamz.simulation.execute.{new}")
+    original = import_module(f"{SIM}.{old}")
+    assert original is import_module(f"{SIM}.execute.{new}")
 
 
 @pytest.mark.parametrize(
-    ("module", "name"),
+    "path,name",
     [
-        ("api", "Simulation"),
-        ("compile", "CompiledProgramKey"),
-        ("execute", "forward_step"),
-        ("results", "SimulationResults"),
-        ("results", "MonitorResults"),
-        ("results", "RunProgress"),
+        (f"{MODES}.discrete", "ModePlaneSpec"),
+        (f"{MODES}.solver", "solve_grid"),
+        (f"{SIM}.api", "Simulation"),
+        (f"{SIM}.compile", "CompiledProgramKey"),
+        (f"{SIM}.compile", "_compile_grid"),
+        (f"{SIM}.execute", "forward_step"),
+        (f"{SIM}.execute", "_field_diagnostics"),
+        (f"{SIM}.results", "SimulationResults"),
+        (f"{SIM}.results", "MonitorResults"),
+        (f"{SIM}.results", "RunProgress"),
     ],
 )
-def test_legacy_simulation_pickle_and_cache_identity(module, name):
-    path = f"beamz.simulation.{module}"
-    expected = getattr(importlib.import_module(path), name)
+def test_legacy_pickle_and_cache_identity(path, name):
+    expected = getattr(import_module(path), name)
     assert pickle.loads(f"c{path}\n{name}\n.".encode()) is expected
     assert cache_token(expected) == ("callable", path, name)
+
+
+def test_split_modules_keep_their_beamz_imports():
+    model = import_module(f"{SIM}.model")
+    assert import_module(f"{SIM}.api").SimulationState is model.SimulationState
+    assert import_module(f"{SIM}.compile").CompiledProgram is model.CompiledProgram
+    assert import_module(f"{SIM}.execute").RunConfig is model.RunConfig
 
 
 def test_checkpoint_of_objective_capturing_a_moved_module():

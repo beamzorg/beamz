@@ -15,36 +15,14 @@ from beamz._helpers import env_bool
 from beamz.design.discretization import MaterialGrid
 from beamz.devices._boundary_compile import lower_boundaries
 from beamz.lattice import component_shapes
-from beamz.simulation.compile.arrays.coefficients import _compile_coefficients
-from beamz.simulation.compile.assembly import (
-    _check_magnetic_cfl,
-    _compile_boundary,
-    _compile_derivative_metrics,
-    _compile_grid,
-    _loop_kind,
-    _prepare_compilation,
-    _run_fields,
-    _validate_media,
-    _wavevector,
-)
-from beamz.simulation.compile.backend import _FIELD_PADDING, _CudaOptions, _resolve_run
-from beamz.simulation.compile.resources.preparation_trace import (
-    preparation_phase,
-    trace_preparation,
-)
-from beamz.simulation.execute.sharding.placement import (
-    build_sharding_plan,
-    lower_compiled_arrays,
-    lower_derivative_metrics,
-    normalize_sharding_config,
-    sharding_cache_token,
-)
-from beamz.simulation.model import (
-    CompiledProgram,
-    DomainSpec,
-    RunSpec,
-    SimulationRequest,
-)
+
+from ..execute.sharding import placement
+from ..execute.sharding.placement import build_sharding_plan
+from ..model import CompiledProgram, DomainSpec, RunSpec, SimulationRequest
+from . import assembly
+from .arrays.coefficients import _compile_coefficients
+from .backend import _FIELD_PADDING, _CudaOptions, _resolve_run
+from .resources.preparation_trace import preparation_phase, trace_preparation
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -59,7 +37,7 @@ class CompiledProgramKey(RunSpec):
     @classmethod
     def from_request(cls, request: SimulationRequest, tuning=()) -> CompiledProgramKey:
         return cls(
-            **_run_fields(request.run),
+            **assembly._run_fields(request.run),
             domain=request.domain,
             materials=request.materials,
             sources=tuple(map(cache_token, request.sources)),
@@ -117,11 +95,11 @@ def _cached(cache, key, capacity, prepare):
 @trace_preparation("compile_plan")
 def compile_simulation(request: SimulationRequest) -> CompiledProgram:
     """Build an immutable executable plan from a simulation request."""
-    _check_magnetic_cfl(request)
-    vector = _wavevector(request)
+    assembly._check_magnetic_cfl(request)
+    vector = assembly._wavevector(request)
     media, domain, bloch = request.materials, request.domain, any(vector)
     full_tensor = media.uses_full_permittivity
-    _validate_media(request, bloch=bloch, full_tensor=full_tensor)
+    assembly._validate_media(request, bloch=bloch, full_tensor=full_tensor)
     # Resolve the actual mesh using shape metadata before any volume allocation.
     shapes = component_shapes(media.shape, domain.polarization_2d)
     metadata = SimpleNamespace(
@@ -130,7 +108,7 @@ def compile_simulation(request: SimulationRequest) -> CompiledProgram:
     )
     sharding = build_sharding_plan(
         metadata,
-        normalize_sharding_config(request.compiler_sharding),
+        placement.normalize_sharding_config(request.compiler_sharding),
         is_3d=domain.is_3d,
         aligned_components=True,
     )
@@ -153,21 +131,21 @@ def compile_simulation(request: SimulationRequest) -> CompiledProgram:
             region_setup=region_setup,
             plane_2d=domain.plane_2d,
         )
-    logical_grid = _compile_grid(
+    logical_grid = assembly._compile_grid(
         request,
         boundary_data,
         shapes=shapes,
         complex_fields=bloch,
         region_setup=region_setup,
     )
-    config, sources, monitors = _prepare_compilation(
+    config, sources, monitors = assembly._prepare_compilation(
         request, logical_grid, sharding, vector
     )
     periodic = boundary_data.periodic_axes
     fields = logical_grid
     tensors = media.yee_tensors
     if media.tensor_dispersion:
-        from beamz.simulation.compile.physics.anisotropic import vacuum_coefficient_grid
+        from .physics.anisotropic import vacuum_coefficient_grid
 
         # Full static tensors (non-symmetric or off-diagonal-conductive media)
         # are applied box-locally after a vacuum E update; the plan itself is
@@ -183,16 +161,18 @@ def compile_simulation(request: SimulationRequest) -> CompiledProgram:
         region_setup=region_setup,
         full_tensor=full_tensor,
     )
-    boundary = _compile_boundary(fields, config, boundary_data)
-    coefficients, boundary = lower_compiled_arrays(coefficients, boundary, layout)
-    metrics = lower_derivative_metrics(
-        _compile_derivative_metrics(media, periodic), layout
+    boundary = assembly._compile_boundary(fields, config, boundary_data)
+    coefficients, boundary = placement.lower_compiled_arrays(
+        coefficients, boundary, layout
+    )
+    metrics = placement.lower_derivative_metrics(
+        assembly._compile_derivative_metrics(media, periodic), layout
     )
     if config.backend != "jax" and layout.enabled:
-        from beamz.simulation.cuda.runtime.sharding import validate_sharded_config
+        from ..cuda.runtime.sharding import validate_sharded_config
 
         validate_sharded_config(config, boundary, sharding)
-    from beamz.simulation.compile.physics.dispersion import compile_dispersion
+    from .physics.dispersion import compile_dispersion
 
     dispersion = compile_dispersion(
         logical_grid,
@@ -216,7 +196,7 @@ def compile_simulation(request: SimulationRequest) -> CompiledProgram:
     if region_setup and not request._native_preparation:
         # Recipes retain only immutable inputs; the program owns one final runtime
         # representation. Continuation must never regenerate or transfer it.
-        from beamz.simulation.execute.sharding.placement import place_tree
+        from ..execute.sharding.placement import place_tree
 
         with preparation_phase("coefficient_generation_and_placement"):
             program = replace(
@@ -233,8 +213,11 @@ def _lower_program(request, signature, factory):
             if _preparation_key(candidate) != key:
                 continue
             with preparation_phase("reuse_material_preparation"):
-                config, sources, monitors = _prepare_compilation(
-                    request, program.grid, program.sharding, _wavevector(request)
+                config, sources, monitors = assembly._prepare_compilation(
+                    request,
+                    program.grid,
+                    program.sharding,
+                    assembly._wavevector(request),
                 )
                 return replace(
                     program, config=config, sources=sources, monitors=monitors
@@ -265,12 +248,12 @@ def compile_program(
 
     request = simulation.to_request(
         num_steps=steps,
-        loop_kind=_loop_kind(os.getenv("BEAMZ_COMPILED_LOOP_KIND", "scan")),
+        loop_kind=assembly._loop_kind(os.getenv("BEAMZ_COMPILED_LOOP_KIND", "scan")),
         source_single_slab_dense=env_bool("BEAMZ_SOURCE_SINGLE_SLAB_DENSE"),
         backend=backend,
         schedule=schedule,
         expected_runs=expected_runs,
-        sharding=sharding_cache_token(sharding),
+        sharding=placement.sharding_cache_token(sharding),
         compiler_sharding=sharding,
         progress=progress,
     )
@@ -284,7 +267,7 @@ def compile_program(
 
     tuning = None
     if run.backend != "jax" and native_options is None:
-        from beamz.simulation.cuda.mstep.tuning import tuning_policy_from_env
+        from ..cuda.mstep.tuning import tuning_policy_from_env
 
         policy = tuning_policy_from_env()
         if run.backend == "cuda_streamed" and policy[0] == "calibrate":
@@ -297,11 +280,11 @@ def compile_program(
         with setup_context_factory(device):
             program = _lower_program(request, signature, compile_factory)
         if tuning is not None:
-            from beamz.simulation.cuda.mstep.tuning import select_program
+            from ..cuda.mstep.tuning import select_program
 
             program = select_program(program, signature, tuning)
         if budget:
-            from beamz.simulation.compile.resources.memory import _cuda_working_set
+            from .resources.memory import _cuda_working_set
 
             _cuda_working_set(program, donate_state=True, enforce=True)
         return program

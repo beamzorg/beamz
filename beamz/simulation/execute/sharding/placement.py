@@ -18,14 +18,10 @@ from jax.sharding import PartitionSpec as _PartitionSpec
 from beamz._region_array import RegionArray, place_region_array
 from beamz.constitutive import _fit_shape
 from beamz.lattice import _FIELD_COMPONENTS
-from beamz.simulation.compile.resources.preparation_trace import trace_preparation
-from beamz.simulation.execute.sharding.exchange import MESH_AXIS, _map_psi, field_spec
-from beamz.simulation.model import (
-    DerivativeMetricPlan,
-    ShardingConfig,
-    ShardingLayout,
-    ShardingPlan,
-)
+
+from ...compile.resources.preparation_trace import trace_preparation
+from ...model import DerivativeMetricPlan, ShardingConfig, ShardingLayout, ShardingPlan
+from .exchange import MESH_AXIS, _map_psi, field_spec
 
 # Sharding may pad the high side for equal device partitions. Padding is storage-only;
 # logical component shapes remain authoritative for curls, monitors, and result crops.
@@ -431,7 +427,7 @@ def prepare_state(program, state, *, replicated_fields):
     state = state._replace(**fields)
     if not layout.enabled:
         return place_tree(program, state)
-    from beamz.simulation.execute.sharding import jax_stencil as jax_sharding
+    from . import jax_stencil as jax_sharding
 
     normal = {}
     if program.config.backend == "cuda_streamed" or jax_sharding.supported(program):

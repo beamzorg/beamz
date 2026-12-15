@@ -22,36 +22,13 @@ from beamz.devices.boundaries import (
     validate_boundary_compatibility,
 )
 from beamz.devices.monitors.monitors import _Monitor
-from beamz.simulation.api.configuration import (
-    _normalization_index,
-    _normalize_devices,
-    _normalize_domain,
-    _normalize_plane_2d,
-    _normalize_time,
-    _setup_device_policy,
-    _shift_devices,
-)
-from beamz.simulation.api.geometry import (
-    _grid_domain,
-    _prepare_design,
-    _raster_options,
-    _resolved_raster_options,
-    _scene_grid,
-    _shift_grid_spec_to_domain,
-    _validate_material_input,
-)
-from beamz.simulation.compile import _cached, clear_program_cache, compile_program
-from beamz.simulation.compile import (
-    _resolved_setup_device_context as _resolved_setup_device_context,
-)
-from beamz.simulation.compile import compile_simulation as compile_simulation
-from beamz.simulation.compile import simulation_memory_estimate as memory_estimate
-from beamz.simulation.compile.resources.preparation_trace import trace_preparation
-from beamz.simulation.execute import clear_execution_cache, execute_simulation
-from beamz.simulation.execute import (
-    compiled_xla_memory_analysis as analyze_compiled_xla_memory,
-)
-from beamz.simulation.model import (
+
+from .. import compile as compiler
+from ..compile import _resolved_setup_device_context, compile_simulation
+from ..compile.resources.preparation_trace import trace_preparation
+from ..execute import clear_execution_cache, execute_simulation
+from ..execute import compiled_xla_memory_analysis as analyze_compiled_xla_memory
+from ..model import (
     AutoTermination,
     CompiledProgram,
     DomainSpec,
@@ -59,9 +36,9 @@ from beamz.simulation.model import (
     SimulationRequest,
     SimulationState,
 )
-from beamz.simulation.results import RunProgress, _analysis_function
-from beamz.simulation.results import SimulationResults as SimulationResults
-from beamz.simulation.results import SimulationRun as SimulationRun
+from ..results import RunProgress, SimulationResults, SimulationRun, _analysis_function
+from . import configuration as config
+from . import geometry
 
 _MAX_MATERIAL_GRIDS = 4
 _MATERIAL_GRID_CACHE = OrderedDict()
@@ -69,12 +46,11 @@ _MATERIAL_GRID_CACHE = OrderedDict()
 
 @dataclass(frozen=True, init=False, eq=False)
 class Simulation:
-    """Define an immutable FDTD simulation specification.
+    """Define an immutable FDTD simulation.
 
-    ``Simulation`` contains configuration only: geometry, devices, boundaries,
-    discretization, and the time grid. It never stores evolving electromagnetic
-    fields. Use :meth:`run` for the normal complete-simulation workflow and
-    :meth:`advance` only when an application needs explicit continuation state.
+    Use :meth:`run` for detached results, :meth:`advance` for results and
+    continuation state, or :meth:`step` for a single state update. All three
+    compile lazily and reuse cached programs.
 
     Parameters
     ----------
@@ -135,25 +111,8 @@ class Simulation:
         ``farjadpour_full`` to retain lossless
         off-diagonal electric coupling.
 
-    Notes
-    -----
-    The three execution methods have deliberately different contracts:
-
-    - :meth:`run` executes the complete time grid and returns only durable,
-      immutable :class:`SimulationResults`.
-    - :meth:`advance` executes a fresh or continued segment and returns a
-      :class:`SimulationRun` containing both results and the next
-      :class:`SimulationState`.
-    - :meth:`step` advances state by exactly one timestep without constructing
-      analysis results. It is intended for debugging and numerical verification.
-
-    Compilation is lazy and cached. Calling :meth:`run` does not require a prior
-    call to :meth:`compile`.
-
     Examples
     --------
-    Run a complete simulation and inspect a named monitor:
-
     >>> import numpy as np
     >>> import beamz as bz
     >>> sim = bz.Simulation(
@@ -163,15 +122,8 @@ class Simulation:
     ... )
     >>> results = sim.run()
     >>> frames = results["fields"].fields["Ez"]
-
-    Execute two continuation segments while preserving the branch point:
-
-    >>> first = sim.advance(num_steps=40)
-    >>> second = sim.advance(state=first.state, num_steps=30)
-    >>> alternative = sim.advance(state=first.state, num_steps=20)
     """
 
-    # The class stores semantic configuration only; mutable compilation and execution resources are intentionally external.
     design: Design
     material_grid: MaterialGrid | None
     sources: tuple[object, ...]
@@ -215,13 +167,13 @@ class Simulation:
         raster_options=None,
     ):
         polarization = lattice.normalize_polarization_2d(polarization)
-        plane_2d = _normalize_plane_2d(plane_2d)
+        plane_2d = config._normalize_plane_2d(plane_2d)
         if time is not None and run_time is not None:
             raise ValueError("Pass only one of time=... or run_time=....")
         resolution = positive_float(resolution, name="Simulation resolution")
         if run_time is not None:
             run_time = positive_float(run_time, name="run_time")
-        _validate_material_input(
+        geometry._validate_material_input(
             design,
             material_grid,
             scene,
@@ -234,7 +186,7 @@ class Simulation:
         # including when boundaries were supplied as a one-shot iterable.
         boundaries = normalize_boundaries(boundaries)
         if scene is not None:
-            material_grid = _scene_grid(
+            material_grid = geometry._scene_grid(
                 scene,
                 raster_grid,
                 raster_options,
@@ -245,9 +197,9 @@ class Simulation:
             )
             raster_options = None
         # Coordinates, mesh and clock are resolved once for every input form.
-        requested = _normalize_domain(domain, size)
+        requested = config._normalize_domain(domain, size)
         if material_grid is None:
-            design, offset, spec = _prepare_design(
+            design, offset, spec = geometry._prepare_design(
                 design, requested, background, grid_spec
             )
             if spec is None:
@@ -261,7 +213,7 @@ class Simulation:
                 )
         else:
             spec = None
-            grid, offset, design = _grid_domain(material_grid, requested)
+            grid, offset, design = geometry._grid_domain(material_grid, requested)
             resolution = material_grid.resolution
 
         is_3d = bool(design.is_3d)
@@ -272,8 +224,8 @@ class Simulation:
         if not is_3d:
             offset = lattice.grid_vector_to_physical_2d(offset, plane_2d)
         if any(offset):
-            sources = _shift_devices(sources, offset, plane_2d)
-            monitors = _shift_devices(monitors, offset, plane_2d)
+            sources = config._shift_devices(sources, offset, plane_2d)
+            monitors = config._shift_devices(monitors, offset, plane_2d)
         if is_3d and polarization != "tm":
             raise ValueError("polarization applies only to 2D simulations.")
         if (
@@ -284,14 +236,18 @@ class Simulation:
             raise ValueError(
                 "MaterialGrid polarization does not match Simulation polarization."
             )
-        sources, monitors = _normalize_devices(sources=sources, monitors=monitors)
-        normalize_source = _normalization_index(normalize_source, sources)
-        time = _normalize_time(time)
+        sources, monitors = config._normalize_devices(
+            sources=sources, monitors=monitors
+        )
+        normalize_source = config._normalization_index(normalize_source, sources)
+        time = config._normalize_time(time)
         validate_boundary_compatibility(boundaries, is_3d=is_3d, plane_2d=plane_2d)
         if raster_options is not None:
-            _raster_options(raster_options)
+            geometry._raster_options(raster_options)
         # Store the public grid spec. Only the realized grid uses translated coordinates.
-        setup_device_policy, setup_device_resolved = _setup_device_policy(setup_device)
+        setup_device_policy, setup_device_resolved = config._setup_device_policy(
+            setup_device
+        )
         uses_realized_grid = spec is not None and spec.is_automatic
         object.__setattr__(self, "design", design)
         object.__setattr__(self, "material_grid", material_grid)
@@ -314,76 +270,63 @@ class Simulation:
 
     @property
     def size(self):
-        """Return the domain extents in public ``(x, y, z)`` order.
+        """Return the domain size in metres.
 
         Returns
         -------
         tuple of float
-            Width, height, and depth in metres. A 2D simulation has zero depth.
+            Width, height and depth in (x, y, z) order. Depth is zero in 2D.
         """
-        return (
-            float(self.design.width),
-            float(self.design.height),
-            float(self.design.depth),
-        )
+        design = self.design
+        return float(design.width), float(design.height), float(design.depth)
 
     @property
     def domain(self):
-        """Return the domain extents; an alias of :attr:`size`.
+        """Alias for :attr:`size` in public (x, y, z) order.
 
         Returns
         -------
         tuple of float
-            Domain extents in public ``(x, y, z)`` order.
         """
         return self.size
 
     @property
     def is_3d(self):
-        """Return whether the simulation has a positive z extent.
+        """Return whether the domain has positive depth.
 
         Returns
         -------
         bool
-            ``True`` for a three-dimensional lattice and ``False`` for a 2D plane.
         """
         return bool(self.design.is_3d)
 
     @property
     def dt(self):
-        """Return the uniform simulation timestep.
+        """Return the spacing between successive time samples in seconds.
 
         Returns
         -------
         float
-            Difference between consecutive entries of :attr:`time`, in seconds.
         """
         return float(self.time[1] - self.time[0])
 
     @property
     def num_steps(self):
-        """Return the number of timesteps executed by :meth:`run`.
+        """Return the number of timesteps in the simulation.
 
         Returns
         -------
         int
-            Length of the simulation time grid.
         """
         return int(self.time.size)
 
     def canonical_spec(self):
-        """Return the immutable values defining simulation identity.
+        """Return the values used for equality, hashing and compilation caches.
 
         Returns
         -------
         tuple
-            Canonical design, device, boundary, grid, time, and normalization
-            values used by equality, hashing, and compilation caches.
-
-        Notes
-        -----
-        This is an advanced introspection method. Use :meth:`updated_copy` to
-        construct a modified simulation instead of editing the returned values.
+            Design, devices, boundaries, grid, time and normalization settings.
         """
         return tuple(self._spec_values().values())
 
@@ -409,37 +352,30 @@ class Simulation:
         return hash(cache_token(self.canonical_spec()))
 
     def updated_copy(self, **changes):
-        """Return a validated simulation with selected fields replaced.
+        """Validate changes and return a new specification.
 
         Parameters
         ----------
         **changes : object
-            Any supported constructor field, including ``design``, ``sources``,
-            ``monitors``, ``boundaries``, ``resolution``, ``time``, ``plane_2d``,
-            ``grid_spec``, ``run_time``, ``setup_device``, and
-            ``normalize_source``, ``material_grid``, and ``raster_options``.
+            Stored constructor options, such as ``design``, ``material_grid``,
+            ``time``, ``grid_spec``, ``sources`` or ``normalize_source``.
 
         Returns
         -------
         Simulation
-            A new immutable specification. The original simulation is unchanged.
+            Immutable copy with a separate cache identity when numerical inputs change.
 
         Raises
         ------
         TypeError
-            If a replacement key is not a supported simulation field.
+            For unknown fields.
         ValueError
-            If the reconstructed configuration violates a simulation invariant.
+            For invalid combinations of options.
 
         Examples
         --------
         >>> longer = sim.updated_copy(time=np.arange(200) * sim.dt)
         >>> raw = sim.updated_copy(normalize_source=None)
-
-        Notes
-        -----
-        Replacement goes through the normal constructor validation and therefore
-        produces independent compilation-cache identity when numerical inputs change.
         """
         values = self._spec_values()
         del values["grid"]
@@ -456,10 +392,12 @@ class Simulation:
         offset = self.coordinate_offset
         for key in ("sources", "monitors"):
             if key in changes and not replacing and any(offset):
-                changes[key] = _shift_devices(changes[key], offset, self.plane_2d)
+                changes[key] = config._shift_devices(
+                    changes[key], offset, self.plane_2d
+                )
             if self.material_grid is not None and not (replacing and key in changes):
                 inverse = tuple(-x for x in offset)
-                changes[key] = _shift_devices(
+                changes[key] = config._shift_devices(
                     changes.get(key, values[key]), inverse, self.plane_2d
                 )
         values.update(changes)
@@ -485,7 +423,7 @@ class Simulation:
             else lattice.physical_vector_to_grid_2d(offset, self.plane_2d)
         )
         if spec is not None and any(offset):
-            values["grid_spec"] = _shift_grid_spec_to_domain(spec, local)
+            values["grid_spec"] = geometry._shift_grid_spec_to_domain(spec, local)
         result = type(self)(**values)
         # Keep mesh constraints public so later copies translate exactly once.
         object.__setattr__(result, "grid_spec", spec)
@@ -500,7 +438,7 @@ class Simulation:
         if self.material_grid is not None:
             return self.material_grid
         grid = self.grid if self._uses_realized_grid else self.resolution
-        return _cached(
+        return compiler._cached(
             _MATERIAL_GRID_CACHE,
             self._material_grid_token(),
             _MAX_MATERIAL_GRIDS,
@@ -519,7 +457,7 @@ class Simulation:
         return None
 
     def _raster_settings(self):
-        return _resolved_raster_options(
+        return geometry._resolved_raster_options(
             self.raster_options,
             self.sources,
             boundaries=self.boundaries,
@@ -562,43 +500,30 @@ class Simulation:
 
     @property
     def pml_data(self):
-        """Return compiled absorber profiles for the current lattice.
+        """Inspect absorber profiles. Access can trigger rasterization and compilation.
 
         Returns
         -------
         mapping or None
-            Grid-aligned PML/absorber coefficient arrays, or ``None`` when no
-            absorber profile is present.
-
-        Notes
-        -----
-        Accessing this property may rasterize and compile the simulation. It is
-        intended for diagnostics; normal execution does not require it.
+            Grid-aligned coefficients, or ``None`` if no absorber is present.
         """
         return self.compile().grid.pml_data
 
     def initial_state(self) -> SimulationState:
-        """Create a fresh runtime state at the beginning of the time grid.
+        """Create a fresh state for stepping, debugging or branching.
 
         Returns
         -------
         SimulationState
-            Zero-initialized fields, boundary memory, monitor accumulators, time,
-            and timestep index compatible with this simulation.
+            Zero fields, boundary memory and monitor accumulators at step zero.
 
         Examples
         --------
         >>> state = sim.initial_state()
         >>> int(state.current_step)
         0
-
-        Notes
-        -----
-        Normal applications should call :meth:`run`. Create state explicitly only
-        for :meth:`step`, branching, debugging, or custom continuation workflows.
         """
-        # Allocate disabled features as empty fixed-rank arrays to keep runtime state structurally stable.
-        from beamz.simulation.compile.physics.dispersion import initial_polarization
+        from ..compile.physics.dispersion import initial_polarization
 
         program = self.compile()
         state = SimulationState.initial(program.grid, t=float(self.time[0]))
@@ -613,44 +538,30 @@ class Simulation:
         schedule=None,
         expected_runs=1,
     ) -> SimulationState:
-        """Advance runtime state by exactly one timestep.
+        """Advance one timestep without detaching analysis results.
 
         Parameters
         ----------
         state : SimulationState, optional
-            State to advance. A fresh state is created when omitted.
+            Start from this state or from :meth:`initial_state` when omitted.
         donate_state : bool, default=False
-            Allow JAX to recycle buffers owned by ``state``. After a donating call,
-            the input state must not be read or reused.
-            CUDA selects its execution schedule separately from buffer ownership.
-        backend : {"auto", "jax", "cuda", "cuda_streamed", "cuda_mstep"}, default="auto"
-            Execution policy. ``auto`` uses the optional CUDA extension when it is
-            compatible and otherwise retains the JAX implementation. ``cuda_mstep``
-            explicitly selects the experimental two-step CUDA scheduler.
-        schedule, expected_runs
-            CUDA schedule and reuse hint follow :meth:`compile`. Explicit backend
-            variants override the automatic schedule.
+            Allow buffer reuse. Never reuse a donated input state.
+        backend, schedule, expected_runs
+            Execution options as in :meth:`compile`. CUDA schedules are independent
+            of donation.
 
         Returns
         -------
         SimulationState
-            State after one timestep, or the unchanged input when it is already at
-            the end of the time grid.
+            Next state, or the input unchanged at the end of the grid. Native
+            CUDA returns detached device buffers when the checkpoint budget
+            allows and CPU snapshots otherwise.
 
         Examples
         --------
-        >>> state = sim.initial_state()
-        >>> state = sim.step(state)
+        >>> state = sim.step(sim.initial_state())
         >>> int(state.current_step)
         1
-
-        Notes
-        -----
-        ``step`` returns state only and does not detach :class:`SimulationResults`.
-        Use :meth:`run` for normal simulations and :meth:`advance` for multi-step
-        continuation with monitor results.
-        Compatible native CUDA runs return detached CUDA field buffers when the
-        budget allows, and use CPU snapshots when CUDA checkpoint storage is unavailable.
         """
         return execute_simulation(
             self,
@@ -677,47 +588,33 @@ class Simulation:
         schedule: str | None = None,
         expected_runs: int = 1,
     ) -> SimulationRequest:
-        """Build the immutable compiler request for this simulation.
+        """Build a reproducible compiler request without compiling a program.
 
         Parameters
         ----------
         num_steps : int, optional
-            Number of timesteps represented by the request. The full time grid is
-            used when omitted.
+            Segment length, defaulting to the full time grid.
         loop_kind : {"scan", "fori_loop"}, default="scan"
-            JAX control-flow lowering selected for the timestep loop.
+            JAX timestep loop.
         source_single_slab_dense : bool, default=False
-            Use dense lowering for a single slab source. This is an advanced
-            compilation experiment and does not change source semantics.
+            Use experimental dense lowering for a single slab source.
         backend : str, default="jax"
-            Resolved execution backend embedded in the compiler request.
+            Resolved execution backend.
         sharding : tuple, optional
-            Stable sharding token used in request and compilation cache identity.
+            Stable token for the compilation cache.
         compiler_sharding : object, optional
-            Runtime sharding configuration consumed by the compiler.
+            Runtime sharding configuration.
         progress : bool, default=False
-            Display setup progress while rasterizing the material grid.
-        schedule : {"auto", "streamed", "mstep"}, optional
-            CUDA execution schedule. The default freezes a deterministic plan
-            from workload, device and memory budget. ``streamed`` forces ordinary
-            execution; ``mstep`` requests temporal execution. Compatibility
-            backend names remain explicit schedule overrides.
-        expected_runs : int, default=1
-            Expected executions reusing an interoperability program. Native CUDA
-            plans are independent of this hint and never execute timing trials.
+            Show rasterization progress.
+        schedule, expected_runs
+            CUDA schedule and reuse hint as in :meth:`compile`.
 
         Returns
         -------
         SimulationRequest
-            Immutable, data-only input to the BeamZ compiler.
-
-        Notes
-        -----
-        Most users should call :meth:`run` or :meth:`advance`; both construct and
-        cache requests automatically. This method is exposed for diagnostics,
-        compiler development, and reproducibility tooling.
+            Immutable compiler inputs. Execution methods build these automatically.
         """
-        from beamz.simulation.compile.backend import normalize_execution_request
+        from ..compile.backend import normalize_execution_request
 
         backend, cuda_schedule, expected_runs = normalize_execution_request(
             backend, schedule, expected_runs
@@ -758,55 +655,44 @@ class Simulation:
         schedule: str | None = None,
         expected_runs: int = 1,
     ) -> CompiledProgram:
-        """Prepare or retrieve a reusable compiled execution plan.
+        """Prepare or reuse a program. Execution methods call this automatically.
 
         Parameters
         ----------
         num_steps : int, optional
-            Static segment length compiled into the JAX loop. The complete time-grid
-            length is used when omitted.
+            Static segment length, defaulting to the full time grid.
         sharding : ShardingConfig or compatible value, optional
-            Runtime device-sharding policy. ``None`` selects the default placement.
+            Runtime device placement.
         backend : {"auto", "jax", "cuda", "cuda_streamed", "cuda_mstep"}, default="auto"
-            Execution policy. Explicit CUDA variants fail if their required typed
-            FFI target or GPU architecture is unavailable.
+            Auto falls back to JAX. Explicit CUDA variants override the automatic
+            schedule and require compatible hardware and FFI targets.
         progress : bool, default=False
-            Display setup progress while rasterizing and lowering the simulation.
+            Show rasterization and lowering progress.
         schedule : {"auto", "streamed", "mstep"}, optional
-            CUDA execution schedule. The default freezes a deterministic plan
-            from workload, device and memory budget. ``streamed`` forces ordinary
-            execution; ``mstep`` requests temporal execution. Compatibility
-            backend names remain explicit schedule overrides.
+            Select from workload, device and memory budget, or request ordinary
+            (``streamed``) or temporal (``mstep``) execution.
         expected_runs : int, default=1
-            Expected executions reusing an interoperability program. Native CUDA
-            plans are independent of this hint and never execute timing trials.
+            Reuse hint for interoperability programs. Native CUDA plans ignore
+            this hint and run no timing trials.
 
         Returns
         -------
         CompiledProgram
-            Immutable numerical plan. Executables are normally JIT-compiled lazily.
-            Eligible CUDA workloads select storage from domain geometry during
-            this call, without calibration runs.
+            Immutable numerical plan. JIT compilation is normally lazy.
 
         Examples
         --------
-        >>> program = sim.compile(num_steps=50)
-        >>> program.config.num_steps
+        >>> sim.compile(num_steps=50).config.num_steps
         50
 
         Notes
         -----
-        Calling :meth:`compile` is optional. :meth:`run`, :meth:`advance`, and
-        :meth:`step` compile and reuse the appropriate plan automatically.
-        On RTX3090, large lossless CPML12 programs of at least 32 steps estimate
-        a storage layout from domain geometry, without executing timing trials.
-        Set ``BEAMZ_CUDA_AUTOTUNE=off`` to retain canonical storage, or
-        ``BEAMZ_CUDA_AUTOTUNE=calibrate`` to explicitly measure candidates and
-        cache the result. Explicit CUDA layout or kernel overrides take
-        precedence. Opt-in calibration probes at most 256 steps for long runs.
+        On RTX3090, large lossless CPML12 programs of at least 32 steps use
+        geometry to select storage. Set ``BEAMZ_CUDA_AUTOTUNE=off`` for canonical
+        storage or ``calibrate`` to measure up to 256 steps and cache the choice.
+        Explicit CUDA layout and kernel overrides take precedence.
         """
-        # Lower an immutable request and cache by every value that changes generated code or storage.
-        return compile_program(
+        return compiler.compile_program(
             self,
             num_steps=num_steps,
             sharding=sharding,
@@ -821,41 +707,37 @@ class Simulation:
     def differentiable(
         self, *, num_steps=None, backend="auto", checkpoint_interval=None, sharding=None
     ):
-        """Build a reusable solver for ``jax.grad`` and inverse design.
+        """Build once outside JAX transformations, then vary materials or sources.
 
-        Construct once outside JAX transformations, then call with dynamic cell
-        permittivity or Ex/Ey/Ez arrays. The result is a ``SimulationState`` with
-        differentiable fields and raw monitor accumulators. ``backend='cuda'``
-        uses native float32 forward and reverse-mode Yee/CPML kernels on one GPU.
-        ``checkpoint_interval=None`` selects automatic checkpoint spacing.
-        Geometry, source profiles, boundaries, and monitor definitions stay fixed.
+        Geometry, source profiles, boundaries and monitors stay fixed. Pass
+        cell permittivity or an Ex/Ey/Ez tuple to the returned solver.
 
         Parameters
         ----------
         num_steps : int, optional
-            Number of fixed timesteps to execute; defaults to this time grid.
-        backend : str, default "auto"
-            Select native CUDA autodiff when supported, or use JAX. Set
-            "jax" or "cuda" to select a backend explicitly.
+            Fixed segment length, defaulting to the full time grid.
+        backend : str, default="auto"
+            Prefer supported CUDA autodiff or select ``jax`` or ``cuda`` explicitly.
+            Native CUDA uses FP32 forward and reverse Yee/CPML kernels.
         checkpoint_interval : int or None, optional
-            Steps per retained checkpoint. None balances boundary and replay
-            storage for CUDA and selects sqrt(T) for JAX. Zero disables chunking.
+            Steps between checkpoints. Zero disables chunking. None balances
+            storage and replay for CUDA and selects sqrt(T) for JAX.
         sharding : ShardingConfig or compatible value, optional
-            Single-host spatial partitioning for FP32, lossless scalar 3D grids.
-            Place spatial inputs with ``solver.prepare_permittivity`` before AD.
+            Single-host partitioning for lossless scalar FP32 3D grids. Call
+            ``solver.prepare_permittivity`` on spatial inputs before AD.
 
         Returns
         -------
         DifferentiableSimulation
-            Callable solver with dynamic material/source parameters and raw,
-            differentiable field and monitor state.
+            Callable returning differentiable fields and raw monitor accumulators
+            in a ``SimulationState`.
         """
-        from beamz.simulation.execute.gradients.autodiff import (
+        from ..execute.gradients.autodiff import (
             DifferentiableSimulation,
             _resolve_differentiable_backend,
         )
 
-        program = compile_program(
+        program = compiler.compile_program(
             self,
             num_steps=num_steps,
             backend=backend,
@@ -869,22 +751,17 @@ class Simulation:
         )
 
     def clear_compiled_cache(self) -> None:
-        """Clear BeamZ's in-process simulation compilation caches.
+        """Release cached material grids, plans, JIT references and resident CUDA
+        sessions for all simulations in this process.
+
+        Existing results and the persistent JAX disk cache remain valid.
 
         Returns
         -------
         None
-
-        Notes
-        -----
-        This clears cached material grids, immutable compiled plans, and JIT function
-        references and resident native CUDA sessions for all simulations in the
-        current process, not only this object.
-        It does not modify the simulation or any existing results and does not remove
-        JAX's optional persistent on-disk compilation cache.
         """
         _MATERIAL_GRID_CACHE.clear()
-        clear_program_cache()
+        compiler.clear_program_cache()
         clear_execution_cache()
 
     def memory_estimate(
@@ -894,38 +771,30 @@ class Simulation:
         num_steps: int | None = None,
         sharding=None,
     ) -> dict:
-        """Estimate deterministic array storage for a simulation plan.
+        """Estimate storage for known arrays without compiling an executable.
 
         Parameters
         ----------
         include_compiled : bool, default=True
-            Include update coefficients, boundary terms, sources, monitors, and
-            initialized monitor-state buffers in addition to the discretized grid.
+            Include coefficients, boundaries, sources, monitors and initial buffers.
         num_steps : int, optional
-            Segment length used when sizing step-dependent monitor buffers.
+            Segment length for step-dependent monitor buffers.
         sharding : ShardingConfig or compatible value, optional
-            Device-sharding policy used to report padded and per-device storage.
+            Placement for padded and per-device storage.
 
         Returns
         -------
         dict
-            Allocation report containing total bytes, GiB totals, category and
-            residency summaries, individual entries, grid shape, and—when requested—
-            a nested ``compiled`` report.
+            Grid shape, byte and GiB totals, categories, residency, entries and
+            optional ``compiled`` report. For backend workspace estimates, use
+            :meth:`compiled_xla_memory_analysis`.
 
         Examples
         --------
-        >>> report = sim.memory_estimate(num_steps=100)
-        >>> report["total_bytes"] > 0
+        >>> sim.memory_estimate(num_steps=100)["total_bytes"] > 0
         True
-
-        Notes
-        -----
-        The report counts known array payloads. Backend temporary allocations and
-        compiler-dependent workspace are available, when supported, through
-        :meth:`compiled_xla_memory_analysis`.
         """
-        return memory_estimate(
+        return compiler.simulation_memory_estimate(
             self,
             include_compiled=include_compiled,
             num_steps=num_steps,
@@ -935,27 +804,20 @@ class Simulation:
     def compiled_xla_memory_analysis(
         self, *, num_steps: int | None = None, sharding=None
     ) -> dict:
-        """Return backend memory analysis for the lowered JAX executable.
+        """Compile a JAX executable for memory analysis without advancing state.
 
         Parameters
         ----------
         num_steps : int, optional
-            Static segment length to lower. The full time grid is used when omitted.
+            Static segment length, defaulting to the full time grid.
         sharding : ShardingConfig or compatible value, optional
-            Runtime placement used during lowering.
+            Placement during lowering.
 
         Returns
         -------
         dict
-            Scalar fields reported by the backend's compiled memory analysis. The
-            mapping contains ``available=False`` when the backend provides no report.
-
-        Notes
-        -----
-        Unlike :meth:`memory_estimate`, this method lowers and compiles an executable
-        and may therefore be expensive. It does not advance simulation state.
+            Backend memory statistics, or ``available=False`` when unsupported.
         """
-        # Lower an immutable request and cache by every value that changes generated code or storage.
         program = self.compile(num_steps=num_steps, sharding=sharding, backend="jax")
         state = SimulationState.initial(program.grid, t=float(self.time[0]))
         return analyze_compiled_xla_memory(
@@ -977,87 +839,49 @@ class Simulation:
         performance=True,
         progress_callback: Callable[[RunProgress], None] | None = None,
     ) -> SimulationRun:
-        """Execute a fresh or continued segment and return results plus next state.
+        """Execute a segment and return results plus next state.
 
         Parameters
         ----------
         state : SimulationState, optional
-            Continuation state. Omitting it starts from zero fields at the beginning
-            of the simulation time grid.
+            Continue this checkpoint or start at step zero.
         num_steps : int, optional
-            Number of timesteps to execute. The remaining time grid is used when
-            omitted.
-        progress : bool, default=False
-            Display JIT and execution progress in an interactive terminal.
-            Leave disabled for complete native CUDA schedules without intermediate
-            progress boundaries.
-        store_full_materials : bool, default=False
-            Retain the full material grid in result metadata. By default BeamZ stores
-            only material regions required by configured analysis monitors.
-        sharding : ShardingConfig or compatible value, optional
-            Runtime device-sharding policy.
+            Positive length within the remaining time grid. Defaults to all
+            remaining steps.
         donate_state : bool, default=False
-            Transfer ownership of the input state's device buffers to JAX. This can
-            reduce peak memory, but the input state must never be used afterward.
-            CUDA keeps its fast schedule when estimated workspace fits; otherwise
-            it selects in-place execution. Set BEAMZ_CUDA_MEMORY_POLICY to
-            ``speed`` or ``capacity`` to override the default ``auto`` policy.
-        backend : {"auto", "jax", "cuda", "cuda_streamed", "cuda_mstep"}, default="auto"
-            Execution policy. ``auto`` preserves JAX as the fallback when the
-            optional CUDA runtime is not installed.
-        performance : bool, default=True
-            Print JIT- and setup-free runtime and GCUPS after this segment finishes.
-        schedule, expected_runs
-            CUDA schedule and reuse hint follow :meth:`compile`. Explicit backend
-            variants override the automatic schedule.
-        progress_callback : callable, optional
-            Called on the host with a :class:`RunProgress` after each completed
-            chunk, independently of terminal progress output. Steps are
-            counted from the start of the simulation, including on continuation.
+            Allow JAX to recycle input buffers to reduce peak memory. A donated
+            state must never be reused. CUDA uses in-place execution if workspace
+            is limited. Set ``BEAMZ_CUDA_MEMORY_POLICY`` to ``speed`` or ``capacity``
+            to override ``auto``.
+        progress, store_full_materials, sharding, performance, progress_callback
+            Same as :meth:`run`. Callback steps are absolute across segments.
+        backend, schedule, expected_runs
+            Execution options as in :meth:`compile`.
 
         Returns
         -------
         SimulationRun
-            A small owner containing durable ``results`` and the separate
-            continuation ``state`` produced at the end of the segment.
+            Detached results and a separate continuation state. Native CUDA can
+            reuse resident buffers when resuming the latest detached checkpoint.
 
         Raises
         ------
         ValueError
-            If ``state.current_step`` is outside the time grid or ``num_steps`` is
-            not positive and within the remaining number of timesteps.
+            For a state or segment length outside the time grid.
 
         Examples
         --------
-        Start a segmented run, then continue it:
+        By default a checkpoint can be reused for multiple branches.
 
         >>> first = sim.advance(num_steps=40)
         >>> second = sim.advance(state=first.state, num_steps=20)
         >>> int(second.state.current_step)
         60
+        >>> branch = sim.advance(state=first.state, num_steps=10)
 
-        Branch safely from the same state; preservation is the default:
+        Donate a checkpoint only on its final use.
 
-        >>> branch_a = sim.advance(state=first.state, num_steps=10)
-        >>> branch_b = sim.advance(state=first.state, num_steps=10)
-
-        Opt into buffer donation only for a state that will not be reused:
-
-        >>> last = sim.advance(
-        ...     state=second.state,
-        ...     num_steps=10,
-        ...     donate_state=True,
-        ... )
-
-        Notes
-        -----
-        Use :meth:`run` when final analysis data is all that is needed. ``run``
-        executes the complete grid, returns :class:`SimulationResults` directly,
-        and safely donates its private initial state. ``advance`` exists specifically
-        for checkpointing, branching, streaming, and other continuation workflows.
-        ``SimulationResults`` never contains continuation state.
-        Native CUDA returns detached checkpoints and can reuse its resident buffers
-        when continuing immediately from the latest checkpoint.
+        >>> last = sim.advance(state=second.state, num_steps=10, donate_state=True)
         """
         return execute_simulation(
             self,
@@ -1088,77 +912,53 @@ class Simulation:
         performance: bool = True,
         progress_callback: Callable[[RunProgress], None] | None = None,
     ) -> SimulationResults:
-        """Execute the complete simulation and return immutable analysis results.
+        """Execute the full time grid and return detached results.
+
+        This is the normal user-facing execution method. BeamZ compiles
+        automatically and donates its private initial buffers to reduce peak
+        memory. Use :meth:`advance` when you need continuation state.
 
         Parameters
         ----------
         progress : bool, default=False
-            Display JIT and execution progress in an interactive terminal.
-            Leave disabled for complete native CUDA schedules without intermediate
-            progress boundaries.
+            Show terminal progress. Leave disabled for uninterrupted native CUDA.
         store_full_materials : bool, default=False
-            Retain the full material grid in result metadata. The default stores only
-            material regions needed by configured analysis monitors.
+            Retain the full material grid. By default only monitor regions are kept.
         sharding : ShardingConfig or compatible value, optional
-            Runtime device-sharding policy.
-        backend : {"auto", "jax", "cuda", "cuda_streamed", "cuda_mstep"}, default="auto"
-            Execution policy. ``cuda`` chooses the best compatible CUDA target.
+            Runtime device placement.
+        backend, schedule, expected_runs
+            Execution options as in :meth:`compile`. The ``cuda`` backend chooses
+            the best compatible CUDA target.
         termination : AutoTermination, optional
-            Bounded convergence policy. When supplied, BeamZ executes reusable
-            chunks and may stop before the end of the time grid after sources are
-            inactive and the requested field and monitor residuals stabilize.
+            Check convergence between chunks after sources decay. A wall-time
+            budget includes compilation. The last chunk and result construction
+            may exceed it. Partial results report ``"wall_time_limit"``.
         performance : bool, default=True
-            Print JIT- and setup-free runtime and GCUPS after completion. Set to
-            ``False`` to suppress reporting and timing instrumentation.
-        schedule, expected_runs
-            CUDA schedule and reuse hint follow :meth:`compile`. Explicit backend
-            variants override the automatic schedule.
+            Time execution excluding setup and JIT, and print runtime and GCUPS.
+            False disables timing and reporting.
         progress_callback : callable, optional
-            Called on the host with a :class:`RunProgress` after each completed
-            chunk, independently of terminal progress output. With automatic
-            termination, each event also carries the convergence diagnostics.
+            Receive a :class:`RunProgress` on the host after each chunk, including
+            any convergence diagnostics, independently of terminal output.
 
         Returns
         -------
         SimulationResults
-            Detached monitor acquisitions, immutable simulation metadata, and source
-            normalization information. No continuation state is attached.
+            Immutable monitor acquisitions, metadata and source normalization.
 
         Examples
         --------
         >>> results = sim.run(progress=True)
         >>> field_data = results["fields"]
-
-        Enable bounded automatic termination:
-
         >>> results = sim.run(termination=AutoTermination(chunk_steps=200))
         >>> results.termination.reason in {"converged", "time_limit"}
         True
+        >>> limited = sim.run(termination=AutoTermination(max_wall_time=600.0))
 
-        Limit elapsed execution time while retaining partial measurements:
-
-        >>> results = sim.run(termination=AutoTermination(max_wall_time=600.0))
-
-        The elapsed-time budget includes compilation and is checked between
-        chunks. A time-limited run returns its acquired results with termination
-        reason ``"wall_time_limit"``; finishing a chunk and constructing the result
-        may take execution beyond the budget.
-
-        Log each convergence check as it completes:
+        Log each convergence check as it completes.
 
         >>> def report(p):
         ...     print(f"{p.step}/{p.total_steps} field_decay={p.field_decay}")
         >>> results = sim.run(termination=AutoTermination(), progress_callback=report)
-
-        Notes
-        -----
-        This is the normal user-facing execution method. Compilation is automatic.
-        Since the initial runtime state belongs only to this call and is not returned,
-        BeamZ donates its buffers internally to reduce peak device memory.
-
-        Use :meth:`advance` instead when execution must be split into segments or the
-        final :class:`SimulationState` is required. Use :meth:`step` only for
-        state-only single-timestep debugging.
         """
         return execute_simulation(
             self,
@@ -1226,68 +1026,39 @@ class Simulation:
         )
 
     def show(self, *, mode="auto", open_browser=True, **kwargs):
-        """Display the simulation layout using Matplotlib.
+        """Display :meth:`plot` with ``show=True`` by default.
 
-        Parameters
-        ----------
-        mode : str, default="auto"
-            Compatibility parameter retained for older viewer calls. The static
-            Matplotlib backend ignores it.
-        open_browser : bool, default=True
-            Compatibility parameter retained for older viewer calls. No browser is
-            opened by the current backend.
-        **kwargs : object
-            Plot options accepted by :meth:`plot`. ``show`` defaults to ``True``.
+        The static Matplotlib backend accepts ``mode`` and ``open_browser`` for
+        compatibility and ignores both. All other options go to :meth:`plot`.
 
         Returns
         -------
         tuple
-            Matplotlib ``(figure, axes)`` objects.
+            Matplotlib figure and axes.
         """
-        # Route display through the plotting API while changing only the presentation flag.
         del mode, open_browser
         kwargs.setdefault("show", True)
         return self.plot(**kwargs)
 
     def view3d(self, **kwargs):
-        """Create a static, 3D-oriented cross-section view.
+        """Create static antialiased cross sections using :meth:`plot` options.
 
-        Parameters
-        ----------
-        **kwargs : object
-            Cross-section and Matplotlib options forwarded to the plotting backend.
-            ``show`` defaults to ``False``.
+        Display defaults to off. Use ``categorical_cross_sections=False`` for the
+        rasterized material field.
 
         Returns
         -------
         tuple
-            Matplotlib figure and axes for the selected cross sections.
-
-        Notes
-        -----
-        This method creates static notebook-friendly, antialiased geometry cross
-        sections; it does not launch an interactive browser viewer. Pass
-        ``categorical_cross_sections=False`` to inspect the rasterized material
-        field instead of the design layout.
+            Matplotlib figure and axes.
         """
         return _analysis_function("plotting", "view_simulation_3d")(self, **kwargs)
 
     def show3d(self, **kwargs):
-        """Return the same static 3D-oriented view as :meth:`view3d`.
-
-        Parameters
-        ----------
-        **kwargs : object
-            Cross-section and Matplotlib options forwarded to :meth:`view3d`.
+        """Alias for :meth:`view3d` with the same options and display policy.
 
         Returns
         -------
         tuple
-            Matplotlib figure and axes for the selected cross sections.
-
-        Notes
-        -----
-        ``show3d`` is currently an alias and does not force interactive display.
+            Matplotlib figure and axes.
         """
-        # Route display through the plotting API while changing only the presentation flag.
         return self.view3d(**kwargs)

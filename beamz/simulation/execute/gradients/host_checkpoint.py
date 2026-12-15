@@ -8,12 +8,8 @@ import jax
 import jax.numpy as jnp
 from jax.core import Tracer
 
-from beamz.simulation.execute import _segments
-from beamz.simulation.execute.gradients.autodiff import (
-    _segmented_scan,
-    _step_index,
-    build_differentiable_scan,
-)
+from .. import _segments
+from .autodiff import _segmented_scan, _step_index, build_differentiable_scan
 
 
 def _positive_count(value, name):

@@ -13,36 +13,21 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from beamz._helpers import (
-    _finish_inline_progress,
-    _print_inline_progress,
-    _print_inline_status,
-)
+from beamz import _helpers
 from beamz.const import EPS_0, MU_0
 from beamz.lattice import _ACTIVE_2D, _FIELD_COMPONENTS, component_axis_offsets_3d
-from beamz.simulation.compile.physics import kernels as update_runtime
-from beamz.simulation.execute.runtime import (
-    _execution_report,
-    _ProgramStepper,
-    _run_results,
-    program_is_compiled,
-    runtime_inputs,
-    step_program,
-)
-from beamz.simulation.execute.sharding import placement as sharding_runtime
-from beamz.simulation.model import (
-    AutoTermination,
-    CompiledProgram,
-    SimulationState,
-    _StateContract,
-)
-from beamz.simulation.results import (
+
+from ..compile.physics import kernels as update_runtime
+from ..model import AutoTermination, CompiledProgram, SimulationState, _StateContract
+from ..results import (
     RunProgress,
     RunTermination,
     SimulationResults,
     SimulationRun,
     _raw_dft_fields,
 )
+from . import runtime
+from .sharding import placement as sharding_runtime
 
 
 def _axis_integration_weights(edges, offset: float, count: int) -> np.ndarray:
@@ -271,12 +256,12 @@ def _segments(steps, stride):
 @contextmanager
 def _compiling(enabled):
     if enabled:
-        _print_inline_status("Compiling simulation...")
+        _helpers._print_inline_status("Compiling simulation...")
     try:
         yield
     finally:
         if enabled:
-            _finish_inline_progress()
+            _helpers._finish_inline_progress()
 
 
 def _run_chunks(
@@ -304,7 +289,7 @@ def _run_chunks(
         total = sum(lengths)
     completed, elapsed, state = 0, 0.0, None
     if progress:
-        _print_inline_progress(0, total, label="Running simulation")
+        _helpers._print_inline_progress(0, total, label="Running simulation")
     try:
         for length in lengths:
             completed += length
@@ -312,7 +297,9 @@ def _run_chunks(
             state, duration = stepper._advance(length, snapshot=snapshot and observe)
             elapsed += duration
             if progress:
-                _print_inline_progress(completed, total, label="Running simulation")
+                _helpers._print_inline_progress(
+                    completed, total, label="Running simulation"
+                )
             if adaptive is not None:
                 if adaptive.device_checks:
                     state = stepper._clock_state()
@@ -330,7 +317,7 @@ def _run_chunks(
                 )
     finally:
         if progress:
-            _finish_inline_progress()
+            _helpers._finish_inline_progress()
     return state, elapsed
 
 
@@ -365,8 +352,8 @@ def execute_simulation(
     **options: Any,
 ):
     """Dispatch once, keeping full runs distinct from checkpoint-producing segments."""
-    from beamz.simulation.compile.backend import normalize_execution_request
-    from beamz.simulation.cuda.engine._runtime import _clear, _dispatch
+    from ..compile.backend import normalize_execution_request
+    from ..cuda.engine._runtime import _clear, _dispatch
 
     wall_start = (
         perf_counter()
@@ -456,11 +443,11 @@ def _advance_interop(
         remaining = contract.total_steps - contract.initial_step
         if mode == "step":
             program = programs[1]
-            state = runtime_inputs(program, state, monitor_steps=remaining)
+            state = runtime.runtime_inputs(program, state, monitor_steps=remaining)
             return sharding_runtime.crop_state(
-                program, step_program(program, state, donate_state=donate_state)
+                program, runtime.step_program(program, state, donate_state=donate_state)
             )
-        stepper = _ProgramStepper(
+        stepper = runtime._ProgramStepper(
             programs,
             state,
             monitor_steps=remaining,
@@ -654,11 +641,11 @@ def _run_schedule(
         steps, termination = sum(lengths), None
         completed = stepper._completed if contract is None else contract._stop
     options = {}
-    if isinstance(stepper, _ProgramStepper):
+    if isinstance(stepper, runtime._ProgramStepper):
         del stepper.state, stepper.inputs
     else:
         options = stepper._recording_result_options(checkpoint=checkpoint)
-    results = _run_results(
+    results = runtime._run_results(
         simulation,
         program,
         state,
@@ -669,8 +656,8 @@ def _run_schedule(
         termination=termination,
         **options,
     )
-    if isinstance(stepper, _ProgramStepper):
-        plan = _execution_report(
+    if isinstance(stepper, runtime._ProgramStepper):
+        plan = runtime._execution_report(
             program,
             donate_state=stepper.donate_state,
             reason=dispatch_reason,
@@ -715,9 +702,11 @@ def run_until_terminated(
     first, stepper = checks.program, _native
     if stepper is None:
         initial = SimulationState.initial(first.grid, t=float(simulation.time[0]))
-        compiling = progress and not program_is_compiled(first, donate_state=True)
+        compiling = progress and not runtime.program_is_compiled(
+            first, donate_state=True
+        )
         with _compiling(compiling):
-            stepper = _ProgramStepper(
+            stepper = runtime._ProgramStepper(
                 {checks.stride: first},
                 initial,
                 monitor_steps=total,

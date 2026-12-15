@@ -19,21 +19,12 @@ import numpy as np
 
 from beamz.const import EPS_0, MU_0
 from beamz.lattice import _ACTIVE_2D, _FIELD_COMPONENTS
-from beamz.simulation.compile.physics import kernels as kernels
-from beamz.simulation.execute import (
-    _step_kernel,
-    build_step_context,
-    constrain_phase,
-    forward_step,
-)
-from beamz.simulation.execute.gradients.coefficients import (
-    _cell_centers_to_yee,
-    topology_yee_permittivity,
-)
-from beamz.simulation.execute.gradients.coefficients import (
-    topology_coefficients as topology_coefficients,
-)
-from beamz.simulation.results.observe import monitor_dft_sample_scale
+
+from ...compile.physics import kernels as kernels
+from ...results.observe import monitor_dft_sample_scale
+from .. import _step_kernel, build_step_context, constrain_phase, forward_step
+from .coefficients import _cell_centers_to_yee, topology_yee_permittivity
+from .coefficients import topology_coefficients as topology_coefficients
 
 _IMPEDANCE = np.sqrt(MU_0 / EPS_0)
 _COMPONENTS = tuple(c.lower() for c in _FIELD_COMPONENTS)

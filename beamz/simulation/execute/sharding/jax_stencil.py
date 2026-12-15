@@ -8,12 +8,9 @@ import jax
 import jax.numpy as jnp
 
 from beamz.lattice import CURL_TERMS
-from beamz.simulation.compile.physics.kernels import (
-    StepUpdateKernel,
-    phase_inputs,
-    replace_phase,
-)
-from beamz.simulation.execute.sharding import exchange as distributed
+
+from ...compile.physics.kernels import StepUpdateKernel, phase_inputs, replace_phase
+from . import exchange as distributed
 
 _EDGES = (("front", "back"), ("bottom", "top"), ("left", "right"))
 

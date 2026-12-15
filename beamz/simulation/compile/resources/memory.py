@@ -13,7 +13,7 @@ from typing import Any
 
 import jax
 
-from beamz.simulation.compile.resources import _cuda_abi as abi
+from . import _cuda_abi as abi
 
 
 def _rotated_block_workspace_bytes(program) -> int:
@@ -44,10 +44,7 @@ def cuda_memory_policy_from_env() -> str:
 
 def _tensor_workspace(coefficients):
     """Count corrected curls, halo-padded cross terms and scaled diagonals."""
-    from beamz.simulation.compile.arrays.tensor_regions import (
-        TensorRegion,
-        _cell_support,
-    )
+    from ..arrays.tensor_regions import TensorRegion, _cell_support
 
     cross = coefficients.e_inverse_offdiagonal
     if isinstance(cross, TensorRegion):
@@ -129,7 +126,7 @@ def _cuda_working_set(
         return 0
     if isinstance(low_memory, str):
         low_memory = program.config.cuda_memory_policy != "speed"
-    from beamz.simulation.results.observe import _monitor_layout
+    from ...results.observe import _monitor_layout
 
     plans = (
         *program.sources,
@@ -205,7 +202,7 @@ def cuda_available_bytes(program) -> int | None:
 
 def check_mstep_workspace(program, plan, *, donate_state):
     """Check a forced temporal workspace before lowering its allocations."""
-    from beamz.simulation.compile.backend import CudaBackendUnavailable
+    from ..backend import CudaBackendUnavailable
 
     required = cuda_workspace_estimate(
         program, donate_state=donate_state, mstep_plan=plan

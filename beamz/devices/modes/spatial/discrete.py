@@ -45,9 +45,7 @@ from ..support.policy import (
     requested_modes,
     validate_selection,
 )
-from ..support.policy import (
-    candidate_rank as candidate_rank,
-)
+from ..support.policy import candidate_rank as candidate_rank
 from . import _sampling
 from ._sampling import _axis_edges, _center_nodes
 from .fields import (
@@ -155,28 +153,29 @@ class ModePlaneSpec:
             object.__setattr__(self, name, direction)
 
         transverse_axes = tuple(str(value).lower() for value in self.transverse_axes)
-        expected_axes = _solver_axes_for_axis(self.axis)
+        expected_axes = _solver_axes_for_axis(axis)
         if set(transverse_axes) != set(expected_axes) or len(transverse_axes) != 2:
             raise ValueError(
                 f"transverse_axes must be a permutation of {expected_axes!r}"
             )
         object.__setattr__(self, "transverse_axes", transverse_axes)
 
-        grid_shape = tuple(int(v) for v in self.grid_shape)
+        grid_shape = tuple(map(int, self.grid_shape))
         if len(grid_shape) != 3 or any(v <= 1 for v in grid_shape):
             raise ValueError("grid_shape must contain three dimensions larger than one")
         object.__setattr__(self, "grid_shape", grid_shape)
-        if self.grid is not None:
-            if not isinstance(self.grid, RectilinearGrid):
-                raise TypeError("grid must be a RectilinearGrid or None")
-            if self.grid.shape_zyx != grid_shape:
-                raise ValueError(
-                    f"grid shape {self.grid.shape_zyx} does not match {grid_shape}"
-                )
-            if shape != tuple(grid_shape["zyx".index(a)] for a in transverse_axes):
-                raise ValueError(
-                    "scalar_permittivity shape must match the grid's transverse cells"
-                )
+        if self.grid is None:
+            return
+        if not isinstance(self.grid, RectilinearGrid):
+            raise TypeError("grid must be a RectilinearGrid or None")
+        if self.grid.shape_zyx != grid_shape:
+            raise ValueError(
+                f"grid shape {self.grid.shape_zyx} does not match {grid_shape}"
+            )
+        if shape != tuple(grid_shape["zyx".index(a)] for a in transverse_axes):
+            raise ValueError(
+                "scalar_permittivity shape must match the grid's transverse cells"
+            )
 
     def __post_init__(self) -> None:
         validate_selection(self)
@@ -236,26 +235,18 @@ class ModePlaneSpec:
     def _validate_full_tensor_supports(self, axis) -> None:
         """Check the packed constitutive supports of a full-tensor port."""
 
-        required = {"eps_x", "eps_y", "eps_z", "eps_node"}
-        if set(self.yee_tensors) != required:
-            raise ValueError(
-                "Full-tensor modes require all electric-support and shared-node tensors"
-            )
+        requires = "Full-tensor modes require "
+        if self.yee_tensors.keys() != {"eps_x", "eps_y", "eps_z", "eps_node"}:
+            raise ValueError(requires + "all electric-support and shared-node tensors")
         if self.dt is None or not np.isfinite(self.dt) or self.dt <= 0:
-            raise ValueError(
-                "Full-tensor modes require a positive propagation timestep"
-            )
+            raise ValueError(requires + "a positive propagation timestep")
         require_uniform_normal_spacing(self.grid, axis)
         if self.polarization is not None or self.force_symmetry:
-            raise ValueError(
-                "Full-tensor modes require polarization=None and force_symmetry=False"
-            )
+            raise ValueError(requires + "polarization=None and force_symmetry=False")
         if not self.component_permeability:
-            raise ValueError(
-                "Full-tensor modes require Yee-sampled permeability components"
-            )
+            raise ValueError(requires + "Yee-sampled permeability components")
         if self.magnetic_tensors:
-            if set(self.magnetic_tensors) != {"mu_hx", "mu_hy", "mu_hz", "mu_cell"}:
+            if self.magnetic_tensors.keys() != {"mu_hx", "mu_hy", "mu_hz", "mu_cell"}:
                 raise ValueError(
                     "Full-tensor magnetic modes require all H-support and cell tensors"
                 )
@@ -267,21 +258,19 @@ class ModePlaneSpec:
             )
         normal = "zyx".index(axis) + 1
         for name, values in {**self.yee_tensors, **self.magnetic_tensors}.items():
-            expected = _tensor_shape(name, self.grid_shape)
-            if np.asarray(values).shape != (6, *expected):
+            expected = (6, *_tensor_shape(name, self.grid_shape))
+            if np.asarray(values).shape != expected:
                 raise ValueError(
-                    f"{name} must cover the complete packed Yee support {(6, *expected)}"
+                    f"{name} must cover the complete packed Yee support {expected}"
                 )
 
             if not np.isfinite(values).all() or np.any(np.imag(values)):
-                raise ValueError(
-                    "Full-tensor modes require finite real constitutive tensors"
-                )
+                raise ValueError(requires + "finite real constitutive tensors")
             if not np.allclose(
                 values, np.take(values, [0], axis=normal), rtol=1e-6, atol=1e-12
             ):
                 raise ValueError(
-                    "Full-tensor modes require longitudinally invariant constitutive support"
+                    requires + "longitudinally invariant constitutive support"
                 )
             xx, yy, zz, xy, xz, yz = np.real(values)
             determinant = (
@@ -292,9 +281,7 @@ class ModePlaneSpec:
                 or np.any(xx * yy - xy**2 <= 0)
                 or np.any(determinant <= 0)
             ):
-                raise ValueError(
-                    "Full-tensor modes require positive-definite constitutive tensors"
-                )
+                raise ValueError(requires + "positive-definite constitutive tensors")
 
 
 @dataclass(frozen=True)

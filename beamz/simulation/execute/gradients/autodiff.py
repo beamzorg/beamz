@@ -24,28 +24,21 @@ from beamz.lattice import (
     sample_voxel_grid_at_component_2d,
     sample_voxel_grid_at_component_3d,
 )
-from beamz.simulation import execute
-from beamz.simulation.compile.backend import (
+
+from ...compile.backend import (
     _FIELD_PADDING,
     cuda_storage_axes_from_env,
     resolve_backend,
 )
-from beamz.simulation.compile.physics import kernels
-from beamz.simulation.compile.resources import _cuda_abi as abi
-from beamz.simulation.execute import (
-    CUDA_GRAPH_MAX_STEPS,
-    compiled_source_batches,
-    forward_step,
-    initial_program_state,
-)
-from beamz.simulation.execute.gradients.coefficients import (
-    _electric_pair,
-    _fixed_electric,
-)
-from beamz.simulation.execute.sharding import gradients as placement
-from beamz.simulation.execute.sharding import jax_stencil
-from beamz.simulation.execute.sharding import placement as sharding
-from beamz.simulation.model import CompiledProgram, SimulationState, UpdateCoefficients
+from ...compile.physics import kernels
+from ...compile.resources import _cuda_abi as abi
+from ...model import CompiledProgram, SimulationState, UpdateCoefficients
+from .. import runtime, scan
+from ..sharding import gradients as placement
+from ..sharding import jax_stencil
+from ..sharding import placement as sharding
+from ..step import compiled_source_batches, forward_step
+from .coefficients import _electric_pair, _fixed_electric
 
 _as_material = partial(jnp.asarray, dtype=jnp.float32)
 
@@ -102,7 +95,7 @@ def _checkpoint_interval(value, program):
     def storage(interval):
         return ((steps + interval - 1) // interval) * boundary + interval * replay
 
-    return min(range(1, min(steps, CUDA_GRAPH_MAX_STEPS) + 1), key=storage)
+    return min(range(1, min(steps, scan.CUDA_GRAPH_MAX_STEPS) + 1), key=storage)
 
 
 def _segmented_scan(steps, interval, build):
@@ -113,7 +106,7 @@ def _segmented_scan(steps, interval, build):
         def advance(carry, count, _offset):
             return blocks[count](carry, *args)
 
-        return execute._bounded_steps(state, steps, interval, advance)
+        return scan._bounded_steps(state, steps, interval, advance)
 
     return run
 
@@ -166,7 +159,7 @@ def _scan_config(program, checkpoint_interval):
 def _state_layout(program, state, *, assemble=False):
     monitors = program.monitors
     if program.sharding.layout.enabled:
-        return execute._scan_layout(
+        return scan._scan_layout(
             state, program, cpml=True, dft=bool(monitors), assemble=assemble
         )
     if assemble and not isinstance(state.dft_vec_re, tuple):
@@ -191,21 +184,21 @@ def _build_differentiable_scan(program: CompiledProgram, checkpoint_interval):
     layout = program.sharding.layout
     distributed = layout.enabled
     native = cfg.backend != "jax" and not distributed
-    context = execute._step_context(program, cfg, differentiable=True)
-    kernel, _ = execute._step_kernel(program, context, differentiable=True)
+    context = scan._step_context(program, cfg, differentiable=True)
+    kernel, _ = scan._step_kernel(program, context, differentiable=True)
     source_count = max((spec.source_index for spec in program.sources), default=-1) + 1
 
     split = partial(_state_layout, program)
     assemble = partial(_state_layout, program, assemble=True)
     native_step = None
     if native:
-        from beamz.simulation.cuda.differentiation import build_native_step
+        from ...cuda.differentiation import build_native_step
 
         native_step = build_native_step(program, context, kernel, split, assemble)
 
     def run(state, coefficients, source_amplitudes=None):
         if native:
-            from beamz.simulation.cuda.storage import material_blocks
+            from ...cuda.storage import material_blocks
 
             coefficients = material_blocks.differentiable_coefficients(
                 coefficients, state
@@ -246,7 +239,7 @@ def _build_differentiable_scan(program: CompiledProgram, checkpoint_interval):
         if interval and native_step is None:
             advance = jax.checkpoint(advance, static_argnums=(1,), prevent_cse=False)
         stride = interval or (1 if native_step is not None else cfg.num_steps)
-        return assemble(execute._bounded_steps(state, cfg.num_steps, stride, advance))
+        return assemble(scan._bounded_steps(state, cfg.num_steps, stride, advance))
 
     return jax.jit(run), _execution_plan(cfg, interval, distributed, native_step)
 
@@ -300,9 +293,9 @@ def _execution_plan(cfg, interval, distributed, native_step):
 
 
 def _initial_state(program, t0):
-    state = initial_program_state(program, t=t0, current_step=0)
+    state = runtime.initial_program_state(program, t=t0, current_step=0)
     if program.sharding.layout.enabled:
-        return execute._place_state(program, state)
+        return runtime._place_state(program, state)
     return state
 
 
@@ -499,9 +492,7 @@ class DifferentiableSimulation:
         host checkpoints. The default group size balances the two sets of host
         checkpoints.
         """
-        from beamz.simulation.execute.gradients.host_checkpoint import (
-            build_host_value_and_grad,
-        )
+        from .host_checkpoint import build_host_value_and_grad
 
         return build_host_value_and_grad(
             self, material_map, objective, segment_steps, segments_per_group, has_aux

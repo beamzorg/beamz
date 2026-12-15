@@ -19,8 +19,9 @@ from beamz.devices.monitors.compiler import CompiledMonitorSpec
 from beamz.devices.monitors.monitors import _Monitor
 from beamz.devices.sources.compiler import CompiledSourceSpec
 from beamz.lattice import _FIELD_COMPONENTS
-from beamz.simulation.compile.arrays.material_blocks import MaterialBlocks
-from beamz.simulation.compile.arrays.tensor_regions import TensorRegion
+
+from .compile.arrays.material_blocks import MaterialBlocks
+from .compile.arrays.tensor_regions import TensorRegion
 
 # Requests are detached, hashable compiler inputs. They prevent later mutation of a
 # public Simulation or device object from changing a cached program's meaning.
@@ -54,8 +55,6 @@ class _StateContract:
 
 @dataclass(frozen=True, slots=True)
 class RunSpec:
-    # This record is an immutable ownership boundary between flexible public input and
-    # deterministic compilation.
     dt: float
     num_steps: int
     total_steps: int
@@ -75,8 +74,6 @@ class RunSpec:
 
 @dataclass(frozen=True, slots=True)
 class DomainSpec:
-    # This record is an immutable ownership boundary between flexible public input and
-    # deterministic compilation.
     size: tuple[float, float, float]
     is_3d: bool
     plane_2d: str
@@ -86,8 +83,6 @@ class DomainSpec:
 
 @dataclass(frozen=True, slots=True)
 class SimulationRequest:
-    # This record is an immutable ownership boundary between flexible public input and
-    # deterministic compilation.
     run: RunSpec
     domain: DomainSpec
     materials: MaterialGrid
@@ -276,7 +271,7 @@ class SimulationState(NamedTuple):
         state is guaranteed to match the simulation's compiled lattice.
         """
 
-        from beamz.simulation.results.observe import empty_monitor_values
+        from .results.observe import empty_monitor_values
 
         # Own copies so JAX can donate runtime buffers without consuming the grid.
         return cls(
@@ -377,6 +372,16 @@ class ShardingConfig:
     backend: Literal["cpu", "gpu"] | None = None
 
 
+def _set_count(owner: Any, name: str, *, positive: bool) -> None:
+    """Accept integral numeric values, excluding Python and NumPy booleans."""
+    value = getattr(owner, name)
+    count = int(value)
+    if isinstance(value, (bool, np.bool_)) or count != value or count < int(positive):
+        kind = "positive" if positive else "non-negative"
+        raise ValueError(f"{type(owner).__name__}.{name} must be a {kind} integer.")
+    object.__setattr__(owner, name, count)
+
+
 @dataclass(frozen=True, slots=True)
 class AutoTermination:
     """Configure bounded, chunked convergence checks for :meth:`Simulation.run`.
@@ -430,43 +435,28 @@ class AutoTermination:
     max_wall_time: float | None = None
 
     def __post_init__(self) -> None:
-        def threshold(name, valid, required):
+        def threshold(name, minimum, required, *, strict=False):
             value = float(getattr(self, name))
-            if not np.isfinite(value) or not valid(value):
+            valid = value > minimum if strict else value >= minimum
+            if not valid or not np.isfinite(value):
                 raise ValueError(f"AutoTermination.{name} must be {required}.")
             object.__setattr__(self, name, value)
 
         if self.max_wall_time is not None:
-            threshold(
-                "max_wall_time", lambda seconds: seconds > 0, "finite and positive"
-            )
+            threshold("max_wall_time", 0, "finite and positive", strict=True)
         for name in ("field_decay", "source_decay"):
-            threshold(name, lambda value: value >= 0, "finite and non-negative")
+            threshold(name, 0, "finite and non-negative")
         if self.monitor_change is not None:
-            threshold(
-                "monitor_change",
-                lambda value: value >= 0,
-                "finite, non-negative, or None",
-            )
+            threshold("monitor_change", 0, "finite, non-negative, or None")
         for name in ("chunk_steps", "min_steps", "consecutive_checks", "growth_checks"):
-            value = getattr(self, name)
-            minimum = 0 if name == "min_steps" else 1
-            count = int(value)
-            if isinstance(value, (bool, np.bool_)) or count != value or count < minimum:
-                qualifier = "positive" if minimum else "non-negative"
-                raise ValueError(
-                    f"AutoTermination.{name} must be a {qualifier} integer."
-                )
-            object.__setattr__(self, name, count)
+            _set_count(self, name, positive=name != "min_steps")
         names = tuple(map(str, self.monitor_names))
         if not all(names) or len(set(names)) != len(names):
             raise ValueError(
                 "AutoTermination.monitor_names must contain unique non-empty names."
             )
         object.__setattr__(self, "monitor_names", names)
-        threshold(
-            "growth_factor", lambda factor: factor > 1, "finite and greater than 1"
-        )
+        threshold("growth_factor", 1, "finite and greater than 1", strict=True)
         if self.field_decay == 0.0 and self.monitor_change is None:
             raise ValueError(
                 "AutoTermination requires field_decay > 0 or monitor_change to be set."
@@ -572,6 +562,6 @@ class CompiledProgram:
 
     def cuda_schedule_report(self, *, donate_state: bool = False) -> dict:
         """Explain the selected schedule and workspace without running simulation."""
-        from beamz.simulation.execute import cuda_schedule_report
+        from .execute import cuda_schedule_report
 
         return cuda_schedule_report(self, donate_state=donate_state)

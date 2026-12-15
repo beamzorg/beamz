@@ -19,26 +19,22 @@ from beamz.devices.monitors.monitors import (
     ModeMonitor,
 )
 from beamz.devices.sources import CANONICAL_SOURCE_TYPES
-from beamz.simulation.compile import (
-    _resolved_setup_device_context as _resolved_setup_device_context,
-)
+
+from ..compile import _resolved_setup_device_context
 
 _MONITOR_TYPES = (FieldMonitor, FieldRecorder, FluxMonitor, ModeMonitor)
 
 
 def _normalize_domain(domain, size):
-    # Collapse flexible public inputs here so internal code handles one validated representation.
     if domain is not None and size is not None and tuple(domain) != tuple(size):
         raise ValueError("Pass only one of domain=... or size=....")
-    sim_size = size if domain is None else domain
-    if sim_size is None:
+    extent = size if domain is None else domain
+    if extent is None:
         return None
-    sim_size = tuple(map(float, sim_size))
-    if len(sim_size) == 2:
-        return (*sim_size, 0.0)
-    if len(sim_size) != 3:
+    extent = tuple(map(float, extent))
+    if len(extent) not in (2, 3):
         raise ValueError("Simulation size must be a 2D or 3D tuple.")
-    return sim_size
+    return (*extent, 0.0) if len(extent) == 2 else extent
 
 
 def _shift_devices(
@@ -58,11 +54,12 @@ def _shift_devices(
 
 
 def _normalize_plane_2d(plane) -> str:
+    message = "plane_2d must be 'xy', 'yz', or 'xz'."
     if not isinstance(plane, str):
-        raise TypeError("plane_2d must be 'xy', 'yz', or 'xz'.")
+        raise TypeError(message)
     plane = plane.lower()
     if plane not in {"xy", "yz", "xz"}:
-        raise ValueError("plane_2d must be 'xy', 'yz', or 'xz'.")
+        raise ValueError(message)
     return plane
 
 
@@ -116,7 +113,6 @@ def _normalization_index(index, sources):
 
 
 def _normalize_time(time):
-    # Collapse flexible public inputs here so internal code handles one validated representation.
     if time is None:
         raise ValueError("Simulation requires time=... or run_time=....")
     values = np.array(time, dtype=float, copy=True)

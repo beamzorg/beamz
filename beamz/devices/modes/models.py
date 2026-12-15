@@ -25,11 +25,8 @@ class PmlSpec:
     def __post_init__(self) -> None:
         if len(self.num_cells) != 2:
             raise ValueError("num_cells must contain two non-negative integers")
-        object.__setattr__(
-            self,
-            "num_cells",
-            tuple(_integer("num_cells", value, 0) for value in self.num_cells),
-        )
+        cells = tuple(_integer("num_cells", value, 0) for value in self.num_cells)
+        object.__setattr__(self, "num_cells", cells)
         for name in ("sigma_max", "kappa_min", "kappa_max"):
             value = float(getattr(self, name))
             if not np.isfinite(value) or value <= 0.0:
@@ -88,7 +85,7 @@ class Grid:
 
     def __post_init__(self) -> None:
         for name in ("x_edges", "y_edges"):
-            values = tuple(float(value) for value in getattr(self, name))
+            values = tuple(map(float, getattr(self, name)))
             array = np.asarray(values)
             if len(values) < 2:
                 raise ValueError(f"{name} must contain at least two values")

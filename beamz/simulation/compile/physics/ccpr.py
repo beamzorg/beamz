@@ -61,21 +61,16 @@ from beamz.constitutive import (
 )
 from beamz.design.discretization import _has_cross_terms, _support_diagonal
 from beamz.lattice import _TENSOR, _axis_index
-from beamz.simulation.compile.physics import anisotropic
-from beamz.simulation.compile.physics.anisotropic import (
+
+from . import anisotropic
+from .anisotropic import (
     InverseOperator,
     TensorPolarizationRegion,
     apply_tensor_operator,
 )
-from beamz.simulation.compile.physics.anisotropic import (
-    electric_losses as electric_losses,
-)
-from beamz.simulation.compile.physics.anisotropic import (
-    magnetic_losses as magnetic_losses,
-)
-from beamz.simulation.compile.physics.anisotropic import (
-    tensor_pole_weights as tensor_pole_weights,
-)
+from .anisotropic import electric_losses as electric_losses
+from .anisotropic import magnetic_losses as magnetic_losses
+from .anisotropic import tensor_pole_weights as tensor_pole_weights
 
 
 def has_edot(poles) -> bool:
@@ -322,7 +317,7 @@ def apply_ccpr_region(region, fields, flat, state, native=False):
         value.astype(old.dtype) for value, old in zip(change, previous, strict=True)
     )
     if native:
-        from beamz.simulation.cuda import tensor_media
+        from ...cuda import tensor_media
 
         return state, tensor_media.add_edot(region, change, advanced) + stored
     coupled = apply_tensor_operator(

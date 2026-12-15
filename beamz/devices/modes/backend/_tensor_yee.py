@@ -30,9 +30,7 @@ from ._yee import (
     _overlaps,
     _yee_curl_operators,
 )
-from ._yee import (
-    transverse_grid_metrics as transverse_metrics,
-)
+from ._yee import transverse_grid_metrics as transverse_metrics
 
 
 def _average(count):

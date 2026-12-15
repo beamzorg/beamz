@@ -10,7 +10,7 @@ from typing import Literal, cast, get_args
 
 import jax
 
-from beamz.simulation.compile.resources._cuda_abi import (
+from .resources._cuda_abi import (
     CUDA_ABI_VERSION,
     CUDA_CPML_PAIR,
     CUDA_DEFAULT_FLAGS,
@@ -18,19 +18,15 @@ from beamz.simulation.compile.resources._cuda_abi import (
     CUDA_FIELD_PAD64,
     CUDA_FIELD_PAD_Y8,
     CUDA_GRAPH_CACHE,
+    CUDA_MSTEP_FULL_INTERMEDIATES_TARGET,
+    CUDA_MSTEP_TARGET,
     CUDA_SHELL32X4,
     CUDA_SHELL32X8,
     CUDA_STREAMED_TARGETS,
     CUDA_TEMPORAL_PAIR,
 )
 
-ExecutionBackend = Literal[
-    "auto",
-    "jax",
-    "cuda",
-    "cuda_streamed",
-    "cuda_mstep",
-]
+ExecutionBackend = Literal["auto", "jax", "cuda", "cuda_streamed", "cuda_mstep"]
 ResolvedBackend = Literal["jax", "cuda_streamed", "cuda_mstep"]
 
 _EXTENSION_MODULE = "beamz._cuda"
@@ -76,7 +72,7 @@ def cuda_flags_from_env() -> int:
     if shell_tile not in shell_tiles:
         raise ValueError("BEAMZ_CUDA_CPML_SHELL_TILE must be 64x4, 32x8, or 32x4")
     flags |= shell_tiles[shell_tile]
-    from beamz.simulation.cuda.mstep.mstep_config import variant_flags_from_env
+    from ..cuda.mstep.mstep_config import variant_flags_from_env
 
     return flags | variant_flags_from_env()
 
@@ -117,9 +113,7 @@ class _CudaOptions:
 
     @classmethod
     def from_env(cls, *, sharded=False):
-        from beamz.simulation.compile.resources.memory import (
-            cuda_memory_policy_from_env,
-        )
+        from .resources.memory import cuda_memory_policy_from_env
 
         budget = int(os.getenv("BEAMZ_CUDA_MEMORY_BUDGET_BYTES", "0"))
         if budget < 0:
@@ -183,11 +177,9 @@ class CudaBackendStatus:
 
 
 def normalize_backend(backend: str | None) -> ExecutionBackend:
-    value = (
-        os.getenv("BEAMZ_EXECUTION_BACKEND", "auto")
-        if backend is None
-        else str(backend)
-    )
+    if backend is None:
+        backend = os.getenv("BEAMZ_EXECUTION_BACKEND", "auto")
+    value = str(backend)
     name = value.strip().lower().replace("-", "_")
     aliases = {"xla": "jax", "streamed": "cuda_streamed"}
     name = aliases.get(name, name)
@@ -200,7 +192,7 @@ def normalize_backend(backend: str | None) -> ExecutionBackend:
 
 
 def normalize_execution_request(backend, schedule, expected_runs):
-    from beamz.simulation.cuda.mstep.schedule import normalize_schedule_request
+    from ..cuda.mstep.schedule import normalize_schedule_request
 
     name = normalize_backend(backend)
     schedule, runs = normalize_schedule_request(name, schedule, expected_runs)
@@ -264,11 +256,6 @@ def _validated_registrations(extension: ModuleType) -> dict[str, object]:
             "beamz._cuda is missing required streamed FFI targets: "
             + ", ".join(missing)
         )
-    from beamz.simulation.compile.resources._cuda_abi import (
-        CUDA_MSTEP_FULL_INTERMEDIATES_TARGET,
-        CUDA_MSTEP_TARGET,
-    )
-
     known = CUDA_STREAMED_TARGETS | (
         {CUDA_MSTEP_TARGET, CUDA_MSTEP_FULL_INTERMEDIATES_TARGET} & targets
     )
@@ -280,14 +267,12 @@ def register_cuda_ffi_targets(module: ModuleType | None = None) -> tuple[str, ..
     global _REGISTERED_MODULE
     extension = _load_extension() if module is None else module
     registrations = _validated_registrations(extension)
-    if _REGISTERED_MODULE is extension:
-        return tuple(registrations)
-    # Capture-compatible handlers declare the trait in their native FFI metadata.
-    # A PJRT plugin can initialize later and reject Python-side traits after
-    # registration has already returned, leaving all subsequent targets unbound.
-    for name, capsule in registrations.items():
-        jax.ffi.register_ffi_target(name, capsule, platform="CUDA", api_version=1)
-    _REGISTERED_MODULE = extension
+    if _REGISTERED_MODULE is not extension:
+        # Capture traits belong in native FFI metadata. A late PJRT plugin can
+        # reject Python-side traits after registration has returned.
+        for name, capsule in registrations.items():
+            jax.ffi.register_ffi_target(name, capsule, platform="CUDA", api_version=1)
+        _REGISTERED_MODULE = extension
     return tuple(registrations)
 
 
@@ -353,8 +338,6 @@ def resolve_backend(backend: str | None) -> ResolvedBackend:
             "Build BeamZ's optional CUDA component, or use backend='jax'."
         )
     if requested == "cuda_mstep":
-        from beamz.simulation.compile.resources._cuda_abi import CUDA_MSTEP_TARGET
-
         if CUDA_MSTEP_TARGET not in status.targets:
             raise CudaBackendUnavailable(
                 "cuda_mstep target is missing from the CUDA component"
@@ -422,7 +405,7 @@ def _resolve_run(request, resolver, native):
     if resolved == "jax":
         return replace(run, backend="jax", cuda_graph_cache_capacity=0), ()
 
-    from beamz.simulation.execute.sharding.placement import (
+    from ..execute.sharding.placement import (
         _jax_devices_for_config,
         normalize_sharding_config,
     )
@@ -436,7 +419,7 @@ def _resolve_run(request, resolver, native):
         cuda = _CudaOptions.from_env(sharded=sharded)
     flags = cuda.flags
     if mstep:
-        from beamz.simulation.cuda.mstep.mstep_config import ALLOWED_FLAGS
+        from ..cuda.mstep.mstep_config import ALLOWED_FLAGS
 
         flags &= ALLOWED_FLAGS
     if (

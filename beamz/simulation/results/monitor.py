@@ -14,8 +14,9 @@ from beamz.devices._immutable import _convert, immutable_snapshot, readonly_arra
 from beamz.devices._placement import SnappedRegion
 from beamz.devices.monitors.compiler import CompiledMonitorSpec
 from beamz.devices.monitors.monitors import _Monitor
-from beamz.simulation.results import observe
-from beamz.simulation.results.metadata import MaterialRegion, _member, _optional_float
+
+from . import observe
+from .metadata import MaterialRegion, _member, _optional_float
 
 
 class _MonitorBuffers(Protocol):
@@ -87,11 +88,10 @@ def _snapshot_fields(values: Mapping[str, np.ndarray]) -> Mapping[str, np.ndarra
 
 @dataclass(frozen=True)
 class MonitorResults:
-    """Store the immutable acquisitions produced by one monitor.
+    """Read-only data acquired by one monitor and owned by :class:`SimulationResults`.
 
-    Instances are created during execution and owned by :class:`SimulationResults`.
-    Arrays and mappings are detached from JAX runtime buffers and made read-only, so
-    retaining or analyzing monitor data never affects continuation state.
+    A ``FieldRecorder`` fills frames and times. A frequency ``FieldMonitor`` fills
+    DFT fields and frequencies. Unconfigured acquisitions stay empty.
 
     Attributes
     ----------
@@ -127,17 +127,9 @@ class MonitorResults:
 
     Examples
     --------
-    >>> results = sim.run()
     >>> monitor = results["fields"]
     >>> frames = monitor.fields["Ez"]
     >>> steps = monitor.field_steps
-
-    Notes
-    -----
-    Different monitor types populate different fields. For example, a
-    ``FieldRecorder`` fills ``fields`` and frame coordinates, while a frequency
-    ``FieldMonitor`` fills ``dft_fields`` and ``dft_frequencies``. Empty arrays or
-    mappings indicate that an acquisition was not configured.
     """
 
     monitor: _Monitor
@@ -146,10 +138,8 @@ class MonitorResults:
     power_timestamps: np.ndarray
     power_spectrum: np.ndarray
     dft_fields: Mapping[str, np.ndarray] = field(default_factory=dict)
-    dft_frequencies: np.ndarray = field(
-        default_factory=lambda: np.empty(0, dtype=float)
-    )
-    dft_weight_sum: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=float))
+    dft_frequencies: np.ndarray = field(default_factory=lambda: np.empty(0))
+    dft_weight_sum: np.ndarray = field(default_factory=lambda: np.empty(0))
     dft_base_dt: float = 0.0
     # A real carrier contains half its phasor at positive frequency; a complex
     # exp(-i omega t) carrier contains the full phasor.
@@ -158,16 +148,14 @@ class MonitorResults:
     normal_axis: int = -1
     normal_sign: float = 1.0
     power_scale: float = 0.0
-    integration_weights: np.ndarray = field(
-        default_factory=lambda: np.empty(0, dtype=float)
-    )
+    integration_weights: np.ndarray = field(default_factory=lambda: np.empty(0))
     _raw_dft_fields: Mapping[str, np.ndarray] | None = field(
         default=None, compare=False, repr=False
     )
     _raw_power_spectrum: np.ndarray | None = field(
         default=None, compare=False, repr=False
     )
-    field_times: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=float))
+    field_times: np.ndarray = field(default_factory=lambda: np.empty(0))
     field_steps: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=int))
     objective_value: float | None = None
     material_region: MaterialRegion | None = field(
@@ -212,38 +200,24 @@ class MonitorResults:
         _convert(self, int, "normal_axis")
 
     def get_dft_frequencies(self):
-        """Return frequencies associated with frequency-domain acquisitions.
+        """Read the frequency coordinates used by the analysis adapters.
 
         Returns
         -------
         numpy.ndarray
-            One-dimensional frequency coordinates in hertz.
-
-        Notes
-        -----
-        This compatibility accessor applies the same frequency interpretation used
-        by BeamZ analysis adapters. The returned data is derived from this immutable
-        result and does not access simulation state.
+            One-dimensional frequencies in hertz.
         """
         return observe.monitor_frequencies(self)
 
     def get_dft_component(self, component: str):
-        """Return one complex frequency-domain field component.
+        """Select a complex field component such as ``"Ez"`` or ``"Hy"``.
 
-        Parameters
-        ----------
-        component : str
-            Public field component name, such as ``"Ez"`` or ``"Hy"``.
+        Requesting an unrecorded component raises ``ValueError``.
 
         Returns
         -------
         numpy.ndarray
             Complex DFT samples with frequency as the leading axis.
-
-        Raises
-        ------
-        ValueError
-            If the requested component was not acquired by this monitor.
 
         Examples
         --------
@@ -252,58 +226,36 @@ class MonitorResults:
         return observe.monitor_dft_component(self, component)
 
     def get_dft_flux(self):
-        """Return the monitor's complex frequency-domain flux.
+        """Read complex flux with orientation, integration and normalization applied.
 
         Returns
         -------
         numpy.ndarray
-            Complex flux indexed by :meth:`get_dft_frequencies`.
-
-        Notes
-        -----
-        Orientation, integration scale, and source normalization have already been
-        applied to this result view.
+            Flux indexed by :meth:`get_dft_frequencies`.
         """
         return observe.monitor_dft_flux(self)
 
     @property
     def flux(self):
-        """Return the most appropriate flux acquisition for this monitor.
+        """Read flux as in ``results["output"].flux``.
 
         Returns
         -------
         numpy.ndarray
-            Frequency-domain flux when configured, otherwise the recorded
-            time-domain power history.
-
-        Examples
-        --------
-        >>> transmitted = results["output"].flux
+            Frequency-domain flux when configured, otherwise the power history.
         """
         return observe.monitor_flux(self)
 
     def snapshot(self, component: str, index: int = -1) -> Mapping[str, Any]:
-        """Return one immutable view of a recorded field frame.
+        """Select a recorded frame by component and Python index (default last).
 
-        Parameters
-        ----------
-        component : str
-            Recorded field component to select.
-        index : int, default=-1
-            Frame index. Standard Python negative indexing is supported.
+        Missing components raise ``ValueError`` and invalid frame indices raise
+        ``IndexError``.
 
         Returns
         -------
         mapping
-            Read-only mapping with ``field``, ``field_name``, physical time ``t``,
-            and completed ``step``.
-
-        Raises
-        ------
-        ValueError
-            If the monitor did not record ``component``.
-        IndexError
-            If ``index`` is outside the recorded frame range.
+            Read-only ``field``, ``field_name``, physical time ``t`` and completed ``step``.
 
         Examples
         --------
@@ -353,12 +305,6 @@ class MonitorResults:
         -------
         MonitorResults
             NumPy-backed, read-only monitor acquisitions independent of runtime state.
-
-        Notes
-        -----
-        This constructor is part of BeamZ's execution-to-results boundary. Typical
-        application code receives instances from ``Simulation.run()`` or
-        ``Simulation.advance()`` rather than calling it directly.
         """
         recorder = spec.recorder_index
         if recorder >= 0:

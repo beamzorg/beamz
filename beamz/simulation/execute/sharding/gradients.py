@@ -9,15 +9,10 @@ import numpy as np
 from beamz._region_array import any_nonzero, uniform_value
 from beamz.const import EPS_0, MU_0
 from beamz.lattice import _FIELD_COMPONENTS, component_axis_offsets_3d
-from beamz.simulation.execute.sharding import monitors as distributed_monitors
-from beamz.simulation.execute.sharding import placement as sharding
-from beamz.simulation.execute.sharding.exchange import (
-    MESH_AXIS,
-    exchange_halos,
-    field_spec,
-    mask_axis,
-    shard_map,
-)
+
+from . import monitors as distributed_monitors
+from . import placement as sharding
+from .exchange import MESH_AXIS, exchange_halos, field_spec, mask_axis, shard_map
 
 
 def validate(program):

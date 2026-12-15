@@ -24,10 +24,9 @@ from beamz.lattice import (
     _inverse_distances,
     yee_curl_terms,
 )
-from beamz.simulation.compile.arrays import region_materials
-from beamz.simulation.compile.resources.preparation_trace import trace_preparation
-from beamz.simulation.execute.sharding.placement import normalize_sharding_config
-from beamz.simulation.model import (
+
+from ..execute.sharding.placement import normalize_sharding_config
+from ..model import (
     BoundaryPlan,
     CompiledGrid,
     CpmlPlan,
@@ -38,6 +37,8 @@ from beamz.simulation.model import (
     ShardingPlan,
     SimulationRequest,
 )
+from .arrays import region_materials
+from .resources.preparation_trace import trace_preparation
 
 
 def _run_fields(run):
@@ -246,7 +247,7 @@ def _compile_grid(
             direct[name] = value
 
     def seam(value: Any) -> Any:
-        from beamz.simulation.compile.physics.dispersion import periodic_support_average
+        from .physics.dispersion import periodic_support_average
 
         return jnp.asarray(
             periodic_support_average(
@@ -342,8 +343,9 @@ def _vacuum_cfl(request):
 def _validate_media(
     request: SimulationRequest, *, bloch: bool, full_tensor: bool
 ) -> None:
-    materials = request.materials
-    single_jax = request.run.backend == "jax" and not request.run.sharding[0]
+    materials, run = request.materials, request.run
+    single_device = not run.sharding[0]
+    single_jax = single_device and run.backend == "jax"
     if bloch and not single_jax:
         raise ValueError(
             "Nonzero Bloch wavevectors require single-device JAX execution."
@@ -359,9 +361,7 @@ def _validate_media(
     monitors = [
         monitor for monitor in request.monitors if isinstance(monitor, ModeMonitor)
     ]
-    tensor_supported = (
-        request.run.backend in {"jax", "cuda_streamed"} and not request.run.sharding[0]
-    )
+    tensor_supported = single_device and run.backend in {"jax", "cuda_streamed"}
     if sources or monitors:
         if bloch:
             raise ValueError(
@@ -372,7 +372,7 @@ def _validate_media(
                 "Tensor modal workflows require single-device JAX or streamed CUDA execution"
             )
     if tensor_media:
-        from beamz.simulation.compile.physics.anisotropic import validate_mode_ports
+        from .physics.anisotropic import validate_mode_ports
 
         validate_mode_ports(materials, sources, monitors)
         if not tensor_supported and (

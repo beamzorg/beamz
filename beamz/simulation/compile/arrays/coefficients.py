@@ -10,13 +10,9 @@ import numpy as np
 import beamz.simulation.compile.physics.kernels as ops
 from beamz import _region_array
 from beamz.design.discretization import MaterialGrid
-from beamz.simulation.compile.arrays import region_materials
-from beamz.simulation.model import (
-    CompiledGrid,
-    RunConfig,
-    SimulationRequest,
-    UpdateCoefficients,
-)
+
+from ...model import CompiledGrid, RunConfig, SimulationRequest, UpdateCoefficients
+from . import region_materials
 
 
 def _elide_zero_conductivity_grid(value):
@@ -111,7 +107,7 @@ def _pack_cuda_coefficient_ids(value, *, max_values: int = 256):
 
 
 def _pack_below_byte_bound(sources):
-    from beamz.simulation.cuda.storage.material_blocks import pack_material_blocks
+    from ...cuda.storage.material_blocks import pack_material_blocks
 
     # A byte encoding needs at least one four-byte table entry plus one
     # byte per sample, rounded to int32 words. If blocks beat even this
@@ -139,7 +135,7 @@ def _pack_cuda_lossless_e_coefficients(decays, sources, *, blocks=False):
             break
         encoded.append(pair)
     if blocks:
-        from beamz.simulation.cuda.storage.material_blocks import pack_material_blocks
+        from ...cuda.storage.material_blocks import pack_material_blocks
 
         buffers = (v for pair in encoded for v in pair) if encoded else sources
         budget = 0.75 * sum(v.nbytes for v in buffers)
@@ -200,7 +196,7 @@ def _electric_pairs(
     if all(blocked):
         return pairs
     if any(blocked):
-        from beamz.simulation.cuda.storage.material_blocks import unpack_material_blocks
+        from ...cuda.storage.material_blocks import unpack_material_blocks
 
         for index, axis in enumerate("xyz"):
             if blocked[index]:
@@ -290,11 +286,8 @@ def _compile_coefficients(
                 "Full-tensor permittivity with conductive or sponge-PML loss "
                 "requires backend='jax'; native CUDA updates are lossless."
             )
-        from beamz.simulation.compile.physics.anisotropic import (
-            _seam_phases,
-            _tensor_inverse,
-        )
-        from beamz.simulation.compile.physics.ccpr import electric_kernel_tensors
+        from ..physics.anisotropic import _seam_phases, _tensor_inverse
+        from ..physics.ccpr import electric_kernel_tensors
 
         # CCPR poles fold their implicit E' coupling into the kernel tensors,
         # on top of any vacuum box owned by the static tensor plan.
@@ -324,13 +317,11 @@ def _compact_electric(
     cross = data["e_inverse_offdiagonal"]
     # Periodic seams average across the domain and need full-span coefficients.
     if config.backend in {"jax", "cuda_streamed"} and cross.size and not periodic_axes:
-        from beamz.simulation.compile.arrays.tensor_regions import compact_tensor_region
+        from .tensor_regions import compact_tensor_region
 
         data["e_inverse_offdiagonal"] = compact_tensor_region(cross)
         if config.backend == "cuda_streamed":
-            from beamz.simulation.cuda.storage.material_blocks import (
-                pack_material_blocks,
-            )
+            from ...cuda.storage.material_blocks import pack_material_blocks
 
             inverse = tuple(_elide_uniform_grid(data[key]) for key in diagonal)
             packed = pack_material_blocks(
@@ -346,7 +337,7 @@ def _compact_electric(
         and not media.dispersion
         and not media.dispersion_interfaces
     ):
-        from beamz.simulation.compile.arrays.material_blocks import compact_material
+        from .material_blocks import compact_material
 
         for key in (*diagonal, *("e_permittivity_" + a for a in "xyz")):
             data[key] = compact_material(data[key])

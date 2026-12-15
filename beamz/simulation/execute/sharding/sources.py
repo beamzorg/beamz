@@ -6,12 +6,7 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
-from beamz.simulation.execute.sharding.exchange import (
-    MESH_AXIS,
-    field_spec,
-    mask_axis,
-    shard_map,
-)
+from .exchange import MESH_AXIS, field_spec, mask_axis, shard_map
 
 
 def _clamped_starts(value, group):

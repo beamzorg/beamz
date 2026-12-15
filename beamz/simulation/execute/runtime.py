@@ -19,18 +19,15 @@ import numpy as np
 
 from beamz._helpers import env_bool
 from beamz.lattice import _FIELD_COMPONENTS
-from beamz.simulation.compile.resources.memory import _cuda_working_set
-from beamz.simulation.compile.resources.preparation_trace import trace_preparation
-from beamz.simulation.execute.scan import build_scan
-from beamz.simulation.execute.sharding import placement as sharding_runtime
-from beamz.simulation.execute.step import ScanResult
-from beamz.simulation.model import CompiledProgram, SimulationState, _copy_initial_field
-from beamz.simulation.results import (
-    MonitorResults,
-    SimulationPerformance,
-    SimulationResults,
-)
-from beamz.simulation.results import observe as monitor_runtime
+
+from ..compile.resources.memory import _cuda_working_set
+from ..compile.resources.preparation_trace import trace_preparation
+from ..model import CompiledProgram, SimulationState, _copy_initial_field
+from ..results import MonitorResults, SimulationPerformance, SimulationResults
+from ..results import observe as monitor_runtime
+from .scan import build_scan
+from .sharding import placement as sharding_runtime
+from .step import ScanResult
 
 # Runtime owns executable caching and device placement; immutable plans own numerical
 # meaning. Separating those lifetimes makes continuation and cache reuse safe.
@@ -78,7 +75,7 @@ def execution_cache(program: CompiledProgram) -> _ExecutionCache:
 
 
 def clear_execution_cache() -> None:
-    from beamz.simulation.cuda.engine._runtime import _clear
+    from ..cuda.engine._runtime import _clear
 
     _clear()
     execution_cache.cache_clear()
@@ -124,7 +121,7 @@ def initial_program_state(
     monitor_steps: int | None = None,
 ) -> SimulationState:
     """Allocate or restore every runtime buffer required by a compiled plan."""
-    from beamz.simulation.compile.physics import dispersion as media
+    from ..compile.physics import dispersion as media
 
     cpml, layout = program.boundary.cpml, program.sharding.layout
 

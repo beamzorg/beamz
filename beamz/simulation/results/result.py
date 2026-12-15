@@ -10,9 +10,10 @@ from typing import Any
 import numpy as np
 
 from beamz.devices._immutable import immutable_snapshot
-from beamz.simulation.model import CompiledGrid, SimulationState
-from beamz.simulation.results import observe
-from beamz.simulation.results.metadata import (
+
+from ..model import CompiledGrid, SimulationState
+from . import observe
+from .metadata import (
     RunTermination,
     SimulationMetadata,
     SimulationPerformance,
@@ -21,18 +22,16 @@ from beamz.simulation.results.metadata import (
     _optional_float,
     material_region_for_monitor,
 )
-from beamz.simulation.results.monitor import MonitorResults
+from .monitor import MonitorResults
 
 
 @dataclass(frozen=True)
 class SimulationResults:
-    """Store durable, immutable analysis outputs from simulation execution.
+    """Read-only acquisitions returned by :meth:`Simulation.run`.
 
-    ``SimulationResults`` contains monitor acquisitions and the metadata required
-    to interpret them after the solver has finished. It deliberately does not own
-    electromagnetic continuation state. A segmented :meth:`Simulation.advance`
-    call returns a separate :class:`SimulationRun` whose ``state`` may be consumed
-    independently while these results remain valid.
+    Arrays and mappings are detached from runtime buffers. Results survive
+    continuation, donation, cache clearing and deletion of the simulation.
+    For continuation state, see :class:`SimulationRun`.
 
     Attributes
     ----------
@@ -52,25 +51,8 @@ class SimulationResults:
 
     Examples
     --------
-    Normal execution returns this type directly:
-
     >>> results = sim.run()
-    >>> output = results["output"]
-    >>> flux = output.flux
-
-    Segmented execution keeps results and state separate:
-
-    >>> segment = sim.advance(num_steps=50)
-    >>> results = segment.results
-    >>> state = segment.state
-    >>> not hasattr(results, "state")
-    True
-
-    Notes
-    -----
-    NumPy arrays are copied from runtime buffers and made read-only. Result mappings
-    are also read-only, making a retained result safe across later continuations,
-    buffer donation, cache clearing, and deletion of the originating simulation.
+    >>> flux = results["output"].flux
     """
 
     metadata: SimulationMetadata
@@ -130,114 +112,61 @@ class SimulationResults:
         _member(self, "performance", SimulationPerformance, optional=True)
 
     def __getitem__(self, name):
-        """Return a named monitor result.
-
-        Parameters
-        ----------
-        name : str
-            Canonical monitor name.
-
-        Returns
-        -------
-        MonitorResults
-            Immutable acquisition associated with ``name``.
-
-        Raises
-        ------
-        KeyError
-            If no monitor with that name exists.
-
-        Examples
-        --------
-        >>> fields = results["fields"]
-        """
+        """Look up a monitor by name, as in ``results["fields"]``. See :meth:`monitor`."""
         return self.monitor(name)
 
     def monitor(self, name: str) -> MonitorResults:
-        """Return the result-owned acquisition for a named monitor.
-
-        Parameters
-        ----------
-        name : str
-            Canonical monitor name.
+        """Look up ``name`` in :attr:`monitors`, raising ``KeyError`` if absent.
 
         Returns
         -------
         MonitorResults
-            Immutable monitor acquisition.
-
-        Raises
-        ------
-        KeyError
-            If ``name`` is absent from :attr:`monitors`.
+            Read-only acquisition for the named monitor.
         """
         return self.monitors[str(name)]
 
     def save(self, path):
-        """Save detached results, DFTs, and full port material context to NPZ.
+        """Save the results, DFTs and port material context to a versioned NPZ.
 
-        The versioned format does not use pickle. Standard frequency monitors
-        and source specifications are supported; unsupported custom values
-        raise TypeError instead of being silently omitted.
-
-        Parameters
-        ----------
-        path : str or os.PathLike
-            Destination archive path, written without adding a suffix.
+        Pass a string or path-like destination. The archive uses no pickle
+        and adds no suffix. Unsupported custom values and object arrays raise
+        ``TypeError``.
 
         Returns
         -------
         None
-            Writes the archive to ``path``.
-
-        Raises
-        ------
-        TypeError
-            If a result contains an unsupported custom value or object array.
         """
-        from beamz.simulation.results.result_io import save_results
+        from .result_io import save_results
 
         save_results(self, path)
 
     @classmethod
     def load(cls, path):
-        """Load a versioned result archive without requiring a live simulation.
+        """Open a path written by :meth:`save` without a live simulation.
 
-        Parameters
-        ----------
-        path : str or os.PathLike
-            Path to an archive written by :meth:`save`.
+        Unsupported archive versions and invalid records raise ``ValueError``.
 
         Returns
         -------
         SimulationResults
-            Detached results with their monitor and port material context.
-
-        Raises
-        ------
-        ValueError
-            If the archive version or result representation is unsupported.
+            Detached results including port material context.
         """
-        from beamz.simulation.results.result_io import load_results
+        from .result_io import load_results
 
         return load_results(path)
 
     def launched_power(self, source: int = 0) -> float:
-        """Return the internally calibrated net power leaving a source.
+        """Return the calibrated power leaving a source without a reference run.
 
-        Mode sources use the discrete source-plane Poynting quadrature,
-        including normal Yee interpolation and the launch-amplitude correction.
-        Modal analysis uses the same measured-flux convention. Different plane
-        offsets, finite apertures and discretization can affect downstream flux.
-        Analytic Gaussian-beam sources
-        report their requested power after discrete source-plane normalization.
-        Neither path requires an additional runtime monitor or reference
-        simulation.
+        Mode sources use the discrete source-plane Poynting quadrature with Yee
+        interpolation and amplitude correction. Plane offsets, finite apertures and
+        discretization can affect downstream flux. Gaussian beams report the
+        requested power after discrete source-plane normalization.
 
         Parameters
         ----------
         source : int, default=0
-            Index into the simulation's source sequence.
+            Index in the simulation's source sequence.
 
         Returns
         -------
@@ -247,15 +176,13 @@ class SimulationResults:
         Raises
         ------
         ValueError
-            If ``source`` is outside the configured source range.
+            For an invalid source index.
         RuntimeError
-            If BeamZ could not calibrate a finite positive launch power for the
-            selected source type.
+            When no finite positive calibration is available.
 
         Examples
         --------
-        >>> input_power = results.launched_power(0)
-        >>> transmission = results["output"].flux / input_power
+        >>> transmission = results["output"].flux / results.launched_power(0)
         """
         source = int(source)
         if source < 0 or source >= len(self.sources):
@@ -270,104 +197,71 @@ class SimulationResults:
         return float(power)
 
     def renormalize(self, source: int | None):
-        """Return an immutable raw or source-normalized result view.
+        """Choose a source for field-amplitude and power normalization.
 
         Parameters
         ----------
         source : int or None
-            Source index used for field-amplitude and power normalization. Pass
-            ``None`` to recover raw frequency-domain acquisitions.
+            Source index, or ``None`` for raw data. Invalid indices raise ``ValueError``.
 
         Returns
         -------
         SimulationResults
-            New immutable result sharing semantic metadata while owning the selected
-            normalized monitor views.
-
-        Raises
-        ------
-        ValueError
-            If ``source`` is outside the configured source range.
+            Immutable view sharing the metadata. Each view starts from raw
+            acquisitions, so changing sources never compounds the scaling.
 
         Examples
         --------
         >>> raw = results.renormalize(None)
         >>> source_1 = results.renormalize(1)
-
-        Notes
-        -----
-        Renormalization always derives from retained raw acquisitions, so repeatedly
-        switching source indices does not compound scaling or lose information.
-        The result remains raw if any acquired spectrum has no usable normalization
-        from the selected source.
         """
         result = observe.renormalize_result(self, source)
         object.__setattr__(result, "_cuda_plan", self._cuda_plan)
         return result
 
     def to_xarray(self):
-        """Convert stored acquisitions to labeled xarray data.
+        """Convert detached acquisitions to labeled data, importing xarray on demand.
 
         Returns
         -------
         xarray.Dataset
-            Dataset containing recorded fields and coordinates derived from result
-            metadata.
-
-        Notes
-        -----
-        xarray integration is imported lazily. Conversion uses detached result data
-        and does not require the original simulation or runtime state.
+            Recorded fields and coordinates from the result metadata.
         """
         return _analysis_function("adapters", "to_xarray")(self)
 
     def mode(self, name: str):
-        """Return labeled modal data for a named mode monitor.
+        """Read modal data for the named ``ModeMonitor``.
 
-        Parameters
-        ----------
-        name : str
-            Name of a ``ModeMonitor`` acquisition.
+        Missing names raise ``KeyError``. Acquisitions unsuitable for modal
+        analysis raise ``TypeError`` or ``ValueError``.
 
         Returns
         -------
         ModeMonitorData
-            Modal amplitudes, frequencies, mode metadata, and coordinates.
-
-        Raises
-        ------
-        KeyError
-            If no monitor named ``name`` exists.
-        TypeError or ValueError
-            If the named acquisition cannot be interpreted as modal data.
+            Modal amplitudes, frequencies, mode metadata and coordinates.
         """
         return _analysis_function("adapters", "mode_data")(self, name)
 
     def plot_field(self, *args, **kwargs):
-        """Plot a recorded field frame or frequency-domain monitor field.
+        """Plot a recorded frame or frequency-domain field.
 
         Parameters
         ----------
         *args : object
-            Optional positional monitor and component selectors. Prefer explicit
-            keywords in reusable code.
+            Optional positional monitor and component selectors.
         **kwargs : object
-            Field-selection and Matplotlib options such as ``monitor_name``,
-            ``field_name``, ``frequency``, ``frame``, ``val``, ``ax``, and
-            ``figsize``. ``show`` defaults to ``False``.
+            Select ``monitor_name``, ``field_name``, ``frequency``, ``frame`` or ``val``,
+            and pass Matplotlib options such as ``ax`` and ``figsize``.
+            Display defaults to off.
 
         Returns
         -------
         tuple
-            Matplotlib ``(figure, axes)`` objects.
+            Matplotlib figure and axes.
 
         Examples
         --------
-        >>> fig, ax = results.plot_field(
-        ...     monitor_name="frequency_fields",
-        ...     field_name="Ez",
-        ...     val="abs",
-        ... )
+        >>> fig, ax = results.plot_field(monitor_name="fields", field_name="Ez", val="abs")
         """
         kwargs.setdefault("show", False)
         return _analysis_function("plotting", "plot_result_field")(
@@ -375,12 +269,7 @@ class SimulationResults:
         )
 
     def plot(self, **kwargs):
-        """Plot stored simulation data without forcing interactive display.
-
-        Parameters
-        ----------
-        **kwargs : object
-            Options accepted by :meth:`plot_field`. ``show`` defaults to ``False``.
+        """Call :meth:`plot_field` with ``show=False`` by default.
 
         Returns
         -------
@@ -393,20 +282,13 @@ class SimulationResults:
         return self.plot_field(**kwargs)
 
     def show(self, **kwargs):
-        """Plot stored simulation data and request interactive display.
-
-        Parameters
-        ----------
-        **kwargs : object
-            Options accepted by :meth:`plot_field`. ``show`` defaults to ``True``.
+        """Call :meth:`plot_field` with ``show=True`` by default.
 
         Returns
         -------
         tuple
             Matplotlib figure and axes.
         """
-        # Route display through the plotting API while changing only the presentation
-        # flag.
         kwargs.setdefault("show", True)
         return self.plot_field(**kwargs)
 
@@ -451,14 +333,8 @@ class SimulationResults:
         ------
         TypeError
             If ``simulation`` or ``runtime_fields`` has the wrong type.
-
-        Notes
-        -----
-        This is the internal construction boundary used by execution. Application
-        code should obtain results from ``Simulation.run()`` or from the ``results``
-        member of ``Simulation.advance()``.
         """
-        from beamz.simulation.api import Simulation
+        from ..api import Simulation
 
         if not isinstance(simulation, Simulation):
             raise TypeError("SimulationResults.from_run requires Simulation.")
@@ -491,51 +367,22 @@ class SimulationResults:
 
 @dataclass(frozen=True, slots=True)
 class SimulationRun:
-    """Own the two outputs of a segmented simulation execution.
-
-    ``SimulationRun`` is returned by :meth:`Simulation.advance`. It groups values
-    for convenience without merging their lifecycles: ``results`` is immutable,
-    detached analysis data, while ``state`` is an explicitly owned continuation
-    value that may later be preserved, branched, or donated.
+    """Separate analysis results and continuation state from :meth:`Simulation.advance`.
 
     Attributes
     ----------
     results : SimulationResults
-        Durable monitor acquisitions and metadata for all samples accumulated up to
-        the end of this segment.
+        Immutable acquisitions through the end of the segment. Donating
+        the state leaves these results valid.
     state : SimulationState
-        Complete runtime carry positioned at the next timestep after this segment.
+        Checkpoint positioned at the next timestep. See :meth:`Simulation.advance`
+        for examples of branching and donation.
 
     Examples
     --------
-    Continue a segmented execution:
-
     >>> first = sim.advance(num_steps=50)
-    >>> results = first.results
     >>> second = sim.advance(state=first.state, num_steps=25)
-
-    Branch from the same preserved state:
-
-    >>> branch_a = sim.advance(state=first.state, num_steps=10)
-    >>> branch_b = sim.advance(state=first.state, num_steps=10)
-
-    Transfer state ownership for the lower-memory path:
-
-    >>> final = sim.advance(
-    ...     state=second.state,
-    ...     num_steps=25,
-    ...     donate_state=True,
-    ... )
-    >>> # Do not access second.state after the donating call.
-
-    Notes
-    -----
-    ``Simulation.run()`` intentionally returns ``SimulationResults`` directly, not
-    ``SimulationRun``, because a complete normal run has no public continuation
-    requirement. Use this container only when working with ``advance``.
-
-    Donation affects only the state passed into the next execution. It never
-    invalidates ``results`` from this or any earlier segment.
+    >>> results = second.results
     """
 
     results: SimulationResults

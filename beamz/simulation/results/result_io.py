@@ -13,7 +13,7 @@ from typing import Any
 
 import numpy as np
 
-from beamz.simulation import results
+from .. import results
 
 FORMAT = "beamz.simulation.results/1"
 

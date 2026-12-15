@@ -11,9 +11,10 @@ import numpy as np
 
 from beamz.constitutive import collocate_yee_component
 from beamz.lattice import component_shapes
-from beamz.simulation.compile.physics.kernels import precompute_e_update_coefficients
-from beamz.simulation.execute.sharding import gradients as placement
-from beamz.simulation.model import CompiledProgram
+
+from ...compile.physics.kernels import precompute_e_update_coefficients
+from ...model import CompiledProgram
+from ..sharding import gradients as placement
 
 # Histories created before the material/source/projection and observation-clock
 # corrections, physical-thickness CPML default, or frequency-aligned reference
@@ -32,7 +33,7 @@ def _cell_centers_to_yee(values, component, polarization):
 
 def _fixed_electric(program: CompiledProgram, prefix: str = "eps") -> tuple:
     """Place fixed Yee samples once, even while tracing a density transform."""
-    from beamz.simulation.execute.sharding import placement as sharding
+    from ..sharding import placement as sharding
 
     fixed = tuple(getattr(program.grid, f"{prefix}_{a}") for a in "xyz")
     if not program.sharding.layout.enabled:

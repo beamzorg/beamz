@@ -9,8 +9,9 @@ from types import SimpleNamespace
 import numpy as np
 
 from beamz.lattice import _FIELD_COMPONENTS
-from beamz.simulation.model import UpdateCoefficients
-from beamz.simulation.results.observe import MONITOR_FIELDS, _monitor_layout
+
+from ...model import UpdateCoefficients
+from ...results.observe import MONITOR_FIELDS, _monitor_layout
 
 _FIELD_GROUPS = {
     "yee_fields": _FIELD_COMPONENTS,
@@ -42,8 +43,8 @@ _REFERENCED_COEFFICIENTS = {
 
 def _add_memory_arrays(entries, name, value, category, residency="persistent"):
     """Flatten array tuples into stable allocation-report entries."""
-    from beamz.simulation.compile.arrays.material_blocks import MaterialBlocks
-    from beamz.simulation.compile.arrays.tensor_regions import TensorRegion
+    from ..arrays.material_blocks import MaterialBlocks
+    from ..arrays.tensor_regions import TensorRegion
 
     if isinstance(value, (MaterialBlocks, TensorRegion)):
         _add_memory_arrays(entries, name + ".values", value.values, category, residency)
@@ -90,7 +91,7 @@ def _memory_summary(entries):
 
 
 def _compiled_memory_entries(program):
-    from beamz.simulation.compile.arrays.material_blocks import MaterialBlocks
+    from ..arrays.material_blocks import MaterialBlocks
 
     owned, referenced = [], []
     for name, value in program.coefficients._asdict().items():

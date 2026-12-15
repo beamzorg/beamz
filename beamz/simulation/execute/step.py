@@ -15,10 +15,11 @@ from beamz.devices.sources.compiler import (
     batch_slab_specs,
 )
 from beamz.lattice import _FIELD_COMPONENTS
-from beamz.simulation.compile.physics import kernels as update_runtime
-from beamz.simulation.execute.sharding import sources as distributed_sources
-from beamz.simulation.model import SimulationState, UpdateCoefficients
-from beamz.simulation.results import observe as monitor_runtime
+
+from ..compile.physics import kernels as update_runtime
+from ..model import SimulationState, UpdateCoefficients
+from ..results import observe as monitor_runtime
+from .sharding import sources as distributed_sources
 
 # Magnetic and electric injections follow the phase used for normalization.
 SOURCE_PHASE_COMPONENTS = {
@@ -212,7 +213,7 @@ def forward_step(
     observation_time=None,
 ):
     """Advance one compiled timestep."""
-    from beamz.simulation.compile.physics import dispersion as media
+    from ..compile.physics import dispersion as media
 
     cfg = ctx.config
 
@@ -234,7 +235,7 @@ def forward_step(
     dispersion = program.dispersion
     anisotropic = getattr(dispersion, "anisotropic", None)
     if anisotropic is not None:
-        from beamz.simulation.compile.physics import anisotropic as tensor
+        from ..compile.physics import anisotropic as tensor
 
         native_tensor = cfg.backend == "cuda_streamed" and not cfg.sharding.enabled
         old_h_boxes = tensor.snapshot_magnetic(state, anisotropic)

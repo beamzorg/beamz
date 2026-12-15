@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import sys
 from collections.abc import Iterable, Mapping
 from dataclasses import fields, is_dataclass
 from types import ModuleType
@@ -16,6 +17,27 @@ HashToken: TypeAlias = PrimitiveToken | tuple["HashToken", ...]
 
 # Checkpoint identity uses the package paths from before module moves.
 _TOKEN_MODULES: dict[str, str] = {}
+
+
+def _register_module_aliases(package: str) -> None:
+    """Give re-exported submodules their former import and checkpoint paths."""
+    for name, module in vars(sys.modules[package]).items():
+        if isinstance(module, ModuleType) and module.__name__.startswith(package + "."):
+            alias = f"{package}.{name}"
+            if alias != module.__name__:
+                sys.modules[alias] = module
+                _TOKEN_MODULES[module.__name__] = alias
+
+
+def _register_split(package: str, *parts: ModuleType) -> None:
+    """Keep BeamZ definitions and imports available at the old module path."""
+    namespace = vars(sys.modules[package])
+    for part in parts:
+        _TOKEN_MODULES[part.__name__] = package
+        for name, value in vars(part).items():
+            owner = getattr(value, "__module__", None)
+            if isinstance(owner, str) and owner.startswith("beamz."):
+                namespace.setdefault(name, value)
 
 
 def _token_module(value: object) -> str:

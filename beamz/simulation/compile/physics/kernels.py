@@ -23,19 +23,12 @@ from beamz.lattice import (
     metric_adjacent_difference,
     yee_curl_terms,
 )
-from beamz.lattice import (
-    adjacent_difference as _adjacent_difference,
-)
+from beamz.lattice import adjacent_difference as _adjacent_difference
 from beamz.lattice import (
     build_h_boundary_views_for_e_3d as build_h_boundary_views_for_e_3d,
 )
-from beamz.simulation.compile.arrays.boundary_masks import AxisMask, compact_mask
-from beamz.simulation.compile.arrays.material_blocks import (
-    material_values,
-    reciprocal_material,
-)
-from beamz.simulation.compile.arrays.tensor_regions import TensorRegion, _cell_support
-from beamz.simulation.model import (
+
+from ...model import (
     BoundaryPlan,
     CpmlPackedSlabSpec,
     CpmlTerm,
@@ -43,6 +36,9 @@ from beamz.simulation.model import (
     SimulationState,
     UpdateCoefficients,
 )
+from ..arrays.boundary_masks import AxisMask, compact_mask
+from ..arrays.material_blocks import material_values, reciprocal_material
+from ..arrays.tensor_regions import TensorRegion, _cell_support
 
 # Logical shapes describe physics while storage shapes may contain device padding. Every
 # phase must preserve this distinction so padded cells never reach results or monitors.
@@ -85,11 +81,7 @@ def advance_e_centered_tensor(
             seams=seams,
         )
 
-    from beamz.simulation.compile.physics.anisotropic import (
-        _PAIR,
-        _cross_terms,
-        _yee_box,
-    )
+    from .anisotropic import _PAIR, _cross_terms, _yee_box
 
     # Extend the active nodes by one zero halo, then use the same Yee sites
     # and shared-node averaging as a local dispersive region.
@@ -701,10 +693,10 @@ def select_update_kernel(ctx: CompiledStepContext) -> StepUpdateKernel:
                 "CUDA execution currently requires a three-dimensional grid"
             )
         if ctx.config.sharding.enabled:
-            from beamz.simulation.cuda.runtime.sharding import select_sharded_kernel
+            from ...cuda.runtime.sharding import select_sharded_kernel
 
             return select_sharded_kernel(ctx)
-        from beamz.simulation.cuda import update_e, update_h
+        from ...cuda import update_e, update_h
 
         return StepUpdateKernel(ctx.config.backend, update_h, update_e)
 

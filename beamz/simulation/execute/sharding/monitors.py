@@ -7,12 +7,8 @@ import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
 from beamz.devices.monitors.compiler import vector_dft_only
-from beamz.simulation.execute.sharding.exchange import (
-    MESH_AXIS,
-    field_spec,
-    scan_local_map,
-    shard_map,
-)
+
+from .exchange import MESH_AXIS, field_spec, scan_local_map, shard_map
 
 
 def supported(program):
@@ -43,7 +39,7 @@ def scan_local_dft(state, program, *, assemble=False):
 
 
 def accumulate_dft(program, mon, carry, fields, time, dt):
-    from beamz.simulation.results.observe import _accumulate_dft
+    from ...results.observe import _accumulate_dft
 
     axis = program.sharding.layout.axis
     carry_specs = (P(MESH_AXIS), P(MESH_AXIS), P())

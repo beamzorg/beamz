@@ -383,7 +383,7 @@ def _use_native(native: bool, box: YeeBox, state) -> bool:
     """Whether ``box`` runs on the streamed-CUDA tensor-media kernels."""
     if not native:
         return False
-    from beamz.simulation.cuda.tensor_media import supports
+    from ...cuda.tensor_media import supports
 
     return supports(box, state.ex.dtype)
 
@@ -391,7 +391,7 @@ def _use_native(native: bool, box: YeeBox, state) -> bool:
 def _advance_poles(region, fields, flat, state, native):
     native = native and isinstance(region, TensorPolarizationRegion)
     if _use_native(native, region.box, state):
-        from beamz.simulation.cuda.tensor_media import advance_poles
+        from ...cuda.tensor_media import advance_poles
 
         return True, *advance_poles(region, fields, flat)
     return False, *region.advance(fields, flat)
@@ -404,7 +404,7 @@ def _apply_regions(regions, old_fields, state, flat, native=False):
         start = len(new_flat)
         part = flat[start : start + len(region.state_shapes)]
         if getattr(region, "edot_diagonal", None):
-            from beamz.simulation.compile.physics.ccpr import apply_ccpr_region
+            from .ccpr import apply_ccpr_region
 
             state, advanced = apply_ccpr_region(region, fields, part, state, native)
         else:
@@ -458,7 +458,7 @@ def _apply_inverse(
     # add to the pre-update snapshot, including the lossy static correction.
     box = plan.box
     if native:
-        from beamz.simulation.cuda.tensor_media import apply_inverse
+        from ...cuda.tensor_media import apply_inverse
 
         return apply_inverse(
             state,
@@ -919,7 +919,7 @@ def max_stable_timestep(medium, family, spacings, polarization=None) -> float:
     ``polarization`` (``"te"`` or ``"tm"``) keeps only the simulated field
     components, both when None.
     """
-    from beamz.simulation.compile.physics import pole_stability
+    from . import pole_stability
 
     return pole_stability.max_stable_timestep(medium, family, spacings, polarization)
 
@@ -1125,7 +1125,7 @@ def _compile_family(
             return _crop_inverse(diagonal, cross, box), None
         return _diagonal_inverse(grid, box, dt), None
 
-    from beamz.simulation.compile.physics import ccpr, pole_stability
+    from . import ccpr, pole_stability
 
     compiled = []
     for medium, fraction, tensor, gyrotropic in _pole_groups(materials, family):
@@ -1170,7 +1170,7 @@ def _compile_family(
 
 def _reject_ccpr_static_overlap(static: np.ndarray, regions: tuple) -> None:
     """The CCPR derivative and a static box both replace the kernel tensor."""
-    from beamz.simulation.compile.physics.ccpr import CCPRPolarizationRegion
+    from .ccpr import CCPRPolarizationRegion
 
     for region in regions:
         if not isinstance(region, CCPRPolarizationRegion):

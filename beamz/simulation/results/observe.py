@@ -19,7 +19,8 @@ from beamz.devices.monitors.compiler import dft_sizes
 from beamz.devices.monitors.monitors import _line_integral_scale_2d, _line_normal_2d
 from beamz.devices.sources.specs import GaussianBeamSource, GaussianSource, ModeSource
 from beamz.lattice import _FIELD_COMPONENTS, sampling_coordinates, yee_flux
-from beamz.simulation.model import SimulationState
+
+from ..model import SimulationState
 
 
 class _OwnedFields(Mapping[str, np.ndarray]):
@@ -720,7 +721,7 @@ def update_monitors(
 
         def accumulate(values, mon=mon):
             if values[0].ndim == 2:
-                from beamz.simulation.execute.sharding.monitors import accumulate_dft
+                from ..execute.sharding.monitors import accumulate_dft
 
                 return accumulate_dft(program, mon, values, fields, t_phys, dt_scalar)
             return _accumulate_dft(

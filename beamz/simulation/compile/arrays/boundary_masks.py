@@ -8,7 +8,8 @@ from math import prod
 import numpy as np
 
 from beamz._region_array import SeparableMask
-from beamz.simulation.model import BoundaryPlan
+
+from ...model import BoundaryPlan
 
 
 @dataclass(frozen=True, eq=False)
