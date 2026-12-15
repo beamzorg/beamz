@@ -93,7 +93,9 @@ def test_execution_preserves_fields_and_canonical_masks(monkeypatch, boundaries)
     assert boolean_bytes < 1000
     optimized = simulation.advance(state=state, num_steps=3, backend="jax").state
     execute.clear_execution_cache()
-    monkeypatch.setattr(execute, "compact_boundary_masks", lambda boundary: boundary)
+    monkeypatch.setattr(
+        execute.scan, "compact_boundary_masks", lambda boundary: boundary
+    )
     reference = simulation.advance(state=state, num_steps=3, backend="jax").state
     for actual, expected in zip(
         jax.tree.leaves(optimized), jax.tree.leaves(reference), strict=True

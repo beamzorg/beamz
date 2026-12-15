@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Iterable, Mapping
 from dataclasses import fields, is_dataclass
+from types import ModuleType
 from typing import TypeAlias, cast
 
 import numpy as np
@@ -18,7 +19,11 @@ _TOKEN_MODULES: dict[str, str] = {}
 
 
 def _token_module(value: object) -> str:
-    name = str(getattr(value, "__module__", ""))
+    name = (
+        value.__name__
+        if isinstance(value, ModuleType)
+        else str(getattr(value, "__module__", ""))
+    )
     return _TOKEN_MODULES.get(name, name)
 
 

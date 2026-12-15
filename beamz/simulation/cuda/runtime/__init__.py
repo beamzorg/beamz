@@ -13,8 +13,12 @@ import jax.numpy as jnp
 import numpy as np
 
 from beamz.lattice import CURL_TERMS
-from beamz.simulation import _cuda_abi as abi
-from beamz.simulation.backend import CUDA_ABI_VERSION
+from beamz.simulation.compile.backend import CUDA_ABI_VERSION
+from beamz.simulation.compile.physics.kernels import CompiledStepContext
+from beamz.simulation.compile.physics.kernels import phase_inputs as _phase_inputs
+from beamz.simulation.compile.physics.kernels import phase_materials as _phase_materials
+from beamz.simulation.compile.physics.kernels import replace_phase as _replace_phase
+from beamz.simulation.compile.resources import _cuda_abi as abi
 from beamz.simulation.cuda.engine._contracts import (
     _DFT,
     _FIELDS,
@@ -22,10 +26,6 @@ from beamz.simulation.cuda.engine._contracts import (
     _fields,
     _graph_updates,
 )
-from beamz.simulation.kernels import CompiledStepContext
-from beamz.simulation.kernels import phase_inputs as _phase_inputs
-from beamz.simulation.kernels import phase_materials as _phase_materials
-from beamz.simulation.kernels import replace_phase as _replace_phase
 from beamz.simulation.model import SimulationState
 
 _PHASE_H = 0

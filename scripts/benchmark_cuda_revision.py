@@ -169,11 +169,11 @@ def main():
     import resource
 
     sampler = DeviceMemorySampler(args.devices)
-    import beamz._cuda as extension
     import jax
     import numpy as np
 
     import beamz
+    import beamz._cuda as extension
     from beamz.simulation import observe
     from beamz.simulation import sharding as sharding_runtime
     from beamz.simulation.execute import build_scan, initial_program_state

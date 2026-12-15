@@ -3,7 +3,7 @@
 import jax.numpy as jnp
 
 from beamz.const import EPS_0
-from beamz.simulation.tensor_regions import TensorRegion
+from beamz.simulation.compile.arrays.tensor_regions import TensorRegion
 
 
 def coefficients(ctx, coeffs):

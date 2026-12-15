@@ -29,7 +29,7 @@ import numpy as np
 
 from beamz._cache_tokens import cache_token
 from beamz.devices.monitors.compiler import vector_dft_only
-from beamz.simulation import _cuda_abi as abi
+from beamz.simulation.compile.resources import _cuda_abi as abi
 
 from .schedule import normalize_expected_runs
 
@@ -469,12 +469,13 @@ def _select_program(program, signature, policy):
                 selected = _apply(program, record["choice"])
                 return _remember(selected, dict(record, cache_hit=True))
 
-    from beamz.simulation import observe, sharding
     from beamz.simulation.execute import (
         CUDA_GRAPH_MAX_STEPS,
         build_scan,
         initial_program_state,
     )
+    from beamz.simulation.execute.sharding import placement as sharding
+    from beamz.simulation.results import observe
 
     if not _safe_headroom():
         return skip("Insufficient GPU headroom; calibration skipped")

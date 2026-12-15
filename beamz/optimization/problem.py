@@ -16,24 +16,24 @@ from beamz.design.discretization import _allclose_bounded
 from beamz.design.materials import Material
 from beamz.devices.monitors import FieldMonitor, ModeMonitor
 from beamz.devices.sources import GaussianBeamSource, ModeSource
-from beamz.simulation import sharding
-from beamz.simulation.differentiable import (
+from beamz.simulation.execute import _run_results, build_scan
+from beamz.simulation.execute import initial_program_state as initial_program_state
+from beamz.simulation.execute.gradients.autodiff import (
+    _checkpoint_interval,
+    _initial_state,
+    build_differentiable_scan,
+)
+from beamz.simulation.execute.gradients.coefficients import (
     TOPOLOGY_NUMERICS_VERSION,
     _logical_array,
     topology_coefficients,
     topology_material_grid,
 )
-from beamz.simulation.differentiable import (
+from beamz.simulation.execute.gradients.coefficients import (
     topology_yee_permittivity as topology_yee_permittivity,
 )
-from beamz.simulation.differentiation import (
-    _checkpoint_interval,
-    _initial_state,
-    build_differentiable_scan,
-)
-from beamz.simulation.distributed_differentiation import place_parameter
-from beamz.simulation.execute import _run_results, build_scan
-from beamz.simulation.execute import initial_program_state as initial_program_state
+from beamz.simulation.execute.sharding import placement as sharding
+from beamz.simulation.execute.sharding.gradients import place_parameter
 
 from ._validation import check_density, step_count
 from .objectives import ModePower, WeightedObjective
@@ -192,7 +192,9 @@ class TopologyProblem:
         self._modal_data_bindings = {}
         self._spectral_adjoint = None
         if gradient_backend == "adjoint":
-            from beamz.simulation.spectral_adjoint import SpectralAdjoint
+            from beamz.simulation.execute.gradients.spectral_adjoint import (
+                SpectralAdjoint,
+            )
 
             self._spectral_adjoint = SpectralAdjoint(
                 self, reduce_objective, decay_tolerance=self.adjoint_decay_tolerance

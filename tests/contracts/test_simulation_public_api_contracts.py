@@ -209,7 +209,7 @@ def test_lowering_and_mutable_registry_internals_are_not_public():
 
 def test_reused_material_snapshot_does_not_need_content_fingerprints(monkeypatch):
     from beamz import _cache_tokens
-    from beamz.simulation import compile as compile_module
+    from beamz.simulation.compile import program as compile_module
 
     # Comparing distinct snapshots already in the cache may fingerprint content.
     # Isolate this test of scan-free compilation and reuse of one owned snapshot.
@@ -236,7 +236,7 @@ def test_unrelated_prepared_material_does_not_fingerprint_a_new_shape(
 
     from beamz import _cache_tokens
 
-    compiler = importlib.import_module("beamz.simulation.compile")
+    compiler = importlib.import_module("beamz.simulation.compile.program")
     monkeypatch.setattr(compiler, "_PROGRAM_CACHE", OrderedDict())
     warm = design.MaterialGrid(np.ones(warm_shape), 0.0, 1.0, 1e-7, warm_shape)
     simulation.Simulation(material_grid=warm, time=np.arange(3) * 1e-17).compile(
@@ -263,7 +263,7 @@ def test_matching_material_metadata_keeps_content_dedup_and_distinction(
 ) -> None:
     import importlib
 
-    compiler = importlib.import_module("beamz.simulation.compile")
+    compiler = importlib.import_module("beamz.simulation.compile.program")
     monkeypatch.setattr(compiler, "_PROGRAM_CACHE", OrderedDict())
     grids = tuple(
         design.MaterialGrid(np.full((8, 9), value), 0.0, 1.0, 1e-7, (8, 9))

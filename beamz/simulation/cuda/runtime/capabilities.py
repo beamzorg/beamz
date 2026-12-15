@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from beamz.simulation._cuda_abi import (
+from beamz.simulation.compile.resources._cuda_abi import (
     CUDA_MSTEP_FULL_INTERMEDIATES_TARGET,
     CUDA_MSTEP_TARGET,
 )
@@ -15,7 +15,7 @@ def mstep_allocation_contract(scratch_cells: int) -> tuple[str, int]:
     registered implementation must explicitly promise full-bank intermediates.
     Importing metadata does not initialize a GPU or register FFI targets.
     """
-    from beamz.simulation import backend
+    from beamz.simulation.compile import backend
 
     try:
         targets = backend._validated_registrations(backend._load_extension())

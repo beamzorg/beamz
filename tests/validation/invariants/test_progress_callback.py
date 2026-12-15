@@ -97,7 +97,9 @@ def test_failure_callback_matches_termination_report(
     # A finite doubling triggers divergence after one successful check. An
     # invalid field at the same point exercises the nonfinite termination path.
     diagnostics = iter(((1.0, 1.0, True), (2.0, 1.0, fields_finite)))
-    monkeypatch.setattr(execute, "_field_diagnostics", lambda *_: next(diagnostics))
+    monkeypatch.setattr(
+        execute.schedule, "_field_diagnostics", lambda *_: next(diagnostics)
+    )
     events: list[RunProgress] = []
 
     results = simulation.run(

@@ -2,16 +2,15 @@ from __future__ import annotations
 
 import ast
 import importlib
-import inspect
 from collections import OrderedDict
 from contextlib import nullcontext
 from dataclasses import FrozenInstanceError, is_dataclass
+from pathlib import Path
 
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
-import beamz.simulation.api as simulation_core
 from beamz import (
     PEC,
     PML,
@@ -48,6 +47,7 @@ from beamz.devices.sources.compiler import (
     lower_source,
 )
 from beamz.devices.visualization import visual_spec_from_device
+from beamz.simulation.api import simulation as simulation_core
 from beamz.simulation.compile import CompiledProgramKey
 from beamz.simulation.execute import _apply_specs
 from beamz.simulation.model import SimulationRequest, SimulationState
@@ -62,13 +62,16 @@ from tests.validation.invariants.test_engine_equivalence import (
 
 
 def _module_dependencies(module_name):
-    tree = ast.parse(inspect.getsource(importlib.import_module(module_name)))
+    module = importlib.import_module(module_name)
+    source = Path(module.__file__)
+    files = source.parent.rglob("*.py") if hasattr(module, "__path__") else [source]
     dependencies = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module:
-            dependencies.add(node.module)
-        elif isinstance(node, ast.Import):
-            dependencies.update(alias.name for alias in node.names)
+    for path in files:
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                dependencies.add(node.module)
+            elif isinstance(node, ast.Import):
+                dependencies.update(alias.name for alias in node.names)
     return dependencies
 
 
@@ -500,7 +503,7 @@ def _program_key(sim, *, num_steps=2):
 
 
 def test_compiled_program_cache_is_bounded_and_uses_lru_order(monkeypatch):
-    from beamz.simulation import compile as compile_module
+    from beamz.simulation.compile import program as compile_module
 
     # Fake compiler products must never leak into subsequent real compilations.
     monkeypatch.setattr(compile_module, "_PROGRAM_CACHE", OrderedDict())
@@ -536,8 +539,8 @@ def test_compiled_program_cache_is_bounded_and_uses_lru_order(monkeypatch):
 
 
 def test_public_compiled_cache_clear_clears_all_derived_state():
-    from beamz.simulation import compile as compile_module
     from beamz.simulation import execute as execute_module
+    from beamz.simulation.compile import program as compile_module
 
     sim, _ = _make_2d_sim(plane_2d="xy", steps=5)
     token = cache_token(sim)

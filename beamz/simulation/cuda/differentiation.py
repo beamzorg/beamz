@@ -14,7 +14,7 @@ import jax.numpy as jnp
 
 from beamz.devices.monitors.compiler import vector_dft_only
 from beamz.devices.sources.compiler import BatchedSlabGroup
-from beamz.simulation.backend import _env_enabled, _load_extension
+from beamz.simulation.compile.backend import _env_enabled, _load_extension
 from beamz.simulation.cuda.runtime import (
     _DFT,
     _EMPTY,
@@ -28,7 +28,7 @@ from beamz.simulation.cuda.runtime import (
     run_source_group_steps,
 )
 from beamz.simulation.execute import compiled_source_batches, forward_step
-from beamz.simulation.observe import update_monitors
+from beamz.simulation.results.observe import update_monitors
 
 _E_SOURCE = tuple(f"e_source_{axis}" for axis in "xyz")
 _E_DECAY = tuple(f"e_decay_{axis}" for axis in "xyz")

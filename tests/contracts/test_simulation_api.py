@@ -8,7 +8,6 @@ from inspect import signature
 import numpy as np
 import pytest
 
-import beamz.simulation.api as simulation_core
 import beamz.simulation.execute as execution_runtime
 from beamz import (
     AutoTermination,
@@ -29,6 +28,7 @@ from beamz import (
     SimulationRun,
     um,
 )
+from beamz.simulation.api import simulation as simulation_core
 from beamz.simulation.execute import execution_cache
 from beamz.simulation.model import SimulationRequest, SimulationState
 from beamz.simulation.results import FieldMetadata, SimulationMetadata
@@ -228,7 +228,7 @@ def test_wall_time_limit_retains_partial_measurements(
     monkeypatch.setattr(execute.SimulationState, "initial", lambda *a, **kw: initial)
     # Expire after two chunks without sleeping or depending on machine speed.
     clock = iter((0.0, 0.0, 601.0))
-    monkeypatch.setattr(execute, "perf_counter", lambda: next(clock))
+    monkeypatch.setattr(execute.schedule, "perf_counter", lambda: next(clock))
     result = sim.run(
         termination=AutoTermination(
             max_wall_time=600,
@@ -380,7 +380,7 @@ def test_nonfinite_dft_stops_even_without_a_monitor_tolerance(monkeypatch):
 def test_run_reports_nonfinite_fields(monkeypatch):
     sim = _simulation(time=np.arange(6, dtype=float) * 1e-16)
     monkeypatch.setattr(
-        execution_runtime,
+        execution_runtime.schedule,
         "_field_diagnostics",
         lambda state, plan: (np.nan, np.inf, False),
     )
@@ -408,7 +408,9 @@ def test_run_reports_consecutive_post_source_energy_growth(monkeypatch):
         energy = next(energies)
         return energy, energy, True
 
-    monkeypatch.setattr(execution_runtime, "_field_diagnostics", increasing_energy)
+    monkeypatch.setattr(
+        execution_runtime.schedule, "_field_diagnostics", increasing_energy
+    )
 
     result = sim.run(
         termination=AutoTermination(
@@ -650,7 +652,7 @@ def test_setup_device_policy_is_immutable_and_replaceable():
 
 
 def test_compile_uses_resolved_setup_device_context(monkeypatch):
-    from beamz.simulation import compile as compile_module
+    from beamz.simulation.compile import program as compile_module
 
     # Restore the real cache after testing with an opaque fake compiler product.
     monkeypatch.setattr(compile_module, "_PROGRAM_CACHE", OrderedDict())

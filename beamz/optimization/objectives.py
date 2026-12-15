@@ -16,7 +16,7 @@ from beamz.analysis.mode_projection import _monitor_ports
 from beamz.analysis.sparameters import _projection_frame, _projection_group
 from beamz.devices.monitors import ModeMonitor
 from beamz.lattice import _FIELD_COMPONENTS
-from beamz.simulation.observe import normalization_from_result
+from beamz.simulation.results.observe import normalization_from_result
 
 from .modes import _coupled_rows
 

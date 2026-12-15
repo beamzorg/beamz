@@ -22,8 +22,8 @@ from beamz.design.discretization import MaterialGrid
 from beamz.design.raster import Grid as RasterGrid
 from beamz.design.raster import Material as RasterMaterial
 from beamz.design.raster import RasterOptions, Scene, rasterize
-from beamz.simulation import execute
 from beamz.simulation.execute import _energy_terms, _field_diagnostics
+from beamz.simulation.execute import runtime as execute
 from beamz.simulation.results import SimulationResults
 
 pytestmark = [pytest.mark.compiled, pytest.mark.component]

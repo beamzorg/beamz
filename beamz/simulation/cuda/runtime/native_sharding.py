@@ -14,8 +14,8 @@ from typing import Any, cast
 import numpy as np
 
 from beamz.devices.monitors.compiler import dft_sizes, pack_monitor_layout
-from beamz.simulation import _cuda_abi as abi
-from beamz.simulation.backend import CudaBackendUnavailable, _CudaOptions
+from beamz.simulation.compile.backend import CudaBackendUnavailable, _CudaOptions
+from beamz.simulation.compile.resources import _cuda_abi as abi
 from beamz.simulation.cuda.engine import _prepare as host
 from beamz.simulation.cuda.engine import _runtime as runtime
 from beamz.simulation.cuda.engine._capabilities import _Unsupported, _validate
@@ -36,8 +36,8 @@ from beamz.simulation.cuda.engine._plan import (
     _rolling_band,
 )
 from beamz.simulation.cuda.storage import _field_indices
+from beamz.simulation.execute.sharding.placement import _select_sharding_axis
 from beamz.simulation.model import CompiledProgram, SimulationState
-from beamz.simulation.sharding import _select_sharding_axis
 
 _FIELD_ORDER = (*_FIELDS[3:], *_FIELDS[:3])
 

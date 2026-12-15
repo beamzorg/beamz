@@ -754,9 +754,9 @@ def test_progress_preserves_full_horizon_with_one_final_temporal_tail(
     monkeypatch, steps, depth, progress
 ):
     from beamz import _helpers
-    from beamz.simulation import execute
     from beamz.simulation.cuda.engine._plan import _Plan
     from beamz.simulation.cuda.engine._runtime import _Session
+    from beamz.simulation.execute import runtime as execute
     from beamz.simulation.results import SimulationResults
 
     calls = []

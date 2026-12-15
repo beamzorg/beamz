@@ -12,8 +12,8 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 
-from beamz._cache_tokens import cache_token
-from beamz.simulation.differentiable import TOPOLOGY_NUMERICS_VERSION
+from beamz._cache_tokens import _token_module, cache_token
+from beamz.simulation.execute.gradients.coefficients import TOPOLOGY_NUMERICS_VERSION
 
 from ._validation import step_count
 from .design import InverseDesign
@@ -106,14 +106,14 @@ def _function_token(function, seen=None, *, legacy_defaults=False):
     """Include closure/configuration values, not merely a callable's name."""
     seen = set() if seen is None else seen
     if id(function) in seen:
-        return (function.__module__, function.__qualname__)
+        return (_token_module(function), function.__qualname__)
     if not isinstance(function, types.FunctionType):
         raise TypeError("For callable objects, supply objective_id.")
     seen.add(id(function))
 
     def token(value):
         if isinstance(value, types.ModuleType):
-            return ("module", value.__name__)
+            return ("module", _token_module(value))
         if inspect.isfunction(value) and value.__module__ == function.__module__:
             return _function_token(value, seen, legacy_defaults=legacy_defaults)
         if isinstance(value, types.CodeType):

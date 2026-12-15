@@ -93,29 +93,26 @@ smooth, finite tail. Validate that the chosen end time preserves the spectrum.
 
 ## Ownership
 
-- `api.py`: immutable public `Simulation` specification and request creation.
-- `model.py`: request, compiled-program, lattice, plan, and runtime-state values;
-  compiled coefficients, sources, and monitors are stored directly without wrapper plans.
-- `compile.py`: lowers a resolved request into an executable plan.
-  Deterministic memory reporting lives here because it inspects that plan.
-- `kernels.py`: all canonical 2D/3D Yee, material-loss, periodic, PEC, and packed CPML
-  mathematics. Periodic, PML, sponge, and PEC profile lowering lives with the boundary
-  specifications in `beamz.devices._boundary_compile`.
-- `sharding.py`: optional multi-device lowering, padding, placement, and cropping.
-- `distributed.py`: mesh layout, directional halo exchange, and scan-local CPML
-  and DFT ownership shared by JAX and streamed CUDA.
-- `cuda/engine`: native packet preparation, capability checks, a frozen ordinary
-  or temporal plan, and resident ownership. See the [CUDA guide](../../cuda/README.md).
-- `jax_sharding.py` and `cuda/runtime/sharding.py`: local stencil arithmetic and
-  native phase calls respectively; both use the same source and monitor updates.
-- `observe.py`: monitor accumulation plus the numerical interpretation and
-  source normalization of those acquisitions.
-- `results.py`: immutable execution-owned run outputs, decoding, and retained
-  material context.
-- `execute.py`: JAX execution, caching, continuation, and result assembly.
+Start with [Simulation](api/simulation.py). Its `to_request()` method describes
+what to run, `compile()` prepares the program, and `run()` or `advance()` drives it.
 
-Memory reporting and observation stay with the compiled plan and monitor lifecycle
-instead of adding one-function orchestration modules.
+- [api/](api/) validates configuration, resolves geometry and exposes the public
+  immutable `Simulation` specification.
+- [model.py](model.py) defines requests, compiled plans and explicit runtime state.
+- [compile/](compile/) assembles grids, boundaries and devices into cached programs.
+  `arrays/` builds the coefficient storage, `physics/` contains the Yee and material
+  updates, and `resources/` tracks preparation and estimates memory.
+- [execute/](execute/) separates one Yee step, the compiled scan, runtime state
+  and the shared fixed and adaptive schedule. See `sharding/` for placement and
+  halo exchange, and `gradients/` for autodiff, checkpointing and adjoints.
+- [results/](results/) accumulates observations, decodes monitors and detaches
+  immutable results with their metadata. `result_io.py` handles persistence.
+- [cuda/](cuda/) owns native packet preparation, capability checks, resident
+  execution and local CUDA calls. See the [CUDA guide](../../cuda/README.md).
+
+The package entry points preserve existing imports. Internal code should import
+moved modules from their owning packages. For example, the field kernels live
+in `beamz.simulation.compile.physics.kernels`.
 
 Shared Yee geometry is not owned here. `beamz.lattice` defines component
 offsets, shapes, coordinates, public/canonical transforms, and material-grid

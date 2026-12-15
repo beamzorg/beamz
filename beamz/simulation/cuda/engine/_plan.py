@@ -10,7 +10,7 @@ from typing import Any, Mapping
 
 import numpy as np
 
-from beamz.simulation import _cuda_abi as abi
+from beamz.simulation.compile.resources import _cuda_abi as abi
 
 from ._capabilities import _packet_restriction, _Unsupported
 from ._contracts import _CPML, _FIELDS, _YEE, _Buffer, _Layout, _ResourcePlanner
@@ -169,7 +169,7 @@ def _choose(inputs: tuple[_Buffer, ...] = (), module: _ResourcePlanner | str = "
     """Compare a boundary download with ordinary/staged execution at its own memory cost."""
     if isinstance(module, str): raise ValueError("A native CUDA resource planner is required")
     if options.get("memory_policy") == "capacity" and options.get("requested") == "temporal":
-        from beamz.simulation.backend import CudaBackendUnavailable
+        from beamz.simulation.compile.backend import CudaBackendUnavailable
         raise CudaBackendUnavailable("Temporal CUDA requires extra workspace; memory policy 'capacity' requires ordinary execution")
     layout = _CPML if len(inputs) == _CPML.input_count else _YEE
     resident = _resident_packet_bytes(inputs, module, layout)

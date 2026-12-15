@@ -7,8 +7,8 @@ import numpy as np
 import pytest
 
 from beamz import AutoTermination, FieldRecorder, Simulation, um
-from beamz.simulation import execute
 from beamz.simulation.execute import _configured_dft_weight_sum
+from beamz.simulation.execute import runtime as execute
 from beamz.simulation.memory import _tensor_workspace
 from beamz.simulation.tensor_regions import compact_tensor_region
 

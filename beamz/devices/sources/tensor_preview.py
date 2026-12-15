@@ -82,7 +82,7 @@ def solve_tensor_mode_plane(
     background = eps[plane_slice]
     corrections = []
     if materials.tensor_dispersion:
-        from beamz.simulation.anisotropic import validate_mode_ports
+        from beamz.simulation.compile.physics.anisotropic import validate_mode_ports
 
         validate_mode_ports(materials, [port], [])
         base = materials.tensors.get("epsilon", eps[None])

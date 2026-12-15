@@ -1,6 +1,6 @@
 // Native corrections for tensor permeability and tensor-pole (hyperbolic) media.
 //
-// After each vacuum half-step the JAX path in beamz/simulation/anisotropic.py
+// After each vacuum half-step the JAX path in beamz/simulation/compile/physics/anisotropic.py
 // advances the pole ADE on a cropped Yee box and maps the polarization increment
 // through the inverse background tensor. These kernels perform the same
 // arithmetic with two launches per region and half-step:
@@ -9,7 +9,7 @@
 //                   delta = sum_poles(p_new - p)
 //   op 1 (inverse): field = (base or field) + sign * Inv(src)
 //   op 2 (edot):    p += K(change) per pole, the implicit half of the centred
-//                   E' term of CCPR poles (beamz/simulation/ccpr.py)
+//                   E' term of CCPR poles (beamz/simulation/compile/physics/ccpr.py)
 //
 // For CCPR poles K = dt / (2 d) B and r = E^n - E^{n-1}, the previous field
 // change, so op 0 applies the explicit half of K (E^{n+1} - E^{n-1}).

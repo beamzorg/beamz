@@ -14,7 +14,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from beamz.simulation.backend import CudaBackendUnavailable
+from beamz.simulation.compile.backend import CudaBackendUnavailable
 
 TILE_Y, TILE_X = 16, 32
 QUAD_Y, QUAD_X = TILE_Y // 2, TILE_X // 2

@@ -47,7 +47,7 @@ def test_dense_tail_reuses_materials_and_matches_unsegmented_execution():
 
 
 def test_one_layout_serves_grid_coefficients_and_continuation(monkeypatch):
-    from beamz.simulation import compile as compiler
+    from beamz.simulation.compile import program as compiler
 
     simulation = _simulation()
     simulation.clear_compiled_cache()

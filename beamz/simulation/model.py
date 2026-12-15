@@ -19,8 +19,8 @@ from beamz.devices.monitors.compiler import CompiledMonitorSpec
 from beamz.devices.monitors.monitors import _Monitor
 from beamz.devices.sources.compiler import CompiledSourceSpec
 from beamz.lattice import _FIELD_COMPONENTS
-from beamz.simulation.material_blocks import MaterialBlocks
-from beamz.simulation.tensor_regions import TensorRegion
+from beamz.simulation.compile.arrays.material_blocks import MaterialBlocks
+from beamz.simulation.compile.arrays.tensor_regions import TensorRegion
 
 # Requests are detached, hashable compiler inputs. They prevent later mutation of a
 # public Simulation or device object from changing a cached program's meaning.
@@ -276,7 +276,7 @@ class SimulationState(NamedTuple):
         state is guaranteed to match the simulation's compiled lattice.
         """
 
-        from .observe import empty_monitor_values
+        from beamz.simulation.results.observe import empty_monitor_values
 
         # Own copies so JAX can donate runtime buffers without consuming the grid.
         return cls(

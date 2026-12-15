@@ -99,7 +99,7 @@ def test_mixed_block_candidates_fall_back_to_one_exact_byte_encoding():
 def test_codebook_blocks_match_dense_encoding_with_late_values_and_padding(monkeypatch):
     import importlib
 
-    module = importlib.import_module("beamz.simulation.compile")
+    module = importlib.import_module("beamz.simulation.compile.arrays.coefficients")
     monkeypatch.setattr(module, "_CUDA_CODEBOOK_CHUNK_CELLS", 8)
     values = np.array(
         [3, 1, 3, 2, 1, 3, 2, 1, -4, 3, 8, 2, 9], dtype=np.float32
@@ -118,7 +118,7 @@ def test_codebook_blocks_match_dense_encoding_with_late_values_and_padding(monke
 def test_codebook_rejects_more_than_256_values_across_blocks(monkeypatch):
     import importlib
 
-    module = importlib.import_module("beamz.simulation.compile")
+    module = importlib.import_module("beamz.simulation.compile.arrays.coefficients")
     monkeypatch.setattr(module, "_CUDA_CODEBOOK_CHUNK_CELLS", 8)
     assert (
         _pack_cuda_coefficient_ids(np.arange(257, dtype=np.float32).reshape(1, 1, -1))
