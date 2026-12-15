@@ -20,10 +20,10 @@ from beamz.devices._immutable import (
     normalize_source_signal,
     shifted_center,
 )
-from beamz.devices.modes.fields import SIGNED_AXES
-from beamz.devices.modes.fields import AxisName as FieldAxis3D
-from beamz.devices.modes.fields import ComponentIndex as FieldIndex3D
-from beamz.devices.modes.fields import DirectionName as Direction3D
+from beamz.devices.modes.spatial.fields import SIGNED_AXES
+from beamz.devices.modes.spatial.fields import AxisName as FieldAxis3D
+from beamz.devices.modes.spatial.fields import ComponentIndex as FieldIndex3D
+from beamz.devices.modes.spatial.fields import DirectionName as Direction3D
 from beamz.devices.modes.specs import ModeData, ModeSpec
 
 from .time import chebyshev_frequency_nodes

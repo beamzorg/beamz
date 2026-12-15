@@ -7,8 +7,8 @@ import numpy as np
 
 from beamz.lattice import component_axis_offsets_3d, plane_axes_3d
 
+from ..result import Result
 from .fields import solver_axes
-from .result import Result
 
 TENSOR_ENTRIES = ("xx", "yy", "zz", "xy", "xz", "yz")
 

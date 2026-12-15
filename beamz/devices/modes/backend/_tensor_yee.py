@@ -19,6 +19,7 @@ from scipy.sparse import linalg as spla
 from beamz import constitutive
 from beamz.const import EPS_0, LIGHT_SPEED, MU_0
 
+from ..spatial.fields import _dominant_phase
 from ._yee import (
     _E_COMPONENTS,
     _H_COMPONENTS,
@@ -32,7 +33,6 @@ from ._yee import (
 from ._yee import (
     transverse_grid_metrics as transverse_metrics,
 )
-from .fields import _dominant_phase
 
 
 def _average(count):

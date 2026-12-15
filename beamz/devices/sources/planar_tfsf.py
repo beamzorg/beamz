@@ -18,7 +18,7 @@ from beamz._plane_array import physical_crop
 from beamz._region_array import active_bounds, any_nonzero
 from beamz.design.grid import RectilinearGrid
 from beamz.devices._immutable import readonly_array
-from beamz.devices.modes.fields import (
+from beamz.devices.modes.spatial.fields import (
     AXES,
     ComponentIndex,
     _axis_coordinate,
@@ -26,7 +26,7 @@ from beamz.devices.modes.fields import (
     _axis_positions,
     _phase_delay,
 )
-from beamz.devices.modes.plane import _shift_3d_index
+from beamz.devices.modes.spatial.plane import _shift_3d_index
 
 from .specs import FieldProfile3D
 
@@ -576,7 +576,7 @@ def advance_incident_e_3d(
 ) -> dict[str, np.ndarray]:
     """Advance a static incident state with one compiled E half-step."""
     from beamz.devices._boundary_compile import resolve_metallic_edges
-    from beamz.devices.modes.constitutive import has_cross_terms
+    from beamz.devices.modes.support.constitutive import has_cross_terms
 
     tensors = _incident_tensors(fields, "yee_tensors")
     regions = None

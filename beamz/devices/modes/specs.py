@@ -11,7 +11,7 @@ import numpy as np
 
 from beamz.devices._immutable import _convert, immutable_snapshot, readonly_array
 
-from .policy import validate_selection
+from .support.policy import validate_selection
 
 
 @dataclass(frozen=True)

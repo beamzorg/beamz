@@ -5,7 +5,7 @@ simulation.
 
 - `modes/`: native finite-difference mode solving, minimal labeled results,
   BeamZ-shaped discrete modes, and guarded Yee-grid refinement.
-- `modes/plane.py`: shared finite-plane extraction and solving for source launch
+- `modes/spatial/plane.py`: shared finite-plane extraction and solving for source launch
   and modal analysis.
 - `modes/specs.py`: immutable mode-selection and mode-data values shared by
   sources, monitors, and ports.

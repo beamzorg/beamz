@@ -24,21 +24,32 @@ from beamz.devices._immutable import _convert, immutable_snapshot, readonly_arra
 from beamz.lattice import _FIELD_COMPONENTS as _COMPONENTS
 from beamz.lattice import component_axis_offsets_3d
 
-from . import _sampling
-from ._cache import _SolveCache
-from ._sampling import _axis_edges, _center_nodes
-from ._symmetry import (
+from ..backend._yee import (
+    refine_x_mode_at_fixed_beta,
+    transverse_grid_metrics,
+    validate_x_mode_refinement,
+)
+from ..backend.solver import solve_grid
+from ..result import Result
+from ..support._cache import _SolveCache
+from ..support._symmetry import (
     _symmetry_report,
     material_symmetric,
     mirror_closed,
     project_mode_symmetry,
 )
-from ._yee import (
-    refine_x_mode_at_fixed_beta,
-    transverse_grid_metrics,
-    validate_x_mode_refinement,
+from ..support.constitutive import _tensor_shape, require_uniform_normal_spacing
+from ..support.policy import (
+    candidate_counts,
+    ranked_candidates,
+    requested_modes,
+    validate_selection,
 )
-from .constitutive import _tensor_shape, require_uniform_normal_spacing
+from ..support.policy import (
+    candidate_rank as candidate_rank,
+)
+from . import _sampling
+from ._sampling import _axis_edges, _center_nodes
 from .fields import (
     SIGNED_AXES,
     AxisName,
@@ -55,17 +66,6 @@ from .fields import (
     _unit_amplitude,
 )
 from .fields import solver_axes as _solver_axes_for_axis
-from .policy import (
-    candidate_counts,
-    ranked_candidates,
-    requested_modes,
-    validate_selection,
-)
-from .policy import (
-    candidate_rank as candidate_rank,
-)
-from .result import Result
-from .solver import solve_grid
 
 PolarizationName = Literal["te", "tm"]
 
@@ -630,7 +630,7 @@ def _prepare_discrete_mode(
             raise ValueError(
                 "Full-tensor ports currently require a confined guided mode; homogeneous/radiation ports are unsupported"
             )
-        from ._tensor_yee import refine_tensor_mode
+        from ..backend._tensor_yee import refine_tensor_mode
 
         profiles, k_num, tensor_diagnostics = refine_tensor_mode(
             profiles,

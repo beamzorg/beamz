@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 
 from beamz import lattice
-from beamz.devices.modes.fields import _normalize_profiles
+from beamz.devices.modes.spatial.fields import _normalize_profiles
 
 from . import geometry
 

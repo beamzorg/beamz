@@ -21,10 +21,16 @@ from beamz.lattice import (
     sample_voxel_grid_at_component_3d,
 )
 
+from ..backend.solver import solve_grid
+from ..support._symmetry import _symmetry_report, project_mode_symmetry
+from ..support.constitutive import (
+    crop_tensor_support,
+    has_cross_terms,
+    require_diagonal_support,
+)
+from ..support.policy import solve_interval
 from ._sampling import _mode_planes, collocate_result, solver_materials
 from ._sampling import cell_material_samples as cell_material_samples
-from ._symmetry import _symmetry_report, project_mode_symmetry
-from .constitutive import crop_tensor_support, has_cross_terms, require_diagonal_support
 from .discrete import (
     AxisName,
     DiscreteMode,
@@ -35,8 +41,6 @@ from .discrete import (
 )
 from .fields import SIGNED_AXES, solver_axes
 from .fields import DirectionName as SignedAxis
-from .policy import solve_interval
-from .solver import solve_grid
 
 _AXIS_POS_3D = {"z": 0, "y": 1, "x": 2}
 MODE_PLANE_APERTURE_PAD_CELLS = 2

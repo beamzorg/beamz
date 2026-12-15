@@ -356,7 +356,7 @@ def material_region_for_monitor(
     else:
         return None
 
-    from beamz.devices.modes.plane import TENSOR_MODE_NORMAL_HALO
+    from beamz.devices.modes.spatial.plane import TENSOR_MODE_NORMAL_HALO
 
     count = permittivity.shape[dim]
     plane = int(np.clip(plane, 0, count - 1))

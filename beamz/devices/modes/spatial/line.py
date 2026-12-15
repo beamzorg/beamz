@@ -13,8 +13,13 @@ from beamz.devices._placement import (
     snap_mode_source_region_grid as snap_mode_source_region_grid,
 )
 
-from .policy import candidate_counts, ranked_candidates, requested_modes, solve_interval
-from .policy import candidate_rank as candidate_rank
+from ..support.policy import (
+    candidate_counts,
+    ranked_candidates,
+    requested_modes,
+    solve_interval,
+)
+from ..support.policy import candidate_rank as candidate_rank
 
 
 @dataclass(frozen=True)

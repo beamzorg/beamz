@@ -12,7 +12,7 @@ from beamz.const import LIGHT_SPEED as _C0
 from beamz.const import MU_0 as _MU0
 from beamz.lattice import _FIELD_COMPONENTS
 
-from .fields import _dominant_phase, _modal_power
+from ..spatial.fields import _dominant_phase, _modal_power
 
 _E_COMPONENTS, _H_COMPONENTS = _FIELD_COMPONENTS[:3], _FIELD_COMPONENTS[3:]
 

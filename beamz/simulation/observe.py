@@ -14,7 +14,7 @@ import numpy as np
 
 from beamz.const import LIGHT_SPEED
 from beamz.devices._immutable import readonly_array
-from beamz.devices.modes.fields import _TANGENTIAL_COMPONENTS
+from beamz.devices.modes.spatial.fields import _TANGENTIAL_COMPONENTS
 from beamz.devices.monitors.compiler import dft_sizes
 from beamz.devices.monitors.monitors import _line_integral_scale_2d, _line_normal_2d
 from beamz.devices.sources.specs import GaussianBeamSource, GaussianSource, ModeSource

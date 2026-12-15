@@ -4,6 +4,12 @@
 solver. It is shared by mode sources, mode monitors, ports, and direct
 rasterized mode analysis; it does not participate in FDTD time stepping.
 
+The public types live in `models.py`, `result.py` and `specs.py`. Start in
+`backend/` for the eigenproblem and Yee refinement, `spatial/` for line and
+plane sampling and field normalization, and `support/` for constitutive
+support, bend geometry, symmetry, cache and mode selection. The former
+flat module names remain aliases for compatibility.
+
 The high-level BeamZ workflow uses `ModeSpec` on a `ModeSource`, `ModeMonitor`,
 or `Port`. For direct solver access, provide an already-rasterized transverse
 permittivity grid:

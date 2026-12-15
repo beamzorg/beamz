@@ -10,13 +10,13 @@ import xarray as xr
 
 from beamz.lattice import _FIELD_COMPONENTS as _COMPONENTS
 
-from ._bend import bend_materials
-from ._sampling import native_coordinates
+from ..models import BoundaryCondition, BoundarySpec, Materials, PmlSpec
+from ..result import Result
+from ..spatial._sampling import native_coordinates
+from ..spatial.fields import solver_axes
+from ..support._bend import bend_materials
 from ._scipy import solve_diagonal_scipy_reference, solve_tensorial_scipy_reference
 from .constants import C_0
-from .fields import solver_axes
-from .models import BoundaryCondition, BoundarySpec, Materials, PmlSpec
-from .result import Result
 
 
 # Public entry points keep geometry handling out of the solver core: callers

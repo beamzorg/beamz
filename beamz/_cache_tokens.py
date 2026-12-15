@@ -13,8 +13,17 @@ PrimitiveToken: TypeAlias = bool | int | float | str | None
 HashToken: TypeAlias = PrimitiveToken | tuple["HashToken", ...]
 
 
+# Checkpoint identity uses the package paths from before module moves.
+_TOKEN_MODULES: dict[str, str] = {}
+
+
+def _token_module(value: object) -> str:
+    name = str(getattr(value, "__module__", ""))
+    return _TOKEN_MODULES.get(name, name)
+
+
 def object_kind(obj: object) -> str:
-    return f"{obj.__class__.__module__}.{obj.__class__.__qualname__}"
+    return f"{_token_module(obj.__class__)}.{obj.__class__.__qualname__}"
 
 
 def array_cache_token(value: object) -> HashToken | None:
@@ -80,7 +89,7 @@ def cache_token(value: object, *, legacy_defaults: bool = False) -> HashToken:
     if callable(value):
         return (
             "callable",
-            str(getattr(value, "__module__", "")),
+            _token_module(value),
             str(getattr(value, "__qualname__", repr(value))),
         )
     for hook in ("cache_spec", "canonical_spec"):

@@ -14,17 +14,17 @@ from beamz.analysis.modal_projection.geometry import (
     _monitor_analysis_plane_3d,
 )
 from beamz.devices import _placement
-from beamz.devices.modes import line
-from beamz.devices.modes.discrete import DISCRETE_MODE_CONTRACT
-from beamz.devices.modes.discrete import (
+from beamz.devices.modes.spatial import line
+from beamz.devices.modes.spatial.discrete import DISCRETE_MODE_CONTRACT
+from beamz.devices.modes.spatial.discrete import (
     _solve_cached_beamz_mode as solve_beamz_mode,
 )
-from beamz.devices.modes.fields import (
+from beamz.devices.modes.spatial.fields import (
     _TANGENTIAL_COMPONENTS,
     _modal_overlap,
     _normalize_profiles,
 )
-from beamz.devices.modes.plane import solve_mode_plane_3d, solve_modes
+from beamz.devices.modes.spatial.plane import solve_mode_plane_3d, solve_modes
 from beamz.devices.modes.specs import ModeSpec
 from beamz.devices.monitors.monitors import ModeMonitor
 from beamz.devices.ports import Port
@@ -59,7 +59,7 @@ def _material_region(sim: AnalysisData):
 def _monitor_line(
     sim: AnalysisData, monitor, axis: str, mode_spec
 ) -> line.ModeLineContext:
-    from beamz.devices.modes.constitutive import require_diagonal_support
+    from beamz.devices.modes.support.constitutive import require_diagonal_support
 
     materials = _material_region(sim)
     if materials is None:
