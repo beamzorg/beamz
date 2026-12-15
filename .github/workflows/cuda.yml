@@ -71,7 +71,7 @@ jobs:
         run: >-
           apt-get update &&
           DEBIAN_FRONTEND=noninteractive apt-get install -y
-          build-essential ca-certificates curl git patchelf
+          build-essential ca-certificates curl git
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
         with:
@@ -99,7 +99,8 @@ jobs:
       - name: Check shared libraries and produce a manylinux wheel
         run: |
           uv tool run auditwheel show raw/*.whl
-          uv tool run auditwheel repair --plat manylinux_2_35_x86_64 -w dist raw/*.whl
+          # Ubuntu 22.04 ships patchelf 0.14.3, which auditwheel rejects.
+          uv tool run --with "patchelf>=0.14.5" auditwheel repair --plat manylinux_2_35_x86_64 -w dist raw/*.whl
           uv tool run auditwheel show dist/*.whl
           test "$(stat -c %s dist/*.whl)" -le 100000000
       - uses: actions/upload-artifact@v7
