@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import os
-import subprocess
-import sys
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -19,6 +16,8 @@ from beamz.simulation.cuda import runtime
 from beamz.simulation.cuda import sharding as cuda_sharding
 from beamz.simulation.model import ShardingConfig
 from beamz.simulation.sharding import build_sharding_plan
+from tests.cpu_devices import run_on_cpu_devices
+from tests.cuda_cases import seed_state
 
 
 @pytest.mark.parametrize("phase", (0, 1))
@@ -63,18 +62,6 @@ def make_simulation():
         boundaries=[bz.PEC(edges="all")],
         time=np.arange(9) * 2e-10,
         resolution=1.0,
-    )
-
-
-def seed_state(sim):
-    state = sim.initial_state()
-    rng = np.random.default_rng(904)
-    return state._replace(
-        **{
-            name: rng.normal(size=getattr(state, name).shape).astype(np.float32)
-            * (1e-3 if name.startswith("e") else 1e-6)
-            for name in ("ex", "ey", "ez", "hx", "hy", "hz")
-        }
     )
 
 
@@ -282,19 +269,9 @@ def run_cpu_contract():
 
 
 def test_cpu_devices_execute_sharded_cuda_orchestration():
-    env = dict(
-        os.environ,
-        XLA_FLAGS="--xla_force_host_platform_device_count=4",
-        JAX_PLATFORMS="cpu",
-    )
-    subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "from tests.unit.test_cuda_sharding import run_cpu_contract; run_cpu_contract()",
-        ],
-        env=env,
-        check=True,
+    run_on_cpu_devices(
+        4,
+        "from tests.unit.test_cuda_sharding import run_cpu_contract; run_cpu_contract()",
         timeout=180,
     )
 

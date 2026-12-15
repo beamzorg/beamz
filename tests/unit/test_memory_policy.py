@@ -7,7 +7,7 @@ import pytest
 
 from beamz.simulation import memory
 from beamz.simulation.compile import CompiledProgramKey
-from tests.unit.test_cuda_runtime_contract import _program_and_state
+from tests.cuda_cases import program_and_state
 
 
 @pytest.mark.parametrize("donate", [False, True])
@@ -15,7 +15,7 @@ from tests.unit.test_cuda_runtime_contract import _program_and_state
 def test_auto_schedule_uses_budget_not_donation(
     monkeypatch, donate, available, capacity
 ):
-    program, _, context = _program_and_state(cpml=True)
+    program, _, context = program_and_state(cpml=True)
     program = replace(
         program, config=replace(context.config, cuda_memory_policy="auto")
     )
@@ -34,7 +34,7 @@ def test_auto_schedule_uses_budget_not_donation(
 def test_explicit_schedule_does_not_query_devices(
     monkeypatch, policy, capacity, donate
 ):
-    program, _, context = _program_and_state(cpml=True)
+    program, _, context = program_and_state(cpml=True)
     program = replace(
         program, config=replace(context.config, cuda_memory_policy=policy)
     )
@@ -75,7 +75,7 @@ def test_policy_validated_and_in_program_identity(monkeypatch):
 def test_initial_state_copies_each_field_only_once(monkeypatch):
     from beamz.simulation import execute
 
-    program, _, _ = _program_and_state(cpml=True)
+    program, _, _ = program_and_state(cpml=True)
     original = execute._copy_initial_field
     copies = []
 
@@ -145,7 +145,7 @@ def test_scan_remains_composable_under_jit_and_grad():
 
     from beamz.simulation.execute import build_scan
 
-    program, state, _ = _program_and_state(cpml=True)
+    program, state, _ = program_and_state(cpml=True)
     scan = build_scan(program)
     pulse = jnp.zeros_like(state.ex).at[3, 3, 3].set(1e-3)
 
@@ -172,7 +172,7 @@ def test_mstep_estimate_counts_compact_fields_and_plan(monkeypatch, placeholder_
         "mstep_allocation_contract",
         lambda cells: ("target", placeholder_cells or cells),
     )
-    program, _, context = _program_and_state(cpml=True)
+    program, _, context = program_and_state(cpml=True)
     program = replace(
         program, config=replace(context.config, cuda_memory_policy="auto")
     )
@@ -204,7 +204,7 @@ def test_mstep_estimate_counts_compact_fields_and_plan(monkeypatch, placeholder_
 def test_forced_mstep_reports_memory_limits(monkeypatch, policy, available):
     from beamz.simulation.backend import CudaBackendUnavailable
 
-    program, _, context = _program_and_state(cpml=True)
+    program, _, context = program_and_state(cpml=True)
     program = replace(
         program,
         config=replace(context.config, backend="cuda_mstep", cuda_memory_policy=policy),

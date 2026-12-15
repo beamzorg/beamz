@@ -4,9 +4,8 @@ import jax
 import pytest
 
 from beamz.simulation.backend import cuda_backend_status
+from tests.cuda_cases import assert_sharded_state_close, seed_state
 from tests.performance.h100_workloads import H100Workload
-from tests.unit.test_cuda_sharded_features import assert_state_close
-from tests.unit.test_cuda_sharding import seed_state
 
 
 @pytest.mark.parametrize("backend", ["cuda_streamed", "jax"])
@@ -42,7 +41,7 @@ def test_host_setup_fresh_state_stays_on_host_until_partitioned(backend):
             assert getattr(state, name).devices() == {host}
     actual = sim.advance(backend=backend, sharding=cfg, performance=False).state
     reference = sim.advance(backend="jax", performance=False).state
-    assert_state_close(reference, actual)
+    assert_sharded_state_close(reference, actual)
 
 
 @pytest.mark.parametrize("backend", ["cuda_streamed", "jax"])
@@ -69,7 +68,7 @@ def test_distributed_bulk_and_cpml_continuation(backend, axis):
     actual = sim.advance(
         state=state, num_steps=32, backend=backend, sharding=cfg, progress=False
     ).state
-    assert_state_close(reference, actual)
+    assert_sharded_state_close(reference, actual)
     for name in ("ex", "ey", "ez", "hx", "hy", "hz"):
         field = getattr(actual, name)
         assert not field.is_fully_replicated
@@ -93,4 +92,4 @@ def test_distributed_bulk_and_cpml_continuation(backend, axis):
     continued = sim.advance(
         state=first, num_steps=16, backend=backend, sharding=cfg, progress=False
     ).state
-    assert_state_close(actual, continued)
+    assert_sharded_state_close(actual, continued)

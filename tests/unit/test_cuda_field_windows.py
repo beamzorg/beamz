@@ -17,7 +17,7 @@ from beamz.simulation.cuda.runtime.native_sharding import (
     _ShardStepper,
 )
 from beamz.simulation.cuda.storage import _field_indices, _Rotation
-from tests.unit.test_cuda_runtime_contract import _program_and_state
+from tests.cuda_cases import program_and_state
 
 
 def _owner(contributions):
@@ -80,7 +80,7 @@ def test_rotated_cross_rank_dft_with_empty_owners_and_prior_integral(axes):
             np.testing.assert_array_equal(values, 0)
         shards.append(_Shard(rank, _owner(values), part, specs, scatter))
 
-    program, state, _ = _program_and_state(cpml=False)
+    program, state, _ = program_and_state(cpml=False)
     prior = np.arange(6, dtype=np.float32) + 10
     state = state._replace(
         dft_vec_re=prior, dft_vec_im=2 * prior, dft_weight_sum=np.array([4])

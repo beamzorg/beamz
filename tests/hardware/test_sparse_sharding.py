@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import os
-import subprocess
-import sys
-import textwrap
+from tests.cpu_devices import run_on_cpu_devices
 
 
 def test_sparse_monitor_and_source_updates_preserve_field_partitioning():
@@ -67,13 +64,4 @@ for shape in ((7, 32), (3, 7, 32)):
     np.testing.assert_array_equal(executable(placed[0]), expected)
     assert 'all-gather' not in executable.as_text().lower()
 """
-    environment = os.environ.copy()
-    environment["JAX_PLATFORMS"] = "cpu"
-    environment["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
-    subprocess.run(
-        [sys.executable, "-c", textwrap.dedent(code)],
-        env=environment,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+    run_on_cpu_devices(8, code, capture_output=True)

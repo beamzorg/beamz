@@ -1,4 +1,4 @@
-# BeamZ testing constitution
+# Testing BeamZ
 
 BeamZ tests are organized by the evidence they provide. Passing code coverage
 is useful engineering evidence, but it is not proof that a simulated physical
@@ -39,7 +39,8 @@ tests/
 │   └── regression/          # Named historical physics failures
 ├── differential/            # Solver-neutral cross-solver observables
 ├── hardware/                # CPU/GPU, precision, sharding, multi-device
-├── performance/             # Runtime, compilation, memory, scaling
+├── performance/             # Runners, records, timing and memory contracts
+├── release/                 # Checks reserved for release validation
 ├── docs/                    # Executed documentation and examples
 └── pdk/                     # External PDK-dependent cases
 ```
@@ -92,87 +93,38 @@ Hypothesis exercises randomized public-API and interpolation contracts, while
 fault-sensitivity tests demonstrate that representative missing-derivative and
 wrong-sign operator mutations are rejected by the numerical invariants.
 
-## Local gates
+## Running checks
 
-The pull-request gate includes the current `slow` simulations because they add
-less than a minute locally. Its main coverage job excludes external PDKs and
-hardware-specific work, while a parallel job runs the fake-CPU sharding
-contracts. Both jobs exclude tests explicitly marked `release`:
+The [pull-request workflow](../.github/workflows/tests.yml) includes slow
+CPU cases and runs the hardware directory in a separate CPU sharding job.
+Use the same selections locally with
 
 ```bash
 python -m pytest -m "not release and not pdk and not hardware"
-python -m pytest tests/hardware/ -m "not release"
+JAX_PLATFORMS=cpu python -m pytest tests/hardware/ -m "not release"
 ```
 
-Coverage runs include child Python processes through the `subprocess` patch in
-`pyproject.toml` (pytest-cov 7 or newer). The CUDA sharding CPU contracts use fresh
-processes to configure virtual JAX devices; their measurements are combined into
-the same coverage report used by the risk-weighted and changed-line gates.
+`make test` is the shorter local coverage check and omits slow cases.
+Use `python -m pytest tests/` for the full selection, including optional cases.
+The [release workflow](../.github/workflows/release-validation.yml) selects
+`release and not pdk`, including the packaged GDSFactory smoke case.
 
-Run a focused evidence class with, for example:
+[Performance runners](performance/README.md) are separate from pytest.
+Keep explicit GPU timing and capacity sweeps on a controlled host. CPU
+sharding cases use [run_on_cpu_devices](cpu_devices.py) to configure JAX
+before initialization in a fresh process. The coverage configuration includes
+child processes. CI combines selected sharding cases with the main coverage
+report, checks [global and subsystem floors](coverage_policy.json), and
+requires 85% coverage of changed lines.
 
-```bash
-python -m pytest -m invariant
-python -m pytest -m validation
-python -m pytest -m characterization
-```
+## What the results establish
 
-The full CPU suite remains:
-
-```bash
-python -m pytest tests/
-```
-
-Version tags cannot publish a release until `.github/workflows/release-validation.yml`
-passes. That reusable workflow is reserved for future high-resolution or
-long-duration tests explicitly marked `release`; there are no such tests yet.
-It can also be dispatched manually before creating a version tag:
-
-```bash
-python -m pytest tests/ -m "release and not pdk"
-```
-
-## Current verification boundary
-
-The pull-request gate now makes the following quantitative claims:
-
-- reference-normalized normal-incidence Fresnel power;
-- three-level second-order Yee-curl convergence;
-- plane-wave phase velocity, impedance, amplitude, direction, and polarization
-  against the discrete Yee relation in every 2D plane;
-- bounded CPML packet reflection in vacuum and a dielectric;
-- slab-waveguide effective index against the analytical dispersion equation;
-- straight-waveguide launch, reflection, transmission, reference-plane, and
-  resolution metrics;
-- reciprocal forward/reverse straight-waveguide transmission and low extracted
-  reflection with direction-correct 2D Yee modal bases; physical launch checks
-  for all four 2D directions in TM and TE, including unwanted power behind the
-  source, two downstream monitors, sponge/CPML, and grid/monitor variations;
-- directional derivatives for the available optimization primitives;
-- one-step lossless Yee time reversibility and mutation-sensitive
-  divergence-of-curl detection;
-- execution of all notebooks in reduced mode against an isolated built wheel.
-
-These claims are emitted as structured JSON. The pull-request gate enforces
-combined statement-and-branch coverage at 80%, changed-line coverage at 85%,
-and the risk-weighted floors in `tests/coverage_policy.json`: 87% for public
-configuration, 90.5% for the solver core, 77% for PIC analysis, and 93.5% for
-numerical kernels. The top-level public API also has an executable inventory:
-adding an export requires classifying it, and every public configuration object
-shares frozen-state and nested-immutability contracts. Available functional
-copy APIs are checked as well. The longer-term 90% global branch-inclusive
-target remains a target, not a current claim.
-
-The suite deliberately does **not** yet claim complete Mie scattering, cavity
-resonance/Q validation, end-to-end FDTD adjoints, external-solver consensus,
-CUDA parity, multi-GPU equivalence, or stable performance trends. Those require,
-respectively, closed-contour flux/TFSF support, calibrated long ringdowns,
-integrated adjoint execution, installed external adapters, real accelerators,
-and a controlled benchmark host. Their schemas and evidence directories are in
-place, but promoting them to validation requires the missing independent
-observable or execution environment. Large 3D sweeps, long-time CPML stability,
-and broad convergence/performance matrices belong in the release gate or
-controlled hardware runs rather than the pull-request gate.
+Numerical checks cover reference-normalized Fresnel power, Yee curl convergence,
+plane-wave propagation, CPML reflection, guided modes and transmission,
+reciprocity, energy and derivatives. Check the named tolerances and reported
+measurements for the specific grid, duration and backend before generalizing.
+Reduced notebooks check that the examples run against an installed wheel.
+Device parity, multi-GPU scaling and speedups require dedicated measurements.
 
 ## Dependency security
 

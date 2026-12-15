@@ -11,7 +11,7 @@ from beamz.simulation import _cuda_abi as abi
 from beamz.simulation.backend import CudaBackendUnavailable
 from beamz.simulation.cuda import mstep, runtime
 from beamz.simulation.cuda.storage import mstep_plan_inputs
-from tests.unit.test_cuda_runtime_contract import _program_and_state
+from tests.cuda_cases import program_and_state
 
 
 @pytest.mark.parametrize("cpml,monitor", [(False, False), (True, False), (True, True)])
@@ -20,7 +20,7 @@ from tests.unit.test_cuda_runtime_contract import _program_and_state
 def test_mstep_native_workspace_aliases_clocks_and_output_banks(
     monkeypatch, cpml, monitor, steps, bound_buffers, full_intermediates
 ):
-    program, state, context = _program_and_state(
+    program, state, context = program_and_state(
         cpml=cpml, monitor=monitor, shape=(17, 41, 57)
     )
     packed = runtime.pack_dft_monitors(program.monitors) if monitor else None
@@ -120,7 +120,7 @@ def test_mstep_native_workspace_aliases_clocks_and_output_banks(
 def test_mstep_fallback_preserves_clock_and_forces_capacity_schedule(
     monkeypatch, steps, core_cells
 ):
-    program, state, context = _program_and_state(cpml=False)
+    program, state, context = program_and_state(cpml=False)
     groups = (None,) * 9
     plan = mstep.build_mstep_plan(*mstep_plan_inputs(program, groups, None))
     plan = replace(plan, core_cells=core_cells)
@@ -156,7 +156,7 @@ def test_mstep_fallback_preserves_clock_and_forces_capacity_schedule(
 
 
 def test_mstep_rejects_non_float32_fields_before_lowering():
-    program, state, context = _program_and_state(cpml=False, shape=(17, 41, 57))
+    program, state, context = program_and_state(cpml=False, shape=(17, 41, 57))
     groups = (None,) * 9
     plan = mstep.build_mstep_plan(*mstep_plan_inputs(program, groups, None))
     state = state._replace(hx=state.hx.astype(jnp.bfloat16))

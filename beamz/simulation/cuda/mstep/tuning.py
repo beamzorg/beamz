@@ -48,10 +48,9 @@ _POLICY_KEYS = {
 }
 # (physical cells, canonical GCUPS, rotated GCUPS, additional startup seconds).
 # Compact monitor-block ordering; two fresh rounds at 256 steps, checked at
-# 4096 steps. Source: docs/reviews/cuda-schedule-space.json.gz, main-anchors
-# after restoring streamed field addressing; horizons are earlier profiles.
-# Archive at commit 5c389a04, linked from
-# docs/reviews/pr334-post-merge-validation-2026-10-17.md.
+# 4096 steps. The main-anchors samples follow the restoration of streamed
+# field addressing. For the original measurements see docs/performance.md.
+# https://github.com/beamzorg/beamz/blob/5c389a04b70b315dbd3d385aa09159d182810b05/docs/reviews/cuda-schedule-space.json.gz
 _LAYOUT_COSTS = (
     (8388608, 5.2982, 6.9365, 1.1399),
     (16777216, 5.3617, 6.8345, 1.8993),
@@ -141,7 +140,7 @@ def predict_layout(shape) -> dict[str, Any]:
     32x8 has no established benefit after repairing the narrow-x layout.
 
     Runtime selection separately checks device and supported workload scope.
-    See docs/reviews/cuda-layout-prediction-2026-09-18.md for evidence and limits.
+    See the layout study linked from docs/performance.md for evidence and limits.
     """
     try:
         shape = tuple(operator.index(n) for n in shape)

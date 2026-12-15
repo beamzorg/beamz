@@ -1,6 +1,5 @@
 """Mode-source layout conversion must not retain extra full field shards."""
 
-from argparse import Namespace
 from dataclasses import replace
 
 import jax
@@ -9,7 +8,7 @@ import pytest
 from beamz.simulation import observe, sharding
 from beamz.simulation.backend import cuda_backend_status
 from beamz.simulation.execute import build_scan, initial_program_state
-from scripts.cuda_workload import build_simulation
+from tests.performance.cuda_workload import build_simulation
 
 
 def test_sharded_mode_source_workspace_is_smaller_than_one_field(monkeypatch):
@@ -19,16 +18,7 @@ def test_sharded_mode_source_workspace_is_smaller_than_one_field(monkeypatch):
     monkeypatch.setenv("BEAMZ_CUDA_MEMORY_POLICY", "capacity")
     with jax.default_device(jax.devices("cpu")[0]):
         sim = build_simulation(
-            Namespace(
-                shape=(512, 128, 256),
-                steps=32,
-                pml=12,
-                monitors=2,
-                frequencies=101,
-                material="binary",
-                source="mode",
-                monitor_type="mode",
-            )
+            (512, 128, 256), 32, frequencies=101, monitor_type="mode"
         )
         program = sim.compile(
             num_steps=32,

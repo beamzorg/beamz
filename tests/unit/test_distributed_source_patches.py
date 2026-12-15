@@ -1,9 +1,6 @@
 """Local patch injection preserves overlapping and partition-crossing sources."""
 
-import os
-import subprocess
-import sys
-import textwrap
+from tests.cpu_devices import run_on_cpu_devices
 
 
 def test_local_source_patches_match_global_updates_on_every_axis():
@@ -45,14 +42,4 @@ for axis in range(3):
         np.testing.assert_array_equal(result, expected)
         assert len(result.sharding.device_set) == 2
 """
-    subprocess.run(
-        [sys.executable, "-c", textwrap.dedent(code)],
-        env={
-            **os.environ,
-            "JAX_PLATFORMS": "cpu",
-            "XLA_FLAGS": "--xla_force_host_platform_device_count=2",
-        },
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+    run_on_cpu_devices(2, code, capture_output=True)

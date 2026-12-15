@@ -20,7 +20,8 @@ def test_cuda_streamed_outperforms_origin_main_on_rtx3090(tmp_path):
     completed = subprocess.run(
         (
             sys.executable,
-            "scripts/benchmark_rtx3090_cuda.py",
+            "-m",
+            "tests.performance.benchmark_rtx3090_cuda",
             "--output-dir",
             str(tmp_path),
         ),

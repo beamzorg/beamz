@@ -11,9 +11,15 @@ import pytest
 import beamz as bz
 import beamz.simulation.execute as execute_runtime
 from beamz.design import MaterialGrid
-from beamz.design.raster import Grid, Material, Scene, rasterize
 from beamz.simulation.backend import cuda_backend_status
 from beamz.simulation.execute import build_scan, initial_program_state
+from tests.cuda_cases import (
+    assert_cuda_state_close,
+    copy_state,
+    feature_simulation,
+    nonuniform_simulation,
+)
+from tests.performance.cuda_workload import build_simulation
 from tests.performance.h100_workloads import H100Workload
 
 STATUS = cuda_backend_status()
@@ -31,9 +37,6 @@ def test_streamed_padded_fields_preserve_logical_state(
     padding, fusion, material, tile, monkeypatch
 ):
     """Odd extents, 12-cell CPML, source/DFT and odd/even continuation parity."""
-    from argparse import Namespace
-
-    from scripts.cuda_workload import build_simulation
 
     monkeypatch.setenv("BEAMZ_CUDA_FIELD_PADDING", padding)
     monkeypatch.setenv("BEAMZ_CUDA_TEMPORAL_STEPS", "1")
@@ -43,18 +46,7 @@ def test_streamed_padded_fields_preserve_logical_state(
         "BEAMZ_CUDA_CPML_SHELL_TILE",
         {"32x8x8": "64x4", "64x4x8": "32x8", "32x4x8": "32x4"}[tile],
     )
-    simulation = build_simulation(
-        Namespace(
-            shape=(37, 49, 65),
-            steps=33,
-            pml=12,
-            monitors=2,
-            frequencies=3,
-            material=material,
-            source="mode",
-            monitor_type="field",
-        )
-    )
+    simulation = build_simulation((37, 49, 65), 33, material=material)
     program = simulation.compile(backend="jax")
     state = initial_program_state(program, t=0, current_step=0, monitor_steps=33)
     rng = np.random.default_rng(20260918)
@@ -65,15 +57,15 @@ def test_streamed_padded_fields_preserve_logical_state(
         }
     )
     reference = simulation.advance(
-        state=_copy_state(state), num_steps=33, backend="jax"
+        state=copy_state(state), num_steps=33, backend="jax"
     ).state
     first = simulation.advance(
-        state=_copy_state(state), num_steps=17, backend="cuda_streamed"
+        state=copy_state(state), num_steps=17, backend="cuda_streamed"
     ).state
     actual = simulation.advance(
         state=first, num_steps=16, backend="cuda_streamed"
     ).state
-    _assert_state_close(reference, actual)
+    assert_cuda_state_close(reference, actual)
     assert tuple(actual.ex.shape) == tuple(state.ex.shape)
 
 
@@ -89,10 +81,8 @@ def test_streamed_padded_fields_preserve_logical_state(
 def test_streamed_temporal_pair_full_state_and_continuation(
     steps, padding, material, tile, monkeypatch
 ):
-    from argparse import Namespace
 
     from beamz.simulation.cuda import runtime
-    from scripts.cuda_workload import build_simulation
 
     monkeypatch.setenv("BEAMZ_CUDA_FIELD_PADDING", padding)
     monkeypatch.setenv("BEAMZ_CUDA_TEMPORAL_STEPS", "2")
@@ -118,18 +108,7 @@ def test_streamed_temporal_pair_full_state_and_continuation(
         return plan
 
     monkeypatch.setattr(runtime, "_native_schedule_plan", record)
-    simulation = build_simulation(
-        Namespace(
-            shape=(61, 73, 97),
-            steps=33,
-            pml=12,
-            monitors=2,
-            frequencies=3,
-            material=material,
-            source="mode",
-            monitor_type="field",
-        )
-    )
+    simulation = build_simulation((61, 73, 97), 33, material=material)
     if steps == 5:
         # Coincident mode slabs straddle the 12-cell CPML/core coupling band.
         source = simulation.sources[0]
@@ -145,12 +124,12 @@ def test_streamed_temporal_pair_full_state_and_continuation(
         }
     )
     reference = simulation.advance(
-        state=_copy_state(state), num_steps=steps, backend="jax"
+        state=copy_state(state), num_steps=steps, backend="jax"
     ).state
     actual = simulation.advance(
-        state=_copy_state(state), num_steps=steps, backend="cuda_streamed"
+        state=copy_state(state), num_steps=steps, backend="cuda_streamed"
     ).state
-    _assert_state_close(reference, actual)
+    assert_cuda_state_close(reference, actual)
     assert any(plan.temporal_steps == 2 for plan in plans)
     if steps < 33:
         reference = simulation.advance(
@@ -159,17 +138,15 @@ def test_streamed_temporal_pair_full_state_and_continuation(
         actual = simulation.advance(
             state=actual, num_steps=33 - steps, backend="cuda_streamed"
         ).state
-        _assert_state_close(reference, actual)
+        assert_cuda_state_close(reference, actual)
 
 
 @pytest.mark.parametrize("io", ["none", "source", "mode_monitor"])
 @pytest.mark.parametrize("pair_tile", ["16x8x16", "single"])
 def test_streamed_temporal_pair_io_variants(io, pair_tile, monkeypatch):
     """Exercise both FFI arities and six-component mode-monitor gathering."""
-    from argparse import Namespace
 
     from beamz.simulation.cuda import runtime
-    from scripts.cuda_workload import build_simulation
 
     monkeypatch.setenv("BEAMZ_CUDA_FIELD_PADDING", "32x8")
     monkeypatch.setenv("BEAMZ_CUDA_TEMPORAL_STEPS", "2")
@@ -183,18 +160,7 @@ def test_streamed_temporal_pair_io_variants(io, pair_tile, monkeypatch):
         return plan
 
     monkeypatch.setattr(runtime, "_native_schedule_plan", record)
-    simulation = build_simulation(
-        Namespace(
-            shape=(48, 56, 80),
-            steps=6,
-            pml=12,
-            monitors=2,
-            frequencies=3,
-            material="binary",
-            source="mode",
-            monitor_type="mode",
-        )
-    )
+    simulation = build_simulation((48, 56, 80), 6, monitor_type="mode")
     if io != "mode_monitor":
         simulation = simulation.updated_copy(monitors=())
     if io == "none":
@@ -209,12 +175,12 @@ def test_streamed_temporal_pair_io_variants(io, pair_tile, monkeypatch):
         }
     )
     reference = simulation.advance(
-        state=_copy_state(state), num_steps=6, backend="jax"
+        state=copy_state(state), num_steps=6, backend="jax"
     ).state
     actual = simulation.advance(
-        state=_copy_state(state), num_steps=6, backend="cuda_streamed"
+        state=copy_state(state), num_steps=6, backend="cuda_streamed"
     ).state
-    _assert_state_close(reference, actual)
+    assert_cuda_state_close(reference, actual)
     assert any(plan.temporal_steps == 2 for plan in plans)
 
 
@@ -226,9 +192,6 @@ def test_cpml_shell_tiles_rotated_sources(
     shell_tile, axis, fusion, temporal_steps, material, monkeypatch
 ):
     """Odd tails, all source normals, shell intersections and continuation."""
-    from argparse import Namespace
-
-    from scripts.cuda_workload import build_simulation
 
     monkeypatch.setenv("BEAMZ_CUDA_FIELD_PADDING", "none")
     monkeypatch.setenv("BEAMZ_CUDA_TEMPORAL_STEPS", temporal_steps)
@@ -236,16 +199,10 @@ def test_cpml_shell_tiles_rotated_sources(
     monkeypatch.setenv("BEAMZ_CUDA_CPML_TILE", "auto")
     monkeypatch.setenv("BEAMZ_CUDA_CPML_SHELL_TILE", shell_tile)
     simulation = build_simulation(
-        Namespace(
-            shape=(37, 49, 65),
-            steps=65,
-            pml=12,
-            monitors=2,
-            frequencies=3,
-            material=material,
-            source="mode",
-            monitor_type="mode" if material == "binary" else "field",
-        )
+        (37, 49, 65),
+        65,
+        material=material,
+        monitor_type="mode" if material == "binary" else "field",
     )
     order = {"x": (0, 1, 2), "y": (2, 0, 1), "z": (1, 2, 0)}[axis]
 
@@ -291,10 +248,10 @@ def test_cpml_shell_tiles_rotated_sources(
         }
     )
     reference = simulation.advance(
-        state=_copy_state(state), num_steps=65, backend="jax"
+        state=copy_state(state), num_steps=65, backend="jax"
     ).state
     first = simulation.advance(
-        state=_copy_state(state), num_steps=32, backend="cuda_streamed"
+        state=copy_state(state), num_steps=32, backend="cuda_streamed"
     ).state
     actual = simulation.advance(
         state=first, num_steps=33, backend="cuda_streamed"
@@ -302,7 +259,7 @@ def test_cpml_shell_tiles_rotated_sources(
     # With 65 steps and coincident sources, the original tile also differs from
     # JAX by about two ppm of a leaf's peak near cancellation zeros. Retain a
     # three-ppm absolute scale here, and separately require exact tile parity.
-    _assert_state_close(reference, actual, dynamic_atol_scale=3e-6)
+    assert_cuda_state_close(reference, actual, dynamic_atol_scale=3e-6)
     for expected, observed in zip(
         jax.tree_util.tree_leaves(reference),
         jax.tree_util.tree_leaves(actual),
@@ -315,7 +272,7 @@ def test_cpml_shell_tiles_rotated_sources(
     if shell_tile != "64x4":
         monkeypatch.setenv("BEAMZ_CUDA_CPML_SHELL_TILE", "64x4")
         baseline = simulation.advance(
-            state=_copy_state(state), num_steps=32, backend="cuda_streamed"
+            state=copy_state(state), num_steps=32, backend="cuda_streamed"
         ).state
         baseline = simulation.advance(
             state=baseline, num_steps=33, backend="cuda_streamed"
@@ -366,213 +323,6 @@ def _simulation_and_seed(
     return simulation, state._replace(**fields)
 
 
-def _copy_state(state):
-    return jax.tree_util.tree_map(lambda value: np.array(value, copy=True), state)
-
-
-def _nonuniform_simulation(*, metric_kind: str, cpml: bool):
-    if metric_kind == "axis_uniform":
-        grid = Grid.from_spacing((18, 14, 12), (80e-9, 100e-9, 120e-9))
-    else:
-
-        def graded_edges(count, base, growth):
-            widths = base * np.linspace(1.0, growth, count, dtype=np.float64)
-            return np.concatenate(([0.0], np.cumsum(widths)))
-
-        grid = Grid(
-            graded_edges(18, 72e-9, 1.22),
-            graded_edges(14, 88e-9, 1.18),
-            graded_edges(12, 104e-9, 1.15),
-        )
-    material_grid = MaterialGrid.from_raster_result(
-        rasterize(Scene((Material(epsilon_r=2.25),)), grid), dimensions=3
-    )
-    boundaries = (
-        [bz.PML(thickness=240e-9, formulation="cpml")]
-        if cpml
-        else [bz.PEC(edges="all")]
-    )
-    simulation = bz.Simulation(
-        material_grid=material_grid,
-        boundaries=boundaries,
-        time=np.arange(16, dtype=np.float64) * 4e-17,
-    )
-    state = simulation.initial_state()
-    rng = np.random.default_rng(20260812)
-    return simulation, state._replace(
-        **{
-            name: rng.normal(size=np.asarray(getattr(state, name)).shape).astype(
-                np.float32
-            )
-            * 1e-5
-            for name in ("ex", "ey", "ez", "hx", "hy", "hz")
-        }
-    )
-
-
-def _assert_state_close(reference, actual, *, dynamic_atol_scale=1e-6):
-    reference_leaves = jax.tree_util.tree_leaves(reference)
-    actual_leaves = jax.tree_util.tree_leaves(actual)
-    assert len(reference_leaves) == len(actual_leaves)
-    for expected, observed in zip(reference_leaves, actual_leaves, strict=True):
-        expected = np.asarray(expected)
-        observed = np.asarray(observed)
-        if np.issubdtype(expected.dtype, np.inexact):
-            # CPML memories span roughly five orders of magnitude. Near-zero
-            # elements can differ by a few float32 ULPs even when the complete
-            # recurrence agrees to sub-ppm scale, so keep the strict relative
-            # check and derive an absolute floor from the leaf's dynamic range.
-            scale = float(np.max(np.abs(expected), initial=0.0))
-            np.testing.assert_allclose(
-                observed,
-                expected,
-                rtol=3e-5,
-                atol=max(3e-6, dynamic_atol_scale * scale),
-            )
-        else:
-            np.testing.assert_array_equal(observed, expected)
-
-
-def _feature_simulation(profile: str):
-    shape = (16, 18, 24)
-    resolution = 80e-9
-    timesteps = 24
-    dt = 0.9 * resolution / (bz.LIGHT_SPEED * np.sqrt(3.0))
-    permittivity = np.ones(shape, dtype=np.float32)
-    permittivity[5:11, 6:12, :] = np.float32(2.25)
-    conductivity = np.float32(0.0)
-    boundaries = [bz.PEC(edges="all")]
-    if profile == "conductive":
-        conductivity_grid = np.zeros(shape, dtype=np.float32)
-        conductivity_grid[4:12, 5:13, :] = np.float32(2.5e3)
-        conductivity = conductivity_grid
-    elif profile == "sponge":
-        boundaries = [
-            bz.PML(edges="all", thickness=3 * resolution, formulation="sponge")
-        ]
-    elif profile == "mixed_faces":
-        boundaries = [
-            bz.PML(
-                edges=("left", "right"),
-                thickness=3 * resolution,
-                formulation="sponge",
-            ),
-            bz.PEC(edges=("front", "back", "bottom", "top")),
-        ]
-    elif profile in {"asymmetric_cpml", "cpml_multiple_monitors"}:
-        boundaries = [
-            bz.PML(
-                edges=("back", "top", "left")
-                if profile == "asymmetric_cpml"
-                else "all",
-                thickness=3 * resolution,
-                formulation="cpml",
-            ),
-        ]
-        if profile == "asymmetric_cpml":
-            boundaries.append(bz.PEC(edges=("front", "bottom", "right")))
-    material_grid = MaterialGrid(
-        permittivity=permittivity,
-        conductivity=conductivity,
-        permeability=np.float32(1.0),
-        resolution=resolution,
-        shape=shape,
-    )
-    time = np.arange(timesteps, dtype=np.float64) * dt
-    size_xyz = (shape[2] * resolution, shape[1] * resolution, shape[0] * resolution)
-    waveform = np.sin(np.linspace(0.0, 3.0 * np.pi, timesteps)).astype(np.float32)
-    sources = []
-    if profile in {
-        "multiple_sources",
-        "overlapping_sources",
-        "multiple_monitors",
-        "cpml_multiple_monitors",
-        "scheduled_windowed_monitor",
-    }:
-        sources = [
-            bz.GaussianSource(
-                position=(fraction * size_xyz[0], 0.5 * size_xyz[1], 0.5 * size_xyz[2]),
-                width=2.5 * resolution,
-                signal=waveform if index == 0 else 0.6 * waveform,
-            )
-            for index, fraction in enumerate(
-                (0.38, 0.38) if profile == "overlapping_sources" else (0.3, 0.45)
-            )
-        ]
-    elif profile == "h_source":
-        probe = bz.Simulation(material_grid=material_grid, time=time)
-        target_shape = tuple(probe.initial_state().hz.shape)
-        source_index = (
-            slice(target_shape[0] // 2, target_shape[0] // 2 + 1),
-            slice(3, target_shape[1] - 3),
-            slice(4, target_shape[2] - 4),
-        )
-        source_shape = tuple(key.stop - key.start for key in source_index)
-        sources = [
-            bz.CustomSource(
-                component="Hz",
-                timing="h",
-                index=source_index,
-                coeff=np.full(source_shape, 1e-4, dtype=np.float32),
-                waveform=waveform,
-                target_shape=target_shape,
-            )
-        ]
-    elif profile == "gaussian_beam":
-        carrier = 200e12
-        sources = [
-            bz.GaussianBeamSource(
-                center=(
-                    0.5 * size_xyz[0],
-                    0.5 * size_xyz[1],
-                    0.75 * size_xyz[2],
-                ),
-                size=(8 * resolution, 8 * resolution, 0.0),
-                source_time=bz.GaussianPulse(
-                    freq0=carrier,
-                    fwidth=carrier,
-                    offset=0.5,
-                    remove_dc_component=False,
-                ),
-                direction="-z",
-                angle_theta=np.deg2rad(14.5),
-                angle_phi=np.pi,
-                pol_angle=np.pi / 2.0,
-                waist_radius=2.5 * resolution,
-                wavelength=bz.LIGHT_SPEED / carrier,
-            )
-        ]
-    monitors = []
-    if profile in {
-        "multiple_monitors",
-        "cpml_multiple_monitors",
-        "scheduled_windowed_monitor",
-    }:
-        positions = (
-            (0.65, 0.78)
-            if profile in {"multiple_monitors", "cpml_multiple_monitors"}
-            else (0.72,)
-        )
-        monitors = [
-            bz.FieldMonitor(
-                center=(fraction * size_xyz[0], 0.5 * size_xyz[1], 0.5 * size_xyz[2]),
-                size=(0.0, 0.5 * size_xyz[1], 0.5 * size_xyz[2]),
-                freqs=np.asarray((190e12, 195e12)),
-                fields=("Ey", "Ez", "Hy", "Hz"),
-                interval=3 if profile == "scheduled_windowed_monitor" else 1,
-                name=f"plane_{index}",
-            )
-            for index, fraction in enumerate(positions)
-        ]
-    return bz.Simulation(
-        material_grid=material_grid,
-        boundaries=boundaries,
-        sources=sources,
-        monitors=monitors,
-        time=time,
-    )
-
-
 def _feature_program_state(simulation, backend: str, profile: str, state):
     program = simulation.compile(num_steps=simulation.num_steps, backend=backend)
     if profile == "scheduled_windowed_monitor":
@@ -603,7 +353,7 @@ def _feature_program_state(simulation, backend: str, profile: str, state):
     ],
 )
 def test_streamed_cuda_matches_jax_for_extended_feature_envelope(profile):
-    simulation = _feature_simulation(profile)
+    simulation = feature_simulation(profile)
     reference_program = simulation.compile(backend="jax")
     state = initial_program_state(
         reference_program,
@@ -622,15 +372,15 @@ def test_streamed_cuda_matches_jax_for_extended_feature_envelope(profile):
         }
     )
 
-    reference = _feature_program_state(simulation, "jax", profile, _copy_state(state))
+    reference = _feature_program_state(simulation, "jax", profile, copy_state(state))
     actual = _feature_program_state(
-        simulation, "cuda_streamed", profile, _copy_state(state)
+        simulation, "cuda_streamed", profile, copy_state(state)
     )
 
     # Mixed CPML/PEC intersections accumulate a slightly larger, still sub-2-ppm
     # absolute error in packed recurrence leaves after the field is constrained.
     # This remains tight enough to catch a skipped edge recurrence (>8 ppm here).
-    _assert_state_close(
+    assert_cuda_state_close(
         reference,
         actual,
         dynamic_atol_scale=1.5e-6 if profile == "asymmetric_cpml" else 1e-6,
@@ -641,15 +391,15 @@ def test_streamed_cuda_matches_jax_for_extended_feature_envelope(profile):
 def test_streamed_cuda_matches_jax_complete_state(cpml):
     simulation, state = _simulation_and_seed(cpml=cpml)
     reference = simulation.advance(
-        state=_copy_state(state), num_steps=simulation.num_steps, backend="jax"
+        state=copy_state(state), num_steps=simulation.num_steps, backend="jax"
     ).state
     actual = simulation.advance(
-        state=_copy_state(state),
+        state=copy_state(state),
         num_steps=simulation.num_steps,
         backend="cuda_streamed",
     ).state
 
-    _assert_state_close(reference, actual)
+    assert_cuda_state_close(reference, actual)
 
 
 @pytest.mark.parametrize("material", ["binary", "smooth", "scalar", "lossy"])
@@ -658,23 +408,15 @@ def test_streamed_cuda_realistic_sources_and_cpml_match_jax(
     material, fusion, monkeypatch
 ):
     """Exercise dense/scalar/codebook CPML, batched H/E sources and large DFTs."""
-    from argparse import Namespace
-
-    from scripts.cuda_workload import build_simulation
 
     monkeypatch.setenv("BEAMZ_CUDA_CPML_CORE_FUSION", fusion)
     simulation = build_simulation(
-        Namespace(
-            shape=(32, 192, 192)
-            if material == "binary" and fusion == "0"
-            else (24, 32, 48),
-            steps=33,
-            pml=4,
-            monitors=2,
-            frequencies=5,
-            material=material,
-            source="gaussian" if material in {"scalar", "lossy"} else "mode",
-        )
+        (32, 192, 192) if material == "binary" and fusion == "0" else (24, 32, 48),
+        33,
+        pml=4,
+        frequencies=5,
+        material=material,
+        source="gaussian" if material in {"scalar", "lossy"} else "mode",
     )
     from types import SimpleNamespace
 
@@ -702,16 +444,16 @@ def test_streamed_cuda_realistic_sources_and_cpml_match_jax(
         }
     )
     reference = simulation.advance(
-        state=_copy_state(state),
+        state=copy_state(state),
         num_steps=33,
         backend="jax",
     ).state
     actual = simulation.advance(
-        state=_copy_state(state),
+        state=copy_state(state),
         num_steps=33,
         backend="cuda_streamed",
     ).state
-    _assert_state_close(reference, actual)
+    assert_cuda_state_close(reference, actual)
 
 
 @pytest.mark.parametrize("fusion", ["0", "1"])
@@ -738,14 +480,14 @@ def test_streamed_cuda_overlapping_h_sources_cross_cpml_core_boundary(
             )
     simulation = simulation.updated_copy(sources=sources)
     reference = simulation.advance(
-        state=_copy_state(state), num_steps=simulation.num_steps, backend="jax"
+        state=copy_state(state), num_steps=simulation.num_steps, backend="jax"
     ).state
     actual = simulation.advance(
-        state=_copy_state(state),
+        state=copy_state(state),
         num_steps=simulation.num_steps,
         backend="cuda_streamed",
     ).state
-    _assert_state_close(reference, actual)
+    assert_cuda_state_close(reference, actual)
 
 
 @pytest.mark.parametrize("cpml", [False, True], ids=["pec_graph", "cpml_graph"])
@@ -757,15 +499,15 @@ def test_streamed_cuda_owns_source_free_constraints(cpml):
         heterogeneous=False,
     )
     reference = simulation.advance(
-        state=_copy_state(state), num_steps=simulation.num_steps, backend="jax"
+        state=copy_state(state), num_steps=simulation.num_steps, backend="jax"
     ).state
     actual = simulation.advance(
-        state=_copy_state(state),
+        state=copy_state(state),
         num_steps=simulation.num_steps,
         backend="cuda_streamed",
     ).state
 
-    _assert_state_close(reference, actual)
+    assert_cuda_state_close(reference, actual)
 
 
 @pytest.mark.parametrize("num_steps", [4, 5, 6, 7, 8])
@@ -777,13 +519,13 @@ def test_streamed_cuda_fused_workspace_and_tails_match_jax(num_steps):
         heterogeneous=False,
     )
     reference = simulation.advance(
-        state=_copy_state(state), num_steps=num_steps, backend="jax"
+        state=copy_state(state), num_steps=num_steps, backend="jax"
     ).state
     actual = simulation.advance(
-        state=_copy_state(state), num_steps=num_steps, backend="cuda_streamed"
+        state=copy_state(state), num_steps=num_steps, backend="cuda_streamed"
     ).state
 
-    _assert_state_close(reference, actual)
+    assert_cuda_state_close(reference, actual)
 
 
 def test_streamed_cuda_graphs_one_packed_cpml_source():
@@ -794,15 +536,15 @@ def test_streamed_cuda_graphs_one_packed_cpml_source():
         heterogeneous=True,
     )
     reference = simulation.advance(
-        state=_copy_state(state), num_steps=simulation.num_steps, backend="jax"
+        state=copy_state(state), num_steps=simulation.num_steps, backend="jax"
     ).state
     actual = simulation.advance(
-        state=_copy_state(state),
+        state=copy_state(state),
         num_steps=simulation.num_steps,
         backend="cuda_streamed",
     ).state
 
-    _assert_state_close(reference, actual)
+    assert_cuda_state_close(reference, actual)
 
 
 def test_streamed_cuda_source_graph_continues_from_nonzero_step():
@@ -813,16 +555,16 @@ def test_streamed_cuda_source_graph_continues_from_nonzero_step():
         heterogeneous=True,
     )
     prefix = simulation.advance(
-        state=_copy_state(state), num_steps=7, backend="jax"
+        state=copy_state(state), num_steps=7, backend="jax"
     ).state
     reference = simulation.advance(
-        state=_copy_state(prefix), num_steps=25, backend="jax"
+        state=copy_state(prefix), num_steps=25, backend="jax"
     ).state
     actual = simulation.advance(
-        state=_copy_state(prefix), num_steps=25, backend="cuda_streamed"
+        state=copy_state(prefix), num_steps=25, backend="cuda_streamed"
     ).state
 
-    _assert_state_close(reference, actual)
+    assert_cuda_state_close(reference, actual)
 
 
 @pytest.mark.parametrize(
@@ -845,11 +587,11 @@ def test_streamed_cuda_bounded_graph_replay_preserves_native_result(
     )
     program = simulation.compile(num_steps=timesteps, backend="cuda_streamed")
     monkeypatch.setattr(execute_runtime, "CUDA_GRAPH_MAX_STEPS", timesteps)
-    reference = build_scan(program)(_copy_state(state), program.coefficients)
+    reference = build_scan(program)(copy_state(state), program.coefficients)
     monkeypatch.setattr(execute_runtime, "CUDA_GRAPH_MAX_STEPS", 256)
-    actual = build_scan(program)(_copy_state(state), program.coefficients)
+    actual = build_scan(program)(copy_state(state), program.coefficients)
 
-    _assert_state_close(reference, actual)
+    assert_cuda_state_close(reference, actual)
     if monitor:
         # Graph boundaries must not introduce a second float32 clock rounding.
         np.testing.assert_array_equal(actual.dft_vec_re, reference.dft_vec_re)
@@ -866,10 +608,10 @@ def test_streamed_cuda_continuation_preserves_absolute_dft_clock():
         t=np.asarray(simulation.time[0] + start_step * simulation.dt, dtype=np.float32),
     )
     reference = simulation.advance(
-        state=_copy_state(state), num_steps=771, backend="cuda_streamed"
+        state=copy_state(state), num_steps=771, backend="cuda_streamed"
     ).state
     reference_program = simulation.compile(num_steps=771, backend="cuda_streamed")
-    actual = _copy_state(state)
+    actual = copy_state(state)
     for _ in range(3):
         actual = simulation.advance(
             state=actual, num_steps=257, backend="cuda_streamed"
@@ -877,7 +619,7 @@ def test_streamed_cuda_continuation_preserves_absolute_dft_clock():
     continued_program = simulation.compile(num_steps=257, backend="cuda_streamed")
     assert continued_program.coefficients is reference_program.coefficients
     assert continued_program.boundary is reference_program.boundary
-    _assert_state_close(reference, actual)
+    assert_cuda_state_close(reference, actual)
     np.testing.assert_array_equal(actual.dft_vec_re, reference.dft_vec_re)
     np.testing.assert_array_equal(actual.dft_vec_im, reference.dft_vec_im)
 
@@ -885,18 +627,18 @@ def test_streamed_cuda_continuation_preserves_absolute_dft_clock():
 @pytest.mark.parametrize("metric_kind", ["axis_uniform", "rectilinear"])
 @pytest.mark.parametrize("cpml", [False, True], ids=["pec", "cpml"])
 def test_streamed_cuda_matches_jax_on_nonuniform_grids(metric_kind, cpml):
-    simulation, state = _nonuniform_simulation(metric_kind=metric_kind, cpml=cpml)
+    simulation, state = nonuniform_simulation(metric_kind=metric_kind, cpml=cpml)
     reference = simulation.advance(
-        state=_copy_state(state), num_steps=simulation.num_steps, backend="jax"
+        state=copy_state(state), num_steps=simulation.num_steps, backend="jax"
     ).state
     actual = simulation.advance(
-        state=_copy_state(state),
+        state=copy_state(state),
         num_steps=simulation.num_steps,
         backend="cuda_streamed",
     ).state
 
     assert simulation.compile(backend="cuda_streamed").config.metric_kind == metric_kind
-    _assert_state_close(reference, actual)
+    assert_cuda_state_close(reference, actual)
 
 
 @pytest.mark.parametrize("frequencies", [3, 101])
@@ -906,26 +648,13 @@ def test_temporal_pair_dft_windows_and_intervals(
     interval, normalization, pair_tile, frequencies, monkeypatch
 ):
     """Two observations, masked components, inactive windows and an odd tail."""
-    from argparse import Namespace
 
     from beamz.simulation import _cuda_abi as abi
-    from scripts.cuda_workload import build_simulation
 
     monkeypatch.setenv("BEAMZ_CUDA_TEMPORAL_STEPS", "2")
     monkeypatch.setenv("BEAMZ_CUDA_PAIR_TILE", pair_tile)
     monkeypatch.setenv("BEAMZ_CUDA_CPML_CORE_FUSION", "1")
-    simulation = build_simulation(
-        Namespace(
-            shape=(61, 73, 97),
-            steps=65,
-            pml=12,
-            monitors=2,
-            frequencies=frequencies,
-            material="binary",
-            source="mode",
-            monitor_type="field",
-        )
-    )
+    simulation = build_simulation((61, 73, 97), 65, frequencies=frequencies)
     first, second = simulation.monitors
     second = second.updated_copy(
         size=(first.size[1] * 0.5, 0, first.size[2] * 0.75),
@@ -1009,9 +738,6 @@ def test_temporally_blocked_cpml_seeded_state(
     steps, shape, padding, material, cpml_tile, monkeypatch
 ):
     """Frozen-psi halos, staggered edges, bank parity and continued runs."""
-    from argparse import Namespace
-
-    from scripts.cuda_workload import build_simulation
 
     spatial = cpml_tile.startswith("spatial")
     depth = "1" if cpml_tile == "spatial_single" else "2"
@@ -1022,18 +748,7 @@ def test_temporally_blocked_cpml_seeded_state(
     monkeypatch.setenv("BEAMZ_CUDA_TEMPORAL_STEPS", depth)
     monkeypatch.setenv("BEAMZ_CUDA_CPML_TEMPORAL", "0" if spatial else "1")
     monkeypatch.setenv("BEAMZ_CUDA_FIELD_PADDING", padding)
-    simulation = build_simulation(
-        Namespace(
-            shape=shape,
-            steps=35,
-            pml=12,
-            monitors=2,
-            frequencies=3,
-            material=material,
-            source="mode",
-            monitor_type="field",
-        )
-    )
+    simulation = build_simulation(shape, 35, material=material)
     program = simulation.compile(backend="jax")
     state = initial_program_state(program, t=0, current_step=0, monitor_steps=35)
     rng = np.random.default_rng(20260918)
@@ -1051,16 +766,16 @@ def test_temporally_blocked_cpml_seeded_state(
         },
     )
     expected = simulation.advance(
-        state=_copy_state(state), num_steps=steps, backend="jax"
+        state=copy_state(state), num_steps=steps, backend="jax"
     ).state
     actual = simulation.advance(
-        state=_copy_state(state), num_steps=steps, backend="cuda_streamed"
+        state=copy_state(state), num_steps=steps, backend="cuda_streamed"
     ).state
     assert all(
         str(p.dtype) == "float32"
         for p in (*actual.cpml_psi_h_terms, *actual.cpml_psi_e_terms)
     )
-    _assert_state_close(expected, actual, dynamic_atol_scale=3e-6)
+    assert_cuda_state_close(expected, actual, dynamic_atol_scale=3e-6)
     # CUDA schedules share explicit derivative rounding and multiply/FMA order.
     # Unlike the independent JAX comparison, schedule parity must be exact,
     # including chronological monitor accumulation.
@@ -1069,7 +784,7 @@ def test_temporally_blocked_cpml_seeded_state(
     monkeypatch.setenv("BEAMZ_CUDA_TEMPORAL_STEPS", "1")
     monkeypatch.setenv("BEAMZ_CUDA_CPML_CORE_FUSION", "0")
     ordinary = simulation.advance(
-        state=_copy_state(state), num_steps=steps, backend="cuda_streamed"
+        state=copy_state(state), num_steps=steps, backend="cuda_streamed"
     ).state
     for ref, result in zip(
         jax.tree_util.tree_leaves(ordinary),
@@ -1086,7 +801,7 @@ def test_temporally_blocked_cpml_seeded_state(
     actual = simulation.advance(
         state=actual, num_steps=35 - steps, backend="cuda_streamed"
     ).state
-    _assert_state_close(expected, actual, dynamic_atol_scale=3e-6)
+    assert_cuda_state_close(expected, actual, dynamic_atol_scale=3e-6)
 
 
 @pytest.mark.parametrize("shell_tile", ["64x4", "32x8", "32x4"])
@@ -1097,27 +812,13 @@ def test_narrow_cpml_queue_matches_fused_state(
     width, material, shell_tile, monkeypatch
 ):
     """Short contiguous interiors and partial thread rows retain exact ownership."""
-    from argparse import Namespace
-
-    from scripts.cuda_workload import build_simulation
 
     monkeypatch.setenv("BEAMZ_CUDA_FIELD_PADDING", "none")
     monkeypatch.setenv("BEAMZ_CUDA_TEMPORAL_STEPS", "1")
     monkeypatch.setenv("BEAMZ_CUDA_CPML_TEMPORAL", "0")
     monkeypatch.setenv("BEAMZ_CUDA_CPML_SPATIAL", "0")
     monkeypatch.setenv("BEAMZ_CUDA_CPML_SHELL_TILE", shell_tile)
-    simulation = build_simulation(
-        Namespace(
-            shape=(37, 49, width),
-            steps=35,
-            pml=12,
-            monitors=2,
-            frequencies=3,
-            material=material,
-            source="mode",
-            monitor_type="field",
-        )
-    )
+    simulation = build_simulation((37, 49, width), 35, material=material)
     program = simulation.compile(backend="jax")
     state = initial_program_state(program, t=0, current_step=0, monitor_steps=35)
     rng = np.random.default_rng(20260918)
@@ -1135,16 +836,16 @@ def test_narrow_cpml_queue_matches_fused_state(
         },
     )
     expected = simulation.advance(
-        state=_copy_state(state), num_steps=33, backend="jax"
+        state=copy_state(state), num_steps=33, backend="jax"
     ).state
     monkeypatch.setenv("BEAMZ_CUDA_CPML_CORE_FUSION", "0")
     actual = simulation.advance(
-        state=_copy_state(state), num_steps=33, backend="cuda_streamed"
+        state=copy_state(state), num_steps=33, backend="cuda_streamed"
     ).state
-    _assert_state_close(expected, actual, dynamic_atol_scale=3e-6)
+    assert_cuda_state_close(expected, actual, dynamic_atol_scale=3e-6)
     monkeypatch.setenv("BEAMZ_CUDA_CPML_CORE_FUSION", "1")
     fused = simulation.advance(
-        state=_copy_state(state), num_steps=33, backend="cuda_streamed"
+        state=copy_state(state), num_steps=33, backend="cuda_streamed"
     ).state
     for ref, value in zip(jax.tree.leaves(fused), jax.tree.leaves(actual), strict=True):
         np.testing.assert_array_equal(value, ref)
@@ -1167,17 +868,17 @@ def test_sharded_streamed_cuda_matches_jax_and_continuation(axis, num_devices, c
     simulation, state = _simulation_and_seed(cpml=cpml)
     sharding = dict(axis=axis, num_devices=num_devices, backend="gpu")
     reference = simulation.advance(
-        state=_copy_state(state), num_steps=32, backend="jax", progress=False
+        state=copy_state(state), num_steps=32, backend="jax", progress=False
     ).state
     actual = simulation.advance(
-        state=_copy_state(state),
+        state=copy_state(state),
         num_steps=32,
         backend="cuda_streamed",
         sharding=sharding,
         progress=False,
     ).state
     first = simulation.advance(
-        state=_copy_state(state),
+        state=copy_state(state),
         num_steps=16,
         backend="cuda_streamed",
         sharding=sharding,
@@ -1190,8 +891,8 @@ def test_sharded_streamed_cuda_matches_jax_and_continuation(axis, num_devices, c
         sharding=sharding,
         progress=False,
     ).state
-    _assert_state_close(reference, actual)
-    _assert_state_close(actual, continued)
+    assert_cuda_state_close(reference, actual)
+    assert_cuda_state_close(actual, continued)
 
 
 @pytest.mark.parametrize("axis", ["z", "y", "x"])
@@ -1202,10 +903,10 @@ def test_sharded_streamed_extended_features(axis, profile):
     if len(jax.devices("gpu")) < 2:
         pytest.skip("requires two CUDA devices")
     if profile == "rectilinear":
-        simulation, state = _nonuniform_simulation(metric_kind="rectilinear", cpml=True)
+        simulation, state = nonuniform_simulation(metric_kind="rectilinear", cpml=True)
     else:
         if profile == "mode":
-            from tests.unit.test_cuda_sharded_features import mode_simulation
+            from tests.cuda_cases import mode_simulation
 
             simulation = mode_simulation()
         elif profile == "tensor":
@@ -1218,22 +919,22 @@ def test_sharded_streamed_extended_features(axis, profile):
                 boundaries=[bz.PML(thickness=0.05, formulation="cpml")],
             )
         else:
-            simulation = _feature_simulation(profile)
-        from tests.unit.test_cuda_sharding import seed_state
+            simulation = feature_simulation(profile)
+        from tests.cuda_cases import seed_state
 
         state = seed_state(simulation)
     reference = simulation.advance(
-        state=_copy_state(state),
+        state=copy_state(state),
         backend="jax",
         progress=False,
     ).state
     actual = simulation.advance(
-        state=_copy_state(state),
+        state=copy_state(state),
         backend="cuda_streamed",
         progress=False,
         sharding=dict(axis=axis, num_devices=2, backend="gpu"),
     ).state
-    _assert_state_close(reference, actual)
+    assert_cuda_state_close(reference, actual)
 
 
 def test_manual_fusion_override_invalidates_small_program_cache(monkeypatch):

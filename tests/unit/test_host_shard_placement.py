@@ -1,16 +1,12 @@
 """Host setup must not stage global arrays on the default execution device."""
 
-import os
-import subprocess
-import sys
+from tests.cpu_devices import run_on_cpu_devices
 
 
 def test_host_shards_are_placed_directly_and_keep_values(tmp_path):
-    subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            """
+    run_on_cpu_devices(
+        4,
+        """
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -63,28 +59,17 @@ assert records[-1]['path'] == "['coeff']"
 assert records[-1]['shape'] == [5,7,12]
 assert len(records[-1]['after']) == 4
 """,
-        ],
-        env=dict(
-            os.environ,
-            JAX_PLATFORMS="cpu",
-            XLA_FLAGS="--xla_force_host_platform_device_count=4",
-            BEAMZ_TRACE_PLACEMENT=str(tmp_path / "placement.jsonl"),
-        ),
-        check=True,
         timeout=120,
+        BEAMZ_TRACE_PLACEMENT=str(tmp_path / "placement.jsonl"),
     )
 
 
 def test_donating_native_continuation_preserves_modal_state():
-    subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            """
-from tests.unit.test_cuda_sharded_features import (
-    native_cpu_backend, mode_simulation, assert_state_close,
-)
-from tests.unit.test_cuda_sharding import seed_state
+    run_on_cpu_devices(
+        2,
+        """
+from tests.unit.cuda_host_contract import native_cpu_backend
+from tests.cuda_cases import mode_simulation, assert_sharded_state_close, seed_state
 with native_cpu_backend():
     sim = mode_simulation()
     cfg = dict(axis='x', num_devices=2, backend='cpu')
@@ -94,15 +79,8 @@ with native_cpu_backend():
         backend='cuda_streamed', sharding=cfg, donate_state=True).state
     actual = sim.advance(num_steps=4, state=first,
         backend='cuda_streamed', sharding=cfg, donate_state=True).state
-    assert_state_close(expected, actual)
+    assert_sharded_state_close(expected, actual)
     assert int(actual.current_step) == 8
 """,
-        ],
-        env=dict(
-            os.environ,
-            JAX_PLATFORMS="cpu",
-            XLA_FLAGS="--xla_force_host_platform_device_count=2",
-        ),
-        check=True,
         timeout=180,
     )

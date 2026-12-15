@@ -38,6 +38,7 @@ htmlcov/
 site/
 validation-results.json
 /validation-artifacts/
+/validation-results/
 /validation-results-*.json
 .hypothesis/
 .benchmarks/
@@ -67,6 +68,7 @@ validation-results.json
 
 # Local work and generated output
 /archive/
+/benchmarks/
 /experiments/
 /notes/
 /old_examples/
@@ -76,20 +78,8 @@ validation-results.json
 /simulation_results/
 /tmp/
 /wip/
-/benchmarks/results/
 /examples/results/
 /tests/differential/results/
-/benchmarks/*-results.json
-# Generated benchmark evidence belongs in results/ or an external archive.
-/benchmarks/reports/**/*.mlir
-/benchmarks/reports/**/*.hlo
-/benchmarks/reports/**/*.npz
-/benchmarks/reports/**/*.log
-/benchmarks/reports/**/*.jsonl
-/benchmarks/reports/**/raw/
-/benchmarks/reports/**/telemetry.csv
-/validation-results/
-/validation-artifacts/
 
 # Local scratch files
 NOTES.md

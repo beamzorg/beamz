@@ -23,7 +23,7 @@
 ## Core Features
 - **Python-first** with an intuitive and **familiar API**.
 - **Free and open-source** FDTD simulation in **true 2D and 3D**.
-- **GPU-accelerated**, achieving high **GCUPS performance**.
+- **GPU-accelerated**, with [measured throughput and inverse-design timings](docs/performance.md).
 - **Multi-GPU** runs, handling **large-scale simulations** with _billions of cells_.
 - CPU-capable for **fast prototyping**, even on your laptop.
 - Dedicated CUDA backend for acceleration beyond default JAX.

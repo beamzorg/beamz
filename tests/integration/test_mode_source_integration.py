@@ -153,15 +153,12 @@ def test_3d_mode_source_suppresses_counterpropagating_power_on_both_grids(
         )
 
 
-@pytest.mark.compiled
-def test_centered_3d_mode_source_has_a_dominant_forward_branch():
-    """A centered 3D straight-guide ModeSource should be strongly directional."""
+def _centered_guide(long_span):
     wavelength = TEST_WAVELENGTH
     n_core = 2.0
     n_clad = 1.0
     guide_width = 0.6 * wavelength
     span = guide_width * 2.5
-    long_span = 6.0 * wavelength
     transverse_span = 2.4 * wavelength
 
     design = Design(
@@ -192,6 +189,14 @@ def test_centered_3d_mode_source_has_a_dominant_forward_branch():
         height=design.height,
         depth=design.depth,
     )
+    return design, span, dx, dt
+
+
+@pytest.mark.compiled
+def test_centered_3d_mode_source_has_a_dominant_forward_branch():
+    """A centered 3D straight-guide ModeSource should be strongly directional."""
+    wavelength = TEST_WAVELENGTH
+    design, span, dx, dt = _centered_guide(6.0 * wavelength)
     freq = LIGHT_SPEED / wavelength
     t_total = 8.0 / freq
     time = np.arange(0.0, t_total, dt)
@@ -272,41 +277,7 @@ def test_centered_3d_mode_source_has_a_dominant_forward_branch():
 def test_centered_3d_mode_source_reports_calibrated_launch_power():
     """Compiler calibration and downstream flux should be finite and positive."""
     wavelength = TEST_WAVELENGTH
-    n_core = 2.0
-    n_clad = 1.0
-    guide_width = 0.6 * wavelength
-    span = guide_width * 2.5
-    long_span = 7.0 * wavelength
-    transverse_span = 2.4 * wavelength
-
-    design = Design(
-        width=long_span,
-        height=transverse_span,
-        depth=transverse_span,
-        material=Material(permittivity=n_clad**2),
-    )
-    design += Rectangle(
-        position=(
-            0.0,
-            transverse_span / 2 - guide_width / 2,
-            transverse_span / 2 - guide_width / 2,
-        ),
-        width=long_span,
-        height=guide_width,
-        depth=guide_width,
-        material=Material(permittivity=n_core**2),
-    )
-
-    dx, dt = calc_optimal_fdtd_params(
-        wavelength,
-        n_core,
-        dims=3,
-        safety_factor=0.9,
-        points_per_wavelength=8,
-        width=design.width,
-        height=design.height,
-        depth=design.depth,
-    )
+    design, span, dx, dt = _centered_guide(7.0 * wavelength)
     freq = LIGHT_SPEED / wavelength
     period = 1.0 / freq
     t_total = 20.0 * period

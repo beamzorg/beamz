@@ -10,12 +10,12 @@ from beamz.simulation.cuda.material_blocks import pack_material_blocks
 
 from beamz.simulation.cuda.storage import wrap_program_call
 from beamz.simulation.memory import _rotated_block_workspace_bytes
-from tests.unit.test_cuda_runtime_contract import _program_and_state
+from tests.cuda_cases import program_and_state
 
 
 @pytest.mark.parametrize("axes", [(1, 2, 0), (2, 0, 1)])
 def test_constant_block_rotation_preserves_compiled_physical_coefficients(axes):
-    program, state, context = _program_and_state(cpml=True, shape=(8, 10, 12))
+    program, state, context = program_and_state(cpml=True, shape=(8, 10, 12))
     values = []
     for index, c in enumerate("xyz"):
         shape = getattr(state, "e" + c).shape
@@ -58,7 +58,7 @@ def test_constant_block_rotation_preserves_compiled_physical_coefficients(axes):
 
 @pytest.mark.parametrize("axes", [(0, 1, 2), (1, 2, 0), (2, 0, 1)])
 def test_rotated_header_admission_budgets_dense_values_and_index_workspace(axes):
-    program, state, _ = _program_and_state(cpml=True, shape=(8, 10, 12))
+    program, state, _ = program_and_state(cpml=True, shape=(8, 10, 12))
     coeffs = program.coefficients._replace(
         e_source_x=jnp.zeros((1, 8), dtype=jnp.int32),
         e_source_y=jnp.zeros((8,), dtype=jnp.int32),

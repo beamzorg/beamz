@@ -158,8 +158,8 @@ Reproduce with a freshly built native extension and installed meshio:
 ```sh
 env RAYON_NUM_THREADS=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
   VECLIB_MAXIMUM_THREADS=1 XLA_FLAGS=--xla_cpu_multi_thread_eigen=false \
-  nice -n 10 python scripts/benchmark_mesh_import.py \
-  --sizes 8 16 24 --output mesh-import-benchmark.json
+  nice -n 10 python -m tests.performance.benchmark_mesh_import \
+  --sizes 8 16 24 --output results/mesh-import-benchmark.json
 ```
 
 Unsupported/high-order geometry now fails explicitly; it still requires external

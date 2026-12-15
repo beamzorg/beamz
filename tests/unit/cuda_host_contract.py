@@ -7,10 +7,14 @@ import os
 import shutil
 import subprocess
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import patch
 
 import jax
 
+from beamz.simulation import backend
+from beamz.simulation.cuda import sharding
 from tests.cuda_source_layout import CUDA_INCLUDE_FLAGS
 
 _LIBRARIES = []
@@ -60,3 +64,19 @@ def register_host_sharded_ffi():
             api_version=1,
         )
         _LIBRARIES.append(loaded)
+
+
+@contextmanager
+def native_cpu_backend():
+    register_host_sharded_ffi()
+    with (
+        patch.object(
+            backend,
+            "resolve_backend",
+            lambda name: (
+                "cuda_streamed" if name in {"cuda", "cuda_streamed"} else "jax"
+            ),
+        ),
+        patch.object(sharding, "_validate_devices", lambda _: None),
+    ):
+        yield

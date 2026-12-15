@@ -9,12 +9,12 @@ import pytest
 
 from beamz.simulation.execute import build_scan, compiled_source_batches, forward_step
 from beamz.simulation.kernels import select_update_kernel
-from tests.unit.test_cuda_runtime_contract import _program_and_state
+from tests.cuda_cases import program_and_state
 
 
 @pytest.mark.parametrize("conductivity", [0.0, 1e3, 1e6])
 def test_cpml_runtime_scales_match_direct_update_and_material_gradient(conductivity):
-    program, state, context = _program_and_state(cpml=True)
+    program, state, context = program_and_state(cpml=True)
     context = replace(
         context,
         config=program.config,
