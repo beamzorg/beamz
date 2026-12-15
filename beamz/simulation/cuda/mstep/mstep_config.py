@@ -2,7 +2,7 @@
 
 import os
 
-from beamz.simulation import _cuda_abi as abi
+from beamz.simulation.compile.resources import _cuda_abi as abi
 
 TILES = {
     "16x32": 0,

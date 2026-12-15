@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+import sys
 from collections.abc import Iterable, Mapping
 from dataclasses import fields, is_dataclass
+from types import ModuleType
 from typing import TypeAlias, cast
 
 import numpy as np
@@ -13,8 +15,42 @@ PrimitiveToken: TypeAlias = bool | int | float | str | None
 HashToken: TypeAlias = PrimitiveToken | tuple["HashToken", ...]
 
 
+# Checkpoint identity uses the package paths from before module moves.
+_TOKEN_MODULES: dict[str, str] = {}
+
+
+def _register_module_aliases(package: str) -> None:
+    """Give re-exported submodules their former import and checkpoint paths."""
+    for name, module in vars(sys.modules[package]).items():
+        if isinstance(module, ModuleType) and module.__name__.startswith(package + "."):
+            alias = f"{package}.{name}"
+            if alias != module.__name__:
+                sys.modules[alias] = module
+                _TOKEN_MODULES[module.__name__] = alias
+
+
+def _register_split(package: str, *parts: ModuleType) -> None:
+    """Keep BeamZ definitions and imports available at the old module path."""
+    namespace = vars(sys.modules[package])
+    for part in parts:
+        _TOKEN_MODULES[part.__name__] = package
+        for name, value in vars(part).items():
+            owner = getattr(value, "__module__", None)
+            if isinstance(owner, str) and owner.startswith("beamz."):
+                namespace.setdefault(name, value)
+
+
+def _token_module(value: object) -> str:
+    name = (
+        value.__name__
+        if isinstance(value, ModuleType)
+        else str(getattr(value, "__module__", ""))
+    )
+    return _TOKEN_MODULES.get(name, name)
+
+
 def object_kind(obj: object) -> str:
-    return f"{obj.__class__.__module__}.{obj.__class__.__qualname__}"
+    return f"{_token_module(obj.__class__)}.{obj.__class__.__qualname__}"
 
 
 def array_cache_token(value: object) -> HashToken | None:
@@ -80,7 +116,7 @@ def cache_token(value: object, *, legacy_defaults: bool = False) -> HashToken:
     if callable(value):
         return (
             "callable",
-            str(getattr(value, "__module__", "")),
+            _token_module(value),
             str(getattr(value, "__qualname__", repr(value))),
         )
     for hook in ("cache_spec", "canonical_spec"):

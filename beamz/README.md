@@ -7,10 +7,14 @@ Contains modal projection, port/S-parameter extraction, compact plotting helpers
 Defines the physical structure of the device through parametric geometry and materials.
 
 ### `devices/` - Field Sources and Monitors
-Handles electromagnetic field injection (sources) and detection (monitors) that interact with the simulation fields.
+Handles field injection and measurement. The [mode solver](devices/modes/README.md)
+groups numerical backends, spatial operations and support code around shared mode
+specifications and results.
 
 ### `simulation/` - FDTD Engine
-Orchestrates the finite-difference time-domain (FDTD) simulation and field evolution.
+Start with [Simulation](simulation/api/simulation.py) for the public entry points.
+The [ownership guide](simulation/README.md#ownership) maps requests, compilation,
+execution, results and the native CUDA backend to their implementation files.
 
 ### `optimization/` - Inverse Design Helpers
 Contains topology optimization, autodiff utilities, adjoint field-history storage, and density polygonization.

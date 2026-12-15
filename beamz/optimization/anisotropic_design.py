@@ -311,7 +311,9 @@ class AnisotropicDesignBinding:
             )
         coefficients = program.coefficients
         if not coefficients.e_inverse_offdiagonal.size:
-            from beamz.simulation.differentiable import _bind_permittivity
+            from beamz.simulation.execute.gradients.coefficients import (
+                _bind_permittivity,
+            )
 
             return _bind_permittivity(program, self._diagonal(supports))
         updates = {}
@@ -333,7 +335,10 @@ class AnisotropicDesignBinding:
 
     def _bound_plan(self, program, rho, supports, coefficients):
         """Reuse the inverse already bound to the electric step in every pole box."""
-        from beamz.simulation.anisotropic import InverseOperator, _compile_tensor_region
+        from beamz.simulation.compile.physics.anisotropic import (
+            InverseOperator,
+            _compile_tensor_region,
+        )
 
         base = program.dispersion.anisotropic
         if base is None or not base.electric_regions:

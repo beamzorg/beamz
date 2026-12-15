@@ -9,9 +9,13 @@ import numpy as np
 
 from beamz._region_array import any_nonzero
 from beamz.devices._placement import _aperture_slice
-from beamz.devices.modes import line
-from beamz.devices.modes.fields import SIGNED_AXES
-from beamz.devices.modes.plane import SignedAxis, _local_diagonal_materials, solve_modes
+from beamz.devices.modes.spatial import line
+from beamz.devices.modes.spatial.fields import SIGNED_AXES
+from beamz.devices.modes.spatial.plane import (
+    SignedAxis,
+    _local_diagonal_materials,
+    solve_modes,
+)
 from beamz.devices.modes.specs import ModeData, ModeSpec
 
 from .specs import plane_axis_and_spans

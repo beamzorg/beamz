@@ -802,7 +802,7 @@ def test_native_preparation_leaves_program_lru_untouched(
 ):
     from collections import OrderedDict
 
-    from beamz.simulation import compile as compiler
+    from beamz.simulation.compile import program as compiler
 
     sim = scene()
     cache = OrderedDict()

@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = ROOT / "cuda" / "abi_layout.json"
-PYTHON_OUTPUT = ROOT / "beamz" / "simulation" / "_cuda_abi.py"
+PYTHON_OUTPUT = ROOT / "beamz" / "simulation" / "compile" / "resources" / "_cuda_abi.py"
 CPP_OUTPUT = ROOT / "cuda" / "src" / "common" / "abi_layout.h"
 
 

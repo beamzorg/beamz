@@ -28,7 +28,7 @@ from beamz.analysis.data import (
 )
 from beamz.devices.visualization import visual_spec_from_device
 from beamz.lattice import _FIELD_COMPONENTS, plane_axes_3d
-from beamz.simulation.observe import source_field_amplitude_normalization
+from beamz.simulation.results.observe import source_field_amplitude_normalization
 
 _UM = 1e-6
 _PLANE_AXES = {axis: plane_axes_3d(axis) for axis in "xyz"}

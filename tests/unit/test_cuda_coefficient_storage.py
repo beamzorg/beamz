@@ -2,12 +2,12 @@
 
 import numpy as np
 import pytest
+
+from beamz._region_array import RegionArray
 from beamz.simulation.cuda.material_blocks import (
     pack_material_blocks,
     unpack_material_blocks,
 )
-
-from beamz._region_array import RegionArray
 
 
 def decode(pool, headers, shape):

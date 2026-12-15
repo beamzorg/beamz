@@ -18,8 +18,8 @@ from __future__ import annotations
 import jax.numpy as jnp
 import numpy as np
 
-from beamz.simulation import _cuda_abi as abi
-from beamz.simulation.backend import CUDA_ABI_VERSION
+from beamz.simulation.compile.backend import CUDA_ABI_VERSION
+from beamz.simulation.compile.resources import _cuda_abi as abi
 
 _OP_POLE = 0
 _OP_INVERSE = 1

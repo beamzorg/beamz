@@ -5,7 +5,7 @@ from typing import Any
 import numpy as np
 
 from beamz.devices.monitors.compiler import vector_dft_only
-from beamz.simulation import _cuda_abi as abi
+from beamz.simulation.compile.resources import _cuda_abi as abi
 
 from ._contracts import _FIELDS, _YEE
 

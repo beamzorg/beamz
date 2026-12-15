@@ -11,7 +11,7 @@ import numpy as np
 
 from beamz.devices._immutable import _convert, immutable_snapshot, readonly_array
 
-from .policy import validate_selection
+from .support.policy import validate_selection
 
 
 @dataclass(frozen=True)
@@ -21,9 +21,9 @@ class ModeSpec:
     Parameters
     ----------
     num_modes : int, default=1
-        Minimum number of eigenmode candidates; clamped to at least one.
-        Monitors return this many modal amplitudes. Polarization selection may
-        search additional candidates before returning the requested modes.
+        Minimum number of candidates and number of modal amplitudes returned
+        by monitors, clamped to at least one. In 3D a polarization request can
+        trigger a wider search even when only one mode is requested.
     mode_index : int, default=0
         Zero-based selected mode after polarization-aware ordering.
     polarization : {"te", "tm"}, optional
@@ -31,7 +31,7 @@ class ModeSpec:
     target_neff : float, optional
         Effective index near which the eigensolver should search.
     num_freqs : int, optional
-        Number of frequency samples used for a broadband mode representation.
+        Broadband reconstruction samples, independent of monitor frequencies.
 
     force_symmetry : bool, default=False
         Project 2D transverse solver planes about validated physical material/grid
@@ -60,15 +60,6 @@ class ModeSpec:
     Examples
     --------
     >>> spec = ModeSpec(num_modes=4, mode_index=1, polarization="te")
-
-    Notes
-    -----
-    ``num_modes`` sets the minimum eigensolver candidate count, whereas
-    ``mode_index`` selects the mode launched or projected after polarization-aware
-    ordering. The 3D solver oversamples candidates when polarization is specified
-    so a one-mode request can select either polarization family.
-    ``num_freqs`` controls broadband mode reconstruction and is independent of the
-    frequencies configured on a monitor.
     """
 
     num_modes: int = 1
@@ -82,9 +73,7 @@ class ModeSpec:
     solver_padding_cells: int | tuple[int, int] | None = None
 
     def __post_init__(self) -> None:
-        padding = (
-            (0, 0) if self.solver_padding_cells is None else self.solver_padding_cells
-        )
+        padding = 0 if self.solver_padding_cells is None else self.solver_padding_cells
         values = padding if isinstance(padding, tuple) else (padding, padding)
         if len(values) != 2 or any(
             isinstance(value, bool) or not isinstance(value, Integral)
@@ -195,9 +184,8 @@ class ModeData:
             if not edges:
                 raise ValueError("grid_edges must contain at least one edge array.")
             field_shape = self.e_fields.shape[-len(edges) :]
-            for index, (values, cell_count) in enumerate(
-                zip(edges, field_shape, strict=True)
-            ):
+            axes = zip(edges, field_shape, strict=True)
+            for index, (values, cell_count) in enumerate(axes):
                 if values.ndim != 1 or values.size != int(cell_count) + 1:
                     raise ValueError(
                         "grid_edges must have one more entry than their modal-field "

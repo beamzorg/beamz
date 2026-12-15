@@ -1,0 +1,329 @@
+"""Tensor CCPR poles: the implicit ``B E'`` coupling around the tensor-pole update.
+
+A complex-conjugate pole-residue (CCPR) pole adds a field-derivative drive to
+the tensor-pole recurrence of :mod:`beamz.simulation.anisotropic`,
+
+    p'' + gamma p' + omega0^2 p = A E + B E',
+
+discretized with every term centred at step ``n``::
+
+    p^{n+1} = c1 p^n + c2 p^{n-1} + (dt^2 / d) A E^n
+              + (dt / (2 d)) B (E^{n+1} - E^{n-1}),
+
+with ``d = 1 + gamma dt / 2``, so the scheme is second order. (fdtdx's diagonal
+CCPR update uses the first-order forward difference ``(dt / d) B (E^{n+1} -
+E^n)`` instead.) For ``omega0 = gamma = A = 0`` the current ``(p^{n+1} - p^n) /
+dt`` is ``B (E^{n+1} + E^n) / 2``: Crank-Nicolson conductivity ``sigma = eps0
+B``, exactly the semi-implicit grid conductivity.
+
+The ``B`` term splits into an implicit half ``k (E^{n+1} - E^n)`` and an
+explicit half ``k r`` with ``k = (dt / (2 d)) B`` and ``r = E^n - E^{n-1}``,
+the previous field change, which each region stores per site. The explicit
+half joins the pole advance, so ``delta = sum_p (c1 p + c2 p_prev + (dt^2 / d)
+A E^n + k_p r - p^n)``. Substituting the implicit half into Ampere's law gives,
+with ``K = sum_p k_p`` applied with the same fraction weighting and Yee
+collocation as the drive,
+
+    (eps_inf + beta + K) (E^{n+1} - E^n) = X - 2 beta E^n - delta,
+
+where ``X`` is the curl (and source) term and ``beta = sigma dt / (2 eps0)``.
+``K`` is symmetric, so ``eps' = eps_inf + K`` is a static symmetric tensor on
+the existing constitutive supports. Two equivalent realizations are used:
+
+* Diagonal kernel (no off-diagonal static permittivity, and every magnetic
+  family). The unchanged kernel already produced ``E'`` with
+  ``(eps_inf + beta)(E' - E^n) = X - 2 beta E^n``, so the correction recovers
+  ``X`` locally::
+
+      E^{n+1} = E^n + Inv_{eps'+beta}((eps_inf + beta)(E' - E^n) - delta).
+
+* Full-tensor kernel. The kernel's own inverse tensors are built from
+  ``eps'`` at compile time (:func:`electric_kernel_tensors`), so the ordinary
+  correction ``E^{n+1} = E' - Inv_{eps'}(delta)`` applies.
+
+Both give ``E^{n+1} - E^n = Inv_{eps'+beta}(X - 2 beta E^n - delta)``. Then
+every pole gains ``k_p (E^{n+1} - E^n)`` and ``r`` becomes that change.
+Gyrotropic poles are unaffected. Stability is checked with a von Neumann
+analysis of exactly this scheme (:mod:`beamz.simulation.pole_stability`).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from beamz.constitutive import _as_material, _inverse_at, expand_packed
+from beamz.constitutive import (
+    inverse_permittivity_components as inverse_permittivity_components,
+)
+from beamz.design.discretization import _has_cross_terms, _support_diagonal
+from beamz.lattice import _TENSOR, _axis_index
+
+from . import anisotropic
+from .anisotropic import (
+    InverseOperator,
+    TensorPolarizationRegion,
+    apply_tensor_operator,
+)
+from .anisotropic import electric_losses as electric_losses
+from .anisotropic import magnetic_losses as magnetic_losses
+from .anisotropic import tensor_pole_weights as tensor_pole_weights
+
+
+def has_edot(poles) -> bool:
+    """Whether any pole couples to the field's time derivative (``B != 0``)."""
+    return any(getattr(p, "has_edot", False) for p in poles)
+
+
+@dataclass(frozen=True)
+class CCPRPolarizationRegion(TensorPolarizationRegion):
+    """Tensor poles with an ``E'`` coupling (see the module docstring)."""
+
+    edot_diagonal: tuple = ()  # per component (poles, *site): dt / (2 d) B weights
+    edot_offdiagonal: jax.Array | None = None  # (poles, *shared, 3)
+    static: tuple | None = None  # per component eps_inf + beta, or None (full kernel)
+
+    @property
+    def state_shapes(self) -> tuple[tuple[int, ...], ...]:
+        """Pole states, then the previous field change ``E^n - E^{n-1}`` per site."""
+        return super().state_shapes + tuple(self.box.shapes)
+
+    def advance(self, fields, flat):
+        """Pole advance including the explicit half ``k r`` of the B term.
+
+        Returns (site delta p, new pole states); ``r`` is not updated here.
+        """
+        count = len(self.box.components)
+        explicit = apply_tensor_operator(
+            flat[2 * count :], self.edot_diagonal, self.edot_offdiagonal, self.box
+        )
+        return super().advance(fields, flat[: 2 * count], explicit)
+
+
+anisotropic._register_fields(CCPRPolarizationRegion)
+
+
+# ---------------------------------------------------------------------------
+# Compilation
+
+
+def _edot_drive(poles, dt) -> np.ndarray:
+    """Packed ``(dt / (2 (1 + gamma dt / 2))) B`` per pole, shape (poles, 6)."""
+    damping = np.array([p.damping for p in poles], dtype=np.float64)
+    factor = 0.5 * dt / (1.0 + 0.5 * damping * dt)
+    return np.stack([p.edot_packed for p in poles]) * factor[:, None]
+
+
+def _edot_tensors(fraction, drive, box):
+    """Packed ``K = sum_p drive_p`` at each site and at the shared support.
+
+    The site weights are exactly those :func:`tensor_pole_weights` gives the
+    ``B`` operator, so ``K`` restricted to the diagonals and the shared cross
+    terms is that operator; the remaining entries are the medium's tensor at
+    the same point, which the pointwise inverse needs.
+    """
+    return _implicit_tensors(drive, anisotropic._pole_fractions(fraction, drive, box))
+
+
+def _implicit_tensors(drive, projections):
+    sites, shared, _ = projections
+    total = drive.sum(axis=0)
+
+    def spread(weight):
+        return np.multiply.outer(total, np.asarray(weight, dtype=np.float64))
+
+    return tuple(map(spread, sites)), spread(shared)
+
+
+def _static_sites(grid, box, dt) -> tuple:
+    """``eps_inf + beta`` (or ``mu_inf + beta``) at each box site, float64."""
+    _, vacuum = anisotropic._LOSS[box.family]
+    out = []
+    for component, part, shape in box._sites:
+        name = _TENSOR[component]
+        if box.family == "E":
+            base = anisotropic._crop_or_fill(getattr(grid, name), part, shape)
+        else:
+            tensor = grid.material_grid.magnetic_tensors.get(name)
+            base = 1.0
+            if tensor is not None:
+                base = _support_diagonal(tensor[:, *part], _axis_index(component))
+        sigma = box._conductivity(grid, component, part, shape)
+        out.append(base + dt * sigma / (2.0 * vacuum))
+    return tuple(out)
+
+
+def _require_positive_definite(tensors, what: str, *, diagonal: bool = False) -> None:
+    """Reject packed ``(6, ...)`` tensors with a nonpositive eigenvalue."""
+    minimum = np.min if diagonal else anisotropic._minimum_eigenvalue
+    for tensor in tensors:
+        if minimum(tensor) <= 0.0:
+            raise ValueError(
+                f"The implicit CCPR update divides by {what} + sum_p dt/(2 + "
+                "gamma_p dt) B_p, which is not positive definite here; the "
+                "update is unstable. Reduce the timestep or refit the medium."
+            )
+
+
+def _diagonal_kernel_inverse(static, sites, node, box) -> InverseOperator:
+    """``Inv(S + K)`` on the box for a diagonal kernel with statics ``S``."""
+    what = "eps_inf" if box.family == "E" else "mu_inf"
+    axes = box._axes
+    if len(axes) == 1 or not np.any(node[3:]):
+        diagonal = [s + k[a] for s, k, a in zip(static, sites, axes, strict=True)]
+        _require_positive_definite(diagonal, what, diagonal=True)
+        inverses = tuple(_as_material(1.0 / value) for value in diagonal)
+        return InverseOperator(inverses, None)
+
+    collocate = box._material_at
+
+    def inverse(correction, support, shape):
+        out = np.zeros_like(correction, dtype=np.float64)
+        out[:3] = 1.0  # inactive 2D axes decouple
+        for axis, component, own, centered in diagonals:
+            if support == component:
+                out[axis] = own
+            else:
+                out[axis] = collocate(centered, box.shared, support, shape)
+        out += correction
+        _require_positive_definite((out,), what)
+        return jnp.asarray(_inverse_at(out, support), jnp.float32)
+
+    # A site's other diagonal entries come from its neighbors through the
+    # shared support, like the sampled tensors of the full-tensor kernel.
+    diagonals = [
+        (axis, name, value, collocate(value, name, box.shared, box.shared_shape))
+        for axis, name, value in zip(axes, box.components, static, strict=True)
+    ]
+    diagonal = tuple(
+        inverse(site, component, shape)
+        for site, (component, _, shape) in zip(sites, box._sites, strict=True)
+    )
+    return InverseOperator(diagonal, inverse(node, box.shared, box.shared_shape))
+
+
+def _ccpr_media(material_grid, family="E"):
+    for _, fraction, tensor, _ in anisotropic._pole_groups(material_grid, family):
+        if has_edot(tensor) and np.any(np.asarray(fraction) > 1e-7):
+            yield tensor, np.asarray(fraction, dtype=np.float64)
+
+
+def electric_kernel_tensors(grid, dt, periodic, base=None):
+    """Full-tensor kernel permittivity with every CCPR ``K`` folded in, or None.
+
+    ``periodic`` maps periodic storage axes to their seam phases, as in
+    :func:`beamz.simulation.anisotropic.compile_anisotropic`. ``base`` gives
+    the kernel's support tensors (default: the material grid's). Returns packed
+    ``eps_x``, ``eps_y``, ``eps_z`` and ``eps_node`` arrays, or None when the
+    grid has no off-diagonal permittivity or no CCPR ``B`` term.
+    """
+    material_grid = grid.material_grid
+    if not material_grid.uses_full_permittivity:
+        return None
+    if base is None:
+        base = material_grid.yee_tensors
+    tensors = None
+    for poles, fraction in _ccpr_media(material_grid):
+        if tensors is None:
+            tensors = {
+                name: expand_packed(value).copy() for name, value in base.items()
+            }
+        box = anisotropic._make_box("E", fraction > 1e-7, grid, periodic)
+        cropped = _as_material(fraction[box.cell_slices])
+        sites, node = _edot_tensors(cropped, _edot_drive(poles, dt), box)
+        for (c, part, _), value in zip(box._tensor_sites, (*sites, node), strict=True):
+            tensors[_TENSOR[c]][(slice(None), *part)] += value
+    return tensors
+
+
+def compile_ccpr_region(region, poles, fraction, grid, dt, periodic):
+    """Extend a compiled tensor-pole region with its CCPR ``B`` coupling."""
+    box = region.box
+    drive = _edot_drive(poles, dt)
+    anisotropic._check_pole_axes(drive, box)
+    material_grid = grid.material_grid
+    if box.family == "H" and _has_cross_terms(
+        material_grid.magnetic_tensors.values(), dtype=np.float64
+    ):
+        raise ValueError(
+            "Magnetic CCPR poles with an E' (b != 0) term are not supported "
+            "together with off-diagonal static permeability; use a diagonal "
+            "mu_inf or Lorentz/Drude magnetic poles."
+        )
+    if not hasattr(fraction, "shape"):
+        fraction = np.asarray(fraction)
+    cropped = _as_material(fraction[box.cell_slices])
+    projections = anisotropic._pole_fractions(cropped, drive, box)
+    if box.family == "E" and material_grid.uses_full_permittivity:
+        tensors = electric_kernel_tensors(grid, dt, periodic)
+        assert tensors is not None  # The active electric CCPR region contributes to K.
+        _require_positive_definite(
+            (
+                tensors[_TENSOR[c]][(slice(None), *part)]
+                for c, part, _ in box._tensor_sites
+            ),
+            "eps_inf",
+        )
+        diagonal, cross = anisotropic._tensor_inverse(grid, box.components, dt, tensors)
+        inverse, static = anisotropic._crop_inverse(diagonal, cross, box), None
+    else:
+        sites, node = _implicit_tensors(drive, projections)
+        values = _static_sites(grid, box, dt)
+        inverse = _diagonal_kernel_inverse(values, sites, node, box)
+        static = tuple(map(_as_material, values))
+    return CCPRPolarizationRegion(
+        box,
+        region.c1,
+        region.c2,
+        region.diagonal,
+        region.offdiagonal,
+        inverse,
+        *anisotropic._weighted_poles(drive, box, projections),
+        static,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Runtime
+
+
+def apply_ccpr_region(region, fields, flat, state, native=False):
+    """Advance one CCPR region from the pre-kernel box ``fields``.
+
+    ``flat`` holds the pole states and then the previous field change ``r``.
+    Returns ``(state, new flat state)``; see the module docstring.
+    """
+    box = region.box
+    native, delta, advanced = anisotropic._advance_poles(
+        region, fields, flat, state, native
+    )
+    if region.static is None:
+        source, base = delta, None
+    else:
+        current = anisotropic._crop(state, box)
+        source = tuple(
+            s * (c - o) - d
+            for s, c, o, d in zip(region.static, current, fields, delta, strict=True)
+        )
+        base = fields
+    state = anisotropic._apply_inverse(state, region, source, base, native)
+    updated = anisotropic._crop(state, box)
+    change = tuple(new - old for new, old in zip(updated, fields, strict=True))
+    previous = flat[len(advanced) :]
+    stored = tuple(
+        value.astype(old.dtype) for value, old in zip(change, previous, strict=True)
+    )
+    if native:
+        from ...cuda import tensor_media
+
+        return state, tensor_media.add_edot(region, change, advanced) + stored
+    coupled = apply_tensor_operator(
+        change, region.edot_diagonal, region.edot_offdiagonal, box
+    )
+    advanced = list(advanced)
+    for k, value in enumerate(coupled):
+        advanced[2 * k] = advanced[2 * k] + value.astype(advanced[2 * k].dtype)
+    return state, tuple(advanced) + stored

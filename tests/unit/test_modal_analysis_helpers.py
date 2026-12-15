@@ -95,3 +95,60 @@ def test_projection_diagnostics_handle_tiny_targets_and_missing_components(magni
     )
     for key, value in result.items():
         assert np.isnan(value), key
+
+
+@pytest.mark.parametrize("axis", ["x", "y", "z"])
+@pytest.mark.parametrize("ill_conditioned", [False, True])
+def test_coupled_projection_matches_direct_lorentz_overlaps(axis, ill_conditioned):
+    from beamz.analysis import mode_projection as projection
+    from beamz.devices.modes.spatial.fields import _modal_overlap
+
+    rng = np.random.default_rng(841)
+    components = tuple(f + a for f in "EH" for a in "xyz" if a != axis)
+
+    def sample():
+        return {
+            name: rng.normal(size=7) + 1j * rng.normal(size=7) for name in components
+        }
+
+    basis = [sample() for _ in range(4)]
+    if ill_conditioned:
+        basis[-1] = {
+            name: basis[0][name] + 1e-10 * basis[-1][name] for name in components
+        }
+    field = sample()
+    weights = {name: np.linspace(0.1, 0.8, 7) for name in components}
+    plane = dict(
+        components=components,
+        axis=axis,
+        integration_weights=weights,
+        direction_sign=-1.0,
+        d_area=1.0,
+    )
+    projections = [
+        dict(plane, mode_components=basis[i], mode_components_bwd=basis[i + 1])
+        for i in (0, 2)
+    ]
+    overlap = np.array(
+        [[_modal_overlap(a, b, axis, weights, -1.0) for b in basis] for a in basis]
+    )
+    rhs = np.array([_modal_overlap(field, mode, axis, weights, -1.0) for mode in basis])
+    system = overlap.T
+    expected = (
+        np.linalg.solve(system, rhs)
+        if np.linalg.cond(system) < 1e8
+        else np.linalg.pinv(system) @ rhs
+    )
+    pairs, residual, condition, diagnostics = (
+        projection._project_modal_coefficients_3d_group(field, projections)
+    )
+    assert (condition >= 1e8) == ill_conditioned
+    vector = np.concatenate([field[name] for name in components])
+    rows = projection._modal_coefficient_rows_3d(projections)
+    for actual in (np.ravel(pairs), rows @ vector):
+        np.testing.assert_allclose(actual, expected, rtol=2e-6, atol=2e-6)
+    assert residual == diagnostics["residual"]
+    expected_power = np.real(expected @ overlap @ expected.conj())
+    assert diagnostics["projected_signed_power"] == pytest.approx(
+        expected_power, rel=2e-6
+    )

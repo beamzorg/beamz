@@ -44,10 +44,10 @@ def main():
         BEAMZ_CUDA_STORAGE_AXES="012",
         BEAMZ_CUDA_CPML_CORE_FUSION="0",
     )
-    import beamz._cuda as extension
     import jax
     import numpy as np
 
+    import beamz._cuda as extension
     from beamz.simulation.cuda import runtime
     from beamz.simulation.execute import build_scan, initial_program_state
     from scripts.cuda_workload import build_simulation

@@ -9,11 +9,11 @@ import numpy as np
 import pytest
 
 import beamz as bz
-import beamz.simulation.execute as execute_runtime
 from beamz.design import MaterialGrid
 from beamz.design.raster import Grid, Material, Scene, rasterize
 from beamz.simulation.backend import cuda_backend_status
 from beamz.simulation.execute import build_scan, initial_program_state
+from beamz.simulation.execute import scan as execute_runtime
 from tests.performance.h100_workloads import H100Workload
 
 STATUS = cuda_backend_status()

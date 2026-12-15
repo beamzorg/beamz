@@ -14,9 +14,9 @@ from beamz.const import EPS_0, LIGHT_SPEED, MU_0
 from beamz.constitutive import _fit_shape
 from beamz.design.grid import RectilinearGrid
 from beamz.devices._placement import _aperture_slice
-from beamz.devices.modes.fields import AXES as _AXES
-from beamz.devices.modes.fields import CYCLIC_AXES as _TRANSVERSE_AXES
-from beamz.devices.modes.fields import SIGNED_AXES, _direction_sign
+from beamz.devices.modes.spatial.fields import AXES as _AXES
+from beamz.devices.modes.spatial.fields import CYCLIC_AXES as _TRANSVERSE_AXES
+from beamz.devices.modes.spatial.fields import SIGNED_AXES, _direction_sign
 from beamz.lattice import (
     _FIELD_COMPONENTS,
     _TENSOR,

@@ -6,9 +6,12 @@ import numpy as np
 
 from beamz._region_array import any_nonzero
 from beamz.design.material_views import mode_port_folding, static_material_grid
-from beamz.devices.modes._sampling import _center_component
-from beamz.devices.modes.discrete import DiscreteMode, _SolverMode
-from beamz.devices.modes.plane import TENSOR_MODE_NORMAL_HALO, mode_plane_normal_bounds
+from beamz.devices.modes.spatial._sampling import _center_component
+from beamz.devices.modes.spatial.discrete import DiscreteMode, _SolverMode
+from beamz.devices.modes.spatial.plane import (
+    TENSOR_MODE_NORMAL_HALO,
+    mode_plane_normal_bounds,
+)
 from beamz.devices.modes.specs import ModeData
 from beamz.lattice import _FIELD_COMPONENTS, plane_axes_3d
 from beamz.lattice import component_axis_offsets_3d as component_axis_offsets_3d
@@ -79,7 +82,7 @@ def solve_tensor_mode_plane(
     background = eps[plane_slice]
     corrections = []
     if materials.tensor_dispersion:
-        from beamz.simulation.anisotropic import validate_mode_ports
+        from beamz.simulation.compile.physics.anisotropic import validate_mode_ports
 
         validate_mode_ports(materials, [port], [])
         base = materials.tensors.get("epsilon", eps[None])

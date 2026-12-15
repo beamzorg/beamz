@@ -14,8 +14,8 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 
 from beamz.devices.monitors.compiler import pack_monitor_layout
-from beamz.simulation import _cuda_abi as abi
-from beamz.simulation import backend as backends
+from beamz.simulation.compile import backend as backends
+from beamz.simulation.compile.resources import _cuda_abi as abi
 
 from ._capabilities import _effect_restriction, _Unsupported
 from ._contracts import (
@@ -591,8 +591,8 @@ def _dispatch(simulation: Any = "", *, backend="auto", schedule="auto", sharding
               termination=None, wall_start=None, segment: _StateContract | None = None,
               state=None, state_only=False, progress=False, store_full_materials=False,
               performance=True, progress_callback=None) -> tuple[Any, _Plan | None]:
+    from beamz.simulation.execute.sharding.placement import normalize_sharding_config
     from beamz.simulation.model import AutoTermination
-    from beamz.simulation.sharding import normalize_sharding_config
 
     if termination is not None and not isinstance(termination, AutoTermination):
         raise TypeError("termination must be an AutoTermination instance or None.")

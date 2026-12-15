@@ -372,11 +372,11 @@ def _port_window(material_grid, center, size, *, port=None):
         snap_rectilinear_cell_center,
         snap_rectilinear_edge_interval,
     )
-    from beamz.devices.modes.plane import (
+    from beamz.devices.modes.spatial.plane import (
         TENSOR_MODE_NORMAL_HALO,
         mode_plane_normal_bounds,
     )
-    from beamz.devices.modes.policy import solve_interval
+    from beamz.devices.modes.support.policy import solve_interval
 
     spec = getattr(port, "mode_spec", None)
     direction = getattr(port, "direction", None)

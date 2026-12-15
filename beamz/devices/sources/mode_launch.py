@@ -20,29 +20,29 @@ from beamz.devices._placement import snap_mode_source_region as snap_mode_source
 from beamz.devices._placement import (
     snap_mode_source_region_grid as snap_mode_source_region_grid,
 )
-from beamz.devices.modes import line
-from beamz.devices.modes._sampling import _center_nodes, dual_widths
-from beamz.devices.modes.discrete import (
+from beamz.devices.modes.spatial import line
+from beamz.devices.modes.spatial._sampling import _center_nodes, dual_widths
+from beamz.devices.modes.spatial.discrete import (
     DiscreteMode,
     _runtime_oriented_profiles,
     _solve_beamz_mode,
     solve_beamz_mode,
     solve_solver_mode,
 )
-from beamz.devices.modes.fields import (
+from beamz.devices.modes.spatial.fields import (
     _direction_sign,
     _dominant_phase,
     _modal_power,
     _numeric_wave_number,
     _unit_amplitude,
 )
-from beamz.devices.modes.plane import (
+from beamz.devices.modes.spatial.plane import (
     _prepare_mode_plane_3d,
     solve_mode_plane_3d,
     solve_modes,
     solve_solver_plane_3d,
 )
-from beamz.devices.modes.policy import requested_modes
+from beamz.devices.modes.support.policy import requested_modes
 
 from . import planar_tfsf
 from .solve import _require_cell_mode_materials, _source_line_solver

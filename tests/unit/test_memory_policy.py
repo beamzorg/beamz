@@ -73,7 +73,7 @@ def test_policy_validated_and_in_program_identity(monkeypatch):
 
 
 def test_initial_state_copies_each_field_only_once(monkeypatch):
-    from beamz.simulation import execute
+    from beamz.simulation.execute import runtime as execute
 
     program, _, _ = _program_and_state(cpml=True)
     original = execute._copy_initial_field

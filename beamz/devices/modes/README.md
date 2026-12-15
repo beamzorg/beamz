@@ -4,6 +4,12 @@
 solver. It is shared by mode sources, mode monitors, ports, and direct
 rasterized mode analysis; it does not participate in FDTD time stepping.
 
+The public types live in `models.py`, `result.py` and `specs.py`. Start in
+`backend/` for the eigenproblem and Yee refinement, `spatial/` for line and
+plane sampling and field normalization, and `support/` for constitutive
+support, bend geometry, symmetry, cache and mode selection. The former
+flat module names remain aliases for compatibility.
+
 The high-level BeamZ workflow uses `ModeSpec` on a `ModeSource`, `ModeMonitor`,
 or `Port`. For direct solver access, provide an already-rasterized transverse
 permittivity grid:
@@ -49,7 +55,7 @@ the same discrete solve and refinement, then transformed back with the axial
 magnetic-field sign. Sources and modal analysis share these physical profiles;
 this prevents port orientation from changing the mode contract.
 
-`plane.py` owns the shared finite-plane extraction used by source launch and
+`spatial/plane.py` owns the shared finite-plane extraction used by source launch and
 modal projection, so both consumers solve identical material crops and Yee
 supports.
 
@@ -171,8 +177,8 @@ preserves polarization/effective-index candidate ordering.
 
 ## Two-dimensional port lines
 
-`line.py` prepares the same aperture, padding, target index and selected modes
-for 2D preview, launch and measurement. `policy.py` shares bounds and candidate
+`spatial/line.py` prepares the same aperture, padding, target index and selected modes
+for 2D preview, launch and measurement. `support/policy.py` shares bounds and candidate
 ranking with 3D. Padding pairs use the width entry for 2D; measurement adds no
 independent halo. Consumers convert raw solver fields to their own Yee supports
 and power normalization, without a launch taper. Check aperture convergence.

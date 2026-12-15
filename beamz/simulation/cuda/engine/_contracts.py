@@ -6,7 +6,7 @@ from typing import Any, Mapping, Protocol
 
 import numpy as np
 
-from beamz.simulation import _cuda_abi as abi
+from beamz.simulation.compile.resources import _cuda_abi as abi
 from beamz.simulation.model import _StateContract as _StateContract
 
 # Metric codes are positional in the native ABI.

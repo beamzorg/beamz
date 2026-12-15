@@ -6,7 +6,7 @@ from typing import Any
 
 import numpy as np
 
-from beamz.simulation import _cuda_abi as abi
+from beamz.simulation.compile.resources import _cuda_abi as abi
 
 from ..storage.material_blocks import (
     _pack_epsilon,
@@ -125,19 +125,21 @@ def _diagnostic_inputs(program, partition=None, *, tensor=False):
 def _coefficient_table(simulation, module):
     """Match the resolved setup device's FP32 division on each lossless material table."""
     if getattr(simulation, "setup_device_resolved", None) == "cpu":
-        from beamz.simulation.region_materials import lossless_electric_source
+        from beamz.simulation.compile.arrays.region_materials import (
+            lossless_electric_source,
+        )
 
         return lossless_electric_source
     return module.electric_coefficient_table
 
 
 def _compile(simulation: Any = "", module: Any = "", *, steps: int = 0, memory_budget: int = -1, cuda=None) -> Any:
-    from beamz.simulation.backend import (
+    from beamz.simulation.compile import compile_program
+    from beamz.simulation.compile.backend import (
         CudaBackendUnavailable,
         _CudaOptions,
         _require_cuda_abi,
     )
-    from beamz.simulation.compile import compile_program
 
     _require_cuda_abi(module)
     metrics = _METRICS if getattr(module, "compiled_rectilinear", False) else ("isotropic_uniform",)
@@ -167,7 +169,7 @@ def _compile(simulation: Any = "", module: Any = "", *, steps: int = 0, memory_b
 
 
 def _pack_electric(coeffs, state):
-    from beamz.simulation.kernels import phase_materials
+    from beamz.simulation.compile.physics.kernels import phase_materials
 
     material = tuple(map(np.asarray, phase_materials(coeffs, 1)))
     decay, source = material[:3], material[3:]
@@ -314,7 +316,7 @@ def _host_buffers(module, arguments, attributes, zeroable, *, known_zero=False):
 
 def _initial_state(simulation, program, *, logical=None):
     from beamz.simulation.model import SimulationState
-    from beamz.simulation.observe import empty_monitor_values
+    from beamz.simulation.results.observe import empty_monitor_values
 
     zero = np.float32(0)
     if logical is None:

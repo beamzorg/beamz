@@ -7,10 +7,14 @@ from functools import partial
 import jax
 import jax.numpy as jnp
 
-from beamz.simulation import _cuda_abi as abi
-from beamz.simulation import distributed
-from beamz.simulation.backend import CudaBackendUnavailable
-from beamz.simulation.kernels import StepUpdateKernel, phase_inputs, replace_phase
+from beamz.simulation.compile.backend import CudaBackendUnavailable
+from beamz.simulation.compile.physics.kernels import (
+    StepUpdateKernel,
+    phase_inputs,
+    replace_phase,
+)
+from beamz.simulation.compile.resources import _cuda_abi as abi
+from beamz.simulation.execute.sharding import exchange as distributed
 
 
 def _validate_devices(mesh):
@@ -98,7 +102,7 @@ def _phase(state, ctx, coeffs, *, phase):
     )
     fields = outputs[:3]
     if tensor_update:
-        from beamz.simulation.kernels import (
+        from beamz.simulation.compile.physics.kernels import (
             advance_e_centered_tensor,
             fit_array_to_shape,
         )
@@ -148,7 +152,7 @@ def _differentiable_phase(state, ctx, coeffs, *, phase):
     The single-device native adjoint ABI has no sharded geometry/halo operands.
     Keep the transpose in JAX until that ABI supports distributed reverse phases.
     """
-    from beamz.simulation.jax_sharding import _phase as reference_phase
+    from beamz.simulation.execute.sharding.jax_stencil import _phase as reference_phase
 
     @jax.custom_vjp
     def advance(state, coefficients):

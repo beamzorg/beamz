@@ -46,7 +46,7 @@ def choose_execution_schedule(
     low_memory=False,
 ):
     """Select the binding's schedule and account for exactly its workspace."""
-    from beamz.simulation.memory import cuda_workspace_estimate
+    from beamz.simulation.compile.resources.memory import cuda_workspace_estimate
 
     cfg = program.config
     requested = "mstep" if cfg.backend == "cuda_mstep" else cfg.cuda_schedule
@@ -65,7 +65,7 @@ def choose_execution_schedule(
         and not program.coefficients.e_inverse_offdiagonal.size
     ):
         if requested == "mstep":
-            from beamz.simulation.backend import CudaBackendUnavailable
+            from beamz.simulation.compile.backend import CudaBackendUnavailable
 
             raise CudaBackendUnavailable(
                 "cuda_mstep requires unsharded isotropic float32 3D fields, "
@@ -80,10 +80,10 @@ def choose_execution_schedule(
             "ordinary CUDA interoperability; native planning owns temporal selection"
         )
     else:
+        from beamz.simulation.compile.resources.memory import check_mstep_workspace
         from beamz.simulation.cuda.mstep import build_mstep_geometry, build_mstep_plan
         from beamz.simulation.cuda.mstep.mstep_config import variant_summary
         from beamz.simulation.cuda.storage import mstep_plan_inputs
-        from beamz.simulation.memory import check_mstep_workspace
 
         inputs = mstep_plan_inputs(program, groups, packed_monitors)
         geometry = build_mstep_geometry(*inputs[:3])
