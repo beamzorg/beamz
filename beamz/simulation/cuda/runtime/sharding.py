@@ -41,7 +41,7 @@ def _phase(state, ctx, coeffs, *, phase):
     from beamz.simulation.cuda import runtime
 
     plan = ctx.sharding_plan
-    axis = plan.layout.axis
+    layout, axis = plan.layout, plan.layout.axis
     phase_call = runtime._ffi_phase
     if (
         not ctx.low_memory
@@ -59,8 +59,7 @@ def _phase(state, ctx, coeffs, *, phase):
         phase_call = wrap_sharded_phase(phase_call, ctx.config.cuda_storage_axes)
     inputs = phase_inputs(state, ctx, coeffs, phase)
     tensor_update = phase == 1 and bool(coeffs.e_inverse_offdiagonal.size)
-    logical = plan.layout.logical_shapes
-    supports = distributed.phase_shapes(plan.layout, phase)
+    supports = distributed.phase_shapes(layout, phase)
     shapes = jnp.asarray(supports, dtype=jnp.int32)
 
     def update(origin, targets, sources, materials, terms, psi, metrics):
@@ -68,9 +67,7 @@ def _phase(state, ctx, coeffs, *, phase):
         header = jnp.stack((jnp.int32(axis), origin, jnp.int32(tensor_update)))[None, :]
         geometry = jnp.concatenate((header, shapes), axis=0)
         local_psi = tuple(
-            distributed._owned_psi(
-                distributed.unpack_psi(v), t, plan.layout, origin, extent
-            )
+            distributed._owned_psi(distributed.unpack_psi(v), t, layout, origin, extent)
             for v, t in zip(psi, terms, strict=True)
         )
         outputs = phase_call(
@@ -85,17 +82,11 @@ def _phase(state, ctx, coeffs, *, phase):
             ctx=ctx,
             metallic_edges=ctx.boundary.cpml.metallic_edges,
             shard_geometry=geometry,
-            shard_halos=distributed.phase_halos(
-                plan.layout, phase, sources, attach=False
-            ),
+            shard_halos=distributed.phase_halos(layout, phase, sources, attach=False),
         )
-        return (
-            *outputs[:3],
-            *(
-                distributed.pack_psi(original, value, term, axis)
-                for original, value, term in zip(psi, outputs[3:], terms, strict=True)
-            ),
-        )
+        recurrences = zip(psi, outputs[3:], terms, strict=True)
+        packed = (distributed.pack_psi(old, v, t, axis) for old, v, t in recurrences)
+        return (*outputs[:3], *packed)
 
     outputs = distributed.map_phase(
         plan, inputs, update, metrics=runtime._phase_metrics(ctx, phase)
@@ -110,21 +101,17 @@ def _phase(state, ctx, coeffs, *, phase):
         # Colocation extrapolates at physical support endpoints. Storage-only
         # zeros must not move that endpoint or halve an edge's coupled curl.
         targets = inputs[0]
-        slices = tuple(
-            tuple(slice(0, size) for size in shape) for shape in supports[:3]
-        )
-        node_shape = tuple(
-            max(shape[d] for shape in logical.values()) for d in range(3)
-        )
-        node_slice = tuple(slice(0, n) for n in node_shape)
+        slices = tuple(tuple(map(slice, shape)) for shape in supports[:3])
+        node_slice = tuple(map(slice, map(max, *supports)))
+        diagonal = (getattr(coeffs, f"e_inverse_diagonal_{c}") for c in "xyz")
+
+        def crop(values):
+            return tuple(v[s] for v, s in zip(values, slices, strict=True))
 
         fields = advance_e_centered_tensor(
-            tuple(value[sl] for value, sl in zip(targets, slices, strict=True)),
-            tuple(value[sl] for value, sl in zip(fields, slices, strict=True)),
-            tuple(
-                getattr(coeffs, f"e_inverse_diagonal_{c}")[sl]
-                for c, sl in zip("xyz", slices, strict=True)
-            ),
+            crop(targets),
+            crop(fields),
+            crop(diagonal),
             coeffs.e_inverse_offdiagonal[node_slice],
             ("Ex", "Ey", "Ez"),
             ctx.dt_scalar,

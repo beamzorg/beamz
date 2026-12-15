@@ -8,9 +8,82 @@ from beamz.analysis.modal_projection.colocation import _sample_modal_basis_norma
 from beamz.analysis.mode_projection import _project_modal_coefficients_3d_group
 from beamz.lattice import (
     _component_plane_plan_3d,
+    component_coordinates_3d_um,
     component_coordinates_rectilinear,
     component_shapes,
+    linear_interpolation_plan,
+    normal_plane_wave_transfer,
 )
+
+
+def test_monitor_and_mode_use_local_neighbors_on_long_axes(monkeypatch):
+    from beamz import lattice
+
+    shape = (4, 22000, 330000)
+    dx = 0.081e-6
+    point = 270123.25 * dx
+    lengths = []
+    plan = lattice.linear_interpolation_plan
+
+    def track(source, target):
+        lengths.append(len(source))
+        return plan(source, target)
+
+    monkeypatch.setattr(lattice, "linear_interpolation_plan", track)
+    field = component_shapes(shape)["Ey"]
+    indices, weights = _component_plane_plan_3d(
+        "Ey",
+        normal_axis="x",
+        plane_position=point,
+        coordinates=(np.array([dx]), np.array([12001.5 * dx])),
+        resolution=dx,
+        grid_shape=shape,
+        field_shape=field,
+    )
+    _, y, x = np.unravel_index(indices, field)
+    np.testing.assert_array_equal(y[weights > 0], [12001, 12001])
+    response = normal_plane_wave_transfer(
+        "Ey",
+        axis="x",
+        plane_position=point,
+        wave_number=2.4e6,
+        grid_shape=shape,
+        resolution=dx,
+    )
+    np.testing.assert_array_equal(x[weights > 0], [270123, 270124])
+    expected = np.sum(weights * np.exp(2.4e6j * (x * dx - point)))
+    np.testing.assert_allclose(response, expected, rtol=1e-10)
+    assert max(lengths) <= 5
+
+
+@pytest.mark.parametrize("component", ["Ey", "Hz"])
+@pytest.mark.parametrize("graded", [False, True])
+def test_local_plane_transfer_matches_full_axis_at_walls_and_cell_edges(
+    component, graded
+):
+    step = 0.081e-6
+    edges = np.array([-4, -2.5, 0, 0.7, 2, 4.5, 7]) * step
+    grid = RectilinearGrid(edges, edges, edges) if graded else None
+    shape = (6, 6, 6)
+    if grid is None:
+        coords = component_coordinates_3d_um(component, shape, step / 1e-6)
+        samples = coords["x"] * 1e-6
+    else:
+        samples = component_coordinates_rectilinear(component, grid)["x"]
+    beta = 2.4e6 - 1500j
+    for point in (samples[0] - step, *samples, samples[-1] + step, 2.95 * step):
+        low, high, a, b = linear_interpolation_plan(samples, [point])
+        phases = np.exp(1j * beta * (samples - point))
+        actual = normal_plane_wave_transfer(
+            component,
+            axis="x",
+            plane_position=point,
+            wave_number=beta,
+            grid_shape=shape,
+            resolution=step,
+            grid=grid,
+        )
+        assert actual == (a * phases[low] + b * phases[high])[0]
 
 
 @pytest.mark.parametrize("axis", ["x", "y", "z"])

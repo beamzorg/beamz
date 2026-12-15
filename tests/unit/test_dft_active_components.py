@@ -10,6 +10,42 @@ from beamz.devices.monitors.compiler import CompiledMonitorSpec
 from beamz.simulation.observe import _accumulate_dft
 
 
+def test_planar_dft_searches_each_yee_axis_once(monkeypatch):
+    from types import SimpleNamespace
+
+    from beamz import lattice
+    from beamz.devices.monitors.compiler import compile_monitor_specs
+
+    ny, nx = 7, 11
+    grid = bz.RectilinearGrid(
+        np.linspace(0, 1, nx + 1) ** 2, np.linspace(0, 1, ny + 1), [0, 1]
+    )
+    fields = SimpleNamespace(
+        geometry=grid,
+        resolution=0.1,
+        polarization_2d="tm",
+        plane_2d="xy",
+        permittivity=np.ones((ny, nx)),
+        **{k: np.empty(s) for k, s in lattice.component_shapes((ny, nx)).items()},
+    )
+    monitor = bz.FieldMonitor(center=(0.5, 0.5, 0), size=(1, 1, 0), freqs=[1e9])
+    searches = []
+    interpolate = lattice.linear_interpolation_plan
+
+    def trace(source, target):
+        searches.append(np.size(target))
+        return interpolate(source, target)
+
+    monkeypatch.setattr(lattice, "linear_interpolation_plan", trace)
+    (spec,) = compile_monitor_specs((monitor,), fields, {}, "xy", host=True)
+    assert sorted(searches) == [ny, ny, nx, nx]
+    # Each Ez sample uses four corners, with x varying fastest within a row.
+    y, x = np.indices((ny, nx))
+    origin = (y * (nx + 1) + x).reshape(-1, 1)
+    np.testing.assert_array_equal(spec.dft_flat_idx[2], origin + [0, 1, nx + 1, nx + 2])
+    np.testing.assert_allclose(spec.dft_weights[2], 0.25)
+
+
 def test_compact_dft_layout_skips_interleaved_and_trailing_recorders():
     from beamz.simulation.cuda.engine import _runtime
     from beamz.simulation.observe import empty_monitor_values
@@ -56,6 +92,52 @@ def test_compact_dft_layout_skips_interleaved_and_trailing_recorders():
         assert view.shape == (widths[1], 1, small.dft_point_count)
         np.testing.assert_array_equal(view.ravel(), np.arange(split, total))
     assert compact.monitors[2].dft_packed_components == (0, 4)
+
+
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_private_jax_run_shares_packed_layout_and_preserves_continuation(adaptive):
+    from beamz.simulation.execute.schedule import _compile_segment
+
+    monitor = bz.FieldMonitor(
+        name="plane",
+        center=(0, 0),
+        size=(0, 1),
+        freqs=np.array([1e9, 2e9]),
+        fields=("Ez",),
+    )
+    simulation = bz.Simulation(
+        size=(1, 1),
+        resolution=0.1,
+        time=np.arange(11) * 1e-11,
+        sources=[bz.GaussianSource(position=(0, 0), width=0.2, signal=np.arange(11.0))],
+        monitors=[
+            monitor,
+            bz.FieldRecorder(("Ez",), name="frames", interval=3),
+            monitor.updated_copy(name="second", fields=("Hy", "Hx"), interval=2),
+        ],
+    )
+    options = dict(backend="jax", progress=False, performance=False)
+    reference = simulation.advance(num_steps=11, **options)
+    assert isinstance(reference.state.dft_weight_sum, jax.Array)
+    policy = bz.AutoTermination(chunk_steps=4, min_steps=20) if adaptive else None
+    private = simulation.run(termination=policy, **options)
+    program = simulation.compile(backend="jax")
+    compact = _compile_segment(simulation, private=True, backend="jax")
+    assert _compile_segment(simulation, private=True, backend="jax") is compact
+    assert compact.monitors[0].dft_packed_components == (2,)
+    assert compact.monitors[2].dft_packed_components == (3, 4)
+    assert all(m.dft_packed_components is None for m in program.monitors)
+    assert (
+        reference.state.dft_vec_re.size == 4 * compact.monitors[-1].dft_value_slice.stop
+    )
+    for name, result in private.monitors.items():
+        expected = reference.results[name]
+        for component, values in expected.dft_fields.items():
+            np.testing.assert_array_equal(result.dft_fields[component], values)
+        np.testing.assert_array_equal(result.dft_weight_sum, expected.dft_weight_sum)
+        np.testing.assert_array_equal(result.field_steps, expected.field_steps)
+        for component, values in expected.fields.items():
+            np.testing.assert_array_equal(result.fields[component], values)
 
 
 def test_inactive_point_preserves_dft_clock_and_neighboring_offsets():

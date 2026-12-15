@@ -10,11 +10,12 @@ import jax.numpy as jnp
 import numpy as np
 
 from beamz.constitutive import collocate_yee_component
-from beamz.lattice import component_shapes
+from beamz.lattice import _FIELD_COMPONENTS, component_shapes
 
 from ...compile.physics.kernels import precompute_e_update_coefficients
 from ...model import CompiledProgram
 from ..sharding import gradients as placement
+from ..sharding import placement as _sharding
 
 # Histories created before the material/source/projection and observation-clock
 # corrections, physical-thickness CPML default, or frequency-aligned reference
@@ -33,13 +34,11 @@ def _cell_centers_to_yee(values, component, polarization):
 
 def _fixed_electric(program: CompiledProgram, prefix: str = "eps") -> tuple:
     """Place fixed Yee samples once, even while tracing a density transform."""
-    from ..sharding import placement as sharding
-
     fixed = tuple(getattr(program.grid, f"{prefix}_{a}") for a in "xyz")
     if not program.sharding.layout.enabled:
         return fixed
     with jax.ensure_compile_time_eval():
-        return sharding._place_electric(program, fixed, fill=int(prefix == "eps"))
+        return _sharding._place_electric(program, fixed, fill=int(prefix == "eps"))
 
 
 def topology_yee_permittivity(program, permittivity, mask):
@@ -56,15 +55,14 @@ def topology_yee_permittivity(program, permittivity, mask):
     if program.sharding.layout.enabled:
         sample = partial(placement.sample_material, program)
     else:
-        sample = partial(
-            _cell_centers_to_yee, polarization=program.config.polarization_2d
-        )
+        pol = program.config.polarization_2d
+        sample = partial(_cell_centers_to_yee, polarization=pol)
 
     def blend(component, fixed):
         fraction = sample(selected, component)
         return sample(weighted, component) + (1.0 - fraction) * fixed
 
-    return tuple(map(blend, ("Ex", "Ey", "Ez"), _fixed_electric(program)))
+    return tuple(map(blend, _FIELD_COMPONENTS[:3], _fixed_electric(program)))
 
 
 def topology_coefficients(program, permittivity, mask):
@@ -72,10 +70,9 @@ def topology_coefficients(program, permittivity, mask):
     values = topology_yee_permittivity(program, permittivity, mask)
     if program.sharding.layout.enabled:
         return placement.lossless_coefficients(program, values)
-    components = zip(("Ex", "Ey", "Ez"), values, strict=True)
-    return _bind_permittivity(
-        program, components, lossless=program.config.backend != "jax"
-    )
+    components = zip(_FIELD_COMPONENTS[:3], values, strict=True)
+    lossless = program.config.backend != "jax"
+    return _bind_permittivity(program, components, lossless=lossless)
 
 
 def _electric_pair(grid, axis, sigma, epsilon, dt, *, lossless):

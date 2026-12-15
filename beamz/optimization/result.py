@@ -14,9 +14,8 @@ from beamz._cache_tokens import cache_token
 from beamz.devices.sources import ModeSource
 
 from ._checkpoint import load_optimizer_state, save_checkpoint
-from ._validation import check_density
+from ._validation import _readonly_array, check_density
 from .schedules import OptimizationSchedule
-from .topology import _readonly_array
 
 
 @dataclass(frozen=True)
@@ -125,14 +124,14 @@ class InverseDesignResult:
     ):
         def capture(history, value):
             current = _readonly_array(value)
-            return (*history, current) if snapshots else (current,)
+            return tuple(history) + (current,) if snapshots else (current,)
 
         initial = self.initial_objective
         return replace(
             self,
             params=capture(self.params, params),
             optimizer_state=optimizer_state,
-            history=(*self.history, record),
+            history=tuple(self.history) + (record,),
             grad=() if gradient is None else capture(self.grad, gradient),
             initial_objective=record.objective_before if initial is None else initial,
         )
@@ -150,8 +149,8 @@ class InverseDesignResult:
                 beta=self.beta,
                 leaf_count=len(leaves),
             ),
-            params=np.asarray(self.params),
-            grad=np.asarray(self.grad),
+            params=self.params,
+            grad=self.grad,
             **{f"opt_{i}": np.asarray(v) for i, v in enumerate(leaves)},
         )
 
@@ -199,10 +198,10 @@ def load_result(
         try:
             history = tuple(OptimizationStep(**h) for h in meta["history"])
             n = len(history)
-            if [h.step for h in history] != list(range(1, n + 1)) or any(
+            if any(h.step != i for i, h in enumerate(history, 1)) or any(
                 not np.isscalar(v) or not np.isfinite(v)
                 for h in history
-                for v in asdict(h).values()
+                for v in vars(h).values()
                 if v is not None
             ):
                 raise ValueError("Invalid scalar checkpoint history.")
@@ -212,30 +211,26 @@ def load_result(
             raise ValueError("Invalid checkpoint parameter history.")
         check_density(params, (len(params), *shape), "Checkpoint parameters")
         valid_shape = grads.shape == (0,) or (
-            grads.ndim == len(shape) + 1
-            and grads.shape[1:] == shape
-            and len(grads) <= n
+            grads.ndim == params.ndim and grads.shape[1:] == shape and len(grads) <= n
         )
         if not valid_shape or not np.isfinite(grads).all():
             raise ValueError("Invalid checkpoint gradient shape or values.")
-        parameters = (
-            prepare_parameters(params[-1])
-            if prepare_parameters is not None
-            else jax.numpy.asarray(params[-1], dtype=jax.numpy.float32)
-        )
-        template = optimizer.init(parameters)
+        place = jax.numpy.float32 if prepare_parameters is None else prepare_parameters
+        parameters = place(params[-1])
         state = load_optimizer_state(
-            saved, template, count=meta["leaf_count"], prefix="opt_"
+            saved, optimizer.init(parameters), count=meta["leaf_count"], prefix="opt_"
         )
     total = meta.get("total_steps")
     if total is not None and not 0 <= n <= total:
         raise ValueError("Checkpoint history exceeds its continuation schedule.")
+    # Release the packed gradients before copying the parameter snapshots.
+    grads = tuple(map(_readonly_array, grads))
     return InverseDesignResult(
         design,
         tuple(map(_readonly_array, params)),
         state,
         history,
-        tuple(map(_readonly_array, grads)),
+        grads,
         fingerprint,
         schedule,
         meta.get("initial_objective"),

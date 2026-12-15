@@ -10,23 +10,39 @@ from beamz.design import structures
 from ..schema import (
     Box,
     Cylinder,
+    ExtrudedPolygon,
     Material,
     Object,
     Polygon,
     Scene,
     Sphere,
-)
-from ..schema import (
-    ExtrudedPolygon as ExtrudedPolygon,
-)
-from ..schema import (
-    TaperedExtrudedPolygon as TaperedExtrudedPolygon,
+    TaperedExtrudedPolygon,
 )
 
 
 def _same_coordinate(first: float, second: float) -> bool:
     tolerance = 16.0 * np.finfo(float).eps * max(abs(first), abs(second))
     return abs(first - second) <= tolerance
+
+
+def _extrude(
+    item, size, padded, z, end, sidewall
+) -> ExtrudedPolygon | TaperedExtrudedPolygon:
+    vertices, holes = structures._outline(item)
+    if len(vertices) < 3:
+        raise TypeError(f"Unsupported BeamZ structure {type(item).__name__}.")
+    # Continue full edges only. Leave isolated boundary vertices in place.
+    for axis in (0, 1):
+        if size[axis] == padded[axis]:
+            continue
+        on_edge = [_same_coordinate(p[axis], size[axis]) for p in vertices]
+        points = list(vertices)
+        for i, (x, y) in enumerate(vertices):
+            if on_edge[i] and (on_edge[i - 1] or on_edge[(i + 1) % len(vertices)]):
+                points[i] = (padded[0], y) if axis == 0 else (x, padded[1])
+        vertices = tuple(points)
+    reference = float(getattr(item, "width_to_z", 0.0) or 0.0)
+    return Polygon(vertices, holes)._extrude(z, end, sidewall, reference)
 
 
 def from_beamz(
@@ -42,7 +58,8 @@ def from_beamz(
     fractions when a single z cell spanning the same interval is used.
     """
 
-    if design.depth == 0 and two_dimensional_depth <= 0:
+    planar = design.depth == 0
+    if planar and two_dimensional_depth <= 0:
         raise ValueError("two_dimensional_depth must be positive.")
     physical_size = (float(design.width), float(design.height), float(design.depth))
     padded_size = physical_size if padded_size is None else padded_size
@@ -64,7 +81,6 @@ def from_beamz(
 
     background_id = add_material(design.background)
     objects = []
-    planar = design.depth == 0
     height = float(two_dimensional_depth) if planar else padded_size[2]
 
     def upper(value: float, axis: int) -> float:
@@ -101,26 +117,6 @@ def from_beamz(
                 right, top, _ = item.vertices[2]
                 geometry = Box((x, y, z), (upper(right, 0), upper(top, 1), end))
             else:
-                # Only continue full edges on a padded side. An isolated
-                # vertex on the boundary stays at its physical coordinate.
-                vertices, holes = structures._outline(item)
-                if len(vertices) < 3:
-                    raise TypeError(
-                        f"Unsupported BeamZ structure {type(item).__name__}."
-                    )
-                points = list(map(list, vertices))
-                for axis in (0, 1):
-                    edge = physical_size[axis]
-                    if edge == padded_size[axis]:
-                        continue
-                    on_edge = [_same_coordinate(p[axis], edge) for p in points]
-                    for end_index, here in enumerate(on_edge):
-                        if here and on_edge[end_index - 1]:
-                            points[end_index - 1][axis] = padded_size[axis]
-                            points[end_index][axis] = padded_size[axis]
-                vertices = tuple((px, py) for px, py in points)
-                geometry = Polygon(vertices, holes)._extrude(
-                    z, end, sidewall, float(getattr(item, "width_to_z", 0.0) or 0.0)
-                )
+                geometry = _extrude(item, physical_size, padded_size, z, end, sidewall)
         objects.append(Object(geometry, material_id, index, index))
     return Scene(tuple(materials), tuple(objects), background_id)

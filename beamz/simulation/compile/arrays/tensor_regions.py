@@ -10,6 +10,10 @@ from beamz._region_array import active_bounds
 from beamz.lattice import _YeeWindow
 
 
+def _support_bounds(active: np.ndarray) -> tuple[tuple[int, int], ...]:
+    return active_bounds(active) if active.any() else ()
+
+
 def _cell_support(bounds, shape):
     """Return the cell slices and zero node padding used for local averaging."""
     cells, padding = [], []
@@ -52,13 +56,12 @@ def compact_tensor_region(values):
     Dense media retain the existing array representation and update path.
     """
     values = np.asarray(values)
-    active = np.any(values, axis=-1)
-    if not np.any(active):
+    if not (bounds := _support_bounds(np.any(values, axis=-1))):
         return values
-    bounds = active_bounds(active)
-    cells, _ = _cell_support(bounds, active.shape)
-    volume = prod(size + 1 for size in _YeeWindow(cells).shape)
-    if volume > 0.5 * active.size:
+    shape = values.shape[:-1]
+    cells, _ = _cell_support(bounds, shape)
+    volume = prod(cell.stop - cell.start + 1 for cell in cells)
+    if volume > 0.5 * prod(shape):
         return values
     region = _YeeWindow.from_bounds(bounds).cells
-    return TensorRegion(values[region].copy(), bounds, active.shape)
+    return TensorRegion(values[region].copy(), bounds, shape)

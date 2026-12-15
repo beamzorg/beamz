@@ -13,7 +13,8 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
-from beamz.devices.monitors.compiler import pack_monitor_layout
+from beamz.devices.monitors.compiler import _compact_dft
+from beamz.devices.monitors.compiler import pack_monitor_layout as pack_monitor_layout
 from beamz.simulation.compile import backend as backends
 from beamz.simulation.compile.resources import _cuda_abi as abi
 
@@ -32,9 +33,9 @@ from ._prepare import (
     _compile,
     _diagnostic_inputs,
     _history_view,
+    _host_buffers,
     _initial_state,
     _recorder_channels,
-    _spectral,
 )
 
 if TYPE_CHECKING:
@@ -245,11 +246,7 @@ class _Session:
                 kind="mstep" if temporal else "generated", initialize_scratch=False)
             try:
                 if any(effects) and not self.plan.direct_volume_recording:
-                    tensor_inputs = tuple(
-                        module.ZeroBuffer(a.shape, "float32") if i >= 5
-                        else np.ascontiguousarray(a) if a.ndim else np.asarray(a)
-                        for i, a in enumerate(tensor)
-                    )
+                    tensor_inputs, _ = _host_buffers(module, tensor, {}, range(5, len(tensor)), known_zero=True)
                     acquisition = {"at_boundaries": True} if self.plan.boundary_gather_bytes else {}
                     allocated = self.native.configure_effects(tensor_inputs, scatters, recorders, self._chunk_steps, **acquisition)
                     if allocated != (self.plan.boundary_gather_bytes or effects_bytes):
@@ -262,16 +259,7 @@ class _Session:
                 self.native.close()
                 raise
 
-    @staticmethod
-    def _pack_monitor_components(program):
-        components = {
-            m.monitor_index: tuple(int(c) for c in np.flatnonzero(np.asarray(m.dft_component_mask) > 0))
-            for m in _spectral(program)
-        }
-        if not all(components.values()) or all(len(c) == 6 for c in components.values()):
-            return program
-        monitors = pack_monitor_layout(program.monitors, components=components)
-        return replace(program, monitors=monitors)
+    _pack_monitor_components = staticmethod(_compact_dft)
 
     def _advance(self, steps, *, snapshot=True):
         """Advance owned state in place; download only cumulative observations."""
@@ -330,7 +318,7 @@ class _Session:
     def _snapshot(self, clocks, *, template=None, fields=False, device_checkpoint=False):
         """Detach monitored values, and physical state only for public checkpoints."""
         layout = self.packet._layout
-        names = tuple(layout.outputs) if fields else _DFT
+        names = layout.outputs if fields else _DFT
         detached = self.native.download_device_state(self.plan._available) if device_checkpoint else None
         if detached is None:
             detached = []
@@ -340,8 +328,7 @@ class _Session:
                     # Align the CPU snapshot so JAX can share the backing storage.
                     # The NumPy owner is local and no writable alias escapes.
                     storage = np.empty(buffer.nbytes + 64, np.uint8)
-                    start = -storage.ctypes.data % 64
-                    value = storage[start:start + buffer.nbytes].view(buffer.dtype).reshape(buffer.shape)
+                    value = np.ndarray(buffer.shape, buffer.dtype, buffer=storage, offset=-storage.ctypes.data % 64)
                 else:
                     value = np.empty(buffer.shape, buffer.dtype)
                 self.native.download_into(layout.outputs[name], value)
@@ -468,18 +455,15 @@ class _Session:
     def _resume(self, simulation, state, contract):
         import jax
 
-        leaves, tree = jax.tree_util.tree_flatten(state)
         # Only snapshots created by this owner can match by object identity.
         # Reusing a prior branch or a modified leaf restores it into our bank.
-        resident = (
-            bool(self._checkpoint_refs) and self._on_grid and contract.initial_step == self._completed
-            and tree == self._checkpoint_tree and len(leaves) == len(self._checkpoint_refs)
-            and all(ref() is value and not value.is_deleted()
-                    for ref, value in zip(self._checkpoint_refs, leaves, strict=True))
-        )
-        self._checkpoint_refs = ()
-        if resident:
-            return state, True
+        refs, self._checkpoint_refs = self._checkpoint_refs, ()
+        if refs and self._on_grid and contract.initial_step == self._completed:
+            leaves, tree = jax.tree_util.tree_flatten(state)
+            if tree == self._checkpoint_tree and len(leaves) == len(refs) and all(
+                ref() is value and not value.is_deleted() for ref, value in zip(refs, leaves, strict=True)
+            ):
+                return state, True
         return self._restore_checkpoint(simulation, state, contract), False
 
     def _checkpoint(self, template, state_only):
@@ -495,14 +479,11 @@ class _Session:
         # Keep existing CUDA-backed leaves and create uncommitted CPU leaves
         # for detached host data and scalar clocks. JAX can place those scalars
         # with device fields when an application consumes the combined state.
-        with jax.default_device(jax.devices("cpu")[0]):
-            snapshot = jax.tree_util.tree_map(
-                lambda v: v if isinstance(v, jax.Array) else jax.device_put(v, may_alias=True),
-                snapshot,
-            )
         leaves, self._checkpoint_tree = jax.tree_util.tree_flatten(snapshot)
-        self._checkpoint_refs = tuple(weakref.ref(value) for value in leaves)
-        return snapshot
+        with jax.default_device(jax.devices("cpu")[0]):
+            placed = [v if isinstance(v, jax.Array) else jax.device_put(v, may_alias=True) for v in leaves]
+        self._checkpoint_refs = tuple(map(weakref.ref, placed))
+        return self._checkpoint_tree.unflatten(placed)
 
     def _close(self) -> None:
         with self.lock: self.native.close()

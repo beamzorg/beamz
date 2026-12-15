@@ -62,26 +62,24 @@ def _resident_packet_bytes(inputs, module, layout):
     electric = layout.inputs["e_decay_x"]
     compact_indices = getattr(module, "compiled_compact_temporal_indices", False)
     aliasing = getattr(module, "compiled_immutable_aliases", False)
-    seen = set()
+    allocations = {}
     starts = layout.source_slots(abi.SOURCE_GROUP_STARTS_INPUT)
     phases_and_clocks = range(layout.monitor + abi.MONITOR_PHASE_SIN_INPUT, layout.monitor + abi.MONITOR_INPUT_COUNT)
-    payload = 4
     for index, value in enumerate(inputs):
         if index in layout.deferred:
             continue
-        mutable = index in layout.zeroable or index in phases_and_clocks
-        capture = (
-            (abi.FIELD_COUNT <= index < 2 * abi.FIELD_COUNT and not value.shape)
-            or electric <= index < electric + abi.FIELD_COUNT
-            or index == layout.monitor + abi.MONITOR_INDICES_INPUT
-            or (index == layout.monitor + abi.MONITOR_COUNTS_INPUT and compact_indices)
-            or index in starts
-        )
-        key = (id(value), capture) if aliasing and not mutable else index
-        if key not in seen:
-            payload += value.nbytes
-            seen.add(key)
-    return payload
+        key = index
+        if aliasing and index not in layout.zeroable and index not in phases_and_clocks:
+            capture = (
+                (abi.FIELD_COUNT <= index < 2 * abi.FIELD_COUNT and not value.shape)
+                or electric <= index < electric + abi.FIELD_COUNT
+                or index == layout.monitor + abi.MONITOR_INDICES_INPUT
+                or (index == layout.monitor + abi.MONITOR_COUNTS_INPUT and compact_indices)
+                or index in starts
+            )
+            key = (id(value), capture)
+        allocations[key] = value.nbytes
+    return 4 + sum(allocations.values())
 
 
 def _rolling_band(shape, device, steps):
@@ -89,10 +87,10 @@ def _rolling_band(shape, device, steps):
     if steps < 128 or math.prod(shape) < 100_000_000 or min(shape) < 128:
         return 0
     name = device.get("name", "")
-    if name in ("NVIDIA A100-SXM4-80GB", "NVIDIA H100 80GB HBM3") and shape[0] >= 512:
+    if name == "NVIDIA GeForce RTX 5090" or (
+        name in ("NVIDIA A100-SXM4-80GB", "NVIDIA H100 80GB HBM3") and shape[0] >= 512
+    ):
         return 256 if shape[0] >= 1024 else 128
-    if name == "NVIDIA GeForce RTX 5090":
-        return 128 if shape[0] < 1024 else 256
     return 0
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
+from itertools import count, islice
 from typing import Any, cast
 
 import numpy as np
@@ -10,16 +11,12 @@ import numpy as np
 from beamz.design.structures import _positive
 
 from ..schema import (
-    ExtrudedPolygon as ExtrudedPolygon,
-)
-from ..schema import (
+    ExtrudedPolygon,
     Material,
     Object,
     Polygon,
     Scene,
-)
-from ..schema import (
-    TaperedExtrudedPolygon as TaperedExtrudedPolygon,
+    TaperedExtrudedPolygon,
 )
 
 _BUILTIN_MATERIALS_NEAR_1550_NM = {
@@ -40,7 +37,11 @@ def _polygons_by_layer(component: Any) -> Mapping[tuple[int, int], Any]:
         return component.get_polygons_points(by_spec=True)
 
 
-def _region_polygons(component, layer, masks, unit_scale):
+def _region_polygons(component, layer, masks, unit_scale, *, exclusion=False):
+    if exclusion and not hasattr(layer, "get_shapes"):
+        from gdsfactory.technology import LogicalLayer
+
+        layer = LogicalLayer(layer=layer)
     if callable(get_shapes := getattr(layer, "get_shapes", None)):
         scale = float(component.kcl.dbu) * unit_scale
 
@@ -160,10 +161,8 @@ def _level_profile(level, name, z_start, z_end, unit_scale):
             offsets = mask_bias + bias * unit_scale
             angles = np.degrees(np.arctan2(-np.diff(offsets), np.diff(knots)))
             segments = [
-                (bottom, top, offset, float(angle), 0.0)
-                for bottom, top, offset, angle in zip(
-                    knots[:-1], knots[1:], offsets[:-1], angles, strict=True
-                )
+                (knots[i], knots[i + 1], offsets[i], float(angle), 0.0)
+                for i, angle in enumerate(angles)
             ]
     if callable(profile):
         return tuple(segments), margin, "sampled callable", 1e-3 * unit_scale
@@ -185,7 +184,9 @@ class _Layer:
     profile: str
     tolerance: float
 
-    def geometry(self, bounds):
+    def geometry(
+        self, bounds
+    ) -> tuple[str, tuple[ExtrudedPolygon | TaperedExtrudedPolygon, ...]]:
         lower, upper = self.z_bounds
         if not np.isfinite(self.z_bounds).all():
             raise ValueError(f"Layer {self.name!r}: zmin and thickness must be finite.")
@@ -204,18 +205,13 @@ class _Layer:
             return "empty mask", ()
         if bounds is not None and not _intersects_bounds(polygons, bounds, self.margin):
             return "outside bounds", ()
-        shapes = []
-        for polygon in polygons:
-            for bottom, top, offset, angle, reference in self.segments:
-                parts = (
-                    Polygon._from_area(polygon._area().buffer(offset))
-                    if offset
-                    else (polygon,)
-                )
-                shapes.extend(
-                    part._extrude(bottom, top, angle, reference) for part in parts
-                )
-        return ("included" if shapes else "empty after bias"), tuple(shapes)
+        shapes = tuple(
+            part._extrude(bottom, top, angle, reference)
+            for polygon in polygons
+            for bottom, top, offset, angle, reference in self.segments
+            for part in polygon._offset(offset)
+        )
+        return ("included" if shapes else "empty after bias"), shapes
 
 
 def _resolve_levels(
@@ -225,6 +221,7 @@ def _resolve_levels(
     use_builtin_materials: bool = False,
     bounds: tuple[Sequence[float], Sequence[float]] | None = None,
     padding: tuple[float, float] | None = None,
+    collect_report: bool = True,
 ):
     """Convert a GDSFactory component and PDK layer stack.
 
@@ -243,20 +240,24 @@ def _resolve_levels(
         )
     groups = []
     reports = {}
-    next_id = 1
+    object_ids = count(1)
     # Patterned layers must be resolved before fills that infer domain bounds.
     for level in sorted(levels, key=lambda layer: layer.background):
         if level.background and bounds is None and padding is not None:
             bounds = _geometry_bounds(groups, padding)
         status, shapes = level.geometry(bounds)
-        record: dict[str, Any] = dict(
-            name=level.name,
-            z_bounds=level.z_bounds,
-            material=level.material,
-            status=status,
-            object_ids=(),
-        )
-        reports[level.name] = record
+        if collect_report:
+            record = {k: getattr(level, k) for k in ("name", "z_bounds", "material")}
+            record.update(
+                status=status, object_ids=tuple(islice(object_ids, len(shapes)))
+            )
+            if shapes:
+                record.update(
+                    mesh_order=level.mesh_order,
+                    bias_tolerance=level.tolerance,
+                    profile=level.profile,
+                )
+            reports[level.name] = record
         if not shapes:
             continue
         material = level.material.strip().lower()
@@ -268,18 +269,12 @@ def _resolve_levels(
                 "use_builtin_materials=True for approximate 1.55 µm constants."
             )
         groups.append((level, lookup[material], shapes))
-        record.update(
-            mesh_order=level.mesh_order,
-            object_ids=tuple(range(next_id, next_id + len(shapes))),
-            bias_tolerance=level.tolerance,
-            profile=level.profile,
-        )
-        next_id += len(shapes)
     if not groups:
         raise ValueError("No physical layer-stack levels matched component polygons.")
     if bounds is None and padding is not None:
         bounds = _geometry_bounds(groups, padding)
-    return groups, tuple(reports[level.name] for level in levels), bounds
+    report = tuple(reports[level.name] for level in levels) if collect_report else ()
+    return groups, report, bounds
 
 
 def _validate_bounds(bounds):
@@ -334,6 +329,7 @@ def from_gdsfactory(
         material_map=material_map,
         use_builtin_materials=use_builtin_materials,
         bounds=_validate_bounds(bounds),
+        collect_report=False,
     )
     material_ids = {Material() if background is None else background: 0}
     objects = []
@@ -351,8 +347,9 @@ def _geometry_bounds(groups, padding):
         raise ValueError(
             "Cannot infer bounds without patterned geometry; pass bounds explicitly."
         )
-    boxes = [shape._bounds() for _, _, shapes in groups for shape in shapes]
-    lower, upper = zip(*boxes, strict=True)
+    lower, upper = zip(
+        *(shape._bounds() for _, _, shapes in groups for shape in shapes), strict=True
+    )
     pad = np.array([padding[0], padding[0], padding[1]])
     return _validate_bounds((np.min(lower, axis=0) - pad, np.max(upper, axis=0) + pad))
 
@@ -387,24 +384,20 @@ def _read_stack(component, stack, unit_scale=1e-6, fill_levels=()):
     masks = _polygons_by_layer(component)
     # Low mesh orders and later ties win. User objects stay above the stack.
     orders = {name: _mesh_order(level) for name, level in levels.items()}
-    ranked = sorted(orders, key=lambda name: -orders[name])
-    priorities = dict(zip(ranked, range(-len(ranked), 0), strict=True))
+    ranked = sorted(orders, key=orders.__getitem__, reverse=True)
+    priorities = {name: i for i, name in enumerate(ranked, -len(ranked))}
     result = []
     for name, level in levels.items():
         fill = name in fill_levels or bool(getattr(level, "background", False))
         layer = getattr(level, "layer", None)
-        polygons = []
-        if fill:
-            for exclusion in getattr(level, "background_exclude_layers", ()):
-                from gdsfactory.technology import LogicalLayer
-
-                if not hasattr(exclusion, "get_shapes"):
-                    exclusion = LogicalLayer(layer=exclusion)
-                polygons.extend(
-                    _region_polygons(component, exclusion, masks, unit_scale)
-                )
-        else:
-            polygons.extend(_region_polygons(component, layer, masks, unit_scale))
+        layers = getattr(level, "background_exclude_layers", ()) if fill else (layer,)
+        polygons = tuple(
+            polygon
+            for mask in layers
+            for polygon in _region_polygons(
+                component, mask, masks, unit_scale, exclusion=fill
+            )
+        )
         start = float(level.zmin) * unit_scale
         end = start + float(level.thickness) * unit_scale
         profile = (
@@ -418,7 +411,7 @@ def _read_stack(component, stack, unit_scale=1e-6, fill_levels=()):
         result.append(
             _Layer(
                 str(name),
-                tuple(polygons),
+                polygons,
                 fill,
                 frozenset(sources),
                 (min(start, end), max(start, end)),

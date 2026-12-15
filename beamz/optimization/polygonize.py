@@ -9,17 +9,14 @@ from skimage.measure import find_contours
 
 from beamz.design.structures import Polygon
 
-from ._validation import fixed_density_masks
+from ._validation import _pin_density, fixed_density_masks
 
 
 def _iter_shapely_polygons(geometry):
-    if geometry.is_empty:
-        return
-    if geometry.geom_type == "Polygon":
+    if geometry.geom_type == "Polygon" and not geometry.is_empty:
         yield geometry
-        return
-    if hasattr(geometry, "geoms"):
-        for part in geometry.geoms:
+    else:
+        for part in getattr(geometry, "geoms", ()):
             yield from _iter_shapely_polygons(part)
 
 
@@ -36,17 +33,16 @@ def _pixel_geometry(mask, *, x0, y0, dx, dy):
 def _contour_geometry(array, *, level, x0, y0, dx, dy, sample_spacing):
     # Repeat boundary samples beyond the cell-edge domain. Contours close outside
     # that domain; clipping below puts solid edges exactly on the physical frame.
+    ny, nx = array.shape
     extended = np.pad(array, 1, mode="edge")
     fx = fy = 1
     if sample_spacing is not None:
         fx = max(1, int(np.ceil(dx / sample_spacing)))
         fy = max(1, int(np.ceil(dy / sample_spacing)))
-        yy, xx = np.meshgrid(
-            np.arange((array.shape[0] + 1) * fy + 1) / fy,
-            np.arange((array.shape[1] + 1) * fx + 1) / fx,
-            indexing="ij",
-        )
-        extended = map_coordinates(extended, [yy, xx], order=1, mode="nearest")
+        coords = np.indices(((ny + 1) * fy + 1, (nx + 1) * fx + 1), dtype=float)
+        coords[0] /= fy
+        coords[1] /= fx
+        extended = map_coordinates(extended, coords, order=1, mode="nearest")
     padded = np.pad(extended, 1, constant_values=level - 1.0)
     contours = find_contours(
         padded, level=level, fully_connected="low", positive_orientation="low"
@@ -74,7 +70,6 @@ def _contour_geometry(array, *, level, x0, y0, dx, dy, sample_spacing):
             polygon = polygon.difference(unary_union(children[i])).buffer(0)
         (roots if parent is None else children[parent]).append(polygon)
     geometry = unary_union(roots)
-    ny, nx = array.shape
     return geometry.intersection(box(x0, y0, x0 + nx * dx, y0 + ny * dy))
 
 
@@ -137,10 +132,7 @@ def density_to_shapely_geometry(
         if mode != "contour":
             raise ValueError("sample_spacing is only supported in contour mode.")
     solid, void = fixed_density_masks(fixed_solid, fixed_void, array.shape)
-    if solid is not None:
-        array = np.where(solid, 1.0, array)
-    if void is not None:
-        array = np.where(void, 0.0, array)
+    array = _pin_density(array, solid, void, np)
     grid = dict(x0=x0, y0=y0, dx=dx, dy=dy)
     if mode == "pixel_exact":
         geometry = _pixel_geometry(array > level, **grid)
@@ -223,18 +215,9 @@ def density_to_polygons(
 
     Coordinates and spacings are in metres. Interior rings remain holes.
     """
-    geometry = density_to_shapely_geometry(
-        density,
-        level=level,
-        x0=x0,
-        y0=y0,
-        dx=dx,
-        dy=dy,
-        min_area=min_area,
-        mode=mode,
-        sample_spacing=sample_spacing,
-        region_mask=region_mask,
-        fixed_solid=fixed_solid,
-        fixed_void=fixed_void,
-    )
-    return shapely_geometry_to_polygons(geometry, material=material)
+    return _layer_polygons(**locals())
+
+
+def _layer_polygons(density, *, material, z=0.0, depth=0.0, **options):
+    geometry = density_to_shapely_geometry(density, **options)
+    return _extrude(geometry, material, z=z, depth=depth)

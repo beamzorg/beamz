@@ -19,8 +19,11 @@ import numpy as np
 
 from beamz._region_array import any_nonzero
 from beamz.const import EPS_0, MU_0
+from beamz.constitutive import _as_material
 from beamz.lattice import (
+    _FIELD_COMPONENTS,
     _material_conductivities,
+    _poynting_component,
     sample_voxel_grid_at_component_2d,
     sample_voxel_grid_at_component_3d,
 )
@@ -39,9 +42,6 @@ from ..sharding import jax_stencil
 from ..sharding import placement as sharding
 from ..step import compiled_source_batches, forward_step
 from .coefficients import _electric_pair, _fixed_electric
-
-_as_material = partial(jnp.asarray, dtype=jnp.float32)
-
 
 # Preserve the original differentiation module's sharding export.
 jax_sharding = jax_stencil
@@ -96,19 +96,6 @@ def _checkpoint_interval(value, program):
         return ((steps + interval - 1) // interval) * boundary + interval * replay
 
     return min(range(1, min(steps, scan.CUDA_GRAPH_MAX_STEPS) + 1), key=storage)
-
-
-def _segmented_scan(steps, interval, build):
-    """Build the repeated block and a separate, unpadded tail exactly once."""
-    blocks = {size: build(size) for size in (interval, steps % interval) if size}
-
-    def run(state, *args):
-        def advance(carry, count, _offset):
-            return blocks[count](carry, *args)
-
-        return scan._bounded_steps(state, steps, interval, advance)
-
-    return run
 
 
 def build_differentiable_scan(program: CompiledProgram, *, checkpoint_interval=None):
@@ -183,26 +170,25 @@ def _build_differentiable_scan(program: CompiledProgram, checkpoint_interval):
     cfg, interval = _scan_config(program, checkpoint_interval)
     layout = program.sharding.layout
     distributed = layout.enabled
-    native = cfg.backend != "jax" and not distributed
     context = scan._step_context(program, cfg, differentiable=True)
     kernel, _ = scan._step_kernel(program, context, differentiable=True)
-    source_count = max((spec.source_index for spec in program.sources), default=-1) + 1
+    update = partial(forward_step, program=program, update_kernel=kernel)
+    source_shape = (max((s.source_index for s in program.sources), default=-1) + 1,)
 
     split = partial(_state_layout, program)
     assemble = partial(_state_layout, program, assemble=True)
     native_step = None
+    native = cfg.backend != "jax" and not distributed
     if native:
         from ...cuda.differentiation import build_native_step
+        from ...cuda.storage.material_blocks import differentiable_coefficients
 
         native_step = build_native_step(program, context, kernel, split, assemble)
+    stride = interval or (1 if native_step is not None else cfg.num_steps)
 
     def run(state, coefficients, source_amplitudes=None):
         if native:
-            from ...cuda.storage import material_blocks
-
-            coefficients = material_blocks.differentiable_coefficients(
-                coefficients, state
-            )
+            coefficients = differentiable_coefficients(coefficients, state)
         elif distributed:
             lowered = sharding._lower_coefficients(coefficients, layout)
             coefficients = sharding.place_tree(program, lowered)
@@ -210,8 +196,8 @@ def _build_differentiable_scan(program: CompiledProgram, checkpoint_interval):
         sources = program.sources
         if source_amplitudes is not None:
             amplitudes = jnp.asarray(source_amplitudes)
-            if amplitudes.shape != (source_count,):
-                raise ValueError(f"source_amplitudes must have shape {(source_count,)}")
+            if amplitudes.shape != source_shape:
+                raise ValueError(f"source_amplitudes must have shape {source_shape}")
             sources = tuple(
                 replace(spec, coeff=spec.coeff * amplitudes[spec.source_index])
                 for spec in sources
@@ -221,14 +207,9 @@ def _build_differentiable_scan(program: CompiledProgram, checkpoint_interval):
 
         def step(carry, _):
             elapsed = (carry.current_step - initial_step + 1).astype(jnp.float32)
-            return forward_step(
-                carry,
-                ctx=ctx,
-                coeffs=coefficients,
-                program=program,
-                update_kernel=kernel,
-                observation_time=origin + elapsed * ctx.dt_scalar,
-            ), None
+            time = origin + elapsed * ctx.dt_scalar
+            out = update(carry, ctx=ctx, coeffs=coefficients, observation_time=time)
+            return out, None
 
         def advance(carry, count, offset):
             if native_step is not None:
@@ -238,23 +219,17 @@ def _build_differentiable_scan(program: CompiledProgram, checkpoint_interval):
 
         if interval and native_step is None:
             advance = jax.checkpoint(advance, static_argnums=(1,), prevent_cse=False)
-        stride = interval or (1 if native_step is not None else cfg.num_steps)
         return assemble(scan._bounded_steps(state, cfg.num_steps, stride, advance))
 
     return jax.jit(run), _execution_plan(cfg, interval, distributed, native_step)
 
 
 def _execution_plan(cfg, interval, distributed, native_step):
-    plan = {
-        "backend": cfg.backend,
-        "metric": cfg.metric_kind,
-        "checkpoint_interval": interval,
-    }
-    if distributed or cfg.backend == "jax":
-        plan.update(
-            forward="jax_scan" if cfg.backend == "jax" else "cuda_phases",
-            reverse="distributed_jax_vjp" if distributed else "jax_vjp",
-        )
+    backend = cfg.backend
+    plan = dict(backend=backend, metric=cfg.metric_kind, checkpoint_interval=interval)
+    if distributed or backend == "jax":
+        plan["forward"] = "jax_scan" if backend == "jax" else "cuda_phases"
+        plan["reverse"] = "distributed_jax_vjp" if distributed else "jax_vjp"
     elif native_step is None:
         plan.update(
             forward="cuda_phases",
@@ -265,6 +240,7 @@ def _execution_plan(cfg, interval, distributed, native_step):
     elif not interval:
         plan.update(forward="native_step_scan", reverse="step_vjp")
     else:
+        loss_reverse = "native_chunk" if native_step.decay_replay else "step_vjp"
         plan.update(
             forward="native_checkpoint_graph",
             material_replay=native_step.replay,
@@ -274,21 +250,16 @@ def _execution_plan(cfg, interval, distributed, native_step):
             material_tape="electric_curl_when_smaller"
             if native_step.curl_replay
             else "magnetic_field_and_electric_cpml",
-            dense_loss_reverse="native_chunk"
-            if native_step.decay_replay
-            else "step_vjp",
+            dense_loss_reverse=loss_reverse,
             other_reverse="step_vjp",
             material_reverse_requires="Fixed sources and clock. "
             "Native loss gradients require all six dense electric coefficients.",
         )
+        unavailable = "is unavailable in this CUDA extension or program target."
         if native_step.replay != "native_direct_tape":
-            plan["replay_reason"] = (
-                "Direct replay is unavailable in this CUDA extension or program target."
-            )
+            plan["replay_reason"] = f"Direct replay {unavailable}"
         if native_step.transpose != "native_chunk":
-            plan["reverse_reason"] = (
-                "Chunk transpose is unavailable in this CUDA extension or program target."
-            )
+            plan["reverse_reason"] = f"Chunk transpose {unavailable}"
     return MappingProxyType(plan)
 
 
@@ -311,10 +282,10 @@ class DifferentiableSimulation:
 
     def __init__(self, program: CompiledProgram, *, t0=0.0, checkpoint_interval=None):
         self.program = program
-        self._fixed_lossless_e = tuple(
-            program.sharding.layout.enabled
-            or not any_nonzero(getattr(program.grid, f"sig_{axis}"))
-            for axis in "xyz"
+        self._fixed_lossless_e = (
+            (True,) * 3
+            if program.sharding.layout.enabled
+            else tuple(not any_nonzero(v) for v in _fixed_electric(program, "sig"))
         )
         self.run_coefficients, self._execution_plan = _build_differentiable_scan(
             program, checkpoint_interval
@@ -354,10 +325,9 @@ class DifferentiableSimulation:
         elif program.config.is_3d:
             sample = sample_voxel_grid_at_component_3d
         else:
+            pol = program.grid.polarization_2d
             sample = partial(
-                sample_voxel_grid_at_component_2d,
-                plane="xy",
-                polarization=program.grid.polarization_2d,
+                sample_voxel_grid_at_component_2d, plane="xy", polarization=pol
             )
         return tuple(sample(values, component) for component in components)
 
@@ -379,10 +349,10 @@ class DifferentiableSimulation:
                 )
             values = tuple(map(_as_material, value))
             shapes = tuple(
-                layout.padded_shapes["E" + a]
+                layout.padded_shapes["E" + axis]
                 if layout.enabled
-                else getattr(grid, f"{prefix}_{a}").shape
-                for a in "xyz"
+                else getattr(grid, f"{prefix}_{axis}").shape
+                for axis in "xyz"
             )
             if tuple(x.shape for x in values) != shapes:
                 raise ValueError(f"Yee material component shapes must be {shapes}")
@@ -392,7 +362,7 @@ class DifferentiableSimulation:
                 "This grid has directly rasterized Yee materials; supply an Ex/Ey/Ez tuple to preserve its material sampling"
             )
         cells = _as_material(value) if layout.enabled else self._cells(value)
-        return self._sample(cells, ("Ex", "Ey", "Ez"))
+        return self._sample(cells, _FIELD_COMPONENTS[:3])
 
     def coefficients(
         self, permittivity=None, *, conductivity=None
@@ -407,37 +377,34 @@ class DifferentiableSimulation:
         """
         program, grid = self.program, self.program.grid
         base, dt = program.coefficients, program.config.dt
-        layout = program.sharding.layout
-        if layout.enabled and conductivity is not None:
+        distributed = program.sharding.layout.enabled
+        if distributed and conductivity is not None:
             raise ValueError("Sharded autodiff supports fixed zero conductivity only")
-        if (
-            permittivity is not None or conductivity is not None
-        ) and base.e_inverse_offdiagonal.size:
+        dynamic = permittivity is not None or conductivity is not None
+        if dynamic and base.e_inverse_offdiagonal.size:
             raise ValueError(
                 "Full-tensor material optimization requires dynamic inverse tensor "
                 "coefficients through run_coefficients"
             )
         eps = self._electric_material(permittivity, "eps")
-        if layout.enabled:
+        if distributed:
             return placement.lossless_coefficients(program, eps)
         updates = {}
         h_sigma = tuple(getattr(grid, f"sigma_m_h{axis}") for axis in "xyz")
         if conductivity is not None and not isinstance(conductivity, tuple):
-            cell_sigma = self._cells(conductivity)
-            total_sigma, sponge_sigma = _material_conductivities(
-                replace(grid, conductivity=cell_sigma)
-            )
-            sig = self._sample(total_sigma, ("Ex", "Ey", "Ez"))
+            cells = replace(grid, conductivity=self._cells(conductivity))
+            total_sigma, sponge_sigma = _material_conductivities(cells)
+            sig = self._sample(total_sigma, _FIELD_COMPONENTS[:3])
             if grid.has_pml and not grid.has_cpml:
                 sigma_m = sponge_sigma * grid.permeability * (MU_0 / EPS_0)
-                h_sigma = self._sample(sigma_m, ("Hx", "Hy", "Hz"))
+                h_sigma = self._sample(sigma_m, _FIELD_COMPONENTS[3:])
         else:
             sig = self._electric_material(conductivity, "sig")
         anisotropic = getattr(program.dispersion, "anisotropic", None)
         diagonal_mu = grid.material_grid.uses_magnetic_tensors and (
             anisotropic is None or anisotropic.magnetic is None
         )
-        for axis, epsilon, sigma, magnetic_sigma, fixed_lossless in zip(
+        for axis, epsilon, sigma, sigma_m, fixed_lossless in zip(
             "xyz", eps, sig, h_sigma, self._fixed_lossless_e, strict=True
         ):
             lossless = conductivity is None and fixed_lossless
@@ -445,14 +412,12 @@ class DifferentiableSimulation:
                 grid, axis, sigma, epsilon, dt, lossless=lossless
             )
             mu = getattr(grid, f"mu_h{axis}") if diagonal_mu else 1.0
-            h_decay, h_source = kernels.precompute_h_update_coefficients(
-                magnetic_sigma / mu, dt
-            )
+            decay, source = kernels.precompute_h_update_coefficients(sigma_m / mu, dt)
             updates[f"e_conductivity_{axis}"] = sigma
             updates[f"e_permittivity_{axis}"] = epsilon
-            updates[f"h_decay_{axis}"] = h_decay
-            updates[f"h_source_{axis}"] = h_source / mu
-            updates[f"h_sigma_m_{axis}"] = magnetic_sigma
+            updates[f"h_decay_{axis}"] = decay
+            updates[f"h_source_{axis}"] = source / mu
+            updates[f"h_sigma_m_{axis}"] = sigma_m
         return base._replace(**updates)
 
     def _advance(self, permittivity, conductivity, state, source_amplitudes):
@@ -522,10 +487,7 @@ class DifferentiableSimulation:
                 "Flux objectives require a planar monitor with a normal axis"
             )
         fields = self.monitor_fields(state, monitor)
-        first, second = ((1, 2), (2, 0), (0, 1))[axis]
-        poynting = fields[first] * jnp.conj(fields[3 + second]) - (
-            fields[second] * jnp.conj(fields[3 + first])
-        )
+        poynting = _poynting_component(fields, axis, phasor=True)
         measure = spec.integration_weights
         if measure.size != spec.dft_point_count:
             measure = spec.power_scale
@@ -545,9 +507,6 @@ class DifferentiableSimulation:
         Its fields can themselves be differentiation inputs. ``source_amplitudes``
         scales each original source by one dynamic real amplitude (default one).
         """
-        return self._run(
-            permittivity,
-            conductivity,
-            self.initial_state if state is None else state,
-            source_amplitudes,
-        )
+        if state is None:
+            state = self.initial_state
+        return self._run(permittivity, conductivity, state, source_amplitudes)

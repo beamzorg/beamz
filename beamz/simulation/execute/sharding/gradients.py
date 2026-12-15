@@ -8,6 +8,7 @@ import numpy as np
 
 from beamz._region_array import any_nonzero, uniform_value
 from beamz.const import EPS_0, MU_0
+from beamz.constitutive import _as_material
 from beamz.lattice import _FIELD_COMPONENTS, component_axis_offsets_3d
 
 from . import monitors as distributed_monitors
@@ -18,6 +19,8 @@ from .exchange import MESH_AXIS, exchange_halos, field_spec, mask_axis, shard_ma
 def validate(program):
     """Reject physics/layouts without a bounded distributed transpose."""
     cfg, grid = program.config, program.grid
+    fields = (getattr(grid, c) for c in _FIELD_COMPONENTS)
+    mesh = program.sharding.mesh
     if (
         cfg.backend not in {"jax", "cuda_streamed"}
         or not cfg.is_3d
@@ -25,14 +28,8 @@ def validate(program):
         or program.coefficients.e_inverse_offdiagonal.size
         or program.boundary.periodic_axes
         or jax.config.read("jax_enable_x64")
-        or any(
-            d.process_index != jax.process_index()
-            for d in program.sharding.mesh.devices.flat
-        )
-        or any(
-            np.dtype(getattr(grid, c).dtype) != np.dtype("float32")
-            for c in _FIELD_COMPONENTS
-        )
+        or any(d.process_index != jax.process_index() for d in mesh.devices.flat)
+        or any(np.dtype(field.dtype) != np.float32 for field in fields)
     ):
         raise ValueError(
             "Sharded autodiff requires single-host FP32 uniform 3D scalar Yee physics with PEC/CPML boundaries"
@@ -78,9 +75,8 @@ def place_parameter(program, value):
         return sharding.place_tree(program, value, shard_arrays=False)
     if tuple(value.shape) not in (program.grid.permittivity.shape, shape):
         raise ValueError(f"Cell parameters must have logical or padded shape {shape}")
-    target = sharding._array_sharding(
-        program, jax.ShapeDtypeStruct(shape, value.dtype), program.sharding.mesh
-    )
+    plan = program.sharding
+    target = sharding._shape_sharding(plan.layout, shape, plan.mesh)
     if sharding._is_host_array(value):
         return sharding._place_padded_host_array(value, shape, target)
     return sharding._place_array(sharding._pad_high_to_shape(value, shape), target)
@@ -92,7 +88,7 @@ def lossless_coefficients(program, supports):
     axis = layout.axis
     updates = {}
     for name, epsilon in zip("xyz", supports, strict=True):
-        epsilon = jnp.asarray(epsilon, dtype=jnp.float32)
+        epsilon = _as_material(epsilon)
         # Only the partition axis has padding. Keep the validity mask 1-D.
         size = layout.logical_shapes["E" + name][axis]
         width = epsilon.shape[axis]

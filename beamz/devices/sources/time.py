@@ -11,16 +11,16 @@ import numpy as np
 from numpy import typing as npt
 
 from beamz.const import LIGHT_SPEED
-from beamz.devices._immutable import readonly_array
+from beamz.devices._immutable import _convert, readonly_array
 
 
 def _discrete_spectrum(values, times, freqs):
     """Evaluate the sampled DFT without a time-by-frequency temporary."""
     values, times = np.asarray(values), np.asarray(times)
-    active = np.flatnonzero(values)
-    if active.size and np.all(np.isfinite(times)):
-        region = slice(active[0], active[-1] + 1)
-        values, times = values[region], times[region]
+    if values.size and (not values[0] or not values[-1]) and np.isfinite(times).all():
+        start = 0 if values[0] else (values != 0).argmax()
+        stop = values.size - (values[::-1] != 0).argmax()
+        values, times = values[start:stop], times[start:stop]
     phase = 1j * 2.0 * np.pi * times
     return np.asarray(
         [np.sum(values * np.exp(phase * f)) for f in np.asarray(freqs).reshape(-1)],
@@ -64,7 +64,7 @@ def chebyshev_frequency_nodes(freq0: float, fwidth: float, count: int) -> np.nda
     nodes = float(freq0) + 1.5 * float(fwidth) * np.cos(
         (2.0 * k + 1.0) * np.pi / (2.0 * n)
     )
-    return np.sort(nodes.astype(float))
+    return np.sort(nodes)
 
 
 def sample_waveform(
@@ -83,6 +83,11 @@ def sample_waveform(
     return jnp.asarray(np.fromiter(values, dtype=np.float32, count=count))
 
 
+def _sample_times(t0: float, dt: float, count: int) -> np.ndarray:
+    """Whole-step sample times before any stagger or propagation delay."""
+    return t0 + np.arange(count, dtype=float) * dt
+
+
 def sample_source_waveforms(
     source,
     *,
@@ -95,14 +100,17 @@ def sample_source_waveforms(
 ):
     """Sample in-phase and quadrature source waveforms on the compiled time grid."""
     n = int(total_steps if total_steps is not None else num_steps)
-    times = float(t0) + np.arange(n, dtype=np.float64) * float(dt)
+    times = _sample_times(float(t0), float(dt), n)
     if offset_fn is not None:
         times = np.fromiter((offset_fn(float(t), float(dt)) for t in times), float, n)
+    return _sample_at(source, times, dt, signal_quadrature)
 
+
+def _sample_at(source, times, dt, signal_quadrature=None):
     def evaluate(values) -> np.ndarray:
         if callable(values):
             fn = cast(Callable[[float], float], values)
-            return np.fromiter((float(fn(float(t))) for t in times), float, n)
+            return np.fromiter((float(fn(float(t))) for t in times), float, len(times))
         return np.asarray(interpolate_time_signal(values, times, dt))
 
     if hasattr(source, "sample") and signal_quadrature is None:
@@ -115,10 +123,11 @@ def sample_source_waveforms(
             quadrature = np.zeros_like(signal)
         else:
             quadrature = evaluate(analytic_signal_quadrature(source))
-    return (
-        jnp.asarray(np.asarray(signal, dtype=np.float64).reshape(-1)),
-        jnp.asarray(np.asarray(quadrature, dtype=np.float64).reshape(-1)),
-    )
+
+    def samples(values):
+        return jnp.asarray(np.asarray(values, dtype=np.float64).reshape(-1))
+
+    return samples(signal), samples(quadrature)
 
 
 def partition_weights_by_frequency(
@@ -165,7 +174,7 @@ def band_taper_weights(times, taper):
 
 def sample_tapered_mode_waveform(source_time, taper, *, t0, dt, num_steps, half_step):
     """Sample and taper both quadratures on the source's physical clock."""
-    times = float(t0) + np.arange(num_steps, dtype=np.float64) * float(dt)
+    times = _sample_times(float(t0), float(dt), num_steps)
     if half_step:
         times += 0.5 * dt
     weights = band_taper_weights(times, taper)
@@ -203,8 +212,8 @@ def analytic_subband_waveforms(
         times = np.arange(waveform.size, dtype=float) * float(dt)
         phase = np.exp(-2j * np.pi * nodes[:, None] * times[None, :])
         total_response = phase @ waveform
-        peak = float(np.max(np.abs(total_response), initial=0.0))
-        if peak > 0.0 and np.all(np.abs(total_response) > 1e-12 * peak):
+        magnitude = np.abs(total_response)
+        if np.all(magnitude > 1e-12 * float(magnitude.max())):
             response = (phase @ subbands.T) / total_response[:, None]
             if np.linalg.cond(response) < 1e8:
                 correction = np.linalg.solve(response, np.eye(nodes.size))
@@ -252,16 +261,14 @@ def ramped_cosine(t, amplitude, frequency, phase=None, ramp_duration=None, t_max
     ValueError
         If ``t_max`` is absent or the ramp duration cannot be derived.
     """
-    if phase is None:
-        phase = 0
-    if ramp_duration is None:
-        if t_max is None:
-            raise ValueError("t_max is required when ramp_duration is omitted")
-        ramp_duration = t_max / 10
     if t_max is None:
+        if ramp_duration is None:
+            raise ValueError("t_max is required when ramp_duration is omitted")
         raise ValueError("t_max is required for ramped_cosine")
-    signal = sigmoid(t, min=0, max=1, duration=ramp_duration, t0=0)
-    signal *= cosine(t, amplitude=amplitude, frequency=frequency, phase=phase)
+    if ramp_duration is None:
+        ramp_duration = t_max / 10
+    signal = sigmoid(t, duration=ramp_duration)
+    signal *= cosine(t, amplitude, frequency, 0 if phase is None else phase)
     signal *= sigmoid(t, min=1, max=0, duration=ramp_duration, t0=t_max - ramp_duration)
     return signal
 
@@ -316,7 +323,7 @@ class SampledSignal:
         if values.size == 0:
             raise ValueError("SampledSignal.values cannot be empty.")
         dt = float(self.dt)
-        if not np.isfinite(dt) or dt <= 0.0:
+        if not 0.0 < dt < np.inf:
             raise ValueError("SampledSignal.dt must be positive and finite.")
         quadrature = self.quadrature
         if quadrature is None:
@@ -326,10 +333,9 @@ class SampledSignal:
             raise ValueError("SampledSignal quadrature must match values.")
         freq0 = self.freq0
         if freq0 is None:
-            spectrum = np.abs(np.fft.rfft(values))
             freq0 = 0.0
-            if spectrum.size > 1:
-                peak = 1 + np.argmax(spectrum[1:])
+            if values.size > 1:
+                peak = 1 + np.argmax(np.abs(np.fft.rfft(values)[1:]))
                 freq0 = np.fft.rfftfreq(values.size, dt)[peak]
         object.__setattr__(self, "values", values)
         object.__setattr__(self, "quadrature", quadrature)
@@ -340,7 +346,7 @@ class SampledSignal:
     def sample(self, time: npt.ArrayLike) -> tuple[np.ndarray, np.ndarray]:
         """Interpolate in-phase and quadrature samples at physical times."""
         requested = np.asarray(time, dtype=float)
-        sample_time = self.start_time + np.arange(self.values.size) * self.dt
+        sample_time = _sample_times(self.start_time, self.dt, self.values.size)
 
         def sample(values):
             return np.interp(
@@ -352,16 +358,16 @@ class SampledSignal:
     def spectrum(self, freqs: npt.ArrayLike, *, normalize: bool = False) -> np.ndarray:
         """Return the complex discrete-time spectrum at frequencies in hertz."""
         frequencies = np.asarray(freqs, dtype=float)
-        time = self.start_time + np.arange(self.values.size) * self.dt
+        time = _sample_times(self.start_time, self.dt, self.values.size)
         analytic = self.values + 1j * cast(np.ndarray, self.quadrature)
         spectrum = _discrete_spectrum(analytic, time, frequencies).reshape(
             frequencies.shape
         )
         if normalize:
-            scale = float(np.max(np.abs(spectrum), initial=0.0))
+            scale = float(np.abs(spectrum).max(initial=0.0))
             if scale > 0.0:
-                spectrum = spectrum / scale
-        return np.asarray(spectrum, dtype=np.complex128)
+                spectrum /= scale
+        return spectrum
 
     def dft_normalization_spectrum(self, freqs: npt.ArrayLike) -> np.ndarray:
         """Return normalized samples in BeamZ's monitor convention."""
@@ -503,8 +509,9 @@ class GaussianBandPulse:
     signal_quadrature: np.ndarray
 
     def __post_init__(self) -> None:
-        for name in ("frequencies", "time", "signal", "signal_quadrature"):
-            object.__setattr__(self, name, readonly_array(getattr(self, name)))
+        _convert(
+            self, readonly_array, "frequencies", "time", "signal", "signal_quadrature"
+        )
 
 
 def gaussian_band_pulse(
@@ -533,9 +540,9 @@ def gaussian_band_pulse(
     """
 
     freqs = np.asarray(frequencies, dtype=float)
-    df = max(float(np.ptp(freqs)), 1e-12)
+    df = max(float(np.ptp(freqs)), 1e9)
     fmin = max(float(np.min(freqs)), 1e-12)
-    sigma = float(min_sigma_factor) / max(df, 1e9)
+    sigma = float(min_sigma_factor) / df
     peak_time = float(peak_sigma_multiple) * sigma
     source_end_time = peak_time + float(source_tail_sigma_multiple) * sigma
     min_tail_uoc_eff = max(
@@ -543,12 +550,12 @@ def gaussian_band_pulse(
         float(min_tail_uoc),
         float(min_tail_distance_factor) * float(max_output_distance_um),
     )
-    tail_time = max(
-        min_tail_uoc_eff * 1e-6 / LIGHT_SPEED, float(min_tail_cycles) / fmin
-    )
-    tail_cap_time = max(
-        float(max_tail_uoc) * 1e-6 / LIGHT_SPEED, float(max_tail_cycles) / fmin
-    )
+
+    def tail(distance, cycles):
+        return max(float(distance) * 1e-6 / LIGHT_SPEED, float(cycles) / fmin)
+
+    tail_time = tail(min_tail_uoc_eff, min_tail_cycles)
+    tail_cap_time = tail(max_tail_uoc, max_tail_cycles)
     time = np.arange(0.0, source_end_time + tail_cap_time, float(dt))
     signal, signal_quadrature = _gaussian_carrier(
         time, 1.0, peak_time, sigma, carrier_frequency

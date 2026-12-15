@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import permutations
 from operator import index
 from typing import Literal, SupportsIndex, cast
 
@@ -12,6 +13,15 @@ import numpy as np
 from beamz.devices._immutable import readonly_array
 
 BoundaryCondition = Literal["pec", "pmc"]
+
+
+def _positive_parameters(owner, *names: str) -> None:
+    for name in names:
+        value = float(getattr(owner, name))
+        if not 0 < value < np.inf:
+            suffix = " when provided" if name == "dt" else ""
+            raise ValueError(f"{name} must be finite and positive{suffix}")
+        object.__setattr__(owner, name, value)
 
 
 @dataclass(frozen=True)
@@ -25,13 +35,12 @@ class PmlSpec:
     def __post_init__(self) -> None:
         if len(self.num_cells) != 2:
             raise ValueError("num_cells must contain two non-negative integers")
-        cells = tuple(_integer("num_cells", value, 0) for value in self.num_cells)
-        object.__setattr__(self, "num_cells", cells)
-        for name in ("sigma_max", "kappa_min", "kappa_max"):
-            value = float(getattr(self, name))
-            if not np.isfinite(value) or value <= 0.0:
-                raise ValueError(f"{name} must be finite and positive")
-            object.__setattr__(self, name, value)
+        object.__setattr__(
+            self,
+            "num_cells",
+            tuple(_integer("num_cells", value, 0) for value in self.num_cells),
+        )
+        _positive_parameters(self, "sigma_max", "kappa_min", "kappa_max")
         if self.kappa_max < self.kappa_min:
             raise ValueError("kappa_max must be greater than or equal to kappa_min")
         object.__setattr__(self, "order", _integer("order", self.order, 1))
@@ -76,6 +85,21 @@ class BoundarySpec:
         return {"low": self.low}
 
 
+def _validate_edges(
+    name: str, values: Sequence[float], cell_count: int | None = None
+) -> np.ndarray:
+    """Validate mode-plane edge coordinates against a cell count."""
+    edges = np.asarray(values, dtype=float)
+    if cell_count is None:
+        if edges.size < 2:
+            raise ValueError(f"{name} must contain at least two values")
+    elif edges.shape != (cell_count + 1,):
+        raise ValueError(f"{name} must have length {cell_count + 1}")
+    if not np.all(np.isfinite(edges)) or np.any(np.diff(edges) <= 0):
+        raise ValueError(f"{name} must be finite and strictly increasing")
+    return edges
+
+
 @dataclass(frozen=True)
 class Grid:
     x_edges: tuple[float, ...]
@@ -86,11 +110,7 @@ class Grid:
     def __post_init__(self) -> None:
         for name in ("x_edges", "y_edges"):
             values = tuple(map(float, getattr(self, name)))
-            array = np.asarray(values)
-            if len(values) < 2:
-                raise ValueError(f"{name} must contain at least two values")
-            if not np.all(np.isfinite(array)) or np.any(np.diff(array) <= 0):
-                raise ValueError(f"{name} must be finite and strictly increasing")
+            _validate_edges(name, values)
             object.__setattr__(self, name, values)
         if self.normal_axis not in {0, 1, 2}:
             raise ValueError("normal_axis must be 0, 1, or 2")
@@ -165,10 +185,11 @@ class Materials:
 
     @property
     def is_diagonal(self):
-        off_diagonal = ~np.eye(3, dtype=bool)
-        return bool(
-            np.all(np.abs(self.eps_tensor[off_diagonal]) <= 1e-12)
-            and np.all(np.abs(self.mu_tensor[off_diagonal]) <= 1e-12)
+        # Check each view separately so a large plane never needs a six-plane copy.
+        return all(
+            np.all(np.abs(tensor[i, j]) <= 1e-12)
+            for tensor in (self.eps_tensor, self.mu_tensor)
+            for i, j in permutations(range(3), 2)
         )
 
     def flat_eps_tensor(self):

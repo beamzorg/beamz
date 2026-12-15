@@ -7,7 +7,7 @@ from typing import Any
 import numpy as np
 
 from beamz import lattice
-from beamz._region_array import TILE_BYTES, RegionArray, broadcast_base
+from beamz._region_array import TILE_BYTES, RegionArray, _region_shape, broadcast_base
 from beamz.const import EPS_0, MU_0
 
 _DTYPE = np.dtype(np.float32)
@@ -21,16 +21,15 @@ def sample_material(grid, component, shape):
     """Match lattice.py's axis-ordered interpolation using only local input cells."""
     if grid.ndim == 0 or (isinstance(grid, np.ndarray) and not any(grid.strides)):
         return np.asarray(grid[(0,) * grid.ndim], dtype=np.float32)
-    offsets = lattice.component_axis_offsets_3d(component)
+    halo = lattice._yee_halo(component)
 
     def read(region):
         # Read the bounding cells and one lower neighbor on averaged E axes.
         bounds, indices = [], []
-        for axis, key, n in zip("zyx", region, grid.shape, strict=True):
+        for pad, key, n in zip(halo, region, grid.shape, strict=True):
             if key.start == key.stop:
-                return np.empty(lattice._YeeWindow(region).shape, np.float32)
-            halo = int(component.startswith("E") and offsets[axis] == 0)
-            start = min(n - 1, max(0, key.start - halo))
+                return np.empty(_region_shape(region), np.float32)
+            start = min(n - 1, max(0, key.start - pad))
             bounds.append(slice(start, min(n, key.stop)))
             indices.append(np.arange(key.start - start, key.stop - start))
         local = np.asarray(grid[tuple(bounds)], dtype=np.float32)
@@ -40,22 +39,18 @@ def sample_material(grid, component, shape):
         # Translation along a repeated axis does not change Yee interpolation.
         # Compute the distinct positions once when the compact result fits a tile.
         base_shape = tuple(
-            1 if stride == 0 else n
-            for n, stride in zip(shape, grid.strides, strict=True)
+            n if s else 1 for n, s in zip(shape, grid.strides, strict=True)
         )
         if _fits_tile(base_shape):
-            values = read(tuple(slice(0, n) for n in base_shape))
-            return np.broadcast_to(values, shape)
+            return np.broadcast_to(read(tuple(slice(0, n) for n in base_shape)), shape)
     return RegionArray(shape, _DTYPE, read)
 
 
 def mapped_material(shape, function, *values):
-    if all(value.ndim == 0 for value in values):
+    arrays = [v for v in values if v.ndim]
+    if not arrays:
         return np.asarray(function(*values), dtype=np.float32)
-    if all(
-        value.ndim == 0 or isinstance(value, np.ndarray) and 0 in value.strides
-        for value in values
-    ):
+    if all(isinstance(v, np.ndarray) and 0 in v.strides for v in arrays):
         bases = tuple(broadcast_base(np.asarray(value)) for value in values)
         physical = np.broadcast_shapes(*(base.shape for base in bases))
         if _fits_tile(physical):
@@ -110,6 +105,5 @@ def _lossy_pair(
         loss = alpha(*args)
         return (np.float32(1) - loss) / (np.float32(1) + loss)
 
-    return mapped_material(shape, decay, *values), mapped_material(
-        shape, source, *values
-    )
+    damping = mapped_material(shape, decay, *values)
+    return damping, mapped_material(shape, source, *values)

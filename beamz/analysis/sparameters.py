@@ -5,6 +5,7 @@ from types import MappingProxyType
 
 import numpy as np
 
+from beamz.analysis import data as _data
 from beamz.analysis import mode_projection as _mp
 from beamz.analysis.data import analysis_inputs
 from beamz.analysis.modal_projection import colocation, geometry
@@ -14,6 +15,7 @@ from beamz.analysis.modal_projection.diagnostics import (
 )
 from beamz.devices._immutable import immutable_snapshot, readonly_array
 from beamz.devices.ports import Port
+from beamz.simulation.results import SimulationResults as _SimulationResults
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +114,21 @@ def _normalize_output_port_names(output_ports, port_map):
     return names
 
 
+def _port_inputs(value, ports):
+    """Lower each referenced acquisition once, including diagnostic ports."""
+    port_map = _normalize_ports(ports)
+    if isinstance(value, _SimulationResults) and value.monitors:
+        wanted = {port.monitor_name for port in port_map.values()}
+        inputs = {
+            name: _data._lower_monitor(value.metadata, item)
+            for name, item in value.monitors.items()
+            if name in wanted
+        }
+        return port_map, inputs, value.metadata
+    inputs = analysis_inputs(value)
+    return port_map, inputs, next(iter(inputs.values()))
+
+
 def _wave_selectors(port: Port, *, is_3d: bool) -> tuple[str, str]:
     """Return incident and scattered modal branches for one canonical port."""
     reverse = is_3d and port.axis in {"x", "y"}
@@ -178,20 +195,11 @@ def _sample_monitor_component_dft(data, monitor, component, frequencies):
 def _projection_group(data, ports, frequency, cache):
     """Resolve one ordered port basis on its monitor's physical sample plane."""
     monitor = data.monitor_geometry
+    family = {"last": ports[-1]} if len(ports) > 1 else None
     return [
-        _mp._build_port_projection(data, port, monitor, frequency, cache)
+        _mp._build_port_projection(data, port, monitor, frequency, cache, family)
         for port in ports
     ]
-
-
-def _projection_frame(projection, frequency, sample):
-    """Apply the spatial correction after time alignment, in basis row order."""
-    return {
-        name: geometry._apply_modal_projection_spatial_phase(
-            name, sample(name), frequency, projection
-        )
-        for name in geometry._projection_components(projection)
-    }
 
 
 _WAVE_DEFAULTS = {
@@ -215,13 +223,13 @@ def _projection_samples(data, projection, frequencies, cache):
     }
     if samples and data.is_3d:
         samples = colocation._colocate_field_components_to_projection_3d(
-            data, monitor, samples, projection
+            data, monitor, samples, projection, on_plane=True
         )
     cache.update(samples)
     return {name: cache[name] for name in names}
 
 
-def _project_waves(raw, projections, is_3d):
+def _project_waves(raw, projections, is_3d, coupled):
     first = projections[0]
     if not is_3d:
         vector = np.concatenate(tuple(raw.values()))
@@ -234,7 +242,7 @@ def _project_waves(raw, projections, is_3d):
             "condition_number": float(first.get("condition_number", np.nan)),
         }
     pairs, _, condition, diagnostics = _mp._project_modal_coefficients_3d_group(
-        raw, projections
+        raw, projections, coupled
     )
     conditions = [
         condition,
@@ -257,14 +265,12 @@ def _extract_port_waves_dft(
 ):
     """Extract modal waves after lowering acquisitions to :class:`AnalysisData`."""
     del min_incident_db  # Used by s_parameters validity masking.
-    inputs = analysis_inputs(sim)
-    context = next(iter(inputs.values()))
+    port_map, inputs, context = _port_inputs(sim, ports)
     if (not context.is_3d) and context.plane_2d != "xy":
         raise NotImplementedError(
             "Modal DFT extraction currently supports 2D simulations in the xy plane."
         )
 
-    port_map = _normalize_ports(ports)
     freqs = np.atleast_1d(np.asarray(frequencies, dtype=float))
     if freqs.size == 0:
         raise ValueError("frequencies must contain at least one value.")
@@ -301,23 +307,26 @@ def _extract_port_waves_dft(
             for name, default in _WAVE_DEFAULTS.items()
         }
 
-    dft_cache, projection_cache = {}, {}
+    dft_cache = {}
     for group in groups.values():
         group.sort(key=lambda port: (port.mode_index, port.name))
         data = inputs[group[0].monitor_name]
         spectra = dft_cache.setdefault(group[0].monitor_name, {})
-        sampled = {}
+        cache, coupled = {}, None
         for idx, frequency in enumerate(freqs):
-            cache = {} if context.is_3d and per_frequency else projection_cache
-            mode_freq = float(frequency) if single_freq is None else single_freq
-            projections = _projection_group(data, group, mode_freq, cache)
-            first = projections[0]
-            if not sampled:
-                sampled = _projection_samples(data, first, freqs, spectra)
-            raw = _projection_frame(
-                first, frequency, lambda name, rows=sampled, idx=idx: rows[name][idx]
+            if per_frequency or idx == 0:
+                mode_freq = float(frequency) if per_frequency else single_freq
+                projections = _projection_group(
+                    data, group, mode_freq, {} if context.is_3d else cache
+                )
+            if idx == 0:
+                sampled = _projection_samples(data, projections[0], freqs, spectra)
+                if context.is_3d and not per_frequency:
+                    coupled = _mp._coupled_system(projections)
+            raw = {name: rows[idx] for name, rows in sampled.items()}
+            pairs, diagnostics = _project_waves(
+                raw, projections, context.is_3d, coupled
             )
-            pairs, diagnostics = _project_waves(raw, projections, context.is_3d)
             for spec, proj, coeff in zip(group, projections, pairs, strict=True):
                 values = waves[spec.name]
                 values["a_plus"][idx], values["a_minus"][idx] = coeff[:2]
@@ -385,9 +394,7 @@ def s_parameters(
     ...     ports=[input_port, output_port],
     ... )
     """
-    inputs = analysis_inputs(results_or_sim)
-    context = next(iter(inputs.values()))
-    port_map = _normalize_ports(ports)
+    port_map, inputs, context = _port_inputs(results_or_sim, ports)
     source_port = _port_name(source_port)
     if source_port not in port_map:
         raise ValueError(f"source_port '{source_port}' not found in ports.")
@@ -401,7 +408,7 @@ def s_parameters(
     frequencies = np.atleast_1d(np.asarray(frequencies, dtype=float))
 
     waves = _extract_port_waves_dft(
-        inputs,
+        inputs or results_or_sim,
         port_map.values(),
         frequencies,
         min_incident_db=min_incident_db,

@@ -7,7 +7,7 @@ import pathlib
 import platform
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import lru_cache
 from time import perf_counter
 from types import MappingProxyType
@@ -62,7 +62,8 @@ class _ExecutionCache:
     # plan equality prevents compilation artifacts from changing semantic identity.
     compiled_scan: Callable[..., ScanResult] | None = None
     compiled_scan_donating: Callable[..., ScanResult] | None = None
-    executables: dict[bool, Any] = field(default_factory=dict)
+    executables: dict[bool, tuple[tuple, Any]] = field(default_factory=dict)
+    private_program: CompiledProgram | None = None
 
     def scan(self, donate_state: bool) -> Any:
         return self.compiled_scan_donating if donate_state else self.compiled_scan
@@ -217,13 +218,17 @@ def _prepare_execution(program, state, *, donate_state=False, eager=False):
     coeffs = sharding_runtime.place_tree(program, program.coefficients)
     arguments = _execution_arguments(program, state, coeffs)
     cache = execution_cache(program)
-    scan = cache.executables.get(donate_state)
-    if scan is None:
+    # Starting mid-run without a checkpoint allocates only the remaining frames.
+    # Retain one executable per ownership mode, never the history buffers.
+    history = tuple(row.shape for row in state.recorded_steps)
+    previous, scan = cache.executables.get(donate_state, ((), None))
+    if scan is None or previous != history:
         scan = cache.scan(donate_state) or build_program_scan(
             program, donate_state=donate_state
         )
         if eager:
-            scan = cache.executables[donate_state] = scan.lower(*arguments).compile()
+            scan = scan.lower(*arguments).compile()
+            cache.executables[donate_state] = history, scan
     return scan, arguments
 
 
@@ -277,7 +282,30 @@ def step_program(
 def _decode_monitor_results(
     sim, program, state, *, owned_recordings: bool = False
 ) -> dict[str, MonitorResults]:
-    """Detach packed monitor rows into the user-visible named mapping."""
+    """Detach packed rows, or just spectral coordinates for objective binding."""
+    if state is None:
+        empty = np.empty(0)
+        return {
+            spec.name: MonitorResults(
+                monitor,
+                {},
+                empty,
+                empty,
+                empty,
+                dft_frequencies=monitor.freqs.ravel(),
+                sample_region=spec.sample_region,
+            )
+            for spec, monitor in zip(program.monitors, sim.monitors, strict=True)
+        }
+    # Final decoding reads every normalization weight. Copy that short vector
+    # once, leaving the DFT fields and the checkpoint state untouched.
+    if (
+        isinstance(state, SimulationState)
+        and isinstance(state.dft_weight_sum, jax.Array)
+        and state.dft_weight_sum.size
+        and len(state.dft_weight_sum.devices()) == 1
+    ):
+        state = state._replace(dft_weight_sum=np.asarray(state.dft_weight_sum))
     return {
         spec.name: MonitorResults.from_compiled_state(
             sim.monitors[spec.monitor_index],
@@ -392,10 +420,10 @@ def _run_results(
     program,
     state,
     *,
-    steps,
-    runtime_s,
-    completed_steps,
-    store_full_materials,
+    steps=0,
+    runtime_s=None,
+    completed_steps=None,
+    store_full_materials=False,
     termination=None,
     **decode_options,
 ) -> SimulationResults:
@@ -423,7 +451,10 @@ def _run_results(
     if stats is not None:
         print(f"Simulation runtime: {stats.runtime_s:.2f} s")
         print(f"GCUPS: {stats.gcups:.3f}")
-    return results if termination is None else replace(results, termination=termination)
+    if termination is not None:
+        # This freshly detached result has not escaped to the caller yet.
+        object.__setattr__(results, "termination", termination)
+    return results
 
 
 _init_persistent_cache()

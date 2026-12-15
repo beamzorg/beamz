@@ -68,7 +68,7 @@ def advance_e_centered_tensor(
             curl if np.size(sigma) == 0 else curl - material_values(sigma) * field
             for curl, sigma, field in zip(curls, conductivities, fields, strict=True)
         )
-    inverse_diagonals = tuple(material_values(v) for v in inverse_diagonals)
+    inverse_diagonals = tuple(map(material_values, inverse_diagonals))
     if not isinstance(inverse_offdiagonal, TensorRegion):
         return advance_e_tensor_dense(
             fields,
@@ -89,12 +89,12 @@ def advance_e_centered_tensor(
     cells, padding = _cell_support(region.bounds, region.node_shape)
     values = jnp.pad(region.values, (*padding, (0, 0)))
     if cell_widths is not None:
-        widths = list(cell_widths)
-        for index, part in enumerate(reversed(cells)):
-            w = widths[index]
-            if jnp.ndim(w) and jnp.size(w):
-                widths[index] = w[part]
-        cell_widths = tuple(widths)
+        # Widths are in xyz order and 2D may retain an empty z profile.
+        parts = cells[::-1]
+        cell_widths = tuple(
+            w[parts[i]] if i < len(parts) and jnp.ndim(w) and jnp.size(w) else w
+            for i, w in enumerate(cell_widths)
+        )
 
     box = _yee_box("E", components, cells, cell_widths, seams)
     local = tuple(curl[s] for curl, s in zip(curls, box.slices, strict=True))
@@ -104,7 +104,7 @@ def advance_e_centered_tensor(
 
     cross = _cross_terms(local, box, entry)
     dtype = fields[0].dtype
-    scale = jnp.asarray(dt, dtype=dtype) / jnp.asarray(EPS_0, dtype=dtype)
+    scale = jnp.asarray(dt, dtype) / jnp.asarray(EPS_0, dtype)
     out = []
     for field, curl, diagonal, part, value in zip(
         fields, curls, inverse_diagonals, box.slices, cross, strict=True
@@ -125,13 +125,11 @@ def cpml_coefficients(sigma, kappa, alpha, dt):
     """Precompute one CPML recurrence as ``a``, ``b``, and inverse-kappa."""
     xp = np if all(isinstance(v, np.ndarray) for v in (sigma, kappa, alpha)) else jnp
     dtype = jnp.result_type(sigma, kappa, alpha, jnp.float32)
-    sigma = xp.asarray(sigma, dtype=dtype)
-    kappa = xp.maximum(xp.asarray(kappa, dtype=dtype), 1.0)
-    alpha = xp.asarray(alpha, dtype=dtype)
-    one = xp.asarray(1.0, dtype=dtype)
-    decay = (sigma / kappa + alpha) * (
-        xp.asarray(dt, dtype=dtype) / xp.asarray(EPS_0, dtype=dtype)
-    )
+    sigma = xp.asarray(sigma, dtype)
+    kappa = xp.maximum(xp.asarray(kappa, dtype), 1.0)
+    alpha = xp.asarray(alpha, dtype)
+    one = xp.asarray(1.0, dtype)
+    decay = (sigma / kappa + alpha) * (xp.asarray(dt, dtype) / xp.asarray(EPS_0, dtype))
     b = xp.exp(-decay)
     denominator = (sigma + kappa * alpha) * kappa
     # Preserve weak damping when exp(-decay) rounds to one; vacuum has a=0.
@@ -196,8 +194,7 @@ def _active_slab_counts(a, inv_kappa, axis):
     active = (np.abs(np.asarray(a)) > 1e-30) | (
         np.abs(np.asarray(inv_kappa) - 1.0) > 1e-7
     )
-    transverse = tuple(index for index in range(active.ndim) if index != axis)
-    active = np.any(active, axis=transverse)
+    active = active.any(axis=tuple(i for i in range(active.ndim) if i != axis))
     interior = np.flatnonzero(~active)
     if not interior.size:
         return active.size, 0
@@ -207,38 +204,30 @@ def _active_slab_counts(a, inv_kappa, axis):
 def compile_cpml_term(*, component, axis, sign, sigma, kappa, alpha, dt, full_shape):
     """Precompute and pack one dimension-independent CPML recurrence."""
     axis = int(axis)
-    drive, decay, inverse = cpml_coefficients(sigma, kappa, alpha, dt)
-    low, high = _active_slab_counts(drive, inverse, axis)
+    profiles = cpml_coefficients(sigma, kappa, alpha, dt)
+    low, high = _active_slab_counts(profiles[0], profiles[2], axis)
     shape = list(full_shape)
     shape[axis] = low + high
     slab = CpmlPackedSlabSpec(axis, low, high, tuple(shape), int(full_shape[axis]))
-    drive, decay, inverse = (
-        _pack_cpml_slab(value, slab) for value in (drive, decay, inverse)
-    )
-    return CpmlTerm(str(component), axis, float(sign), drive, decay, inverse, slab)
+    a, b, inverse = (_pack_cpml_slab(value, slab) for value in profiles)
+    return CpmlTerm(str(component), axis, float(sign), a, b, inverse, slab)
 
 
 def correct_cpml_term(derivative, psi, term):
     """Apply CPML in field precision, rounding only the stored auxiliary state."""
     if not term.slab.low and not term.slab.high:
         return term.sign * derivative, psi
-    arithmetic_dtype = jnp.result_type(derivative.dtype, psi.dtype, jnp.float32)
-    derivative_slab = _pack_cpml_slab(derivative.astype(arithmetic_dtype), term.slab)
-    next_psi = (
-        term.b.astype(arithmetic_dtype) * psi.astype(arithmetic_dtype)
-        + term.a.astype(arithmetic_dtype) * derivative_slab
-    )
-    corrected = derivative_slab * term.inv_kappa.astype(arithmetic_dtype) + next_psi
-    return (
-        term.sign * _unpack_cpml_slab(derivative, corrected, term.slab),
-        next_psi.astype(psi.dtype),
-    )
+    dtype = jnp.result_type(derivative.dtype, psi.dtype, jnp.float32)
+    packed = _pack_cpml_slab(derivative.astype(dtype), term.slab)
+    next_psi = term.b.astype(dtype) * psi.astype(dtype) + term.a.astype(dtype) * packed
+    corrected = packed * term.inv_kappa.astype(dtype) + next_psi
+    signed = term.sign * _unpack_cpml_slab(derivative, corrected, term.slab)
+    return signed, next_psi.astype(psi.dtype)
 
 
 def _update_coefficients(loss, drive):
     denom = 1.0 + loss
-    decay = (1.0 - loss) / denom
-    source = drive / denom
+    decay, source = (1.0 - loss) / denom, drive / denom
     return decay.astype(jnp.float32), source.astype(jnp.float32)
 
 
@@ -256,8 +245,7 @@ def precompute_e_update_coefficients(shape, conductivity, permittivity, dt, regi
 
 
 def _derivative(term, field, resolution, metrics, permeable):
-    axis = term.axis
-    magnetic = term.target[0] == "H"
+    axis, magnetic = term.axis, term.target[0] == "H"
     if metrics is not None:
         prefix = "e_to_h_" if magnetic else "h_to_e_"
         inverse = getattr(metrics, prefix + term.direction)
@@ -273,10 +261,8 @@ def _derivative(term, field, resolution, metrics, permeable):
         if permeable:
             return metric_adjacent_difference(field, axis, 1 / resolution)
         return jnp.diff(field, axis=axis) / resolution
-    difference = _raw_difference(field, axis)
-    if resolution is None:
-        return difference
-    return difference / jnp.asarray(resolution, dtype=field.dtype)
+    diff = _raw_difference(field, axis)
+    return diff if resolution is None else diff / jnp.asarray(resolution, field.dtype)
 
 
 def _yee_curls(
@@ -295,14 +281,15 @@ def _yee_curls(
     permeable=False,
 ):
     """Unroll the static stencil and advance each packed memory exactly once."""
-    magnetic = terms[0].target[0] == "H"
+    first = terms[0]
+    magnetic = first.target[0] == "H"
     cpml = cpml_terms is not None
     if cpml and not len(terms) == len(cpml_terms) == len(psi):
         raise ValueError("CPML coefficients and memory must match the curl stencil.")
-    sources = (
-        tuple(fields[term.source] for term in terms)
-        if magnetic
-        else h_boundary_views(
+    if magnetic:
+        sources = tuple(fields[term.source] for term in terms)
+    else:
+        sources = h_boundary_views(
             terms,
             fields,
             metallic_edges,
@@ -310,22 +297,15 @@ def _yee_curls(
             periodic_axes=periodic_axes,
             periodic_phases=periodic_phases,
         )
-    )
     is_3d = sources[0].ndim == 3
-    scale_after_curl = (
-        magnetic
-        and (is_3d or terms[0].source == "Ez")
-        and metrics is None
-        and not cpml
-        and not permeable
-    )
+    uniform = metrics is None and not cpml and not permeable
+    scale_after_curl = uniform and magnetic and (is_3d or first.source == "Ez")
+    spacing = None if scale_after_curl else resolution
     curls = {}
     next_psi = []
     for index, (term, field) in enumerate(zip(terms, sources, strict=True)):
         target = term.target
-        value = _derivative(
-            term, field, None if scale_after_curl else resolution, metrics, permeable
-        )
+        value = _derivative(term, field, spacing, metrics, permeable)
         if target_shapes is not None and is_3d:
             value = fit_array_to_shape(value, target_shapes[target])
         if cpml_terms is not None:
@@ -337,16 +317,14 @@ def _yee_curls(
             curls[target] = curls[target] + value if target in curls else value
     if scale_after_curl:
         spacing = jnp.asarray(resolution, dtype=sources[0].dtype)
-        if is_3d:
-            inverse = jnp.asarray(1.0, dtype=spacing.dtype) / spacing
-            curls = {target: curl * inverse for target, curl in curls.items()}
-        else:
-            curls = {target: curl / spacing for target, curl in curls.items()}
+        scale = operator.mul if is_3d else operator.truediv
+        factor = jnp.asarray(1.0, spacing.dtype) / spacing if is_3d else spacing
+        curls = {target: scale(curl, factor) for target, curl in curls.items()}
     if target_shapes is not None and not is_3d:
         for target, shape in target_shapes.items():
             if curls[target].shape != shape:
                 raise ValueError(
-                    f"curl({terms[0].source[0]}) shape {curls[target].shape} does not match {target} {shape}"
+                    f"curl({first.source[0]}) shape {curls[target].shape} does not match {target} {shape}"
                 )
         if cpml and "Ez" in curls:
             curls["Ez"] = curls["Ez"].astype(fields["Hx"].dtype)
@@ -357,15 +335,13 @@ def _lossy_update(field, curl, sigma, dt, *, cpml, inverse_permittivity=None):
     """Preserve the distinct rounding order of the direct and CPML updates."""
     magnetic = inverse_permittivity is None
     combine = operator.sub if magnetic else operator.add
-    one = jnp.asarray(1.0, dtype=field.dtype)
-    scale = jnp.asarray(dt, dtype=field.dtype) / jnp.asarray(
-        MU_0 if magnetic else EPS_0, dtype=field.dtype
-    )
+    dtype = field.dtype
+    one = jnp.asarray(1.0, dtype)
+    scale = jnp.asarray(dt, dtype) / jnp.asarray(MU_0 if magnetic else EPS_0, dtype)
     loss = sigma * (0.5 * scale)
     if not magnetic:
         inverse = material_values(inverse_permittivity)
-        loss = loss * inverse
-        scale = scale * inverse
+        loss, scale = loss * inverse, scale * inverse
     denominator = one + loss
     if cpml:
         return combine((one - loss) * field, scale * curl) / denominator
@@ -403,6 +379,22 @@ def tm_xy_curl_e_to_h_2d_metric(ez, metrics):
     return curls["Hx"], curls["Hy"]
 
 
+def _xy_electric_curl(fields, shapes, boundary, resolution=None, *, metrics=None):
+    edges, axes, phases = boundary
+    polarization = "tm" if "Ez" in shapes else "te"
+    curls, _ = _yee_curls(
+        yee_curl_terms("E", False, polarization),
+        fields,
+        resolution=resolution,
+        metrics=metrics,
+        target_shapes=shapes,
+        metallic_edges=edges,
+        periodic_axes=axes,
+        periodic_phases=phases,
+    )
+    return curls["Ez"] if polarization == "tm" else (curls["Ex"], curls["Ey"])
+
+
 def tm_xy_curl_h_to_e_2d(
     hx,
     hy,
@@ -412,16 +404,8 @@ def tm_xy_curl_h_to_e_2d(
     periodic_axes=frozenset(),
     periodic_phases=(),
 ):
-    curls, _ = _yee_curls(
-        yee_curl_terms("E", False, "tm"),
-        {"Hx": hx, "Hy": hy},
-        resolution=resolution,
-        target_shapes={"Ez": ez_shape},
-        metallic_edges=metallic_edges,
-        periodic_axes=periodic_axes,
-        periodic_phases=periodic_phases,
-    )
-    return curls["Ez"]
+    walls = metallic_edges, periodic_axes, periodic_phases
+    return _xy_electric_curl({"Hx": hx, "Hy": hy}, {"Ez": ez_shape}, walls, resolution)
 
 
 def tm_xy_curl_h_to_e_2d_metric(
@@ -433,16 +417,9 @@ def tm_xy_curl_h_to_e_2d_metric(
     periodic_axes=frozenset(),
     periodic_phases=(),
 ):
-    curls, _ = _yee_curls(
-        yee_curl_terms("E", False, "tm"),
-        {"Hx": hx, "Hy": hy},
-        metrics=metrics,
-        target_shapes={"Ez": ez_shape},
-        metallic_edges=metallic_edges,
-        periodic_axes=periodic_axes,
-        periodic_phases=periodic_phases,
-    )
-    return curls["Ez"]
+    walls = metallic_edges, periodic_axes, periodic_phases
+    fields = {"Hx": hx, "Hy": hy}
+    return _xy_electric_curl(fields, {"Ez": ez_shape}, walls, metrics=metrics)
 
 
 def te_xy_curl_e_to_h_2d(ex, ey, resolution, hz_shape):
@@ -464,16 +441,9 @@ def te_xy_curl_h_to_e_2d(
     periodic_axes=frozenset(),
     periodic_phases=(),
 ):
-    curls, _ = _yee_curls(
-        yee_curl_terms("E", False, "te"),
-        {"Hz": hz},
-        resolution=resolution,
-        target_shapes={"Ex": ex_shape, "Ey": ey_shape},
-        metallic_edges=metallic_edges,
-        periodic_axes=periodic_axes,
-        periodic_phases=periodic_phases,
-    )
-    return curls["Ex"], curls["Ey"]
+    walls = metallic_edges, periodic_axes, periodic_phases
+    shapes = {"Ex": ex_shape, "Ey": ey_shape}
+    return _xy_electric_curl({"Hz": hz}, shapes, walls, resolution)
 
 
 def apply_post_source_boundaries(
@@ -488,28 +458,24 @@ def apply_post_source_boundaries(
 ) -> tuple[jnp.ndarray, ...]:
     # Apply the precomputed boundary policy so kernels never reinterpret configuration
     # objects.
-    constrained = tuple(
+    masked = tuple(
         jnp.asarray(apply_zero_mask(value, mask))
         for value, mask in zip(values, metallic_masks, strict=True)
     )
     if not periodic_axes:
-        return constrained
-    if (
-        len(components) != len(constrained)
-        or not material_shape
-        or logical_shapes is None
-    ):
+        return masked
+    if len(components) != len(masked) or not material_shape or logical_shapes is None:
         raise ValueError(
             "Periodic constraints require component and logical shape metadata."
         )
+    axes = sorted(periodic_axes)
     out = []
-    for component, value in zip(components, constrained, strict=True):
-        logical_shape = logical_shapes[component]
-        for axis in sorted(periodic_axes):
-            if int(logical_shape[axis]) != int(material_shape[axis]) + 1:
-                continue
+    for component, value in zip(components, masked, strict=True):
+        for axis in axes:
             # The logical high face may precede the end of a padded shard.
-            end = int(logical_shape[axis])
+            end = int(logical_shapes[component][axis])
+            if end != int(material_shape[axis]) + 1:
+                continue
             leading = (slice(None),) * (axis % value.ndim)
             low = (*leading, slice(1))
             high = (*leading, slice(end - 1, end))
@@ -594,14 +560,17 @@ def _phase_update(ctx: CompiledStepContext, phase: Literal["H", "E"]):
     uniform_cpml = is_3d and cpml and not metric
     terms = yee_curl_terms(phase, is_3d, ctx.config.polarization_2d)
     components = _FIELD_COMPONENTS if is_3d else _ACTIVE_2D[ctx.config.polarization_2d]
-    targets = tuple(name for name in components if name[0] == phase)
+    targets = tuple(dict.fromkeys(t.target for t in terms))
+    axes = tuple(name[1] for name in targets)
     prefix = phase.lower()
     memory = f"cpml_psi_{prefix}_terms"
     advance = advance_h_from_coefficients if magnetic else advance_e_from_coefficients
-    loss = "h_sigma_m_" if magnetic else "e_conductivity_"
+    loss = "sigma_m" if magnetic else "conductivity"
+    use_widths = metric or not is_3d
 
     def update(state, context, coeffs):
-        boundary = context.boundary
+        boundary, dt = context.boundary, context.dt_scalar
+        walls = boundary.cpml.metallic_edges if is_3d else boundary.metallic_edges_2d
         fields = {name: getattr(state, name.lower()) for name in components}
         permeable = (
             is_3d and magnetic and not uniform_cpml and bool(coeffs.h_source_x.size)
@@ -612,9 +581,7 @@ def _phase_update(ctx: CompiledStepContext, phase: Literal["H", "E"]):
             resolution=context.resolution,
             metrics=context.metrics if metric else None,
             target_shapes={name: fields[name].shape for name in targets},
-            metallic_edges=boundary.cpml.metallic_edges
-            if is_3d
-            else boundary.metallic_edges_2d,
+            metallic_edges=walls,
             logical_shapes=boundary.logical_component_shapes if is_3d else None,
             periodic_axes=boundary.periodic_axes,
             periodic_phases=boundary.periodic_phases,
@@ -622,57 +589,48 @@ def _phase_update(ctx: CompiledStepContext, phase: Literal["H", "E"]):
             psi=getattr(state, memory) if cpml else (),
             permeable=permeable,
         )
+        old = tuple(fields[name] for name in targets)
+
+        def materials(kind):
+            return tuple(getattr(coeffs, f"{prefix}_{kind}_{a}") for a in axes)
+
         if not magnetic and len(targets) > 1 and coeffs.e_inverse_offdiagonal.size:
-
-            def electric(kind: str) -> tuple:
-                return tuple(getattr(coeffs, f"e_{kind}_{name[1]}") for name in targets)
-
-            widths = (
-                constitutive_cell_widths(context.metrics)
-                if metric or not is_3d
-                else None
-            )
-            seams = periodic_seams(
-                boundary.periodic_axes, boundary.periodic_phases, 3 if is_3d else 2
-            )
+            widths = constitutive_cell_widths(context.metrics) if use_widths else None
             values = advance_e_centered_tensor(
-                tuple(fields[name] for name in targets),
+                old,
                 tuple(curls.values()),
-                electric("inverse_diagonal"),
+                materials("inverse_diagonal"),
                 coeffs.e_inverse_offdiagonal,
                 targets,
-                context.dt_scalar,
+                dt,
                 cell_widths=widths,
-                conductivities=electric("conductivity"),
-                seams=seams,
+                conductivities=materials("conductivity"),
+                seams=periodic_seams(
+                    boundary.periodic_axes, boundary.periodic_phases, old[0].ndim
+                ),
             )
         else:
+            precomputed = not is_3d or permeable
+            losses = materials("decay" if precomputed else loss)
+            sources = materials("source")
 
-            def component(name: str):
-                axis, field, curl = name[1], fields[name], curls[name]
-                source = getattr(coeffs, f"{prefix}_source_{axis}")
-                if not is_3d or permeable:
-                    decay = getattr(coeffs, f"{prefix}_decay_{axis}")
-                    return advance(field, curl, decay, source)
-                sigma = getattr(coeffs, loss + axis)
+            def component(axis, field, curl, sigma, source):
+                if precomputed:
+                    return advance(field, curl, sigma, source)
                 if uniform_cpml and source.size:
                     if magnetic:
                         return field - source * (curl + sigma * field)
                     return field + material_values(source) * (curl - sigma * field)
-                inverse = None
-                if not magnetic:
-                    epsilon = getattr(coeffs, "e_permittivity_" + axis)
-                    inverse = reciprocal_material(epsilon)
+                inverse = (
+                    None
+                    if magnetic
+                    else reciprocal_material(getattr(coeffs, "e_permittivity_" + axis))
+                )
                 return _lossy_update(
-                    field,
-                    curl,
-                    sigma,
-                    context.dt_scalar,
-                    cpml=cpml,
-                    inverse_permittivity=inverse,
+                    field, curl, sigma, dt, cpml=cpml, inverse_permittivity=inverse
                 )
 
-            values = tuple(map(component, targets))
+            values = tuple(map(component, axes, old, curls.values(), losses, sources))
         updates = {
             name.lower(): value.astype(fields[name].dtype)
             for name, value in zip(targets, values, strict=True)
@@ -700,12 +658,12 @@ def select_update_kernel(ctx: CompiledStepContext) -> StepUpdateKernel:
 
         return StepUpdateKernel(ctx.config.backend, update_h, update_e)
 
+    cpml = ctx.boundary.cpml.enabled
     if ctx.is_3d:
-        kind = "cpml_3d" if ctx.boundary.cpml.enabled else "yee_3d"
+        kind = "cpml_3d" if cpml else "yee_3d"
     else:
-        kind = f"physical_{ctx.config.polarization_2d}_xy"
-        if ctx.boundary.cpml.enabled:
-            kind += "_cpml"
+        suffix = "_cpml" if cpml else ""
+        kind = f"physical_{ctx.config.polarization_2d}_xy{suffix}"
     if ctx.config.metric_kind != "isotropic_uniform":
         kind = f"{ctx.config.metric_kind}_{kind}"
     return StepUpdateKernel(kind, _phase_update(ctx, "H"), _phase_update(ctx, "E"))

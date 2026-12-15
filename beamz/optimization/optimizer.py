@@ -2,10 +2,8 @@
 
 import inspect
 import time
-import types
 from dataclasses import dataclass
 from functools import partial
-from typing import cast
 
 import jax
 import jax.numpy as jnp
@@ -15,6 +13,7 @@ import optax
 from beamz._cache_tokens import _token_module, cache_token
 from beamz.simulation.execute.gradients.coefficients import TOPOLOGY_NUMERICS_VERSION
 
+from ._validation import _readonly_array as _frozen
 from ._validation import step_count
 from .design import InverseDesign
 from .objectives import ModalObjective
@@ -26,12 +25,13 @@ from .result import (
     load_result,
 )
 from .schedules import OptimizationSchedule
-from .topology import _readonly_array as _frozen
 
 
-def _bounded_update(optimizer, params, state, gradient):
+def _bounded_update(optimizer, params, state, gradient, *, mask=None):
+    if mask is not None:
+        gradient = jnp.where(mask, gradient, 0)
     updates, state = optimizer.update(-gradient, state, params)
-    updated = jnp.clip(params + cast(jax.Array, updates), 0, 1)
+    updated = jnp.clip(params + updates, 0, 1)
     return updated, state, jnp.max(jnp.abs(updated - params))
 
 
@@ -52,13 +52,12 @@ def _optimize(
 ):
     """Shared gradient/update/history loop for rectangular and arbitrary-mask designs."""
     step_count(checkpoint_every, "checkpoint_every", minimum=1)
-    if stop < result.completed_steps:
-        raise ValueError("steps must be at least the number of completed steps.")
     initial_steps = result.completed_steps
+    if stop < initial_steps:
+        raise ValueError("steps must be at least the number of completed steps.")
     store_gradient = update is None
     params = jnp.asarray(result.final_params) if store_gradient else result.final_params
-    advance = partial(_bounded_update, optimizer) if update is None else update
-    state = result.optimizer_state
+    advance = partial(_bounded_update, optimizer) if store_gradient else update
     for index in range(initial_steps, stop):
         start = time.perf_counter()
         current = settings(index)
@@ -71,11 +70,11 @@ def _optimize(
         finite = np.isfinite([score, post, penalty]).all()
         if not finite or not np.isfinite(gradient).all():
             raise FloatingPointError("Nonfinite objective, penalty, or gradient.")
-        params, state, change = advance(params, state, gradient)
+        params, state, change = advance(params, result.optimizer_state, gradient)
         after = None if evaluate_after is None else evaluate_after(params, **current)
         record = OptimizationStep(
             index + 1,
-            cast(float | None, current.get("beta")),
+            current.get("beta"),
             score * score_sign,
             after,
             float(np.linalg.norm(gradient)),
@@ -107,16 +106,16 @@ def _function_token(function, seen=None, *, legacy_defaults=False):
     seen = set() if seen is None else seen
     if id(function) in seen:
         return (_token_module(function), function.__qualname__)
-    if not isinstance(function, types.FunctionType):
+    if not inspect.isfunction(function):
         raise TypeError("For callable objects, supply objective_id.")
     seen.add(id(function))
 
     def token(value):
-        if isinstance(value, types.ModuleType):
+        if inspect.ismodule(value):
             return ("module", _token_module(value))
         if inspect.isfunction(value) and value.__module__ == function.__module__:
             return _function_token(value, seen, legacy_defaults=legacy_defaults)
-        if isinstance(value, types.CodeType):
+        if inspect.iscode(value):
             return (
                 value.co_code.hex(),
                 tuple(map(token, value.co_consts)),
@@ -151,16 +150,14 @@ class AdamOptimizer(Specification):
 
     def __post_init__(self):
         schedule = self.schedule
-        if schedule is not None:
-            if not isinstance(schedule, OptimizationSchedule):
-                raise TypeError("schedule must be an OptimizationSchedule.")
-            if (
-                schedule.beta is not None
-                and not self.design.design_region._has_transform(FilterProject)
-            ):
-                raise ValueError(
-                    "A beta schedule requires a FilterProject transformation."
-                )
+        if not isinstance(schedule, OptimizationSchedule | None):
+            raise TypeError("schedule must be an OptimizationSchedule.")
+        if (
+            schedule is not None
+            and schedule.beta is not None
+            and not self.design.design_region._has_transform(FilterProject)
+        ):
+            raise ValueError("A beta schedule requires a FilterProject transformation.")
         if not np.isfinite(self.learning_rate) or self.learning_rate <= 0:
             raise ValueError("learning_rate must be finite and positive.")
         if self.objective_id is not None and (
@@ -171,17 +168,18 @@ class AdamOptimizer(Specification):
     def _fingerprint(self, post_process_fn, *, legacy_defaults=False):
         if not callable(post_process_fn):
             raise TypeError("Supply a callable post_process_fn.")
-        token = partial(cache_token, legacy_defaults=legacy_defaults)
         function_token = partial(_function_token, legacy_defaults=legacy_defaults)
-        identify = (
-            token if isinstance(post_process_fn, ModalObjective) else function_token
-        )
         # Also track captured configuration in user-defined transformations and
         # penalties; a function's qualified name alone does not identify it.
         region = self.design.design_region
         pipeline = tuple(
-            function_token(fn) if inspect.isfunction(fn) else token(fn)
+            function_token(fn) if inspect.isfunction(fn) else fn
             for fn in region.transformations + region.penalties
+        )
+        objective = self.objective_id or (
+            post_process_fn
+            if isinstance(post_process_fn, ModalObjective)
+            else function_token(post_process_fn)
         )
         return _checkpoint_fingerprint(
             (
@@ -189,7 +187,7 @@ class AdamOptimizer(Specification):
                 self.design,
                 self.learning_rate,
                 self.maximize,
-                self.objective_id or identify(post_process_fn),
+                objective,
                 pipeline,
                 self.schedule,
                 region.penalty_input,

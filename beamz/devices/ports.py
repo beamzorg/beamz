@@ -68,14 +68,12 @@ class Port:
 
     def __post_init__(self) -> None:
         normalize_mode_plane(self, "Port")
-        name = str(self.name)
-        if not name:
-            raise ValueError("Port name cannot be empty.")
-        object.__setattr__(self, "name", name)
-        monitor_name = name if self.monitor_name is None else str(self.monitor_name)
-        if not monitor_name:
-            raise ValueError("Port monitor_name cannot be empty.")
-        object.__setattr__(self, "monitor_name", monitor_name)
+        for key in ("name", "monitor_name"):
+            value = getattr(self, key)
+            name = self.name if key == "monitor_name" and value is None else str(value)
+            if not name:
+                raise ValueError(f"Port {key} cannot be empty.")
+            object.__setattr__(self, key, name)
         normalize_mode_spec(self, "Port")
 
     @property
@@ -109,7 +107,7 @@ class Port:
         int
             Positive mode count from :attr:`mode_spec`.
         """
-        return int(self.mode_spec.num_modes)
+        return self.mode_spec.num_modes
 
     @property
     def mode_index(self) -> int:
@@ -120,7 +118,7 @@ class Port:
         int
             Selected index from :attr:`mode_spec`.
         """
-        return int(self.mode_spec.mode_index)
+        return self.mode_spec.mode_index
 
     @property
     def polarization(self) -> str | None:
@@ -260,10 +258,8 @@ class Port:
             source_time = GaussianPulse(freq0=float(freq0), fwidth=float(fwidth))
         mode_spec = replace(
             self.mode_spec,
-            mode_index=(
-                self.mode_spec.mode_index if mode_index is None else int(mode_index)
-            ),
-            num_freqs=max(1, int(num_freqs)),
+            mode_index=self.mode_index if mode_index is None else mode_index,
+            num_freqs=int(num_freqs),
         )
         return ModeSource(
             center=self.center,

@@ -11,12 +11,10 @@ from beamz.lattice import _FIELD_COMPONENTS, yee_plane_coordinates_3d
 def _normalize_center_size(center, size):
     center = _immutable.finite_tuple(center, name="Monitor center")
     size = _immutable.nonnegative_finite_extents(size, name="Monitor size")
-    if len(center) == 2:
-        center = (center[0], center[1], 0.0)
-    if len(size) == 2:
-        size = (size[0], size[1], 0.0)
-    if len(center) != 3 or len(size) != 3:
+    if len(center) not in (2, 3) or len(size) not in (2, 3):
         raise ValueError("center and size must be 2D or 3D coordinate tuples.")
+    center = center if len(center) == 3 else (*center, 0.0)
+    size = size if len(size) == 3 else (*size, 0.0)
     return center, size
 
 
@@ -32,10 +30,8 @@ def _line_normal_2d(start, end) -> tuple[str, float] | None:
     """Return the signed Cartesian normal for an axis-aligned 2D monitor line."""
     if start is None or end is None:
         return None
-    x0, y0 = float(start[0]), float(start[1])
-    x1, y1 = float(end[0]), float(end[1])
-    dx = x1 - x0
-    dy = y1 - y0
+    dx = float(end[0]) - float(start[0])
+    dy = float(end[1]) - float(start[1])
     tol = 1e-12 * max(abs(dx), abs(dy), 1.0)
     if abs(dx) <= tol and abs(dy) > tol:
         return "x", 1.0 if dy >= 0.0 else -1.0
@@ -47,11 +43,9 @@ def _line_normal_2d(start, end) -> tuple[str, float] | None:
 def _line_integral_scale_2d(normal_axis: str, dx: float, dy: float) -> float:
     """Return the 2D line element for a monitor normal to `normal_axis`."""
     axis = str(normal_axis).lower()
-    if axis == "x":
-        return float(dy)
-    if axis == "y":
-        return float(dx)
-    return float(0.5 * (float(dx) + float(dy)))
+    if axis in ("x", "y"):
+        return float(dy if axis == "x" else dx)
+    return 0.5 * (float(dx) + float(dy))
 
 
 @dataclass(frozen=True, kw_only=True, eq=False)
@@ -73,9 +67,7 @@ class _Monitor:
         object.__setattr__(self, "size", size)
         object.__setattr__(self, "freqs", frequencies)
         object.__setattr__(self, "name", None if self.name is None else str(self.name))
-        object.__setattr__(
-            self, "interval", positive_integer(self.interval, name="Monitor interval")
-        )
+        _immutable._convert(self, positive_integer, "interval", name="Monitor interval")
 
     @property
     def size_spec(self):
@@ -120,7 +112,7 @@ class _Monitor:
             type(self),
             self.center,
             self.size,
-            tuple(float(freq) for freq in self.freqs),
+            tuple(map(float, self.freqs)),
             self.name,
             self.interval,
             getattr(self, "fields", None),
@@ -146,26 +138,25 @@ class _Monitor:
         dx, dy : float
             Cell spacing along x and y in metres.
         """
-        start = (round(self.start[0] / dx), round(self.start[1] / dy))
-        end = (round(self.end[0] / dx), round(self.end[1] / dy))
+        start, end = self.start, self.end
+        start = round(start[0] / dx), round(start[1] / dy)
+        end = round(end[0] / dx), round(end[1] / dy)
         count = 1 + max(abs(b - a) for a, b in zip(start, end, strict=True))
         x, y = np.linspace(start, end, count, dtype=int).T
         return list(zip(x, y, strict=True))
 
-    def _line_sample_coords_2d(self, dx, dy, field_shape=None):
+    def _line_sample_coords_2d(self, dx, dy, field_shape=None, *, compact=False):
         snapped = self.get_snapped_region(dx=dx, dy=dy, field_shape=field_shape)
         if snapped is None:
             return None
-        normal = 0 if snapped.normal_axis == "x" else 1
-        tangent = 1 - normal
-        interval = snapped.axis_interval("xy"[tangent])
+        normal = "xy".index(snapped.normal_axis)
+        interval = snapped.axis_interval("xy"[1 - normal])
         if interval is None:
             return None
-        coords = (
-            np.arange(interval.start, interval.stop, dtype=np.float64) + 0.5
-        ) * float((dx, dy)[tangent])
+        cells = np.arange(interval.start, interval.stop, dtype=np.float64)
+        coords = (cells + 0.5) * interval.step
         position = 0.5 * (self.start[normal] + self.end[normal])
-        fixed = np.full_like(coords, position)
+        fixed = np.full(1 if compact else coords.shape, position)
         return (fixed, coords) if normal == 0 else (coords, fixed)
 
     def get_grid_slice_3d(self, dx, dy, dz, field_shape):
@@ -229,20 +220,14 @@ class _Monitor:
             )
         if dz is None:
             return None
-        return _placement.snap_plane_region(
-            start=self.start,
-            end=self.end,
-            plane_normal=self.plane_normal,
-            size=None,
-            dx=dx,
-            dy=dy,
-            dz=dz,
-            shape=shape,
+        normal = _placement._axis_pos(self.plane_normal)
+        return _placement._snap_centered(
+            normal, self.center, self.size, steps=(dx, dy, dz), shape=shape
         )
 
     def get_dft_frequencies(self):
         """Return DFT frequencies in hertz."""
-        return np.asarray(self.freqs, dtype=float)
+        return self.freqs
 
     def shifted(self, offset):
         """Return a translated monitor."""
@@ -275,9 +260,7 @@ class FieldMonitor(_FrequencyMonitor):
         if not any(abs(float(s)) <= 1e-15 for s in self.size):
             raise ValueError("FieldMonitor size must contain at least one zero extent.")
         super().__post_init__()
-        object.__setattr__(
-            self, "fields", _components(self.fields, "FieldMonitor fields")
-        )
+        _immutable._convert(self, _components, "fields", label="FieldMonitor fields")
 
     @property
     def dft_components(self):
@@ -296,16 +279,13 @@ class FieldRecorder(_Monitor):
         self, components=("Ez",), interval=10, *, name="fields", center=None, size=None
     ):
         components = _components(components, "FieldRecorder components")
-        if (center is None) != (size is None):
-            raise ValueError("FieldRecorder requires both center and size.")
         region = "domain" if center is None else "slice"
-        _Monitor.__init__(
-            self,
-            center=(0.0, 0.0, 0.0) if center is None else center,
-            size=(0.0, 0.0, 0.0) if size is None else size,
-            freqs=np.zeros((0,), dtype=float),
-            name=name,
-            interval=interval,
+        if center is None and size is None:
+            center = size = (0.0, 0.0, 0.0)
+        elif center is None or size is None:
+            raise ValueError("FieldRecorder requires both center and size.")
+        super().__init__(
+            center=center, size=size, freqs=np.empty(0), name=name, interval=interval
         )
         object.__setattr__(self, "components", components)
         object.__setattr__(self, "region", region)
@@ -315,15 +295,13 @@ class FieldRecorder(_Monitor):
         return None
 
     def updated_copy(self, **changes):
-        values = {
-            "components": self.components,
-            "interval": self.interval,
-            "name": self.name,
-            "center": None if self.region == "domain" else self.center,
-            "size": None if self.region == "domain" else self.size,
-        }
-        values.update(changes)
-        return type(self)(**values)
+        changes.setdefault("components", self.components)
+        changes.setdefault("interval", self.interval)
+        changes.setdefault("name", self.name)
+        if self.region == "slice":
+            changes.setdefault("center", self.center)
+            changes.setdefault("size", self.size)
+        return type(self)(**changes)
 
     def shifted(self, offset):
         if self.region == "domain":

@@ -10,7 +10,13 @@ import xarray as xr
 
 from beamz.lattice import _FIELD_COMPONENTS as _COMPONENTS
 
-from ..models import BoundaryCondition, BoundarySpec, Materials, PmlSpec
+from ..models import (
+    BoundaryCondition,
+    BoundarySpec,
+    Materials,
+    PmlSpec,
+    _validate_edges,
+)
 from ..result import Result
 from ..spatial._sampling import native_coordinates
 from ..spatial.fields import solver_axes
@@ -103,6 +109,7 @@ def _solve_materials(
             raise TypeError(
                 "material_grid must be a Materials supplied without component arrays"
             )
+        # Existing Materials can come from outside the dataclass constructors.
         grid = material_grid.grid
         x_edges = _validate_edges("x_edges", grid.x_edges, grid.shape[0])
         y_edges = _validate_edges("y_edges", grid.y_edges, grid.shape[1])
@@ -118,8 +125,10 @@ def _solve_materials(
     boundary_spec = _resolve_boundary_spec(boundary)
     # Component filtering happens after solving so field reconstruction still has
     # every component needed for normalization and coordinate conversion.
-    requested_components = tuple(components or _COMPONENTS)
-    unknown = set(requested_components).difference(_COMPONENTS)
+    fields_by_component: dict[str, list[np.ndarray]] = {
+        name: [] for name in components or _COMPONENTS
+    }
+    unknown = fields_by_component.keys() - _COMPONENTS
     if unknown:
         raise ValueError(f"unknown field component(s): {', '.join(sorted(unknown))}")
 
@@ -142,14 +151,12 @@ def _solve_materials(
     step = float(10 * np.finfo(np.float32).eps)
     target = float(target_neff)
     shift = target + step if step > abs(target * step) else target * (1.0 + step)
-    diagonal = material_grid.is_diagonal
-    solve = (
-        solve_diagonal_scipy_reference if diagonal else solve_tensorial_scipy_reference
-    )
-    size = (2 if diagonal else 4) * shape[0] * shape[1]
-    initial = _default_initial_vector(size, shape)
+    if material_grid.is_diagonal:
+        solve, kind, unknowns = solve_diagonal_scipy_reference, "diagonal", 2
+    else:
+        solve, kind, unknowns = solve_tensorial_scipy_reference, "tensorial", 4
+    initial = _default_initial_vector(unknowns * shape[0] * shape[1], shape)
     krylov = 32 if krylov_dim is None else int(krylov_dim)
-    kind = "diagonal" if diagonal else "tensorial"
     report = dict(
         backend_kind=f"{kind}_scipy_reference",
         shape=shape,
@@ -163,10 +170,7 @@ def _solve_materials(
     axes = (*solver_axes(normal), normal)
     global_names = tuple(prefix + axis for prefix in "EH" for axis in axes)
     n_rows, solver_runs = [], []
-    fields_by_component: dict[str, list[np.ndarray]] = {
-        name: [] for name in requested_components
-    }
-    for freq in solve_freqs:
+    for index, freq in enumerate(solve_freqs, start=1):
         omega = 2 * np.pi * freq
         neff, fields, info = solve(
             eps_tensor=eps,
@@ -183,18 +187,19 @@ def _solve_materials(
             dmin_pml=boundary_spec.dmin_pml,
             dmin_pmc=boundary_spec.dmin_pmc,
             krylov_dim=krylov,
-            initial_vector=initial.copy(),
+            # Each solve owns its seed. The last can consume the original.
+            initial_vector=initial if index == len(solve_freqs) else initial.copy(),
         )
         n_rows.append(neff)
         solver_runs.append({**info, **report})
         for name, row in zip(global_names, fields, strict=True):
             if name not in fields_by_component:
                 continue
-            values = np.moveaxis(np.asarray(row).reshape(row.shape[0], *shape), 0, -1)
+            values = np.asarray(row).reshape(row.shape[0], *shape).transpose(1, 2, 0)
             if grid.normal_axis == 1 and name[1] == "z":
                 values = -values
             # Bending rescales only the two longitudinal components.
-            if bend_metric is not None and name[1] == axes[-1]:
+            if bend_metric is not None and name[1] == normal:
                 values = values / bend_metric[..., None]
             fields_by_component[name].append(values)
 
@@ -213,7 +218,7 @@ def _solve_materials(
         n_complex=xr.DataArray(n_values, dims=("f", "mode_index"), coords=coords),
         field_components=field_components,
         solver_info={
-            "backend": solver_runs[0].get("backend") if solver_runs else None,
+            "backend": solver_runs[0].get("backend"),
             "runs": solver_runs,
             "pml": pml_spec.as_dict(),
             "boundary": boundary_spec.as_dict(),
@@ -241,18 +246,6 @@ def _resolve_boundary_spec(
     if isinstance(boundary, BoundarySpec):
         return boundary
     return BoundarySpec(low=cast(tuple[BoundaryCondition, BoundaryCondition], boundary))
-
-
-def _validate_edges(name: str, values: Sequence[float], cell_count: int) -> np.ndarray:
-    """Validate mode-plane edge coordinates against a cell count."""
-    # Edge validation is repeated here because callers may provide an existing
-    # Materials object from outside the dataclass constructors.
-    edges = np.asarray(values, dtype=float)
-    if edges.shape != (cell_count + 1,):
-        raise ValueError(f"{name} must have length {cell_count + 1}")
-    if not np.all(np.isfinite(edges)) or np.any(np.diff(edges) <= 0):
-        raise ValueError(f"{name} must be finite and strictly increasing")
-    return edges
 
 
 def _resolve_freqs(
@@ -295,7 +288,8 @@ def _field_data_arrays(
     edges = x_edges, y_edges
     out = {}
     for component, rows in fields_by_component.items():
-        values = np.stack(rows, axis=2)[:, :, None, :, :]
+        # A single-frequency solve already owns the full component array.
+        values = rows[0][:, :, None, :] if len(rows) == 1 else np.stack(rows, axis=2)
         coords = {}
         for axis, edge, samples in zip(
             axes, edges, native_coordinates(component, axes, edges), strict=True
@@ -307,7 +301,7 @@ def _field_data_arrays(
         coords["f"] = np.asarray(freqs)
         coords["mode_index"] = np.arange(values.shape[-1])
         out[component] = xr.DataArray(
-            values,
+            values[:, :, None, :, :],
             dims=dims,
             coords=coords,
             attrs={"normal_dim": normal, "grid_sampling": "native_yee"},

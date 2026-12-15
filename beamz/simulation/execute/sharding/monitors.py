@@ -48,10 +48,11 @@ def accumulate_dft(program, mon, carry, fields, time, dt):
     @partial(
         shard_map,
         mesh=program.sharding.mesh,
-        in_specs=(field_spec(axis), *carry_specs, P(), P()),
+        in_specs=(field_spec(axis), carry_specs, P(), P()),
         out_specs=carry_specs,
     )
-    def local(local_fields, re, im, weight, time, dt):
+    def local(local_fields, accumulators, time, dt):
+        re, im, weight = accumulators
         re, im, weight = _accumulate_dft(
             mon,
             (re[0], im[0], weight),
@@ -64,5 +65,4 @@ def accumulate_dft(program, mon, carry, fields, time, dt):
         )
         return re[None, :], im[None, :], weight
 
-    real, imag, weights = carry
-    return local(fields, real, imag, weights, time, dt)
+    return local(fields, tuple(carry), time, dt)

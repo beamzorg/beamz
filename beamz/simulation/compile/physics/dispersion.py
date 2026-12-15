@@ -8,11 +8,12 @@ from typing import Any
 import jax.numpy as jnp
 import numpy as np
 
-from beamz._region_array import active_bounds
+from beamz._region_array import active_bounds as active_bounds
 from beamz.const import EPS_0
 from beamz.constitutive import _as_material
 from beamz.lattice import _YeeWindow
 
+from ..arrays.tensor_regions import _support_bounds
 from . import anisotropic, interface_dispersion
 from .interface_dispersion import _seam_widths, _trapezoid
 
@@ -78,10 +79,9 @@ def compile_dispersion(
                 weight = periodic_support_average(
                     weight, cell_shape, periodic_axes, grid.geometry
                 )
-            active = weight > 1e-7
-            if not active.any():
+            if not (bounds := _support_bounds(weight > 1e-7)):
                 continue
-            slices = _YeeWindow.from_bounds(active_bounds(active)).cells
+            slices = _YeeWindow.from_bounds(bounds).cells
             cropped = np.asarray(weight[slices], dtype=np.float32)
             weights = jnp.asarray(cropped)
             state_shape = (len(decay), *weights.shape)
@@ -123,30 +123,31 @@ def compile_dispersion(
 
 def initial_polarization(plan, continuation=None):
     """Allocate auxiliary media state: scalar ADE states, then tensor poles."""
-    shapes = tuple(region.shape for region in (*plan.regions, *plan.interfaces))
-    if continuation is not None and continuation.polarization:
-        old = continuation.polarization
-        if plan.anisotropic is not None:
-            shapes += plan.anisotropic.state_shapes
+    scalar = tuple(r.shape for r in (*plan.regions, *plan.interfaces))
+    tensor = plan.anisotropic
+    if continuation is not None and (old := continuation.polarization):
+        shapes = scalar if tensor is None else scalar + tensor.state_shapes
         if tuple(value.shape for value in old) != shapes:
             raise ValueError(
                 "Continuation polarization does not match dispersive material layout."
             )
         return old
-    fresh = tuple(jnp.zeros(shape, dtype=jnp.complex64) for shape in shapes)
-    if plan.anisotropic is not None:
-        fresh += anisotropic.initial_states(
-            plan.anisotropic, jnp.complex64 if plan.complex_fields else jnp.float32
-        )
-    return fresh
+    fresh = tuple(jnp.zeros(shape, dtype=jnp.complex64) for shape in scalar)
+    if tensor is None:
+        return fresh
+    dtype = jnp.complex64 if plan.complex_fields else jnp.float32
+    return fresh + anisotropic.initial_states(tensor, dtype)
 
 
 def _update_tensor_states(update, old, state, plan, native):
     """Run ``update`` on the tensor-pole states that follow the scalar ones."""
     split = plan.scalar_state_count
     poles = state.polarization
-    state, tail = update(old, state, plan.anisotropic, poles[split:], native)
-    return state._replace(polarization=poles[:split] + tuple(tail))
+    tail = poles[split:]
+    state, advanced = update(old, state, plan.anisotropic, tail, native)
+    if advanced is tail:
+        return state
+    return state._replace(polarization=poles[:split] + tuple(advanced))
 
 
 def update_anisotropic_magnetic(old, state, plan, native=False):
@@ -160,7 +161,8 @@ def update_anisotropic_electric(old, state, plan, native=False):
 
 
 def update_dispersion(old, state, plan):
-    if not plan.scalar_state_count:
+    count = plan.scalar_state_count
+    if not count:
         return state
     histories = {
         name: jnp.zeros_like(getattr(state, name)) for name, *_ in plan.coefficients
@@ -170,7 +172,6 @@ def update_dispersion(old, state, plan):
     poles = state.polarization
     split = len(plan.regions)
     bulk = tuple(zip(plan.regions, poles[:split], strict=True))
-    interfaces = poles[split : plan.scalar_state_count]
     for region, pole in bulk:
         change = interface_dispersion._pole_sum(
             (region.a - 1) * pole, 0, plan.complex_fields
@@ -178,7 +179,7 @@ def update_dispersion(old, state, plan):
         name = region.component
         histories[name] = histories[name].at[region.slices].add(change)
     contexts = []
-    for interface, pole in zip(plan.interfaces, interfaces, strict=True):
+    for interface, pole in zip(plan.interfaces, poles[split:count], strict=True):
         name = interface.component
         history, context = interface_dispersion.interface_history(
             interface, pole, getattr(old, name), complex_fields=plan.complex_fields
@@ -204,5 +205,5 @@ def update_dispersion(old, state, plan):
         advanced.append(
             interface_dispersion.advance_interface(region, pole, context, field)
         )
-    advanced.extend(poles[plan.scalar_state_count :])
+    advanced.extend(poles[count:])
     return state._replace(**fields, polarization=tuple(advanced))

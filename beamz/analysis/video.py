@@ -11,14 +11,17 @@ import numpy as np
 from beamz import lattice
 from beamz.analysis._coordinates import _axis_extent as _axis_extent
 from beamz.analysis._coordinates import (
+    _edge_extent,
     _field_coordinates,
     _image_extent_um,
     _monitor_plane_edges,
+    _um_labels,
 )
 from beamz.analysis._coordinates import (
     monitor_plane_coordinates_3d as monitor_plane_coordinates_3d,
 )
 from beamz.simulation.results import MonitorResults, SimulationResults
+from beamz.simulation.results.metadata import _optional_float
 
 _UM = 1e-6
 
@@ -44,15 +47,10 @@ def _mpl_types():
 def _resolve_cmap(cmap: Any, linear_segmented_colormap):
     if cmap != "twilight_zero":
         return cmap
-    colors = [
-        (1.0, 1.0, 1.0),
-        (0.2, 0.3, 0.8),
-        (0.1, 0.1, 0.5),
-        (0.1, 0.1, 0.1),
-        (0.5, 0.1, 0.1),
-        (0.8, 0.3, 0.2),
-        (1.0, 1.0, 1.0),
-    ]
+    # Mirror the blue half about zero, swapping red and blue.
+    blue = [(1.0, 1.0, 1.0), (0.2, 0.3, 0.8), (0.1, 0.1, 0.5)]
+    red = [rgb[::-1] for rgb in reversed(blue)]
+    colors = [*blue, (0.1, 0.1, 0.1), *red]
     return linear_segmented_colormap.from_list("twilight_zero", colors, N=256)
 
 
@@ -90,14 +88,15 @@ def _select_recording(results, *, monitor_name, field) -> MonitorResults:
 
 def _video_data(results, recording, *, field, plane, index):
     metadata = results.metadata
+    monitor = recording.monitor
     frames = np.asarray(recording.fields[field])
     times = np.asarray(recording.field_times, dtype=float)
     if frames.shape[0] != times.size or times.size == 0:
         raise RuntimeError(
-            f"Recorder {recording.monitor.name!r} has no complete {field!r} frames."
+            f"Recorder {monitor.name!r} has no complete {field!r} frames."
         )
 
-    monitor = recording.monitor
+    shape = frames.shape[1:]
     if getattr(monitor, "region", "domain") == "slice":
         if not metadata.is_3d or frames.ndim != 3:
             raise ValueError(
@@ -107,26 +106,25 @@ def _video_data(results, recording, *, field, plane, index):
         normal = monitor.plane_normal
         vertical, horizontal = lattice.plane_axes_3d(normal)
         origin = metadata.coordinate_offset
-        region, shape, x_edges, y_edges = _monitor_plane_edges(
+        region, expected, x_edges, y_edges = _monitor_plane_edges(
             metadata, monitor, recording.sample_region, origin
         )
-        if frames.shape[1:] != shape:
+        if shape != expected:
             raise ValueError(
-                f"Recorded {field!r} frame shape {frames.shape[1:]} does not match "
-                f"the monitor plane {shape}."
+                f"Recorded {field!r} frame shape {shape} does not match "
+                f"the monitor plane {expected}."
             )
         position = (region.plane_coord - origin["xyz".index(normal)]) / _UM
-        bounds = (x_edges[0], x_edges[-1], y_edges[0], y_edges[-1])
+        bounds = _edge_extent(x_edges, y_edges)
         return _VideoData(
             frames, times, bounds, horizontal, vertical, f"{normal}={position:.3g} um"
         )
 
     dim = 3 if metadata.is_3d else 2
-    if frames.ndim != dim + 1:
+    if len(shape) != dim:
         raise ValueError(
             f"Full-domain {dim}D frames must have rank {dim + 1}, got {frames.shape}."
         )
-    shape = frames.shape[1:]
     if metadata.is_3d:
         normal = str(plane).lower()
         if normal not in ("x", "y", "z"):
@@ -161,37 +159,32 @@ def _color_limits(frames, cmap_limits, *, vmin, vmax):
     message = "cmap_limits must be 'dynamic', 'global', or a (vmin, vmax) pair."
     explicit = vmin is not None or vmax is not None
     if cmap_limits is None or isinstance(cmap_limits, str):
-        if cmap_limits is None or cmap_limits.lower() == "dynamic":
+        mode = "dynamic" if cmap_limits is None else cmap_limits.lower()
+        if mode == "dynamic":
             return vmin, vmax, True
-        if cmap_limits.lower() not in {"max", "global", "global_max", "field_max"}:
+        if mode not in {"max", "global", "global_max", "field_max"}:
             raise ValueError(message)
         if explicit:
             raise ValueError("Use either cmap_limits='global' or vmin/vmax, not both.")
         # Bound peak temporary storage to one frame for full-domain recordings.
         peaks = [np.fmax.reduce(np.abs(frame), axis=None) for frame in frames]
         limit = float(np.nanmax(peaks))
-        if not 0 < limit < np.inf:
-            limit = 1.0
-        return -limit, limit, False
+        return (-limit, limit, False) if 0 < limit < np.inf else (-1.0, 1.0, False)
     if explicit:
         raise ValueError("Use either cmap_limits or vmin/vmax, not both.")
     try:
         low, high = cmap_limits
     except (TypeError, ValueError) as exc:
         raise ValueError(message) from exc
-    return (
-        None if low is None else float(low),
-        None if high is None else float(high),
-        False,
-    )
+    return _optional_float(low), _optional_float(high), False
 
 
 def _dynamic_limits(frame, *, vmin, vmax):
     finite = np.asarray(frame)[np.isfinite(frame)]
     if finite.size == 0:
         return (-1.0 if vmin is None else vmin, 1.0 if vmax is None else vmax)
-    low = float(np.min(finite)) if vmin is None else float(vmin)
-    high = float(np.max(finite)) if vmax is None else float(vmax)
+    low = float(finite.min() if vmin is None else vmin)
+    high = float(finite.max() if vmax is None else vmax)
     if low == high:
         margin = max(abs(low) * 1e-6, 1e-12)
         low, high = low - margin, high + margin
@@ -213,12 +206,11 @@ def _format_time(value):
 def _set_even_pixel_canvas(fig, dpi):
     """Size a figure so raw RGBA frames have stable, even pixel dimensions."""
     size = np.asarray(fig.get_size_inches(), dtype=float)
-    pixels = np.maximum(2, np.rint(size * float(dpi)).astype(int))
+    pixels = np.maximum(2, np.rint(size * float(dpi)))
     pixels += pixels % 2
     # Move toward +inf so Matplotlib's integer conversion cannot turn an exact
     # quotient such as 826 / 150 back into 825 through floating-point roundoff.
-    inches = np.nextafter(pixels.astype(float) / float(dpi), np.inf)
-    fig.set_size_inches(inches, forward=True)
+    fig.set_size_inches(np.nextafter(pixels / float(dpi), np.inf), forward=True)
     return int(pixels[0]), int(pixels[1])
 
 
@@ -312,14 +304,12 @@ def save_field_video(
         vmax=high,
         aspect="equal",
     )
-    ax.set_xlim(*data.extent[:2])
-    ax.set_ylim(*data.extent[2:])
+    ax.set(xlim=data.extent[:2], ylim=data.extent[2:])
     ax.margins(0.0)
     if clean_visualization:
         ax.set_axis_off()
     else:
-        ax.set_xlabel(f"{data.horizontal} (um)")
-        ax.set_ylabel(f"{data.vertical} (um)")
+        ax.set(**_um_labels(data.horizontal, data.vertical))
         if colorbar:
             units = "V/m" if field.startswith("E") else "A/m"
             fig.colorbar(image, ax=ax, label=f"{field} ({units})")

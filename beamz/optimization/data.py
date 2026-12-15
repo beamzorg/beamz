@@ -37,15 +37,13 @@ class ModeAmplitudes:
                 raise KeyError(f"Unknown or already selected dimension {name!r}.")
             axis = dims.index(name)
             coordinates = np.asarray(coords[name])
-            scalar = np.ndim(requested) == 0
             indices = _coordinate_indices(name, coordinates, np.atleast_1d(requested))
-            values = jnp.take(
-                values, indices[0] if scalar else jnp.asarray(indices), axis=axis
-            )
-            if scalar:
+            if np.ndim(requested) == 0:
+                values = jnp.take(values, indices[0], axis=axis)
                 dims.pop(axis)
                 coords.pop(name)
             else:
+                values = jnp.take(values, jnp.asarray(indices), axis=axis)
                 coords[name] = coordinates[indices]
         return ModeAmplitudes(values, tuple(dims), MappingProxyType(coords))
 
@@ -79,19 +77,16 @@ def bind_modal_data(results, program, names, cache=None):
             for direction in directions
             for index in modes
         ]
-        plans.append((name, functions, coords))
+        plans.append((name, functions, coords, float(results.sources[0].power)))
 
     def data(state):
         values = {}
-        for name, functions, coords in plans:
+        for name, functions, coords, power in plans:
             # Bound rows are ordered by direction, then by mode. Only the
             # frequency samples in each row are dynamic.
             rows = jnp.stack([fn(state) for fn in functions])
-            samples = rows.reshape(2, -1, len(coords["f"])).transpose(0, 2, 1)
-            amplitudes = ModeAmplitudes(samples, tuple(coords), coords)
-            values[name] = ModeData(
-                amplitudes, source_power=float(results.sources[0].power)
-            )
+            amps = rows.reshape(2, -1, len(coords["f"])).transpose(0, 2, 1)
+            values[name] = ModeData(ModeAmplitudes(amps, tuple(coords), coords), power)
         return MappingProxyType(values)
 
     return data

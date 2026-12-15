@@ -116,35 +116,51 @@ class CompiledMonitorSpec:
         )
 
 
+def _has_dft(monitor):
+    return (
+        monitor.dft_enabled and monitor.freq_count > 0 and monitor.dft_point_count > 0
+    )
+
+
 def vector_dft_only(monitor):
     return (
         monitor.recorder_index < 0
         and not monitor.accumulate_power
         and not monitor.accumulate_frequency
-        and monitor.dft_enabled
-        and monitor.freq_count > 0
-        and monitor.dft_point_count > 0
+        and _has_dft(monitor)
     )
+
+
+def _dft_offsets(specs) -> dict[str, Any]:
+    values, weights = dft_sizes(specs)
+    return dict(dft_value_offset=values, dft_weight_offset=weights)
 
 
 def pack_monitor_layout(specs, *, components=None):
     """Assign contiguous real, imaginary and normalization ranges in monitor order."""
-    values = weights = 0
     packed = []
     for spec in specs:
-        spec = replace(
-            spec,
-            dft_value_offset=values,
-            dft_weight_offset=weights,
-            dft_packed_components=(
-                spec.dft_packed_components
-                if components is None
-                else components.get(spec.monitor_index)
-            ),
-        )
-        packed.append(spec)
-        values, weights = spec.dft_value_slice.stop, spec.dft_weight_slice.stop
+        offsets = _dft_offsets(packed)
+        if components is not None:
+            offsets["dft_packed_components"] = components.get(spec.monitor_index)
+        packed.append(replace(spec, **offsets))
     return tuple(packed)
+
+
+def _compact_dft(program):
+    """Keep only measured lanes in a private run, preserving public checkpoints."""
+    components = {
+        m.monitor_index: tuple(
+            map(int, np.flatnonzero(np.asarray(m.dft_component_mask) > 0))
+        )
+        for m in program.monitors
+        if _has_dft(m)
+    }
+    if not all(components.values()) or all(len(c) == 6 for c in components.values()):
+        return program
+    return replace(
+        program, monitors=pack_monitor_layout(program.monitors, components=components)
+    )
 
 
 def dft_sizes(specs):
@@ -155,43 +171,49 @@ def dft_sizes(specs):
     )
 
 
-def _interpolate_2d(fields, component, resolution, grid, targets):
-    plane = fields.plane_2d
-    if grid is not None:
-        coords = lattice.component_coordinates_rectilinear(
-            component, grid, plane=plane, polarization=fields.polarization_2d
-        )
-    else:
-        coords = lattice.component_coordinates_2d_um(
-            component,
-            fields.permittivity.shape,
-            resolution,
-            plane,
-            fields.polarization_2d,
-        )
-    # The gather ABI stores each row's left and right neighbours together.
-    x0, x1, wx0, wx1 = lattice.linear_interpolation_plan(coords["x"], targets[0])
-    y0, y1, wy0, wy1 = lattice.linear_interpolation_plan(coords["y"], targets[1])
-    rows = np.column_stack((y0, y0, y1, y1))
-    cols = np.column_stack((x0, x1, x0, x1))
-    indices = np.ravel_multi_index((rows, cols), getattr(fields, component).shape)
-    weights = np.column_stack((wy0 * wx0, wy0 * wx1, wy1 * wx0, wy1 * wx1))
-    return indices.astype(np.int32), weights
+def _interpolate_2d(fields, components, grid, targets):
+    """Reuse each Yee axis search across fields with the same offset."""
+    cached = {}
+    x, y = targets
+
+    def neighbors(axis, offset, target):
+        key = axis, offset
+        if key not in cached:
+            i, j, a, b = lattice._axis_plan(
+                offset, axis, fields.permittivity.shape, fields.resolution, grid, target
+            )
+            if axis == "x":
+                pairs = (i, j, i, j), (a, b, a, b)
+            else:
+                pairs = (i, i, j, j), (a, a, b, b)
+            cached[key] = tuple(
+                np.array(p).T.copy().reshape(*target.shape, 4) for p in pairs
+            )
+        return cached[key]
+
+    plans = {}
+    for name in components:
+        offsets = lattice.component_axis_offsets_3d(name)
+        # Broadcast only at the final gather, keeping left and right adjacent.
+        cols, wx = neighbors("x", offsets["x"], x)
+        rows, wy = neighbors("y", offsets["y"], y)
+        indices = np.ravel_multi_index(
+            (rows, cols), getattr(fields, name).shape
+        ).astype(np.int32)
+        plans[name] = indices.reshape(-1, 4), (wy * wx).reshape(-1, 4)
+    return plans
 
 
 def _area_targets(monitor, fields, grid, resolution):
     shape = fields.permittivity.shape
     region = _monitor_plane(monitor, grid, resolution, (1, *shape))
-    axes = []
-    for axis, count in zip(("x", "y"), reversed(shape), strict=True):
-        centers = (
-            grid.centers(axis)
-            if grid is not None
-            else (np.arange(count) + 0.5) * resolution
+    x, y = (
+        lattice._axis_samples_m(
+            0.5, axis, shape, resolution, grid, region.intervals[axis].as_slice()
         )
-        axes.append(centers[region.intervals[axis].as_slice()])
-    columns, rows = np.meshgrid(*axes, indexing="xy")
-    return region, (columns.ravel(), rows.ravel())
+        for axis in "xy"
+    )
+    return region, (x[None, :], y[:, None])
 
 
 def _point_plan(coordinates: np.ndarray, shape: tuple):
@@ -258,7 +280,7 @@ def _compile_sampling(
         if region is None:
             targets = (
                 monitor._line_sample_coords_2d(
-                    resolution, resolution, fields.permittivity.shape
+                    resolution, resolution, fields.permittivity.shape, compact=True
                 )
                 if recorder
                 else None
@@ -269,20 +291,16 @@ def _compile_sampling(
                 axis, sign = region.normal_axis, 1.0
             tangent = "y" if axis == "x" else "x"
             span = region.intervals[tangent].as_slice()
-            centers = grid.centers(tangent)[span]
-            fixed = np.full(centers.shape, float(region.plane_coord))
+            edges = grid.axis_edges(tangent)[span.start : span.stop + 1]
+            centers = 0.5 * (edges[:-1] + edges[1:])
+            fixed = np.array([region.plane_coord])
             targets = (fixed, centers) if axis == "x" else (centers, fixed)
-            geometry.update(
-                power_scale=1.0, integration_weights=grid.cell_widths(tangent)[span]
-            )
+            geometry.update(power_scale=1.0, integration_weights=np.diff(edges))
         geometry.update(normal_axis={"x": 0, "y": 1}.get(axis, -1), normal_sign=sign)
 
     if targets is not None and targets[0].size and fields.plane_2d == "xy":
-        count = len(targets[0])
-        plans = {
-            name: _interpolate_2d(fields, name, resolution, grid, targets)
-            for name in components
-        }
+        count = np.broadcast(*targets).size
+        plans = _interpolate_2d(fields, components, grid, targets)
     else:
         if recorder:
             raise ValueError(
@@ -303,12 +321,16 @@ def _compile_sampling(
     return plans, (count,), geometry
 
 
+def _static_array(array, host):
+    if host:
+        array.setflags(write=False)
+        return array
+    return jnp.asarray(array)
+
+
 def _sampling_indices(indices, *, host=False):
     """Keep global flat indices on the host when JAX could narrow them to int32."""
-    if host or indices.dtype == np.int64:
-        indices.setflags(write=False)
-        return indices
-    return jnp.asarray(indices)
+    return _static_array(indices, host or indices.dtype == np.int64)
 
 
 def compile_monitor_specs(
@@ -323,12 +345,8 @@ def compile_monitor_specs(
     if not monitors:
         return ()
 
-    def static_array(value, dtype=np.float32):
-        if not host:
-            return jnp.asarray(value, dtype=dtype)
-        array = np.asarray(value, dtype=dtype)
-        array.setflags(write=False)
-        return array
+    def static_float(value):
+        return _static_array(np.asarray(value, dtype=np.float32), host)
 
     is_3d = fields.permittivity.ndim == 3
     polarization_2d = fields.polarization_2d
@@ -355,11 +373,6 @@ def compile_monitor_specs(
                 f"ModeMonitor polarization {monitor.mode_spec.polarization!r} does "
                 f"not match the Simulation polarization {polarization_2d!r}."
             )
-        common: dict[str, Any] = dict(
-            name=monitor.name or f"monitor_{index}",
-            monitor_index=index,
-            record_interval=monitor.interval,
-        )
         recorder = isinstance(monitor, FieldRecorder)
         components = (
             monitor.components
@@ -380,68 +393,73 @@ def compile_monitor_specs(
                     )
             components = tuple(canonical)
 
+        options = _dft_offsets(specs)
         if recorder and monitor.region == "domain":
             shapes = tuple(fields.component_shapes[name] for name in components)
             indices = weights = (_empty_array(),) * len(components)
-            region = None
         else:
             plans, shape, geometry = _compile_sampling(
                 monitor, fields, components, grid, padded_shapes, plane_2d
             )
             order = components if recorder else lattice._FIELD_COMPONENTS
             gathers = {
-                name: (_sampling_indices(idx, host=host), static_array(w))
+                name: (_sampling_indices(idx, host=host), static_float(w))
                 for name, (idx, w) in plans.items()
             }
-            missing = set(order).difference(gathers)
-            if not recorder and missing:
+            if len(gathers) < len(order):
                 empty = (prod(shape), 1)
                 broadcast = np.broadcast_to if host else jnp.broadcast_to
                 zeros = broadcast(np.int32(0), empty), broadcast(np.float32(0), empty)
-                gathers.update(dict.fromkeys(missing, zeros))
+                gathers.update(dict.fromkeys(set(order) - gathers.keys(), zeros))
             indices, weights = zip(*(gathers[name] for name in order), strict=True)
-            if not recorder:
-                geometry["integration_weights"] = static_array(
-                    geometry.get("integration_weights", ())
-                )
-                spec = CompiledMonitorSpec(
-                    **common,
-                    **geometry,
+            if recorder:
+                options["sample_region"] = geometry["sample_region"]
+                shapes = (shape,) * len(components)
+            else:
+                options.update(geometry)
+                options.update(
+                    integration_weights=static_float(
+                        geometry.get("integration_weights", ())
+                    ),
                     freq_count=monitor.freqs.size,
-                    freq_hz=static_array(monitor.freqs),
+                    freq_hz=static_float(monitor.freqs),
                     dft_enabled=True,
                     dft_record_interval=monitor.interval,
                     dft_point_count=prod(shape),
-                    dft_component_mask=static_array(
+                    dft_component_mask=static_float(
                         [name in components for name in order]
                     ),
                     dft_flat_idx=indices,
                     dft_weights=weights,
                 )
-                specs.append(spec)
-                continue
-            region = geometry["sample_region"]
-            shapes = (shape,) * len(components)
-        signs = tuple(
-            1.0
-            if is_3d
-            else lattice.public_component_2d(name, plane_2d, polarization_2d)[1]
-            for name in components
+
+        if recorder:
+            signs = tuple(
+                1.0
+                if is_3d
+                else lattice.public_component_2d(name, plane_2d, polarization_2d)[1]
+                for name in components
+            )
+            options.update(
+                recorder_index=recorder_index,
+                components=monitor.components,
+                canonical_components=components,
+                component_signs=signs,
+                field_buffer_indices=tuple(
+                    range(buffer_index, buffer_index + len(components))
+                ),
+                field_shapes=shapes,
+                field_interp_flat_idx=indices,
+                field_interp_weights=weights,
+            )
+            recorder_index += 1
+            buffer_index += len(components)
+        specs.append(
+            CompiledMonitorSpec(
+                name=monitor.name or f"monitor_{index}",
+                monitor_index=index,
+                record_interval=monitor.interval,
+                **options,
+            )
         )
-        buffers = range(buffer_index, buffer_index + len(components))
-        spec = CompiledMonitorSpec(
-            **common,
-            recorder_index=recorder_index,
-            components=monitor.components,
-            canonical_components=components,
-            component_signs=signs,
-            field_buffer_indices=tuple(buffers),
-            field_shapes=shapes,
-            field_interp_flat_idx=indices,
-            field_interp_weights=weights,
-            sample_region=region,
-        )
-        specs.append(spec)
-        recorder_index += 1
-        buffer_index += len(components)
-    return pack_monitor_layout(specs)
+    return tuple(specs)

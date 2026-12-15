@@ -83,15 +83,26 @@ def _tetra_boundary(points: np.ndarray, tetrahedra: np.ndarray) -> np.ndarray:
         return_inverse=True,
         return_counts=True,
     )
-    inversions = (
-        (faces[:, 0] > faces[:, 1]).astype(int)
-        + (faces[:, 0] > faces[:, 2])
-        + (faces[:, 1] > faces[:, 2])
-    )
-    balance = np.bincount(inverse, weights=1 - 2 * (inversions % 2))
+    a, b, c = faces.T
+    odd = (a > b) ^ (a > c) ^ (b > c)
+    balance = np.bincount(inverse, weights=np.where(odd, -1.0, 1.0))
     if np.any(counts > 2) or np.any((counts == 2) & (balance != 0)):
         raise ValueError("Nonmanifold or overlapping tetrahedral cells share a face.")
     return faces[first[counts == 1]]
+
+
+def _check_annotations(volumes, surfaces):
+    """Every surface annotation must first appear as a tetrahedral face."""
+    tetra = np.concatenate([block for group in volumes.values() for block in group])
+    faces = tetra[:, _FACES].reshape(-1, 3)
+    annotated = np.vstack((faces, *surfaces))
+    annotated.sort(axis=1)
+    _, first = np.unique(annotated, axis=0, return_index=True)
+    if np.any(first >= len(faces)):
+        raise ValueError(
+            "Surface cells outside the tetrahedral mesh would be lost; "
+            "import them separately."
+        )
 
 
 def from_mesh(
@@ -138,15 +149,13 @@ def from_mesh(
         points = (points - origin) * unit_scale
     if not np.isfinite(points).all():
         raise ValueError("Transformed mesh coordinates must be finite.")
-    unsupported = sorted(
-        {
-            block.type
-            for block in data.cells
-            if len(block.data)
-            and block.type not in {"triangle", "tetra", "vertex"}
-            and not block.type.startswith("line")
-        }
-    )
+    blocks = [
+        (i, b)
+        for i, b in enumerate(data.cells)
+        if len(b.data) and b.type != "vertex" and not b.type.startswith("line")
+    ]
+    kinds = {b.type for _, b in blocks}
+    unsupported = sorted(kinds - {"triangle", "tetra"})
     if unsupported:
         raise ValueError(
             f"Unsupported mesh cell types: {', '.join(unsupported)}. "
@@ -160,43 +169,33 @@ def from_mesh(
         if len(values) >= 1
     }
 
-    surfaces: dict[int, list[np.ndarray]] = defaultdict(list)
-    volumes: dict[int, list[np.ndarray]] = defaultdict(list)
+    volumes = "tetra" in kinds
+    physical_dimension = 3 if volumes else 2
+    regions: dict[int, list[np.ndarray]] = defaultdict(list)
+    annotations = []
     physical_data = data.cell_data.get("gmsh:physical", [])
-    for index, block in enumerate(data.cells):
-        if not len(block.data) or block.type not in ("triangle", "tetra"):
-            continue
-        volume = block.type == "tetra"
-        groups = volumes if volume else surfaces
+    for index, block in blocks:
         cells = _cell_indices(
             block.data,
-            width=4 if volume else 3,
+            width=4 if block.type == "tetra" else 3,
             point_count=len(points),
             cell_type=block.type,
         )
-        if index < len(physical_data):
-            tags = _cell_tags(physical_data[index], cell_count=len(cells))
-            for tag in np.unique(tags):
-                groups[int(tag)].append(cells[tags == tag])
-        else:
-            groups[0].append(cells)
-
-    if volumes and surfaces:
-        # Surface cells in a volume mesh must annotate tetrahedral faces.
-        tetra = np.concatenate([block for group in volumes.values() for block in group])
-        faces = tetra[:, _FACES].reshape(-1, 3)
-        keys = np.unique(np.sort(faces, axis=1), axis=0)
-        surface = np.concatenate(
-            [block for group in surfaces.values() for block in group]
+        tags = (
+            _cell_tags(physical_data[index], cell_count=len(cells))
+            if index < len(physical_data)
+            else None
         )
-        annotated = np.vstack((keys, np.sort(surface, axis=1)))
-        if len(np.unique(annotated, axis=0)) != len(keys):
-            raise ValueError(
-                "Surface cells outside the tetrahedral mesh would be lost; import them separately."
-            )
-    regions = volumes or surfaces
-    physical_dimension = 3 if volumes else 2
+        if volumes and block.type == "triangle":
+            annotations.append(cells)
+        elif tags is None:
+            regions[0].append(cells)
+        else:
+            for tag in np.unique(tags):
+                regions[int(tag)].append(cells[tags == tag])
 
+    if annotations:
+        _check_annotations(regions, annotations)
     if not regions:
         raise ValueError("The mesh contains no triangle or tetrahedral cells.")
 
@@ -204,7 +203,7 @@ def from_mesh(
     objects = []
     known_regions = set(regions)
     for object_id, (tag, blocks) in enumerate(sorted(regions.items()), start=1):
-        cells = np.concatenate(blocks)
+        cells = blocks[0] if len(blocks) == 1 else np.concatenate(blocks)
         triangles = _tetra_boundary(points, cells) if volumes else cells
         name = field_names.get(
             (tag, physical_dimension), field_names.get((tag, -1), tag)

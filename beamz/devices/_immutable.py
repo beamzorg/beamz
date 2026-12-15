@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import fields, is_dataclass, replace
+from math import isfinite
+from operator import is_
 from types import MappingProxyType
 from typing import Any, cast
 
@@ -41,7 +43,7 @@ def readonly_array(value: Any, *, dtype: Any | None = None) -> np.ndarray:
 
 
 def readonly_1d_array(value: Any, *, dtype: Any | None = None) -> np.ndarray:
-    return readonly_array(np.atleast_1d(np.asarray(value, dtype=dtype)), dtype=dtype)
+    return readonly_array(np.atleast_1d(np.asarray(value, dtype=dtype)))
 
 
 def immutable_snapshot(value: Any) -> Any:
@@ -55,24 +57,21 @@ def immutable_snapshot(value: Any) -> Any:
             {immutable_snapshot(k): immutable_snapshot(v) for k, v in value.items()}
         )
     if isinstance(value, tuple | list):
-        snapshot = tuple(immutable_snapshot(v) for v in value)
-        if isinstance(value, tuple) and all(
-            old is new for old, new in zip(value, snapshot, strict=True)
-        ):
+        snapshot = tuple(map(immutable_snapshot, value))
+        if isinstance(value, tuple) and all(map(is_, value, snapshot)):
             return value
         return snapshot
     if is_dataclass(value):
         params = getattr(type(value), "__dataclass_params__", None)
         if not getattr(params, "frozen", False):
             raise TypeError(f"{type(value).__name__} must be a frozen dataclass.")
-        updates = {
-            item.name: immutable_snapshot(getattr(value, item.name))
-            for item in fields(value)
-            if item.init
-        }
-        if all(getattr(value, name) is snapshot for name, snapshot in updates.items()):
-            return value
-        return replace(cast(Any, value), **updates)
+        updates = {}
+        for item in fields(value):
+            if item.init:
+                original = getattr(value, item.name)
+                if (frozen := immutable_snapshot(original)) is not original:
+                    updates[item.name] = frozen
+        return replace(cast(Any, value), **updates) if updates else value
     try:
         arr = np.asarray(value)
     except Exception as exc:
@@ -85,21 +84,19 @@ def immutable_snapshot(value: Any) -> Any:
 
 
 def canonical_tuple(value: Any, *, dtype=float) -> tuple:
-    if value is None:
-        return ()
-    return tuple(dtype(v) for v in value)
+    return () if value is None else tuple(map(dtype, value))
 
 
 def _wavevector(value: Any, name: str) -> tuple[float, ...]:
     vector = tuple(map(float, value))
-    if len(vector) != 3 or not all(np.isfinite(vector)):
+    if len(vector) != 3 or not all(map(isfinite, vector)):
         raise ValueError(f"{name} must contain three finite values in rad/m.")
     return vector
 
 
 def finite_tuple(value: Any, *, name: str) -> tuple[float, ...]:
-    values = tuple(float(item) for item in value)
-    if any(not np.isfinite(item) for item in values):
+    values = tuple(map(float, value))
+    if not all(map(isfinite, values)):
         raise ValueError(f"{name} must be finite.")
     return values
 
@@ -158,6 +155,4 @@ def normalize_source_signal(signal: Any, *, name: str = "signal") -> Any:
         arr = np.asarray(signal)
     except Exception:
         return signal
-    if arr.dtype == object:
-        return signal
-    return readonly_array(arr)
+    return signal if arr.dtype == object else readonly_array(arr)

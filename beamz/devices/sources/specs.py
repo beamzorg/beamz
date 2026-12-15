@@ -82,6 +82,15 @@ def _source_spectrum(source_time, freqs, normalize, *, carrier=None):
         return np.asarray(source_time.spectrum(frequency), complex)
 
 
+def _source_power(power, name):
+    value = float(power)
+    if not 0.0 <= value < np.inf:
+        raise ValueError(
+            f"{name} power must be a non-negative finite value, got {power!r}."
+        )
+    return value
+
+
 class _Source:
     __slots__ = ()
 
@@ -131,10 +140,10 @@ class ModeSource(_Source):
         if not 0.0 <= power < np.inf:
             raise ValueError("ModeSource power must be non-negative and finite.")
         source_time = immutable_snapshot(self.source_time)
-        if source_time is None or not hasattr(source_time, "sample"):
+        if not hasattr(source_time, "sample"):
             raise TypeError("ModeSource source_time must provide sample(time).")
         freq0 = getattr(source_time, "freq0", None)
-        if freq0 is None or not np.isfinite(float(freq0)) or float(freq0) <= 0.0:
+        if freq0 is None or not 0.0 < float(freq0) < np.inf:
             raise ValueError("ModeSource source_time must define a positive freq0.")
         object.__setattr__(self, "source_time", source_time)
         normalize_mode_spec(self, "ModeSource")
@@ -173,9 +182,9 @@ class ModeSource(_Source):
 
     def profile_frequencies(self) -> np.ndarray:
         """Return mode-profile frequencies requested by ``mode_spec``."""
-        count = int(self.mode_spec.num_freqs or 1)
-        fwidth = float(getattr(self.source_time, "fwidth", self.frequency / 10.0))
-        return chebyshev_frequency_nodes(self.frequency, fwidth, count)
+        freq0 = self.frequency
+        fwidth = float(getattr(self.source_time, "fwidth", freq0 / 10.0))
+        return chebyshev_frequency_nodes(freq0, fwidth, self.mode_spec.num_freqs or 1)
 
     def shifted(self, offset):
         """Return a translated source."""
@@ -197,11 +206,8 @@ class ModeSource(_Source):
         """
         from .solve import solve_mode_plane
 
-        frequencies = (
-            np.asarray([self.frequency], dtype=float)
-            if freqs is None
-            else np.asarray(freqs, dtype=float).reshape(-1)
-        )
+        requested = [self.frequency] if freqs is None else freqs
+        frequencies = np.asarray(requested, dtype=float).reshape(-1)
         if frequencies.size == 0:
             raise ValueError("ModeSource mode solving requires a frequency.")
         return solve_mode_plane(
@@ -262,7 +268,7 @@ class GaussianSource(_Source):
     signal: Any = field(compare=False, hash=False, repr=False)
 
     def __post_init__(self) -> None:
-        position = canonical_tuple(self.position, dtype=float)
+        position = canonical_tuple(self.position)
         if len(position) not in {2, 3}:
             raise ValueError("GaussianSource position must be a 2D or 3D coordinate.")
         width = float(self.width)
@@ -270,11 +276,7 @@ class GaussianSource(_Source):
             raise ValueError("GaussianSource width must be a positive finite value.")
         object.__setattr__(self, "position", position)
         object.__setattr__(self, "width", width)
-        object.__setattr__(
-            self,
-            "signal",
-            normalize_source_signal(self.signal, name="GaussianSource.signal"),
-        )
+        _convert(self, normalize_source_signal, "signal", name="GaussianSource.signal")
 
     def shifted(self, offset):
         """Return the source translated by a physical coordinate offset.
@@ -289,10 +291,8 @@ class GaussianSource(_Source):
             raise ValueError(
                 "GaussianSource offset dimensionality must match its position."
             )
-        return replace(
-            self,
-            position=tuple(a + b for a, b in zip(self.position, offset, strict=True)),
-        )
+        position = tuple(a + b for a, b in zip(self.position, offset, strict=True))
+        return replace(self, position=position)
 
 
 @dataclass(frozen=True, slots=True)
@@ -360,8 +360,8 @@ class GaussianBeamSource(_Source):
         if len(center) != 3:
             raise ValueError("GaussianBeamSource center must be a 3D coordinate.")
         object.__setattr__(self, "center", center)
-        object.__setattr__(self, "size", canonical_tuple(self.size, dtype=float))
-        object.__setattr__(self, "source_time", immutable_snapshot(self.source_time))
+        _convert(self, canonical_tuple, "size")
+        _convert(self, immutable_snapshot, "source_time")
         direction = str(self.direction)
         if direction not in SIGNED_AXES:
             raise ValueError(f"Unsupported GaussianBeamSource direction {direction!r}.")
@@ -369,16 +369,11 @@ class GaussianBeamSource(_Source):
         _convert(self, float, "angle_theta", "angle_phi", "pol_angle")
         _convert(self, float, "waist_distance", "background_index")
         for name in ("waist_radius", "wavelength"):
-            value = getattr(self, name)
-            if value is not None:
-                object.__setattr__(self, name, float(value))
-        power_value = float(self.power)
-        if not 0.0 <= power_value < np.inf:
-            raise ValueError(
-                "GaussianBeamSource power must be a non-negative finite value, "
-                f"got {self.power!r}."
-            )
-        object.__setattr__(self, "power", power_value)
+            if getattr(self, name) is not None:
+                _convert(self, float, name)
+        object.__setattr__(
+            self, "power", _source_power(self.power, "GaussianBeamSource")
+        )
         object.__setattr__(self, "max_shift", int(max(1, self.max_shift)))
 
     def shifted(self, offset):
@@ -389,12 +384,8 @@ class GaussianBeamSource(_Source):
         offset : tuple of float
             Cartesian translation in metres.
         """
-        return replace(
-            self,
-            center=tuple(
-                a + b for a, b in zip(self.center, tuple(offset), strict=True)
-            ),
-        )
+        center = tuple(a + b for a, b in zip(self.center, tuple(offset), strict=True))
+        return replace(self, center=center)
 
     def source_spectrum(self, freqs, *, normalize: bool = True) -> np.ndarray | None:
         """Return the complex temporal spectrum at frequencies in hertz.

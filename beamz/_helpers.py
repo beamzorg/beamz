@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 from dataclasses import dataclass
 from typing import TextIO
 
@@ -161,9 +162,7 @@ def display_status(status: str, status_type: str = "info") -> None:
     status_type : {"info", "success", "warning", "error"}, default="info"
         Logging level category.
     """
-    level = {"success": "info", "warning": "warning", "error": "error"}.get(
-        status_type, "info"
-    )
+    level = status_type if status_type in {"warning", "error"} else "info"
     getattr(_LOGGER, level)(status)
 
 
@@ -182,13 +181,6 @@ class PlainProgress:
         self._inline = inline
         self._enabled = bool(enabled)
         self._tasks: dict[int, _PlainTask] = {}
-        self._next_task_id = 0
-
-    @property
-    def _output(self) -> TextIO:
-        import sys
-
-        return self._file if self._file is not None else sys.stdout
 
     def __enter__(self) -> PlainProgress:
         return self
@@ -196,21 +188,16 @@ class PlainProgress:
     def __exit__(self, exc_type, exc, _tb) -> None:
         status = "failed" if exc_type is not None else "done"
         for task in self._tasks.values():
-            if task.total is None:
-                self._write_line(f"{task.description} {status}")
-            else:
-                done = min(task.completed, task.total)
-                self._write_line(f"{task.description} {status} ({done}/{task.total})")
+            message = f"{task.description} {status}"
+            if task.total is not None:
+                message += f" ({min(task.completed, task.total)}/{task.total})"
+            self._write(message)
 
     def add_task(self, description: str, total: int | None = None) -> int:
-        task_id = self._next_task_id
-        self._next_task_id += 1
-        normalized_total = None if total is None else max(int(total), 0)
-        self._tasks[task_id] = _PlainTask(description, normalized_total)
-        if normalized_total is None:
-            self._write_line(description)
-        else:
-            self.update(task_id)
+        task_id = len(self._tasks)
+        total = None if total is None else max(int(total), 0)
+        self._tasks[task_id] = _PlainTask(description, total)
+        self._write(description, total)
         return task_id
 
     def update(
@@ -222,37 +209,28 @@ class PlainProgress:
             0,
         )
         if task.total is not None:
-            self._write_progress(
-                task.description,
-                completed=min(task.completed, task.total),
-                total=task.total,
-            )
+            self._write(task.description, task.total, min(task.completed, task.total))
 
-    def _can_inline(self) -> bool:
-        isatty = getattr(self._output, "isatty", None)
-        return bool(self._inline and callable(isatty) and isatty())
-
-    def _write_line(self, message: str) -> None:
+    def _write(
+        self, message: str, total: int | None = None, completed: int = 0
+    ) -> None:
         if not self._enabled:
             return
-        if self._can_inline():
-            _print_inline_status(message + "\n", file=self._output)
-        else:
-            self._output.write(f"{_STATUS_MARKER}{message}\n")
-
-    def _write_progress(self, description: str, *, completed: int, total: int) -> None:
-        if not self._enabled:
-            return
-        if self._can_inline():
-            _print_inline_progress(
-                completed,
-                total,
-                label=description.rstrip("."),
-                unit="items",
-                file=self._output,
-            )
+        output = self._file if self._file is not None else sys.stdout
+        isatty = getattr(output, "isatty", None)
+        if self._inline and callable(isatty) and isatty():
+            if total is None:
+                _print_inline_status(message + "\n", file=output)
+            else:
+                _print_inline_progress(
+                    completed,
+                    total,
+                    label=message.rstrip("."),
+                    unit="items",
+                    file=output,
+                )
         elif completed == 0:
-            self._output.write(f"{_STATUS_MARKER}{description}\n")
+            output.write(f"{_STATUS_MARKER}{message}\n")
 
 
 def _format_progress_message(
@@ -273,8 +251,6 @@ def _format_progress_message(
 
 def _print_inline_status(message: str, *, file: TextIO | None = None) -> None:
     """Write one dependency-free status message to the active terminal line."""
-    import sys
-
     output = file if file is not None else sys.stdout
     output.write(f"\r{_STATUS_MARKER}{message}")
     output.flush()
@@ -293,8 +269,6 @@ def _print_inline_progress(
 
 
 def _finish_inline_progress(*, file: TextIO | None = None) -> None:
-    import sys
-
     output = file if file is not None else sys.stdout
     output.write("\n")
     output.flush()

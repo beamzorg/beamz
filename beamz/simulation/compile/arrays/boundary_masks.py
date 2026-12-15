@@ -28,29 +28,24 @@ def compact_mask(mask):
     if mask is None:
         return None
     if isinstance(mask, SeparableMask):
-        profiles = []
-        for axis, profile in enumerate(mask.profiles):
-            if np.any(profile):
-                shape = [1] * mask.ndim
-                shape[axis] = profile.size
-                profiles.append(profile.reshape(shape))
-        return AxisMask(tuple(profiles)) if profiles else None
-    values = np.asarray(mask, dtype=bool)
-    occupied = np.count_nonzero(values)
-    if not occupied:
-        return None
-    axes = tuple(range(values.ndim))
-    profiles = tuple(
-        np.all(values, axis=axes[:axis] + axes[axis + 1 :], keepdims=True)
-        for axis in axes
-    )
-    uncovered = prod(profile.size - np.count_nonzero(profile) for profile in profiles)
-    if values.size - uncovered != occupied:
-        return mask
-    profiles = tuple(profile for profile in profiles if np.any(profile))
-    for profile in profiles:
-        profile.setflags(write=False)
-    return AxisMask(profiles)
+        profiles = mask.profiles
+    else:
+        values = np.asarray(mask, dtype=bool)
+        occupied = np.count_nonzero(values)
+        if not occupied:
+            return None
+        axes = tuple(range(values.ndim))
+        profiles = tuple(values.all(axis=axes[:i] + axes[i + 1 :]) for i in axes)
+        uncovered = prod(p.size - np.count_nonzero(p) for p in profiles)
+        if values.size - uncovered != occupied:
+            return mask
+    active = []
+    for axis, profile in enumerate(profiles):
+        if profile.any():
+            profile.setflags(write=False)
+            trailing = (1,) * (len(profiles) - axis - 1)
+            active.append(profile.reshape((1,) * axis + (-1,) + trailing))
+    return AxisMask(tuple(active)) if active else None
 
 
 def compact_boundary_masks(boundary: BoundaryPlan) -> BoundaryPlan:

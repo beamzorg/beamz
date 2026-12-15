@@ -29,7 +29,9 @@ def load_optimizer_state(saved, template, *, count, prefix):
     expected, tree = jax.tree.flatten(template)
     if count != len(expected):
         raise ValueError("Incompatible optimizer checkpoint.")
-    leaves = [np.array(saved[f"{prefix}{i}"]) for i in range(count)]
+    # NpzFile reads already own their array storage.
+    as_array = np.asarray if type(saved) is np.lib.npyio.NpzFile else np.array
+    leaves = [as_array(saved[f"{prefix}{i}"]) for i in range(count)]
     if any(
         value.shape != target.shape
         or value.dtype != target.dtype

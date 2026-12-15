@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Callable
 from contextlib import contextmanager
-from functools import partial
+from functools import partial, reduce
 from time import perf_counter
 from typing import Any, Literal, overload
 
@@ -14,7 +15,9 @@ import jax.numpy as jnp
 import numpy as np
 
 from beamz import _helpers
+from beamz import lattice as _lattice
 from beamz.const import EPS_0, MU_0
+from beamz.devices.monitors.compiler import _compact_dft, _has_dft
 from beamz.lattice import _ACTIVE_2D, _FIELD_COMPONENTS, component_axis_offsets_3d
 
 from ..compile.physics import kernels as update_runtime
@@ -30,32 +33,38 @@ from . import runtime
 from .sharding import placement as sharding_runtime
 
 
-def _axis_integration_weights(edges, offset: float, count: int) -> np.ndarray:
-    """Return control-volume widths for one edge- or center-aligned Yee axis."""
-    edges = np.asarray(edges, dtype=np.float64)
-    widths = np.diff(edges)
-    count = int(count)
-    if offset == 0.5:
-        if count != widths.size:
-            raise ValueError("Center-aligned Yee support does not match the grid.")
-        return widths
-    if offset != 0.0 or count != edges.size:
-        raise ValueError("Edge-aligned Yee support does not match the grid.")
-    padded = np.pad(widths, 1)
-    return 0.5 * (padded[:-1] + padded[1:])
+def _energy_supports(program, components):
+    """Pair each material with its separable Yee control-volume widths."""
+    from beamz.devices.modes.spatial._sampling import dual_widths
 
+    grid = program.grid
+    cells = tuple(grid.geometry.cell_widths(axis) for axis in "xyz")
+    widths = {axis: (dual_widths(w), w) for axis, w in zip("xyz", cells, strict=True)}
 
-def _integration_widths(
-    geometry, shape: tuple[int, ...], component: str | None = None
-) -> tuple[np.ndarray, ...]:
-    """Separable volume weights for a Yee component or the shared nodes."""
-    offsets = component_axis_offsets_3d(component) if component else {}
-    return tuple(
-        _axis_integration_weights(
-            getattr(geometry, axis + "_edges"), offsets.get(axis, 0.0), count
-        )
-        for axis, count in zip("zyx"[-len(shape) :], shape, strict=True)
-    )
+    def support(shape, component=None):
+        offsets = component_axis_offsets_3d(component) if component else {}
+        axes = []
+        for axis, count in zip("zyx"[-len(shape) :], shape, strict=True):
+            centered = bool(offsets.get(axis))
+            width = widths[axis][centered]
+            if width.size != count:
+                kind = "Center" if centered else "Edge"
+                raise ValueError(f"{kind}-aligned Yee support does not match the grid.")
+            axes.append(width)
+        return tuple(axes)
+
+    fields = []
+    for component in components:
+        shape = getattr(grid, component).shape
+        material = _lattice.material_for_component(grid, component)
+        fields.append((component.lower(), material, shape, support(shape, component)))
+
+    nodes = None
+    if getattr(grid.material_grid, "uses_full_permittivity", False):
+        tensor = grid.material_grid.yee_tensors["eps_node"]
+        nodes = tensor, support(tensor.shape[1:])
+    x, y, z = grid.geometry.extent
+    return fields, nodes, float(x * y * (z if program.config.is_3d else 1.0)), cells
 
 
 def _energy_terms(program: CompiledProgram, state: SimulationState | None = None):
@@ -65,44 +74,41 @@ def _energy_terms(program: CompiledProgram, state: SimulationState | None = None
     field. A sharded run then integrates energy where the fields live instead of
     building whole-grid arrays on the default device.
     """
-    grid, cfg = program.grid, program.config
+    cfg = program.config
     active = _FIELD_COMPONENTS if cfg.is_3d else _ACTIVE_2D[cfg.polarization_2d]
-    extent = grid.geometry.extent
-    volume = float(extent[0] * extent[1] * (extent[2] if cfg.is_3d else 1.0))
+    fields, nodes, volume, cells = _energy_supports(program, active)
 
-    def measure(shape: tuple, component: str | None = None, target=None):
-        weights, *rest = _integration_widths(grid.geometry, shape, component)
-        for width in rest:
-            weights = weights[..., None] * width
+    def measure(axes, target=None):
+        # Multiply in float64, casting only the last product to the field
+        # precision. This avoids a full double-precision volume before placement.
+        leading = reduce(np.multiply.outer, axes[:-1])
+        dtype = jax.dtypes.canonicalize_dtype(leading.dtype)
+        weights = np.empty((*leading.shape, axes[-1].size), dtype)
+        np.multiply.outer(leading, axes[-1], out=weights)
         if target is None:
             return jnp.asarray(weights) / volume
-        # Match jnp.asarray rounding on the host before placing each slice.
-        weights = weights.astype(jax.dtypes.canonicalize_dtype(weights.dtype))
         return sharding_runtime._place_array(weights, target) / volume
 
     terms = []
-    for component in active:
-        name = component.lower()
-        shape = getattr(grid, component).shape
-        prefix, constant = ("eps_", EPS_0) if name[0] == "e" else ("mu_", MU_0)
-        material = getattr(grid, prefix + name)
+    for name, material, shape, axes in fields:
+        constant = EPS_0 if name[0] == "e" else MU_0
         target = getattr(getattr(state, name, None), "sharding", None)
         if target is not None and len(target.device_set) < 2:
             target = None
         if target is not None and getattr(material, "shape", ()) == shape:
             material = sharding_runtime._place_array(material, target)
-        terms.append((name, material, measure(shape, component, target), constant))
+        terms.append((name, material, measure(axes, target), constant))
 
     cross_terms = ()
-    if grid.material_grid.uses_full_permittivity:
-        nodes = np.asarray(grid.material_grid.yee_tensors["eps_node"])
-        weights = measure(nodes.shape[1:])
+    if nodes is not None:
+        tensor = np.asarray(nodes[0])
+        weights = measure(nodes[1])
         cross_terms = tuple(
-            (left, right, jnp.asarray(nodes[i]), weights)
+            (left, right, jnp.asarray(tensor[i]), weights)
             for left, right, i in (("Ex", "Ey", 3), ("Ex", "Ez", 4), ("Ey", "Ez", 5))
             if left in active and right in active
         )
-    widths = tuple(jnp.asarray(grid.geometry.cell_widths(a)) for a in ("x", "y", "z"))
+    widths = tuple(map(jnp.asarray, cells))
     return tuple(terms), cross_terms, volume, widths
 
 
@@ -138,42 +144,33 @@ def _field_diagnostics(state: SimulationState, plan) -> tuple[float, float, bool
     return float(energy_density) * domain_measure, float(max_field), bool(finite)
 
 
-def _remaining_source_activity(
-    program: CompiledProgram, total_steps: int
-) -> np.ndarray:
-    """Return the maximum future source amplitude relative to each term's peak."""
-    total_steps = int(total_steps)
-    activity = np.zeros(total_steps, dtype=np.float64)
+def _remaining_source_activity(program: CompiledProgram, total_steps: int, stride: int):
+    """Maximum future relative amplitude at each check, then zero at the end."""
+    activity = np.zeros(len(range(0, total_steps, stride)) + 1, dtype=np.float64)
     waveforms = {id(src.waveform): src.waveform for src in program.sources}
     for values in waveforms.values():
         amplitude = np.abs(np.asarray(values).reshape(-1))
         peak = float(amplitude.max(initial=0.0))
         if peak > 0.0:
-            samples = amplitude[:total_steps].astype(np.float64) / peak
-            np.maximum(activity[: samples.size], samples, out=activity[: samples.size])
-            if samples.size < total_steps:
-                tail = activity[samples.size :]
-                np.maximum(tail, samples[-1], out=tail)
+            samples = amplitude[:total_steps]
+            if stride > 1:
+                samples = np.maximum.reduceat(
+                    samples, np.arange(0, samples.size, stride)
+                )
+            head = activity[: samples.size]
+            np.maximum(head, np.divide(samples, peak, dtype=float), out=head)
+            # A shorter waveform holds its final sample through the last chunk.
+            tail = activity[samples.size : -1]
+            np.maximum(tail, float(amplitude[-1]) / peak, out=tail)
     np.maximum.accumulate(activity[::-1], out=activity[::-1])
     return activity
-
-
-def _source_residual(remaining_activity: np.ndarray, current_step: int) -> float:
-    """Return the largest normalized source drive at or after ``current_step``."""
-    index = int(current_step)
-    if index < 0:
-        raise ValueError("current_step must be non-negative.")
-    return float(remaining_activity[index]) if index < remaining_activity.size else 0.0
 
 
 def _selected_monitors(program: CompiledProgram, policy: AutoTermination):
     available = {
         spec.name: spec
         for spec in program.monitors
-        if spec.dft_enabled
-        and spec.freq_count > 0
-        and spec.dft_point_count > 0
-        and np.any(np.asarray(spec.dft_component_mask) > 0.0)
+        if _has_dft(spec) and np.any(np.asarray(spec.dft_component_mask) > 0.0)
     }
     if policy.monitor_names:
         missing = set(policy.monitor_names) - available.keys()
@@ -187,49 +184,54 @@ def _selected_monitors(program: CompiledProgram, policy: AutoTermination):
     return available
 
 
-def _monitor_vectors(monitors, state, config) -> dict[tuple[str, str, int], np.ndarray]:
-    """Return one raw DFT convergence vector per monitor, component, and frequency."""
+def _monitor_vectors(monitors, state, config):
+    """Keep one matrix per component instead of indexing each frequency twice."""
     values = {
-        (name, component, frequency): vector
+        (name, component): vectors
         for name, spec in monitors.items()
         for component, vectors in _raw_dft_fields(spec, state, config).items()
-        for frequency, vector in enumerate(vectors)
     }
     if monitors and not values:
         raise ValueError("Automatic termination monitors produced no DFT data.")
     return values
 
 
-def _relative_monitor_change(
-    current: dict[tuple[str, str, int], np.ndarray],
-    previous: dict[tuple[str, str, int], np.ndarray] | None,
-):
-    """Return the largest scale-safe change among cumulative monitor values."""
+def _relative_monitor_change(current, previous):
+    """Return the largest scale-safe change over all components and frequencies."""
     if previous is None:
         return None
     if current.keys() != previous.keys():
         raise ValueError("Automatic termination monitor values changed structure.")
+    tiny = np.finfo(float).tiny
     changes = []
-    for key, value in current.items():
+    for key, values in current.items():
         old = previous[key]
-        if value.shape != old.shape:
+        if values.shape != old.shape:
             raise ValueError("Automatic termination monitor values changed shape.")
-        delta = float(np.linalg.norm(value - old))
-        norm = max(float(np.linalg.norm(value)), float(np.linalg.norm(old)))
-        tiny = np.finfo(float).tiny
-        changes.append(0.0 if delta <= tiny and norm <= tiny else delta / norm)
+        pairs = zip(values, old, strict=True) if values.ndim == 2 else ((values, old),)
+        for a, b in pairs:
+            delta = float(np.linalg.norm(a - b))
+            norm = max(float(np.linalg.norm(a)), float(np.linalg.norm(b)))
+            changes.append(0.0 if delta <= tiny and norm <= tiny else delta / norm)
     return max(changes, default=0.0)
 
 
 def _configured_dft_weight_sum(simulation, spec) -> float:
     """Return a monitor's DFT window weight through the configured time limit."""
     interval = max(1, int(spec.dft_record_interval))
-    steps = np.arange(0, int(simulation.num_steps), interval, dtype=np.float64)
-    times = float(simulation.time[0]) + (steps + 1) * float(simulation.dt)
+    steps = range(0, int(simulation.num_steps), interval)
+    origin, dt = float(simulation.time[0]), float(simulation.dt)
     start, end = float(spec.dft_t_start), float(spec.dft_t_end)
-    times = times[(times >= start) & (times <= end)]
-    if not times.size or int(spec.dft_window_code) != 1 or not np.isfinite(end):
-        return float(times.size)
+
+    def timestamp(step):
+        return origin + (step + 1) * dt
+
+    # Compare the same rounded times as the sampler, including both endpoints.
+    lower = bisect_left(steps, start, key=timestamp)
+    upper = bisect_right(steps, end, lo=lower, key=timestamp)
+    if lower == upper or int(spec.dft_window_code) != 1 or not np.isfinite(end):
+        return float(upper - lower)
+    times = timestamp(np.arange(lower, upper, dtype=np.float64) * interval)
     tau = np.clip((times - start) / max(end - start, 1e-30), 0.0, 1.0)
     return float(np.sum(0.5 * (1.0 - np.cos(2.0 * np.pi * tau))))
 
@@ -408,29 +410,45 @@ def execute_simulation(
     )
 
 
+def _compile_segment(simulation, *, private, **options):
+    program = simulation.compile(**options)
+    if not (
+        private
+        and program.monitors
+        and program.config.backend == "jax"
+        and not program.sharding.layout.enabled
+    ):
+        return program
+    cache = runtime.execution_cache(program)
+    if cache.private_program is not None:
+        return cache.private_program
+    cache.private_program = compact = _compact_dft(program)
+    return compact
+
+
 def _advance_interop(
     simulation,
     *,
     contract,
     state=None,
     progress=False,
-    store_full_materials=False,
     sharding=None,
     donate_state=False,
     backend="auto",
     schedule=None,
     expected_runs=1,
     performance=True,
-    dispatch_reason="",
     progress_callback=None,
-    wall_start=None,
     mode="advance",
+    **result_options,
 ):
     """Run a fixed JAX or CUDA FFI segment, with one scan per distinct length."""
     lengths = _chunk_lengths(contract.steps, progress, progress_callback)
     with _compiling(progress):
         programs = {
-            length: simulation.compile(
+            length: _compile_segment(
+                simulation,
+                private=mode == "run",
                 num_steps=length,
                 sharding=sharding,
                 backend=backend,
@@ -461,12 +479,10 @@ def _advance_interop(
         lengths,
         contract=contract,
         checkpoint=mode == "advance",
-        dispatch_reason=dispatch_reason,
         progress=progress,
         progress_callback=progress_callback,
-        wall_start=wall_start,
         performance=performance,
-        store_full_materials=store_full_materials,
+        **result_options,
     )
 
 
@@ -500,12 +516,12 @@ class _AdaptiveSchedule:
                 tuple(self.monitors)
             )
             self.device_checks = native._monitor_check_bytes >= 0
-        self.activity = _remaining_source_activity(program, total)
+        self.activity = _remaining_source_activity(program, total, self.stride)
         self.terms = self.previous_monitor = None
         self.peak = self.maximum = self.energy = 0.0
         self.successes = self.growth = 0
         self.field_decay = self.change = None
-        self.source_decay = _source_residual(self.activity, 0)
+        self.source_decay = float(self.activity[0])
         self.reason = "time_limit"
 
     def segments(self, stepper, steps, wall_start):
@@ -526,7 +542,9 @@ class _AdaptiveSchedule:
         if self.native is not None and self.device_checks:
             return self.native._monitor_check()
         current = _monitor_vectors(self.monitors, state, config)
-        finite = all(np.isfinite(value).all() for value in current.values())
+        finite = all(
+            np.isfinite(value).all() for rows in current.values() for value in rows
+        )
         change = _relative_monitor_change(current, self.previous_monitor)
         if self.tolerance is not None:
             self.previous_monitor = current
@@ -549,7 +567,9 @@ class _AdaptiveSchedule:
         step, policy, tiny = int(state.current_step), self.policy, np.finfo(float).tiny
         self.peak = max(self.peak, self.energy)
         self.field_decay = self.energy / self.peak if self.peak > tiny else 0.0
-        self.source_decay = _source_residual(self.activity, step)
+        self.source_decay = float(
+            self.activity[(step + self.stride - 1) // self.stride]
+        )
         self.change = change if self.tolerance is not None else None
         source_off = self.source_decay <= policy.source_decay
         growing = previous > tiny and self.energy > policy.growth_factor * previous
@@ -692,7 +712,9 @@ def run_until_terminated(
     wall_start = perf_counter() if _wall_start is None else _wall_start
     total = int(simulation.num_steps)
     compile_segment = partial(
-        simulation.compile,
+        _compile_segment,
+        simulation,
+        private=True,
         sharding=sharding,
         backend=backend,
         schedule=schedule,

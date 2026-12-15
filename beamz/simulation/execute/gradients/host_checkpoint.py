@@ -8,8 +8,9 @@ import jax
 import jax.numpy as jnp
 from jax.core import Tracer
 
-from .. import _segments
-from .autodiff import _segmented_scan, _step_index, build_differentiable_scan
+from ..scan import _bounded_steps
+from ..schedule import _segments
+from .autodiff import _step_index, build_differentiable_scan
 
 
 def _positive_count(value, name):
@@ -21,17 +22,25 @@ def _fixed_clock(state):
 
 
 def _nested_scan(program, steps, levels):
+    """Build the repeated block and a separate, unpadded tail exactly once."""
     if levels == 0 or steps <= 1:
         segment = replace(program, config=replace(program.config, num_steps=steps))
         return build_differentiable_scan(segment)
     target = max(2, round(steps ** (1 / (levels + 2))))
     block_steps = (steps + target - 1) // target
+    blocks = {
+        length: jax.checkpoint(_nested_scan(program, length, levels - 1))
+        for length in (block_steps, steps % block_steps)
+        if length
+    }
 
-    def build(length):
-        advance = jax.checkpoint(_nested_scan(program, length, levels - 1))
-        return lambda state, coefficients: advance(_fixed_clock(state), coefficients)
+    def run(state, coefficients):
+        def advance(carry, count, _offset):
+            return blocks[count](_fixed_clock(carry), coefficients)
 
-    return _segmented_scan(steps, block_steps, build)
+        return _bounded_steps(state, steps, block_steps, advance)
+
+    return run
 
 
 def build_host_value_and_grad(
@@ -40,16 +49,15 @@ def build_host_value_and_grad(
     """Build a host-driven value-and-gradient function for material parameters."""
     segment_steps = _positive_count(segment_steps, "segment_steps")
     steps = solver.program.config.num_steps
-    count = (steps + segment_steps - 1) // segment_steps
     per_group = (
-        max(1, isqrt(count))
+        max(1, isqrt((steps + segment_steps - 1) // segment_steps))
         if segments_per_group is None
         else _positive_count(segments_per_group, "segments_per_group")
     )
 
     @cache
-    def segment(count):
-        scan = _nested_scan(solver.program, count, 2)
+    def segment(length):
+        scan = _nested_scan(solver.program, length, 2)
 
         def advance(state, parameters):
             coefficients = solver.coefficients(material_map(parameters))

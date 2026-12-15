@@ -40,9 +40,11 @@ from ..model import (
 from .arrays import region_materials
 from .resources.preparation_trace import trace_preparation
 
+_RUN_FIELDS = tuple(field.name for field in dataclass_fields(RunSpec))
+
 
 def _run_fields(run):
-    return {field.name: getattr(run, field.name) for field in dataclass_fields(RunSpec)}
+    return {name: getattr(run, name) for name in _RUN_FIELDS}
 
 
 def _loop_kind(value):
@@ -106,25 +108,8 @@ def _compile_cpml_plan(
     return CpmlPlan(True, edges, terms_for("H"), terms_for("E"))
 
 
-def _wavevector(request: SimulationRequest) -> tuple[float, ...]:
-    return bloch_wavevector(
-        request.boundaries, is_3d=request.domain.is_3d, plane_2d=request.domain.plane_2d
-    )
-
-
-@trace_preparation("sources_monitors_and_layout")
-def _prepare_compilation(
-    request: SimulationRequest,
-    logical_fields: CompiledGrid,
-    sharding: ShardingPlan,
-    vector: tuple[float, ...],
-) -> tuple[RunConfig, tuple, tuple]:
-    """Compile the horizon-dependent parts against the existing material layout."""
-    from beamz.devices.sources.specs import PlaneWaveSource
-
+def _run_config(request: SimulationRequest, sharding: ShardingPlan) -> RunConfig:
     run, domain = request.run, request.domain
-    resolution = float(request.materials.resolution)
-    dt, num_steps = float(run.dt), int(run.num_steps)
     layout = sharding.layout
     cfg = normalize_sharding_config(request.compiler_sharding)
     effective_sharding = (
@@ -134,6 +119,34 @@ def _prepare_compilation(
         if layout.enabled
         else replace(cfg, enabled=False)
     )
+    settings = _run_fields(run)
+    del settings["total_steps"]
+    settings.update(
+        dt=float(run.dt),
+        num_steps=int(run.num_steps),
+        t0=float(run.t0),
+        loop_kind=_loop_kind(run.loop_kind),
+        sharding=effective_sharding,
+        backend=str(run.backend),
+        source_single_slab_dense=bool(run.source_single_slab_dense),
+        cuda_flags=int(run.cuda_flags),
+        cuda_graph_cache_capacity=int(run.cuda_graph_cache_capacity),
+    )
+    return RunConfig(
+        resolution=float(request.materials.resolution),
+        plane_2d=domain.plane_2d,
+        is_3d=bool(domain.is_3d),
+        metric_kind=request.materials.metric_kind,
+        polarization_2d=domain.polarization_2d,
+        **settings,
+    )
+
+
+@trace_preparation("sources_monitors_and_layout")
+def _compile_devices(request, grid, sharding, config, vector):
+    """Compile the source signals and monitor geometry for an absolute time grid."""
+    from beamz.devices.sources.specs import PlaneWaveSource
+
     for source in request.sources:
         if isinstance(source, PlaneWaveSource) and not np.allclose(
             source.transverse_wavevector, vector, rtol=1e-10, atol=1e-10
@@ -143,44 +156,23 @@ def _prepare_compilation(
             )
     source_specs = compile_source_specs(
         request.sources,
-        logical_fields,
-        dt,
-        resolution,
-        num_steps,
-        run.t0,
-        run.total_steps,
-        domain,
-        grid=logical_fields.geometry,
+        grid,
+        config.dt,
+        config.resolution,
+        config.num_steps,
+        request.run.t0,
+        request.run.total_steps,
+        request.domain,
+        grid=grid.geometry,
     )
     monitor_specs = compile_monitor_specs(
         request.monitors,
-        logical_fields,
-        layout.padded_shapes,
-        domain.plane_2d,
+        grid,
+        sharding.layout.padded_shapes,
+        config.plane_2d,
         host=request._native_preparation,
     )
-    settings = _run_fields(run)
-    del settings["total_steps"]
-    settings.update(
-        dt=dt,
-        num_steps=num_steps,
-        t0=float(run.t0),
-        loop_kind=_loop_kind(run.loop_kind),
-        sharding=effective_sharding,
-        backend=str(run.backend),
-        source_single_slab_dense=bool(run.source_single_slab_dense),
-        cuda_flags=int(run.cuda_flags),
-        cuda_graph_cache_capacity=int(run.cuda_graph_cache_capacity),
-    )
-    config = RunConfig(
-        resolution=resolution,
-        plane_2d=domain.plane_2d,
-        is_3d=bool(domain.is_3d),
-        metric_kind=request.materials.metric_kind,
-        polarization_2d=domain.polarization_2d,
-        **settings,
-    )
-    return config, source_specs, monitor_specs
+    return source_specs, monitor_specs
 
 
 @trace_preparation("yee_materials")
@@ -340,10 +332,13 @@ def _vacuum_cfl(request):
     return request.materials.grid.cfl_time_step(1.0, active_axes=axes)
 
 
-def _validate_media(
-    request: SimulationRequest, *, bloch: bool, full_tensor: bool
-) -> None:
+def _validate_media(request: SimulationRequest, full_tensor: bool) -> tuple[float, ...]:
+    """Validate device compatibility and return the physical Bloch wavevector."""
     materials, run = request.materials, request.run
+    vector = bloch_wavevector(
+        request.boundaries, is_3d=request.domain.is_3d, plane_2d=request.domain.plane_2d
+    )
+    bloch = any(vector)
     single_device = not run.sharding[0]
     single_jax = single_device and run.backend == "jax"
     if bloch and not single_jax:
@@ -352,7 +347,7 @@ def _validate_media(
         )
     tensor_media = materials.tensor_dispersion or materials.uses_magnetic_tensors
     if not (bloch or full_tensor or tensor_media or materials.dispersion):
-        return
+        return vector
 
     from beamz.devices.monitors.monitors import ModeMonitor
     from beamz.devices.sources.specs import ModeSource
@@ -399,3 +394,4 @@ def _validate_media(
             raise ValueError(
                 "Dispersive timestep exceeds the vacuum CFL stability bound."
             )
+    return vector

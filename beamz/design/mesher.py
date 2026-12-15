@@ -59,11 +59,8 @@ class _SpacingProfile:
                 0.5 * (lower + upper + (right - left) / slope),
             ]
         x = _unique_coordinates(candidates, upper, lower)
-        h = np.minimum(
-            cap,
-            np.minimum(left + slope * (x - lower), right + slope * (upper - x)),
-        )
-        h = np.maximum(h, np.finfo(float).tiny)
+        ramps = np.minimum(left + slope * (x - lower), right + slope * (upper - x))
+        h = np.maximum(np.minimum(cap, ramps), np.finfo(float).tiny)
         # Integrate 1/h over each linear segment, with the same flat limit
         # as the inverse mapping in coordinate_at_density.
         widths = np.diff(x)
@@ -74,7 +71,7 @@ class _SpacingProfile:
             out=widths / h[:-1],
             where=np.abs(gradient) > _FLAT_SLOPE,
         )
-        return cls(x, h, np.r_[0.0, np.cumsum(areas)])
+        return cls(x, h, np.concatenate(([0.0], areas.cumsum())))
 
     @property
     def total_density(self) -> float:
@@ -85,9 +82,7 @@ class _SpacingProfile:
         x, h, levels = self.coordinates, self.spacings, self.cumulative_density
         if levels.size == 1:
             return np.full_like(values, x[0])
-        i = np.clip(
-            np.searchsorted(levels, values, side="right") - 1, 0, levels.size - 2
-        )
+        i = np.clip(levels.searchsorted(values, side="right") - 1, 0, levels.size - 2)
         local = values - levels[i]
         gradient = (np.diff(h) / np.diff(x))[i]
         # Integral of reciprocal linear spacing, with the flat-segment limit at zero.
@@ -148,32 +143,20 @@ class _GradedMesher:
         object.__setattr__(self, "transition_safety", transition_safety)
 
     @staticmethod
-    def _boundary_spacings(
-        lengths: np.ndarray, caps: np.ndarray, slope: float
-    ) -> np.ndarray:
+    def _profiles(
+        coords: np.ndarray, lengths: np.ndarray, caps: np.ndarray, slope: float
+    ) -> list[_SpacingProfile]:
+        # An exact snapped interval always contains at least one cell. Treat its
+        # length as an additional local spacing constraint so a tiny interval
+        # grades smoothly into its neighbors instead of creating a sliver cell.
+        caps = np.minimum(caps, lengths)
         # Each joint starts at the tighter cap, then inherits both neighbouring ramps.
-        joints = np.r_[caps[0], np.minimum(caps[:-1], caps[1:]), caps[-1]]
+        joints = np.concatenate((caps[:1], np.minimum(caps[:-1], caps[1:]), caps[-1:]))
         growth = slope * lengths
         for edges, steps in ((joints, growth), (joints[::-1], growth[::-1])):
             for i, step in enumerate(steps):
                 edges[i + 1] = min(edges[i + 1], edges[i] + step)
-        return joints
-
-    @staticmethod
-    def _profiles(
-        coords: np.ndarray,
-        caps: np.ndarray,
-        slope: float,
-    ) -> list[_SpacingProfile]:
-        lengths = np.diff(coords)
-        # An exact snapped interval always contains at least one cell. Treat its
-        # length as an additional local spacing constraint so a tiny interval
-        # grades smoothly into its neighbors instead of creating a sliver cell.
-        effective_caps = np.minimum(caps, lengths)
-        spacing = _GradedMesher._boundary_spacings(lengths, effective_caps, slope)
-        intervals = zip(
-            pairwise(coords), effective_caps, pairwise(spacing), strict=True
-        )
+        intervals = zip(pairwise(coords), caps, pairwise(joints), strict=True)
         return [
             _SpacingProfile.from_interval(lo, hi, cap, left, right, slope)
             for (lo, hi), cap, (left, right) in intervals
@@ -184,20 +167,21 @@ class _GradedMesher:
         profiles: list[_SpacingProfile], counts: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray]:
         # Cell ownership is contiguous. One start offset per interval suffices.
-        stops = np.cumsum(counts)
-        edges = np.empty(stops[-1] + 1, dtype=np.float64)
-        start = 0
-        for profile, stop in zip(profiles, stops, strict=True):
-            density = np.linspace(0.0, profile.total_density, stop - start + 1)
-            # Bound inverse-profile temporaries independently of cell count.
-            for lo in range(0, density.size, 65536):
-                hi = min(lo + 65536, density.size)
-                edges[start + lo : start + hi] = profile.coordinate_at_density(
-                    density[lo:hi]
-                )
-            edges[[start, stop]] = profile.coordinates[[0, -1]]
-            start = stop
-        return edges, np.r_[0, stops[:-1]]
+        offsets = np.empty(len(counts) + 1, dtype=np.int64)
+        offsets[0] = 0
+        counts.cumsum(out=offsets[1:])
+        edges = np.empty(offsets[-1] + 1, dtype=np.float64)
+        for profile, (start, stop) in zip(profiles, pairwise(offsets), strict=True):
+            edges[start], edges[stop] = profile.coordinates[0], profile.coordinates[-1]
+            # Only invert interior samples. Use the same global density step
+            # for every chunk so even a long interval needs bounded scratch.
+            count = stop - start
+            for lo in range(1, count, 65536):
+                hi = min(lo + 65536, count)
+                density = np.arange(lo, hi, dtype=np.float64)
+                density *= profile.total_density / count
+                edges[start + lo : start + hi] = profile.coordinate_at_density(density)
+        return edges, offsets[:-1]
 
     def make_axis_edges(
         self,
@@ -213,7 +197,7 @@ class _GradedMesher:
         caps = np.asarray(max_spacings, dtype=np.float64)
         if caps.ndim != 1 or not caps.size:
             raise ValueError("max_spacings must be a nonempty one-dimensional array.")
-        if not np.all(np.isfinite(caps)) or np.any(caps <= 0):
+        if not (caps.min() > 0 and caps.max() < np.inf):
             raise ValueError("max_spacings must contain finite positive values.")
         if caps.size != coords.size - 1:
             raise ValueError(
@@ -226,7 +210,7 @@ class _GradedMesher:
             estimated = sum(map(int, counts))
             if estimated <= int(max_cells):
                 return
-            limiting = int(np.argmin(caps))
+            limiting = int(caps.argmin())
             estimated_mib = estimated * 16 / 1024**2
             label = "axis" if axis_name is None else f"{axis_name} axis"
             raise ValueError(
@@ -247,12 +231,10 @@ class _GradedMesher:
         ratio_limit = scale * tolerance
 
         for _slope_pass in range(self.max_slope_passes):
-            profiles = self._profiles(coords, caps, slope)
-            initial_counts = [
-                _cell_count(profile.total_density) for profile in profiles
-            ]
-            check_budget(initial_counts, "initial graded-spacing envelope")
-            counts = np.asarray(initial_counts, dtype=np.int64)
+            profiles = self._profiles(coords, interval_lengths, caps, slope)
+            counts = [_cell_count(profile.total_density) for profile in profiles]
+            check_budget(counts, "initial graded-spacing envelope")
+            counts = np.asarray(counts, dtype=np.int64)
             # Keep a mandatory interval as one cell when it already satisfies its
             # hard cap. Its profile density can be just above one because the
             # envelope also grades neighboring cells; blindly taking ceil would
@@ -262,9 +244,8 @@ class _GradedMesher:
                 edges, starts = self._realize(profiles, counts)
                 widths = np.diff(edges)
                 widest = np.maximum.reduceat(widths, starts)
-                if np.any(widest > width_limits):
+                if (widest > width_limits).any():
                     factors = widest / caps
-                    refine = np.flatnonzero(widest > caps)
                     reason = "hard-spacing refinement"
                 else:
                     pairs = np.flatnonzero(_adjacent_ratios(widths) > ratio_limit)
@@ -272,8 +253,8 @@ class _GradedMesher:
                         return edges
 
                     # A violation inside one interval requires a gentler slope.
-                    joint = np.searchsorted(starts, pairs + 1, side="right") - 1
-                    if np.any(starts[joint] != pairs + 1):
+                    joint = starts.searchsorted(pairs + 1, side="right") - 1
+                    if (starts[joint] != pairs + 1).any():
                         break
                     a, b = widths[pairs], widths[pairs + 1]
                     owners = np.where(a > b, joint - 1, joint)
@@ -281,11 +262,11 @@ class _GradedMesher:
                     # An interval can have a limiting neighbour on either end.
                     factors = np.ones_like(caps)
                     np.maximum.at(factors, owners, required)
-                    refine = np.unique(owners)
                     reason = "neighbor-ratio refinement"
                 # Bound growth at both ends so a correction doesn't over-refine
                 # the neighbouring interval and reverse the violation.
-                growth = np.clip(factors[refine] - 1.0, 0.0, 0.05)
+                refine = np.flatnonzero(factors > 1.0)
+                growth = np.minimum(factors[refine] - 1.0, 0.05)
                 counts[refine] += np.maximum(
                     1, np.ceil(counts[refine] * growth).astype(np.int64)
                 )

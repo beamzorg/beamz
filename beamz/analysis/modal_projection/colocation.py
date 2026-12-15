@@ -53,10 +53,14 @@ def _colocate_monitor_component_matrix_3d(
     axis: str,
     target0: np.ndarray,
     target1: np.ndarray,
+    on_plane=False,
 ) -> np.ndarray:
-    src0, src1 = geometry._monitor_component_plane_coords_3d(
-        sim, monitor, component, axis
+    src0, src1 = (
+        (target0, target1)
+        if on_plane
+        else geometry._monitor_component_plane_coords_3d(sim, monitor, component, axis)
     )
+    n_src = src0.size * src1.size
     data = np.asarray(values, dtype=np.complex128)
     if data.ndim == 1:
         data = data.reshape(1, -1)
@@ -64,12 +68,11 @@ def _colocate_monitor_component_matrix_3d(
         raise ValueError(
             f"Expected DFT matrix with shape (nfreq, npoints) for component '{component}', got {data.shape}."
         )
-    n_src = int(src0.size * src1.size)
     if data.shape[1] != n_src:
         raise ValueError(
             f"Component '{component}' has {data.shape[1]} samples but expected {n_src} from monitor geometry."
         )
-    if np.array_equal(src0, target0) and np.array_equal(src1, target1):
+    if on_plane or (np.array_equal(src0, target0) and np.array_equal(src1, target1)):
         return data
     out = np.empty((len(data), len(target0) * len(target1)), dtype=np.complex128)
     for result, samples in zip(out, data, strict=True):
@@ -85,6 +88,8 @@ def _colocate_field_components_to_projection_3d(
     monitor,
     field_components: Mapping[str, np.ndarray],
     projection: Mapping[str, Any],
+    *,
+    on_plane=False,
 ) -> dict[str, np.ndarray]:
     targets = (projection.get("analysis_coords0"), projection.get("analysis_coords1"))
     axis = projection.get("axis")
@@ -97,38 +102,60 @@ def _colocate_field_components_to_projection_3d(
     colocated = {}
     for name, value in field_components.items():
         interp = _colocate_monitor_component_matrix_3d(
-            sim, monitor, name, value, axis=str(axis), target0=target0, target1=target1
+            sim,
+            monitor,
+            name,
+            value,
+            axis=str(axis),
+            target0=target0,
+            target1=target1,
+            on_plane=on_plane,
         )
         colocated[name] = interp[0] if np.ndim(value) == 1 else interp
     return colocated
 
 
-def _discrete_mode_samples(
-    sim: Any, mode: Any, profiles: Mapping, axis: str, components: tuple, targets: tuple
-) -> dict[str, np.ndarray]:
-    grid = geometry._analysis_grid(sim)
-    if grid is not None and grid.metric_kind == "isotropic_uniform":
-        grid = None
-    samples = {}
-    for name in components:
-        index = mode.component_indices.get(name)
-        if name not in profiles or index is None:
-            continue
-        arr = np.asarray(profiles[name], dtype=np.complex128)
-        if arr.ndim == 1:
-            arr = arr[:, None]
-        first, second = geometry._indexed_coordinates(sim, name, index, axis, grid)
-        rows, cols = min(len(arr), len(first)), min(arr.shape[1], len(second))
-        if rows and cols:
-            samples[name] = _interpolate_plane_matrix_2d(
-                arr[:rows, :cols], first[:rows], second[:cols], *targets
-            ).ravel()
-    missing = [name for name in components if name not in samples]
-    if missing:
-        raise RuntimeError(
-            "Discrete mode is missing projection components: " + ", ".join(missing)
+def _discrete_mode_samples(sim, mode, components, targets, metric_grid, **plane):
+    """Sample both directions on the same staggered supports, one mode at a time."""
+    axis = plane["axis"]
+    coordinates = {
+        name: geometry._indexed_coordinates(sim, name, index, axis, metric_grid)
+        for name in components
+        if (index := mode.component_indices.get(name)) is not None
+    }
+    for direction, profiles in ((-1, mode.backward_profiles), (1, mode.profiles)):
+        samples = {}
+        for name, (first, second) in coordinates.items():
+            if name not in profiles:
+                continue
+            arr = np.asarray(profiles[name], dtype=np.complex128)
+            if arr.ndim == 1:
+                arr = arr[:, None]
+            rows, cols = min(len(arr), len(first)), min(arr.shape[1], len(second))
+            if rows and cols:
+                samples[name] = _interpolate_plane_matrix_2d(
+                    arr[:rows, :cols], first[:rows], second[:cols], *targets
+                ).ravel()
+        missing = [name for name in components if name not in samples]
+        if missing:
+            raise RuntimeError(
+                "Discrete mode is missing projection components: " + ", ".join(missing)
+            )
+        if mode.diagnostics.get("full_tensor_operator", False):
+            # Launch and DFT both use exp(+i omega t), so the measured phasor
+            # is the conjugate of the launch phasor.
+            for values in samples.values():
+                np.conjugate(values, out=values)
+        _normalize_profiles(
+            samples, axis, plane["measure"], plane["direction_sign"], max_scale=1e6
         )
-    return samples
+        yield _sample_modal_basis_normal_3d(
+            samples,
+            direction=direction,
+            wave_number=mode.k_num_axis,
+            _owned=True,
+            **plane,
+        )
 
 
 def _sample_modal_basis_normal_3d(
@@ -143,6 +170,7 @@ def _sample_modal_basis_normal_3d(
     grid=None,
     measure,
     direction_sign=1.0,
+    _owned=False,
 ):
     """Measure a directional mode, then normalize to one discrete flux watt.
 
@@ -151,18 +179,22 @@ def _sample_modal_basis_normal_3d(
     relationship and hence forward/backward discrimination. Its self-overlap
     then matches the Poynting quadrature used by flux monitors and sources.
     """
-    sampled = {}
+    # Components with the same normal Yee offset sample identical neighbors.
+    transfers = {}
+    sampled = profiles if _owned else {}
     for name, values in profiles.items():
-        transfer = lattice.normal_plane_wave_transfer(
-            name,
-            axis=axis,
-            plane_position=plane_position,
-            wave_number=direction * wave_number,
-            grid_shape=grid_shape,
-            resolution=resolution,
-            grid=grid,
-        )
-        sampled[name] = np.asarray(values, dtype=np.complex128) * transfer
+        offset = lattice.component_axis_offsets_3d(name)[axis]
+        if offset not in transfers:
+            transfers[offset] = lattice.normal_plane_wave_transfer(
+                name,
+                axis=axis,
+                plane_position=plane_position,
+                wave_number=direction * wave_number,
+                grid_shape=grid_shape,
+                resolution=resolution,
+                grid=grid,
+            )
+        sampled[name] = np.asarray(values, dtype=np.complex128) * transfers[offset]
     _normalize_profiles(
         sampled, axis=axis, measure=measure, direction_sign=direction_sign
     )

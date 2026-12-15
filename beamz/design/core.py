@@ -5,9 +5,15 @@ from typing import Any, Iterator, cast
 from shapely.geometry import Polygon as ShapelyPolygon
 from shapely.ops import unary_union
 
-from beamz._cache_tokens import cache_token
+from beamz._cache_tokens import _canonical_identity
+from beamz._cache_tokens import cache_token as cache_token
 from beamz.const import µm
-from beamz.design.materials import Material, MaterialProtocol, _static_values
+from beamz.design.materials import (
+    Material,
+    MaterialProtocol,
+    _check_names,
+    _static_values,
+)
 from beamz.design.structures import Polygon, Ring, Structure, _positive
 
 _DEFAULT_DOMAIN_SIZE = object()
@@ -25,26 +31,26 @@ def _unify_polygons(structures: tuple) -> tuple:
     """Replace each compatible group at its first position in painter's order."""
     # Planar union ignores z. Carry the extrusion through grouping and rebuild.
     placement = ("z", "depth", "sidewall_angle", "width_to_z")
-    groups = {}
+    groups: dict[tuple, dict[int, ShapelyPolygon]] = {}
     for index, shape in enumerate(structures):
         # Rings retain their parametric inner and outer radii.
-        if isinstance(shape, Ring) or not getattr(shape, "material", None):
-            continue
-        if not getattr(shape, "vertices", None):
+        material = getattr(shape, "material", None)
+        vertices = getattr(shape, "vertices", ())
+        if isinstance(shape, Ring) or not material or not vertices:
             continue
         holes = [path for path in (getattr(shape, "interiors", ()) or ()) if path]
-        polygon = ShapelyPolygon(shape.vertices, holes)
-        if polygon.is_valid:
-            material = shape.material
-            key = (
-                material.cache_spec()
-                if hasattr(material, "cache_spec")
-                else _static_values(material)
-            )
-            extrusion = tuple(getattr(shape, k, None) for k in placement)
-            groups.setdefault((key, extrusion), {})[index] = polygon
+        polygon = ShapelyPolygon(vertices, holes)
+        if not polygon.is_valid:
+            continue
+        if hasattr(material, "cache_spec"):
+            key = material.cache_spec()
+        else:
+            key = _static_values(material)
+        extrusion = tuple(getattr(shape, k, None) for k in placement)
+        groups.setdefault((key, extrusion), {})[index] = polygon
 
-    result = [[shape] for shape in structures]
+    # Keep untouched shapes in place and expand only successful unions.
+    result: list[tuple] = [(shape,) for shape in structures]
     for group in groups.values():
         if len(group) < 2:
             continue
@@ -58,14 +64,15 @@ def _unify_polygons(structures: tuple) -> tuple:
         source = structures[first]
         attributes: dict[str, Any] = {k: getattr(source, k, 0.0) for k in placement}
         for index in group:
-            result[index] = []
-        result[first] = [
+            result[index] = ()
+        result[first] = tuple(
             Polygon(vertices, source.material, interiors=holes, **attributes)
             for vertices, holes in parts
-        ]
+        )
     return tuple(chain.from_iterable(result))
 
 
+@_canonical_identity
 @dataclass(frozen=True, slots=True, eq=False, init=False)
 class Design:
     """Immutable geometry specification with a functional convenience facade.
@@ -141,13 +148,11 @@ class Design:
         """Create a design domain with specified dimensions and background material."""
         default = _DEFAULT_DOMAIN_SIZE
         centered = background is not None and width is height is depth is default
-        if background is not None:
-            if material is not None and background is not material:
-                raise ValueError("Pass only one of background=... or material=....")
-            material = background
-        if material is None:
-            material = Material()
-        if not isinstance(material, MaterialProtocol):
+        if background is None:
+            background = Material() if material is None else material
+        elif material is not None and background is not material:
+            raise ValueError("Pass only one of background=... or material=....")
+        if not isinstance(background, MaterialProtocol):
             raise TypeError("Design background must satisfy MaterialProtocol.")
 
         for name, value in (("width", width), ("height", height), ("depth", depth)):
@@ -158,7 +163,7 @@ class Design:
         structures = tuple(structures)
         for item in structures:
             self._validate_structure(item)
-        object.__setattr__(self, "background", material)
+        object.__setattr__(self, "background", background)
         object.__setattr__(self, "structures", structures)
         object.__setattr__(self, "_centered_coordinates", centered)
 
@@ -181,14 +186,6 @@ class Design:
     def canonical_spec(self):
         """Return the immutable values defining physical cache identity."""
         return self.width, self.height, self.depth, self.background, self.structures
-
-    def __eq__(self, other):
-        if not isinstance(other, Design):
-            return NotImplemented
-        return cache_token(self.canonical_spec()) == cache_token(other.canonical_spec())
-
-    def __hash__(self):
-        return hash(cache_token(self.canonical_spec()))
 
     def __iadd__(self, structure):
         return self.with_structure(structure)
@@ -216,9 +213,7 @@ class Design:
         values = {
             k: getattr(self, k) for k in (*dimensions, "background", "structures")
         }
-        unknown = changes.keys() - values.keys()
-        if unknown:
-            raise TypeError(f"Unknown Design field(s): {', '.join(sorted(unknown))}.")
+        _check_names(changes.keys(), values, "Unknown Design field(s)", TypeError)
         result = type(self)(**(values | changes))
         if changes.keys().isdisjoint(dimensions):
             object.__setattr__(
@@ -294,8 +289,7 @@ class Design:
         """Return this immutable specification."""
         return self
 
-    def __copy__(self):
-        return self
+    __copy__ = copy
 
     def __deepcopy__(self, memo):
         del memo

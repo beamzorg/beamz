@@ -9,7 +9,7 @@ layer.
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from copy import copy
 from dataclasses import dataclass, field, replace
 from dataclasses import fields as dataclass_fields
@@ -30,6 +30,7 @@ from ..backend._yee import (
     validate_x_mode_refinement,
 )
 from ..backend.solver import solve_grid
+from ..models import _positive_parameters
 from ..result import Result
 from ..support._cache import _SolveCache
 from ..support._symmetry import (
@@ -40,6 +41,7 @@ from ..support._symmetry import (
 )
 from ..support.constitutive import _tensor_shape, require_uniform_normal_spacing
 from ..support.policy import (
+    _normalize_polarization,
     candidate_counts,
     ranked_candidates,
     requested_modes,
@@ -55,6 +57,7 @@ from .fields import (
     DirectionName,
     _axis_coordinate,
     _axis_index,
+    _complex_profiles,
     _direction_sign,
     _dominant_phase,
     _modal_power,
@@ -141,9 +144,7 @@ class ModePlaneSpec:
 
         for name in ("direction", "solver_direction"):
             raw = getattr(self, name)
-            if name == "solver_direction" and raw is None:
-                raw = self.direction
-            direction = str(raw).lower()
+            direction = str(self.direction if raw is None else raw).lower()
             if direction not in SIGNED_AXES:
                 raise ValueError(
                     f"{name} must be one of '+x', '-x', '+y', '-y', '+z', '-z'"
@@ -154,7 +155,7 @@ class ModePlaneSpec:
 
         transverse_axes = tuple(str(value).lower() for value in self.transverse_axes)
         expected_axes = _solver_axes_for_axis(axis)
-        if set(transverse_axes) != set(expected_axes) or len(transverse_axes) != 2:
+        if transverse_axes not in (expected_axes, expected_axes[::-1]):
             raise ValueError(
                 f"transverse_axes must be a permutation of {expected_axes!r}"
             )
@@ -202,14 +203,9 @@ class ModePlaneSpec:
         if self.yee_tensors:
             self._validate_full_tensor_supports(self.axis)
 
-        for name in ("frequency", "resolution", "dt"):
-            if name == "dt" and self.dt is None:
-                continue
-            value = float(getattr(self, name))
-            if not 0 < value < np.inf:
-                suffix = " when provided" if name == "dt" else ""
-                raise ValueError(f"{name} must be finite and positive{suffix}")
-            object.__setattr__(self, name, value)
+        _positive_parameters(self, "frequency", "resolution")
+        if self.dt is not None:
+            _positive_parameters(self, "dt")
         object.__setattr__(self, "center", tuple(map(float, self.center)))
         _convert(self, float, "width", "height", "aperture_window_alpha")
         _convert(self, int, "plane_index", "offset_index", "mode_index")
@@ -218,11 +214,7 @@ class ModePlaneSpec:
         _convert(self, int, "aperture_pad_cells")
         _convert(self, bool, "yee_refinement")
 
-        if self.polarization is not None:
-            pol = str(self.polarization).lower()
-            if pol not in {"te", "tm"}:
-                raise ValueError("polarization must be 'te', 'tm', or None")
-            object.__setattr__(self, "polarization", pol)
+        _normalize_polarization(self, "polarization must be 'te', 'tm', or None")
 
     def _at_index(self, index: int) -> ModePlaneSpec:
         """Select a member without copying or revalidating immutable materials."""
@@ -238,7 +230,7 @@ class ModePlaneSpec:
         requires = "Full-tensor modes require "
         if self.yee_tensors.keys() != {"eps_x", "eps_y", "eps_z", "eps_node"}:
             raise ValueError(requires + "all electric-support and shared-node tensors")
-        if self.dt is None or not np.isfinite(self.dt) or self.dt <= 0:
+        if self.dt is None or not 0 < self.dt < np.inf:
             raise ValueError(requires + "a positive propagation timestep")
         require_uniform_normal_spacing(self.grid, axis)
         if self.polarization is not None or self.force_symmetry:
@@ -324,22 +316,17 @@ class _SolverMode:
 
 def solve_solver_mode(spec: ModePlaneSpec, *, basis_cache=None) -> _SolverMode:
     basis = _shared_mode_basis(spec, basis_cache=basis_cache)
-    selected, fields, _, diagnostics = _prepare_solver_fields(spec, basis)
-    return _SolverMode(
-        neff=complex(selected["neff"]),
-        fields=fields,
-        transverse_axes=spec.transverse_axes,
-        grid_edges=tuple(_axis_edges(spec, axis) for axis in spec.transverse_axes),
-        diagnostics={
-            **diagnostics,
-            "contract": "solver_preview",
-            "field_representation": "solver",
-            "processing_stage": "solver_fields_colocated_before_launch_preparation",
-            "full_tensor_operator": bool(
-                spec.offdiagonal_permittivity or spec.offdiagonal_permeability
-            ),
-        },
+    neff, fields, _, diagnostics = _prepare_solver_fields(spec, basis)
+    diagnostics.update(
+        contract="solver_preview",
+        field_representation="solver",
+        processing_stage="solver_fields_colocated_before_launch_preparation",
+        full_tensor_operator=bool(
+            spec.offdiagonal_permittivity or spec.offdiagonal_permeability
+        ),
     )
+    edges = tuple(_axis_edges(spec, axis) for axis in spec.transverse_axes)
+    return _SolverMode(neff, fields, spec.transverse_axes, edges, diagnostics)
 
 
 def solve_beamz_mode(spec: ModePlaneSpec) -> DiscreteMode:
@@ -383,23 +370,20 @@ def _solve_beamz_mode(
     if not isinstance(spec, ModePlaneSpec):
         raise TypeError("spec must be a ModePlaneSpec")
 
-    # Use the same discrete Maxwell/refinement contract for x/y ports.
-    # The legacy y conversion skipped Yee refinement, biasing transmission
-    # when input and output ports used different axes on the same uniform grid.
-    caches: dict[str, Any] = dict(
-        candidate_cache=candidate_cache, basis_cache=basis_cache
-    )
-    if (
-        (spec.axis == "y" or (spec.axis == "z" and spec.yee_tensors))
-        and spec.component_permittivity
-        and (
-            spec.yee_tensors
-            or spec.grid is None
-            or spec.grid.metric_kind == "isotropic_uniform"
+    def prepare(plane: ModePlaneSpec) -> DiscreteMode:
+        basis = _shared_mode_basis(
+            plane, candidate_cache=candidate_cache, basis_cache=basis_cache
         )
-    ):
-        return _solve_mode_in_x_frame(spec, **caches)
-    return _prepare_discrete_mode(spec, _shared_mode_basis(spec, **caches))
+        return _prepare_discrete_mode(plane, basis)
+
+    # Full tensors and uniform y ports share the x-normal Maxwell refinement.
+    uniform_y = spec.axis == "y" and (
+        spec.grid is None or spec.grid.metric_kind == "isotropic_uniform"
+    )
+    tensor_rotation = spec.axis != "x" and bool(spec.yee_tensors)
+    if spec.component_permittivity and (uniform_y or tensor_rotation):
+        return _solve_mode_in_x_frame(spec, prepare)
+    return prepare(spec)
 
 
 def _shared_mode_basis(spec, *, candidate_cache=None, basis_cache=None):
@@ -431,11 +415,11 @@ def _resolve_mode_basis(
     spec: ModePlaneSpec, *, candidate_cache=None
 ) -> _ResolvedModeBasis:
     """Resolve the shared requested family before assigning any output indices."""
-    solver_axes = _solver_axes_for_axis(spec.axis)
     # Preserve the uniform solver's micrometre step before multiplying by index.
-    solver_edges = [
-        tuple(map(float, _axis_edges(spec, axis, unit=1e-6))) for axis in solver_axes
-    ]
+    x_edges, y_edges = (
+        tuple(map(float, _axis_edges(spec, axis, unit=1e-6)))
+        for axis in _solver_axes_for_axis(spec.axis)
+    )
     requested = requested_modes(spec)
     # A single eigenpair cannot be reordered by polarization.
     mode_count = (
@@ -466,8 +450,8 @@ def _resolve_mode_basis(
         result = _solve_candidate_pool(
             candidate_cache,
             **tensors,
-            x_edges=solver_edges[0],
-            y_edges=solver_edges[1],
+            x_edges=x_edges,
+            y_edges=y_edges,
             freqs=[spec.frequency],
             direction=str(spec.solver_direction)[0],
             num_modes=count,
@@ -491,16 +475,17 @@ def _resolve_mode_basis(
 
 def _prepare_solver_fields(spec: ModePlaneSpec, basis: _ResolvedModeBasis):
     """Select, phase-align and validate symmetry without launch processing."""
-    candidates = basis.candidates
-    if basis.qualifying_count is not None and spec.mode_index >= basis.qualifying_count:
+    index = spec.mode_index
+    if basis.qualifying_count is not None and index >= basis.qualifying_count:
         raise ValueError(
             "No requested mode meets min_aperture_fraction in the candidate pool; enlarge the aperture, adjust target_neff or num_modes, or explicitly disable aperture preference with min_aperture_fraction=None"
         )
-    if spec.mode_index >= len(candidates):
+    if index >= len(basis.candidates):
         raise ValueError(
-            f"Requested mode_index={spec.mode_index}, but only {len(candidates)} modes are available"
+            f"Requested mode_index={index}, but only {len(basis.candidates)} modes are available"
         )
-    selected = candidates[spec.mode_index]
+    selected = basis.candidates[index]
+    neff = complex(selected["neff"])
     fields = selected["fields"]
     phase_component = _select_phase_reference_component(
         spec.axis, spec.polarization, fields
@@ -515,15 +500,16 @@ def _prepare_solver_fields(spec: ModePlaneSpec, basis: _ResolvedModeBasis):
         midpoints = tuple(spec.center[_AXIS_INDEX[axis]] for axis in axes)
         materials = {**spec.component_permittivity, **spec.component_permeability}
         rejected = []
-        for dimension, axis in enumerate(axes):
+        for axis, edge, center, midpoint in zip(
+            axes, edges, centers, midpoints, strict=True
+        ):
             storage = "zyx".index(axis)
             for name, values in materials.items():
-                support = centers if component_axis_offsets_3d(name)[axis] else edges
-                coords = support[dimension]
+                coords = center if component_axis_offsets_3d(name)[axis] else edge
                 if (
                     values.ndim != 3
                     or values.shape[storage] != len(coords)
-                    or not mirror_closed(coords, midpoints[dimension])
+                    or not mirror_closed(coords, midpoint)
                     or not material_symmetric(values, storage)
                 ):
                     rejected.append(axis)
@@ -550,40 +536,32 @@ def _prepare_solver_fields(spec: ModePlaneSpec, basis: _ResolvedModeBasis):
             "Mode %s at %g Hz does not decay at the solve boundaries "
             "(edge electric intensity fraction %.3g). Enlarge the "
             "source/monitor aperture or set ModeSpec.solver_padding_cells explicitly.",
-            spec.mode_index,
+            index,
             spec.frequency,
             edge_fraction,
         )
-    return (
-        selected,
-        aligned,
-        phase_component,
-        {
-            **symmetry_diagnostics,
-            "mode_index": spec.mode_index,
-            "candidate_count": basis.candidate_count,
-            "selected_neff": complex(selected["neff"]),
-            "aperture_fraction": basis.fractions[spec.mode_index],
-            "solver_info": basis.solver_info,
-            "edge_intensity_fraction": edge_fraction,
-            "fields_decay_at_boundary": edge_fraction <= 0.01,
-        },
+    symmetry_diagnostics.update(
+        mode_index=index,
+        candidate_count=basis.candidate_count,
+        selected_neff=neff,
+        aperture_fraction=basis.fractions[index],
+        solver_info=basis.solver_info,
+        edge_intensity_fraction=edge_fraction,
+        fields_decay_at_boundary=edge_fraction <= 0.01,
     )
+    return neff, aligned, phase_component, symmetry_diagnostics
 
 
 def _prepare_discrete_mode(
     spec: ModePlaneSpec, basis: _ResolvedModeBasis
 ) -> DiscreteMode:
     """Prepare one member without modifying the shared candidate fields."""
-    selected, aligned, phase_component, solver_diagnostics = _prepare_solver_fields(
+    neff, aligned, phase_component, solver_diagnostics = _prepare_solver_fields(
         spec, basis
     )
     solver_axes = _solver_axes_for_axis(spec.axis)
-    profiles, indices, integration_weights, initial_power = _build_profiles(
-        aligned, spec
-    )
+    profiles, indices, weights, initial_power = _build_profiles(aligned, spec)
     sign = _direction_sign(spec.direction)
-    neff = complex(selected["neff"])
 
     def coordinate(component, index):
         return _axis_coordinate(component, index, spec.axis, spec.resolution, spec.grid)
@@ -633,26 +611,23 @@ def _prepare_discrete_mode(
         )
         neff = complex(k_num * LIGHT_SPEED / omega)
     elif attempted:
-        inputs: dict[str, Any] = dict(
-            **wave,
+        wave.update(
             component_permittivity=spec.component_permittivity,
             component_permeability=spec.component_permeability,
             resolution=normal_spacing,
-            transverse_metrics=None
-            if spec.grid is None
-            else transverse_grid_metrics(indices, spec.grid)[0],
+            transverse_metrics=transverse_grid_metrics(indices, spec.grid)[0],
         )
         try:
             candidate, residual, ratio, candidate_k_num, initial_ratio = (
-                refine_x_mode_at_fixed_beta(profiles, indices, k_num=k_num, **inputs)
+                refine_x_mode_at_fixed_beta(profiles, indices, k_num=k_num, **wave)
             )
             accepted, yee_validation = validate_x_mode_refinement(
                 profiles,
                 candidate,
                 indices,
                 k_num=candidate_k_num,
-                **inputs,
-                integration_weights=integration_weights,
+                **wave,
+                integration_weights=weights,
             )
             rejection_reason = str(yee_validation.get("rejection_reason", ""))
             if accepted:
@@ -665,7 +640,7 @@ def _prepare_discrete_mode(
         profiles,
         indices,
         axis=spec.axis,
-        d_area=integration_weights,
+        d_area=weights,
         direction_sign=sign,
         omega=omega,
         k_num=k_num,
@@ -728,15 +703,12 @@ def _prepare_discrete_mode(
         k_num_axis=float(k_num),
         power_scale=float(power_scale),
         diagnostics=diagnostics,
-        integration_weights=integration_weights,
+        integration_weights=weights,
     )
 
 
 def _solve_mode_in_x_frame(
-    spec: ModePlaneSpec,
-    *,
-    candidate_cache: _SolveCache[Result] | None = None,
-    basis_cache: dict | None = None,
+    spec: ModePlaneSpec, prepare: Callable[[ModePlaneSpec], DiscreteMode]
 ) -> DiscreteMode:
     """Solve a y/z port in an x-normal frame, then transform it back.
 
@@ -745,7 +717,8 @@ def _solve_mode_in_x_frame(
     Staggered component indices and their material arrays rotate together.
     """
     # Each entry gives the old axis represented by a new (x, y, z) axis.
-    axes = spec.axis + "".join(_solver_axes_for_axis(spec.axis))
+    tangents = _solver_axes_for_axis(spec.axis)
+    axes = spec.axis + "".join(tangents)
     to_x, restore = str.maketrans(axes, "xyz"), str.maketrans("xyz", axes)
     order = tuple("zyx".index(a) for a in reversed(axes))
     pairs = _sampling.tensor_pairs(axes)
@@ -787,9 +760,7 @@ def _solve_mode_in_x_frame(
         grid=grid,
         **materials,
     )
-    mode = _solve_beamz_mode(
-        canonical, candidate_cache=candidate_cache, basis_cache=basis_cache
-    )
+    mode = prepare(canonical)
 
     # In the dominant-H-positive gauge the reflection changes only the E sign.
     def profiles(values: dict) -> dict:
@@ -811,7 +782,7 @@ def _solve_mode_in_x_frame(
     diagnostics.update(
         normal_axis=spec.axis,
         transverse_axes=spec.transverse_axes,
-        solver_axes=_solver_axes_for_axis(spec.axis),
+        solver_axes=tangents,
         solver_direction=spec.direction,
         canonical_axis_rotation=True,
         force_symmetry_axes=tuple(a.translate(restore) for a in symmetry),
@@ -843,7 +814,7 @@ def _mode_edge_fraction(fields) -> float:
     for name in ("Ey", "Ez"):
         intensity = intensity + np.abs(np.asarray(fields[name])) ** 2
     total = float(np.sum(intensity))
-    if total <= 0.0 or not np.isfinite(total):
+    if not 0.0 < total < np.inf:
         return 0.0
     edge = sum(
         float(np.sum(values))
@@ -862,16 +833,12 @@ def _boundary_refractive_index(permittivity: np.ndarray) -> float:
 
 
 def _candidate_modes(result, spec: ModePlaneSpec) -> list[_ModeCandidate]:
-    result = _sampling.collocate_result(
-        result,
-        spec.transverse_axes,
-        tuple(_axis_edges(spec, axis) / 1e-6 for axis in spec.transverse_axes),
+    fields = _complex_profiles(
+        _sampling._mode_planes(result, spec.axis, spec.transverse_axes, center=True)
     )
-    fields = _sampling._mode_planes(result, spec.axis, spec.transverse_axes)
-    planes = {name: np.asarray(fields[name], dtype=complex) for name in _COMPONENTS}
     return [
         _ModeCandidate(
-            neff=complex(neff), fields={name: data[i] for name, data in planes.items()}
+            neff=complex(neff), fields={name: fields[name][i] for name in _COMPONENTS}
         )
         for i, neff in enumerate(result.n_complex.values[0])
     ]
@@ -920,13 +887,11 @@ def _build_profiles(
     # The crop, injection indices and flux quadrature share the same Yee support.
     axes = _solver_axes_for_axis(spec.axis)
     column, row = axes
-    bounds, measures = {}, {}
+    supports = {}
     pad = max(0, spec.aperture_pad_cells)
     for axis, extent in zip(axes, (spec.width, spec.height), strict=True):
         edges = _axis_edges(spec, axis)
         widths = np.diff(edges)
-        measures[axis, 0.5] = widths
-        measures[axis, 0.0] = _sampling.dual_widths(widths)
         center = spec.center[_AXIS_INDEX[axis]]
         start = max(
             0, int(np.searchsorted(edges, center - extent / 2, "right")) - 1 - pad
@@ -936,7 +901,14 @@ def _build_profiles(
             nearest = int(np.argmin(abs(_center_nodes(edges, 0) - center)))
             start = max(0, nearest - 1)
             stop = min(widths.size, start + 2)
-        bounds[axis] = start, stop
+        # A half-step component ends one site before the last node.
+        supports[axis, 0.5] = start, stop - 1 if stop - start > 1 else stop, widths
+        supports[axis, 0.0] = start, stop, _sampling.dual_widths(widths)
+
+    def support(axis, offset, size):
+        start, stop, widths = supports[axis, offset]
+        span = slice(start, min(stop, size))
+        return span, widths[span]
 
     sign = _direction_sign(spec.direction)
     indices: dict[str, ComponentIndex] = {}
@@ -944,25 +916,19 @@ def _build_profiles(
     for name in _COMPONENTS:
         values = _sampling.launch_samples(fields[name], name, spec)
         offsets = component_axis_offsets_3d(name)
-        slices = []
-        for axis, size in zip((row, column), values.shape, strict=True):
-            start, stop = bounds[axis]
-            if offsets[axis] == 0.5 and stop - start > 1:
-                stop -= 1
-            slices.append(slice(start, min(stop, size)))
-        weights[name] = np.outer(
-            measures[row, offsets[row]][slices[0]],
-            measures[column, offsets[column]][slices[1]],
-        )
+        height, width = values.shape
+        rows, row_widths = support(row, offsets[row], height)
+        cols, col_widths = support(column, offsets[column], width)
+        weights[name] = np.outer(row_widths, col_widths)
         orientation = -sign if spec.direction == "-y" and name[0] == "E" else sign
-        cropped = orientation * values[tuple(slices)]
+        cropped = orientation * values[rows, cols]
         if spec.aperture_window_alpha > 0:
             cropped *= np.outer(
                 *(_tukey(n, spec.aperture_window_alpha) for n in cropped.shape)
             )
         profiles[name] = cropped
 
-        index: list[slice | int] = list(slices)
+        index: list[slice | int] = [rows, cols]
         half = offsets[spec.axis] == 0.5
         plane = spec.offset_index if half else spec.plane_index
         if spec.axis == "z":
@@ -1001,6 +967,8 @@ def _normalize_profiles_by_phase_referenced_flux(
 ) -> tuple[dict[str, np.ndarray], float, float]:
     referenced = {}
     for component, value in profiles.items():
+        if component in ("E" + axis, "H" + axis):  # No longitudinal flux contribution.
+            continue
         axis_idx = _axis_index(indices.get(component), axis)
         coord = _axis_coordinate(component, axis_idx, axis, resolution, grid)
         delay = _phase_delay(omega, k_num, coord - ref_coord)
@@ -1023,9 +991,7 @@ def _runtime_oriented_profiles(
     *,
     canonical_rotation: bool = False,
 ) -> dict[str, np.ndarray]:
-    out = {
-        key: np.asarray(value, dtype=np.complex128) for key, value in profiles.items()
-    }
+    out = _complex_profiles(profiles)
     if axis == "y" and not canonical_rotation:
         for name in ("Ex", "Hz") if direction_sign > 0 else ("Ez", "Hx"):
             if name in out:

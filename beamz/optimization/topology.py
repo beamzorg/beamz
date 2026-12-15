@@ -7,8 +7,11 @@ from functools import partial
 from typing import Any
 
 import numpy as np
+from jax import numpy as _jnp
+from jax import vmap as _vmap
 
-from beamz._cache_tokens import cache_token
+from beamz._cache_tokens import _canonical_identity
+from beamz._cache_tokens import cache_token as cache_token
 
 # Defer imports to avoid circular dependencies if any,
 # or import at top level if safe. design shouldn't depend on optimization.
@@ -21,6 +24,7 @@ from .autodiff import compute_parameter_gradient_vjp, transform_density
 from .projections import validate_projection_options
 
 
+@_canonical_identity
 @dataclass(frozen=True, slots=True, eq=False)
 class TopologyState:
     """Store explicit evolving values for a topology-optimization run.
@@ -53,19 +57,11 @@ class TopologyState:
         value : float
             Scalar objective value for the completed iteration.
         """
-        return replace(self, objective_history=(*self.objective_history, float(value)))
+        return replace(self, objective_history=self.objective_history + (float(value),))
 
     def canonical_spec(self):
         """Return evolving values included in state cache identity."""
         return self.density, self.objective_history
-
-    def __eq__(self, other):
-        if not isinstance(other, TopologyState):
-            return NotImplemented
-        return cache_token(self.canonical_spec()) == cache_token(other.canonical_spec())
-
-    def __hash__(self):
-        return hash(cache_token(self.canonical_spec()))
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -264,12 +260,10 @@ class TopologySpec:
 
         Every channel of a multi-material density uses the same transform.
         """
-        import jax
-
         settings = self._transform_options if options is None else options
         transform = partial(transform_density, beta=beta, **settings)
         if self.num_materials > 2:
-            return jax.vmap(transform)(density)
+            return _vmap(transform)(density)
         return transform(density)
 
     def beta(self, step: int, total_steps: int) -> float:
@@ -297,9 +291,7 @@ class TopologySpec:
         beta : float
             Projection strength.
         """
-        import jax.numpy as jnp
-
-        density = self._transform(jnp.asarray(state.density), beta)
+        density = self._transform(_jnp.asarray(state.density), beta)
         return _readonly_array(density, float)
 
     @property
@@ -350,8 +342,6 @@ class TopologySpec:
         beta : float
             Projection strength used for the current physical density.
         """
-        import jax.numpy as jnp
-
         if self.num_materials > 2:
             raise ValueError(
                 "apply_gradient maps a scalar permittivity gradient; use "
@@ -360,8 +350,8 @@ class TopologySpec:
         grad_eps = self.gradient_to_design_grid(grad_eps)
         grad_physical = grad_eps * (self.eps_max - self.eps_min)
         grad_param = compute_parameter_gradient_vjp(
-            jnp.asarray(state.density),
-            jnp.asarray(grad_physical),
+            _jnp.asarray(state.density),
+            _jnp.asarray(grad_physical),
             beta=beta,
             **self._transform_options,
         )
@@ -375,14 +365,12 @@ class TopologySpec:
         return replace(state, density=density, optimizer_state=opt_state), change
 
     def _update_parameters(self, optimizer, density, opt_state, gradient):
-        import jax.numpy as jnp
-
-        grad_param = jnp.asarray(gradient)
+        grad_param = _jnp.asarray(gradient)
         if grad_param.shape != density.shape:
             raise ValueError("Parameter gradient must match the density shape.")
-        grad_param = jnp.where(self.region_mask, grad_param, 0.0)
+        grad_param = _jnp.where(self.region_mask, grad_param, 0.0)
         if opt_state is None:
-            opt_state = optimizer.init(jnp.asarray(density))
+            opt_state = optimizer.init(_jnp.asarray(density))
         updates, opt_state = optimizer.update(-grad_param, opt_state)
         update = np.asarray(updates)
         density = np.array(density, dtype=float, copy=True)
@@ -426,9 +414,9 @@ def compute_overlap_gradient(
         raise ValueError("Field histories must be non-empty.")
 
     fwd_hist = forward_fields_history[max(int(forward_start), 0) :]
-    adj_hist = adjoint_fields_history[max(int(adjoint_start), 0) :]
+    start = max(int(adjoint_start), 0)
     grad = np.zeros_like(forward_fields_history[0], dtype=float)
-    reverse = reversed(adj_hist[: len(fwd_hist)])
+    reverse = reversed(adjoint_fields_history[start : start + len(fwd_hist)])
     for forward, adjoint in zip(fwd_hist, reverse, strict=False):
         grad += forward * adjoint
 

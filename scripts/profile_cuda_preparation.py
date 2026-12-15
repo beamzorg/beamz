@@ -58,21 +58,25 @@ def main():
         setattr(module, name, wrapper)
 
     modules = {
-        "beamz.simulation.compile": (
-            "lower_boundaries",
+        "beamz.simulation.compile.program": ("lower_boundaries",),
+        "beamz.simulation.compile.assembly": (
             "_compile_grid",
-            "_prepare_compilation",
+            "_run_config",
+            "_compile_devices",
             "compile_source_specs",
             "compile_monitor_specs",
-            "_pack_cuda_lossless_e_coefficients",
-            "lower_compiled_arrays",
         ),
+        "beamz.simulation.compile.arrays.coefficients": (
+            "_pack_cuda_lossless_e_coefficients",
+        ),
+        "beamz.simulation.execute.sharding.placement": ("lower_compiled_arrays",),
         "beamz.devices.sources.mode_launch": (
             "_launch_power_diagnostics_3d",
-            "_reconstructed_3d_launch_phasor_state",
             "_yee_plane_power_3d",
         ),
         "beamz.devices.sources.planar_tfsf": (
+            "deembed_3d_phasor_profiles",
+            "build_incident_3d_phasor_state",
             "advance_incident_h_3d",
             "advance_incident_e_3d",
         ),

@@ -13,47 +13,43 @@ from typing import Any
 
 import numpy as np
 
+from beamz.design import grid as _grid
+from beamz.design import material_views as _views
+from beamz.devices import _placement
+from beamz.devices import sources as _sources
+from beamz.devices.modes.specs import ModeSpec as _ModeSpec
+
 from .. import results
+from ..api import _MONITOR_TYPES
 
 FORMAT = "beamz.simulation.results/1"
-
-
-def _classes():
-    from beamz.design.grid import RectilinearGrid
-    from beamz.design.material_views import DispersionFolding
-    from beamz.devices._placement import SnappedInterval, SnappedRegion
-    from beamz.devices.modes.specs import ModeSpec
-    from beamz.devices.monitors.monitors import FieldMonitor, FluxMonitor, ModeMonitor
-    from beamz.devices.sources import CANONICAL_SOURCE_TYPES, time
-
-    types = (
-        RectilinearGrid,
-        SnappedInterval,
-        SnappedRegion,
-        ModeSpec,
-        FieldMonitor,
-        FluxMonitor,
-        ModeMonitor,
-        *CANONICAL_SOURCE_TYPES,
-        time.GaussianBandPulse,
-        time.GaussianPulse,
-        time.SampledSignal,
+_CLASSES = {
+    cls.__name__: cls
+    for cls in (
+        _grid.RectilinearGrid,
+        _placement.SnappedInterval,
+        _placement.SnappedRegion,
+        _ModeSpec,
+        *_MONITOR_TYPES,
+        *_sources.CANONICAL_SOURCE_TYPES,
+        _sources.time.GaussianBandPulse,
+        _sources.GaussianPulse,
+        _sources.SampledSignal,
         results.FieldMetadata,
         results.MaterialRegion,
-        DispersionFolding,
+        _views.DispersionFolding,
         results.MonitorResults,
         results.RunTermination,
         results.SimulationMetadata,
         results.SimulationPerformance,
         results.SimulationResults,
     )
-    return {cls.__name__: cls for cls in types}
+}
 
 
 def save_results(result, path):
     if not isinstance(result, results.SimulationResults):
         raise TypeError("Expected SimulationResults")
-    registry = _classes()
     arrays, keys = {}, {}
 
     def encode(value: Any) -> Any:
@@ -79,12 +75,15 @@ def save_results(result, path):
             tag = "frozenset" if isinstance(value, frozenset) else "tuple"
             return {tag: list(map(encode, value))}
         name = type(value).__name__
-        if registry.get(name) is not type(value):
+        if _CLASSES.get(name) is not type(value):
             raise TypeError(f"Unsupported result archive value: {name}")
         members = {
             item.name: getattr(value, item.name) for item in fields(value) if item.init
         }
-        if isinstance(value, results.MonitorResults):
+        if name == "FieldRecorder" and value.region == "domain":
+            # Only absent geometry selects the domain in the public constructor.
+            del members["center"], members["size"]
+        elif isinstance(value, results.MonitorResults):
             for key in ("dft_fields", "power_spectrum"):
                 if members["_raw_" + key] is members[key]:
                     del members["_raw_" + key]
@@ -102,7 +101,6 @@ def save_results(result, path):
 
 
 def load_results(path):
-    registry = _classes()
     with np.load(path, allow_pickle=False) as archive:
         manifest = json.loads(str(archive["manifest"]))
         if manifest.get("format") != FORMAT:
@@ -127,9 +125,9 @@ def load_results(path):
                 return frozenset(map(decode, value["frozenset"]))
             if "class" in value:
                 name = value["class"]
-                if name not in registry:
+                if name not in _CLASSES:
                     raise ValueError(f"Unsupported result archive class: {name}")
-                return registry[name](
+                return _CLASSES[name](
                     **{k: decode(v) for k, v in value["fields"].items()}
                 )
             raise ValueError("Invalid result archive record")

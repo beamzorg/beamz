@@ -12,10 +12,14 @@ from dataclasses import replace
 import jax.numpy as jnp
 import numpy as np
 
-from beamz.lattice import CURL_TERMS
-from beamz.simulation.cuda.engine._contracts import _FIELDS
+from beamz.lattice import _EDGES, CURL_TERMS
+from beamz.simulation.compile.backend import _ORDERS
+from beamz.simulation.cuda.engine._contracts import _FIELDS, _fields
 
-from .material_blocks import _pool_indices
+from .material_blocks import _packed_ids, _pool_indices
+
+_AXES = tuple(_ORDERS.values())
+_NO_MONITORS = np.empty((0, 5), np.int32)
 
 
 def _field_indices(
@@ -29,7 +33,7 @@ def _field_indices(
     stride = math.prod(shape[axis + 1 :])
     planes = math.prod(shape[:axis])
     size = shape[axis]
-    if xp is np and math.prod(shape) > np.iinfo(np.int32).max:
+    if xp is np and planes * size * stride > np.iinfo(np.int32).max:
         flat = np.asarray(flat, np.int64)
     if not size or not stride:
         return xp.full_like(flat, -1)
@@ -49,11 +53,12 @@ class _Rotation:
 
     def __init__(self, axes):
         self.axes = tuple(axes)
-        if self.axes not in ((0, 1, 2), (1, 2, 0), (2, 0, 1)):
+        if self.axes not in _AXES:
             raise ValueError(
                 "CUDA storage axes must be a right-handed cyclic permutation"
             )
         self.components = tuple(2 - axis for axis in reversed(self.axes))
+        self.names = {a: "xyz"[i] for a, i in zip("xyz", self.components, strict=True)}
         self.lanes = (*self.components, *(3 + old for old in self.components))
         self.pairs = tuple(2 * old + side for old in self.components for side in (0, 1))
 
@@ -65,9 +70,7 @@ class _Rotation:
 
     def by_component(self, values):
         return {
-            name: getattr(
-                values, name[:-1] + "xyz"[self.components["xyz".index(name[-1])]]
-            )
+            name: getattr(values, name[:-1] + self.names[name[-1]])
             for name in values._fields
             if name.endswith(("_x", "_y", "_z"))
         }
@@ -81,12 +84,11 @@ class _Rotation:
         return tuple(self.transpose(values[old]) for old in order) if values else ()
 
     def edges(self, metallic):
-        faces = (("front", "back"), ("bottom", "top"), ("left", "right"))
         return frozenset(
-            faces[new][side]
+            _EDGES[new][side]
             for new, old in enumerate(self.axes)
             for side in (0, 1)
-            if faces[old][side] in metallic
+            if _EDGES[old][side] in metallic
         )
 
     def terms(self, terms, *, metadata_only=False):
@@ -96,12 +98,10 @@ class _Rotation:
         for new, old in enumerate(self.pairs):
             term = terms[old]
             axis = self.axes.index(term.axis)
+            component, side = divmod(new, 2)
             profiles = {}
             if not metadata_only:
-                if (
-                    axis != CURL_TERMS[new // 2][new % 2][1]
-                    or term.sign != (1, -1)[new % 2]
-                ):
+                if axis != CURL_TERMS[component][side][1] or term.sign != (1, -1)[side]:
                     raise ValueError(
                         "Cyclic storage requires canonical 3D CPML curl terms"
                     )
@@ -109,16 +109,10 @@ class _Rotation:
                     name: self.transpose(getattr(term, name))
                     for name in ("a", "b", "inv_kappa")
                 }
+            name = term.component[0] + "xyz"[component]
+            slab = term.slab._replace(axis=axis, shape=self.spatial(term.slab.shape))
             rotated.append(
-                replace(
-                    term,
-                    component=term.component[0] + "xyz"[new // 2],
-                    axis=axis,
-                    slab=term.slab._replace(
-                        axis=axis, shape=self.spatial(term.slab.shape)
-                    ),
-                    **profiles,
-                )
+                replace(term, component=name, axis=axis, slab=slab, **profiles)
             )
         return tuple(rotated)
 
@@ -146,6 +140,14 @@ class _Rotation:
             rotate(groups[base + old]) for base in (0, 3, 6) for old in self.components
         )
 
+    def cpml(self, cpml, *, metadata_only=False):
+        changes = {}
+        if not metadata_only:
+            changes["metallic_edges"] = self.edges(cpml.metallic_edges)
+        for name in ("h_terms", "e_terms"):
+            changes[name] = self.terms(getattr(cpml, name), metadata_only=metadata_only)
+        return replace(cpml, **changes)
+
     def monitor_indices(self, indices, shapes, xp):
         """Map E,H monitor lanes against H,E field banks, retaining invalid sentinels."""
         rows = [
@@ -157,11 +159,9 @@ class _Rotation:
         return xp.stack(rows, axis=1)
 
     def state(self, state, counts):
+        fields = self.arrays(_fields(state), self.lanes)
         return state._replace(
-            **{
-                name: self.transpose(getattr(state, _FIELDS[old]))
-                for name, old in zip(_FIELDS, self.lanes, strict=True)
-            },
+            **dict(zip(_FIELDS, fields, strict=True)),
             cpml_psi_h_terms=self.arrays(state.cpml_psi_h_terms, self.pairs),
             cpml_psi_e_terms=self.arrays(state.cpml_psi_e_terms, self.pairs),
             dft_vec_re=_permute_monitor_arena(state.dft_vec_re, counts, self.lanes),
@@ -177,18 +177,14 @@ def mstep_plan_inputs(program, groups, monitors):
     )
     cpml = program.boundary.cpml
     indices = None if monitors is None else monitors[0]
-    if axes == (0, 1, 2):
+    if axes == _AXES[0]:
         return shapes, cpml, groups, indices
     rotation = _Rotation(axes)
     if indices is not None:
         indices = rotation.monitor_indices(np.asarray(indices), shapes, np)
     return (
         tuple(rotation.spatial(shapes[old]) for old in rotation.lanes),
-        replace(
-            cpml,
-            h_terms=rotation.terms(cpml.h_terms, metadata_only=True),
-            e_terms=rotation.terms(cpml.e_terms, metadata_only=True),
-        ),
+        rotation.cpml(cpml, metadata_only=True),
         rotation.groups(groups, metadata_only=True),
         indices,
     )
@@ -218,12 +214,10 @@ def _permute_monitor_arena(values, counts, components):
 
 def wrap_program_call(original, axes):
     rotation = _Rotation(axes)
-    axes = rotation.axes
     inverse = rotation.inverse()
-    components = rotation.components
 
     def call(state, ctx, coeffs, groups, monitors, nsteps, **clock):
-        if axes == (0, 1, 2):
+        if rotation.axes == _AXES[0]:
             return original(state, ctx, coeffs, groups, monitors, nsteps, **clock)
         if not (
             ctx.is_3d
@@ -235,19 +229,9 @@ def wrap_program_call(original, axes):
             )
         # Monitor arenas are ragged in point/frequency count. Preserve their
         # canonical offsets and spatial sample order; only component lanes move.
-        counts = (
-            np.asarray(monitors[4])
-            if monitors is not None
-            else np.empty((0, 5), dtype=np.int32)
-        )
+        counts = np.asarray(monitors[4]) if monitors is not None else _NO_MONITORS
         new_state = rotation.state(state, counts)
-        boundary = ctx.boundary.cpml
-        cpml = replace(
-            boundary,
-            metallic_edges=rotation.edges(boundary.metallic_edges),
-            h_terms=rotation.terms(boundary.h_terms),
-            e_terms=rotation.terms(boundary.e_terms),
-        )
+        cpml = rotation.cpml(ctx.boundary.cpml)
         new_ctx = replace(
             ctx,
             boundary=replace(ctx.boundary, cpml=cpml),
@@ -259,13 +243,14 @@ def wrap_program_call(original, axes):
         }
         # Only packed electric sources lack spatial axes. Rotate their
         # logical cells before re-encoding byte IDs or expanding block headers.
-        for axis, old in zip("xyz", components, strict=True):
+        for axis, old in rotation.names.items():
             source, decay = "e_source_" + axis, "e_decay_" + axis
             codes = updates[source]
-            if codes.dtype != jnp.int32 or codes.ndim not in (1, 2):
+            if not _packed_ids(codes):
                 continue
-            shape = getattr(state, "e" + "xyz"[old]).shape
-            ids = _pool_indices(codes, math.prod(shape)).reshape(shape).transpose(axes)
+            field = getattr(state, "e" + old)
+            ids = _pool_indices(codes, field.size).reshape(field.shape)
+            ids = ids.transpose(rotation.axes)
             if codes.ndim == 1:
                 updates[source] = jnp.pad(ids.ravel(), (0, -ids.size % 4)).view(
                     jnp.int32
@@ -275,7 +260,7 @@ def wrap_program_call(original, axes):
                 updates[decay] = jnp.float32(1)
         new_groups = rotation.groups(groups)
         if monitors is not None:
-            shapes = tuple(getattr(state, name).shape for name in _FIELDS)
+            shapes = tuple(value.shape for value in _fields(state))
             monitors = (
                 rotation.monitor_indices(monitors[0], shapes, jnp),
                 monitors[1][:, rotation.lanes],
@@ -283,14 +268,9 @@ def wrap_program_call(original, axes):
                 monitors[3][:, rotation.lanes],
                 *monitors[4:],
             )
+        material = coeffs._replace(**updates)
         result = original(
-            new_state,
-            new_ctx,
-            coeffs._replace(**updates),
-            new_groups,
-            monitors,
-            nsteps,
-            **clock,
+            new_state, new_ctx, material, new_groups, monitors, nsteps, **clock
         )
         return inverse.state(result, counts)
 
@@ -299,33 +279,27 @@ def wrap_program_call(original, axes):
 
 def wrap_native_calls(run_steps, run_program_steps, run_source_group_steps, axes):
     """Wrap each native graph entry once, before tracing a compiled scan."""
-    program = wrap_program_call(run_program_steps, axes)
-    source = wrap_program_call(
-        lambda state, ctx, coeffs, groups, _monitors, nsteps: run_source_group_steps(
-            state, ctx, coeffs, groups, nsteps
-        ),
-        axes,
-    )
-    plain = wrap_program_call(
-        lambda state, ctx, coeffs, _groups, _monitors, nsteps: run_steps(
-            state, ctx, coeffs, nsteps
-        ),
-        axes,
-    )
+
+    def unmonitored(state, ctx, coeffs, groups, monitors, nsteps, *, sourced=False):
+        if sourced:
+            return run_source_group_steps(state, ctx, coeffs, groups, nsteps)
+        return run_steps(state, ctx, coeffs, nsteps)
+
+    advance = wrap_program_call(unmonitored, axes)
 
     def source_call(state, ctx, coeffs, groups, nsteps):
-        return source(state, ctx, coeffs, groups, None, nsteps)
+        return advance(state, ctx, coeffs, groups, None, nsteps, sourced=True)
 
     def plain_call(state, ctx, coeffs, nsteps):
-        return plain(state, ctx, coeffs, (None,) * 9, None, nsteps)
+        return advance(state, ctx, coeffs, (None,) * 9, None, nsteps)
 
-    return plain_call, program, source_call
+    return plain_call, wrap_program_call(run_program_steps, axes), source_call
 
 
 def wrap_sharded_phase(original, axes):
     """Rotate a local phase and its faces without changing physical ownership."""
     rotation = _Rotation(axes)
-    if rotation.axes == (0, 1, 2):
+    if rotation.axes == _AXES[0]:
         return original
     inverse = rotation.inverse()
 

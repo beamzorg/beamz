@@ -127,6 +127,11 @@ GaussianBeamProfile.propagation_vector
 GaussianBeamProfile.magnetic_unit_vector
 component_slices_from_cell_bounds
 
+# Standalone geometry and PEC helpers also accept inputs before canonicalization.
+component_shape_2d
+snap_plane_region
+compile_metallic_masks
+
 # Public design metadata is consumed by callers and examples outside beamz/.
 _.component_name
 
@@ -192,12 +197,14 @@ MaterialVariant.references
 MaterialVariant.conditions
 
 # Public modal diagnostics/reference API, exercised by notebooks and tests.
+dense_3d_delta_residuals
 inverse_operator
 inverse_magnetic_operator
 unresolved_flux
 normalized_to
 RunTermination.peak_energy
 MonitorResults.objective_value
+SimulationMetadata.from_simulation
 
 # JAX calls registered pytree protocols dynamically.
 tree_flatten

@@ -5,7 +5,6 @@ from __future__ import annotations
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
-from types import SimpleNamespace
 from typing import Any, cast
 
 import jax
@@ -45,7 +44,7 @@ def _rectilinear_geometry(fields):
     geometry = getattr(fields, "geometry", None)
     if geometry is None:
         return None
-    axes = ("x", "y", "z") if fields.permittivity.ndim == 3 else ("x", "y")
+    axes = tuple("xyz"[: fields.permittivity.ndim])
     return geometry if geometry.metric_kind_for(axes) != "isotropic_uniform" else None
 
 
@@ -87,6 +86,7 @@ class _BoundaryGrid:
         scalar_constants=False,
     ) -> None:
         self.region_setup = region_setup
+        self.component_shapes = component_shapes
 
         def array(value, *, constant=False):
             # A uniform array is stored as its one value; broadcasting reproduces it
@@ -112,17 +112,11 @@ class _BoundaryGrid:
         self.polarization_2d = material_grid.polarization or "tm"
         # Preserve the established uniform profile algebra exactly; stretched grids
         # opt into physical-coordinate grading.
-        self.geometry = (
-            material_grid.grid
-            if material_grid.metric_kind != "isotropic_uniform"
-            else None
-        )
+        self.geometry = getattr(material_grid, "grid", None)
         self.yee_materials = {
             name: array(value, constant=name.startswith(("sig_", "mu_")))
             for name, value in material_grid.yee_materials.items()
         }
-        for component, shape in component_shapes.items():
-            setattr(self, component, SimpleNamespace(shape=tuple(map(int, shape))))
 
 
 def resolve_metallic_edges(boundaries, is_3d: bool) -> frozenset[str]:
@@ -149,21 +143,27 @@ def compile_metallic_masks(
 ) -> dict[str, jnp.ndarray | SeparableMask]:
     """Compile PEC walls as component-aligned axis profiles without volume masks."""
     is_3d = len(material_shape) == 3
-    metallic_edges = resolve_metallic_edges(boundaries, is_3d)
+    edges = resolve_metallic_edges(boundaries, is_3d)
+    return _metallic_masks(component_shapes, edges, is_3d, polarization_2d)
+
+
+def _metallic_masks(
+    component_shapes, edges, is_3d, polarization
+) -> dict[str, jnp.ndarray | SeparableMask]:
     # A perfect conductor suppresses tangential E and normal H. The 2D
     # reduction retains only the three components of its polarization.
     active = (
         _FIELD_COMPONENTS
         if is_3d
-        else _ACTIVE_2D["tm" if polarization_2d == "tm" else "te"]
+        else _ACTIVE_2D["tm" if polarization == "tm" else "te"]
     )
     profiles = {
         name: [np.zeros(n, bool) for n in component_shapes[name]]
         for name in _FIELD_COMPONENTS
     }
-    for edge in metallic_edges:
+    for edge in edges:
         normal, side = _FACE_AXES[edge]
-        axis = len(material_shape) - 1 - "xyz".index(normal)
+        axis = ("zyx" if is_3d else "yx").index(normal)
         for component in active:
             if (component[0] == "H") == (component[1] == normal):
                 profiles[component][axis][0 if side == "low" else -1] = True
@@ -172,13 +172,13 @@ def compile_metallic_masks(
 
 def _merge_profiles(lhs, rhs, *, key: str | None = None):
     """Merge contributions using the physical operation for each coefficient family."""
+    if lhs is None:
+        return rhs
     if isinstance(lhs, Mapping) and isinstance(rhs, Mapping):
         merged = dict(lhs)
-        for child_key, child_value in rhs.items():
-            merged[child_key] = (
-                _merge_profiles(merged[child_key], child_value, key=child_key)
-                if child_key in merged
-                else child_value
+        for name, value in rhs.items():
+            merged[name] = (
+                _merge_profiles(lhs[name], value, key=name) if name in lhs else value
             )
         return merged
     key = "" if key is None else str(key)
@@ -189,12 +189,10 @@ def _merge_profiles(lhs, rhs, *, key: str | None = None):
                 f"{lhs!r} != {rhs!r}."
             )
         return str(lhs).lower()
-    lhs_arr, rhs_arr = jnp.asarray(lhs), jnp.asarray(rhs)
     if key == "mask":
-        return lhs_arr.astype(bool) | rhs_arr.astype(bool)
-    if "kappa" in key or "alpha" in key:
-        return jnp.maximum(lhs_arr, rhs_arr)
-    return lhs_arr + rhs_arr
+        return jnp.logical_or(jnp.asarray(lhs), jnp.asarray(rhs))
+    combine = jnp.maximum if "kappa" in key or "alpha" in key else jnp.add
+    return combine(jnp.asarray(lhs), jnp.asarray(rhs))
 
 
 def _edge_regions(shape, axis, side, count):
@@ -207,19 +205,24 @@ def _edge_regions(shape, axis, side, count):
     return tuple(slab), tuple(reference)
 
 
+def _edge_slabs(shape, counts, offset=0):
+    for edge, axis, side, count in counts:
+        axis -= offset
+        if 0 <= axis < len(shape) and 0 < count < shape[axis]:
+            yield edge, axis, *_edge_regions(shape, axis, side, count)
+
+
 def _copy_edges(value, counts, offset=0, *, lazy=False):
     """Copy the first interior sample, sharing unchanged dictionary planes."""
     result = value if lazy else value.copy()
-    for _, axis, side, count in counts:
-        axis -= offset
-        if 0 <= axis < value.ndim and 0 < count < value.shape[axis]:
-            slab, ref = _edge_regions(value.shape, axis, side, count)
-            if not lazy or not np.array_equal(
-                result[slab], np.broadcast_to(result[ref], result[slab].shape)
-            ):
-                if result is value:
-                    result = value.copy()
-                result[slab] = result[ref]
+    for _, _, slab, ref in _edge_slabs(value.shape, counts, offset):
+        if lazy and np.array_equal(
+            result[slab], np.broadcast_to(result[ref], result[slab].shape)
+        ):
+            continue
+        if result is value:
+            result = value.copy()
+        result[slab] = result[ref]
     return result
 
 
@@ -227,6 +230,8 @@ def _extend_material(source, counts, host, yee):
     """Extrude common samples, physical plane dictionaries or region-backed storage."""
     if not np.ndim(source):
         return source
+    if not counts:
+        return source if host else jnp.asarray(source)
     if not host:
         return jnp.asarray(_copy_edges(np.asarray(source), counts))
     dictionary = plane_dictionary(source)
@@ -281,6 +286,10 @@ class _AbsorberCompiler:
                 yee[name] = _extend_material(value, counts, host, True)
         else:
             self._warn_if_material_not_extruded(np.asarray(fields.permittivity), counts)
+            shape = fields.permittivity.shape
+            for name in "xyz"[: len(shape)]:
+                key = f"sigma_{name}"
+                out[key] = jnp.broadcast_to(out[key], shape)
         return out
 
     def _resolved_profile_params(self, fields, resolution, dt):
@@ -292,11 +301,8 @@ class _AbsorberCompiler:
         if sigma is None:
             eta = np.sqrt(MU_0 / EPS_0)
             reflection = np.log(max(spec.target_reflection, 1e-16))
-            sigma = (
-                -(spec.m + 1)
-                * reflection
-                / (2.0 * eta * max(thickness, float(resolution)))
-            )
+            depth = max(thickness, float(resolution))
+            sigma = -(spec.m + 1) * reflection / (2.0 * eta * depth)
         if spec.formulation == "cpml" and alpha is None:
             alpha = 0.1 * EPS_0 * LIGHT_SPEED / (thickness or float(resolution))
         return float(sigma), None if alpha is None else float(alpha)
@@ -309,7 +315,7 @@ class _AbsorberCompiler:
             name, side = _FACE_AXES[edge]
             axis = storage.index(name)
             sigma = np.asarray(profiles[f"sigma_{name}"])
-            transverse = tuple(dim for dim in range(sigma.ndim) if dim != axis)
+            transverse = tuple(i for i in range(sigma.ndim) if i != axis)
             active = np.any(sigma > 0, axis=transverse)
             inward = active if side == "low" else active[::-1]
             if inward.size and (count := int(np.argmin(inward))):
@@ -317,12 +323,11 @@ class _AbsorberCompiler:
         return counts
 
     def _warn_if_material_not_extruded(self, material, counts):
-        bad_edges = []
-        for edge, axis, side, count in counts:
-            if count < material.shape[axis] and material.size:
-                slab, ref = _edge_regions(material.shape, axis, side, count)
-                if np.any(np.abs(material[slab] - material[ref]) > 1e-9):
-                    bad_edges.append(edge)
+        bad_edges = [
+            edge
+            for edge, _, slab, ref in _edge_slabs(material.shape, counts)
+            if material.size and np.any(np.abs(material[slab] - material[ref]) > 1e-9)
+        ]
         if bad_edges:
             warnings.warn(
                 f"{type(self.spec).__name__} material varies along the absorber normal on edges "
@@ -353,13 +358,11 @@ class _AbsorberCompiler:
     def _compute_1d_cpml_profile(self, coords, length, low_active, high_active):
         """Compute 1D CPML sigma/kappa/alpha profiles."""
         if self.cell_thickness is not None:
-            length = float(coords.size)
-            coords = np.arange(coords.size, dtype=np.float32) + 0.5
+            length = float(coords.size if coords is not None else length)
+            coords = np.arange(length, dtype=np.float32) + 0.5
             width = float(self.cell_thickness)
         else:
-            coords = np.asarray(
-                coords, dtype=jax.dtypes.canonicalize_dtype(coords.dtype)
-            )
+            coords = np.asarray(coords, jax.dtypes.canonicalize_dtype(coords.dtype))
             width = self._physical_thickness()
         return self._graded_cpml(
             coords, max(width, 1e-30), 0, length, low_active, high_active
@@ -416,16 +419,12 @@ class _AbsorberCompiler:
     ):
         """Compute a 1D CPML profile using FDTDX-style discrete Yee offsets."""
 
-        # 1. Start from vacuum CPML values and convert the physical thickness to an integer
-        # cell count used by FDTDX's discrete grading convention.
         if sample_kind not in ("E", "H"):
             raise ValueError(f"Unsupported CPML sample kind {sample_kind!r}")
         samples = int(total_samples)
-        cells = (
-            samples - (sample_kind == "E")
-            if domain_cells is None
-            else int(domain_cells)
-        )
+        if domain_cells is None:
+            domain_cells = samples - (sample_kind == "E")
+        cells = int(domain_cells)
         if cells <= 0:
             raise ValueError("CPML domain_cells must be positive.")
 
@@ -441,9 +440,9 @@ class _AbsorberCompiler:
             width = self._physical_thickness()
         else:
             lo, hi = 0.0, float(cells)
-            coords = np.arange(samples, dtype=np.float32) + np.float32(
-                0.5 if sample_kind == "H" else 0
-            )
+            coords = np.arange(samples, dtype=np.float32)
+            if sample_kind == "H":
+                coords += np.float32(0.5)
             count = self.cell_thickness
             if count is None:
                 count = round(self._physical_thickness() / max(float(spacing), 1e-30))
@@ -461,78 +460,71 @@ class _AbsorberCompiler:
         dims = len(shape)
         is_3d = dims == 3
         edges = set(edges_for_dimension(self.spec.edges, is_3d))
-        geometry = _rectilinear_geometry(fields)
         cpml = self.spec.formulation == "cpml"
+        discrete = cpml and self.cell_thickness is not None
+        geometry = None if discrete else _rectilinear_geometry(fields)
         families = ("sigma", "kappa", "alpha")
         out: dict[str, Any] = {"formulation": self.spec.formulation}
-        if not cpml:
-            out.update({f"sigma_{name}": jnp.zeros(shape) for name in "xyz"})
-            out["mask"] = jnp.zeros(shape, dtype=bool)
-
         axes = {}
         for i, name in enumerate("xyz"[:dims]):
             axis = dims - 1 - i
             cells, length = shape[axis], domain_size[i]
-            low, high = (face in edges for face in _AXIS_FACES[name])
-            axes[name] = cells, length, low, high
-            if geometry is None:
+            active = tuple(face in edges for face in _AXIS_FACES[name])
+            walls = centers = None
+            if discrete:
+                coords, length = None, cells
+            elif geometry is None:
                 coords = (np if cpml else jnp).linspace(0, length, cells)
             else:
-                coords = geometry.centers(name) - geometry.axis_edges(name)[0]
-            support = [1] * dims
-            support[axis] = cells
+                walls, centers = geometry.axis_edges(name), geometry.centers(name)
+                coords = centers - walls[0]
+            support = (1,) * axis + (cells,) + (1,) * i
             if cpml:
-                values = self._compute_1d_cpml_profile(coords, length, low, high)
+                spacing = float(length) / max(cells, 1)
+                axes[name] = (spacing, *active), cells, walls, centers
+                values = self._compute_1d_cpml_profile(coords, length, *active)
                 for family, value in zip(families, values, strict=True):
                     out[f"{family}_{name}"] = value.reshape(support)
             else:
-                sigma = self._compute_1d_profile(jnp.asarray(coords), length, low, high)
-                grid = jnp.broadcast_to(sigma.reshape(support), shape)
-                out[f"sigma_{name}"] = grid
-                out["mask"] |= grid > 0
+                sigma = self._compute_1d_profile(jnp.asarray(coords), length, *active)
+                out[f"sigma_{name}"] = sigma.reshape(support)
+        # Count and combine the short axis profiles before broadcasting sponge data.
+        if not is_3d:
+            out["sigma_z"] = np.zeros((1, 1)) if cpml else jnp.zeros(shape)
+            if cpml:
+                out.update(kappa_z=np.ones((1, 1)), alpha_z=np.zeros((1, 1)))
+        if not is_3d or not cpml:
+            out["mask"] = (out["sigma_x"] > 0) | (out["sigma_y"] > 0)
+            if is_3d:
+                out["mask"] |= out["sigma_z"] > 0
         if not cpml:
             return out
 
         polarization = "tm" if is_3d else fields.polarization_2d
-        staggered = out
-        if not is_3d:
-            out.update(
-                sigma_z=np.zeros((1, 1)),
-                kappa_z=np.ones((1, 1)),
-                alpha_z=np.zeros((1, 1)),
-            )
-            out["mask"] = (out["sigma_x"] > 0) | (out["sigma_y"] > 0)
-            staggered = {}
-            out[f"{polarization}_xy_cpml"] = staggered
+        staggered = out if is_3d else out.setdefault(f"{polarization}_xy_cpml", {})
+        shapes = fields.component_shapes if isinstance(fields, _BoundaryGrid) else {}
         for kind in ("H", "E"):
             profiles = {}
             for term in yee_curl_terms(kind, is_3d, polarization):
                 name = term.direction
-                samples = getattr(fields, term.target).shape[term.axis]
-                previous = profiles.setdefault((name, samples), term.profile)
-                if previous != term.profile:
-                    for family in families:
-                        value = staggered[f"{previous}_{family}"]
-                        staggered[f"{term.profile}_{family}"] = value.copy()
-                    continue
-                cells, length, low, high = axes[name]
-                coordinates = bounds = None
-                if geometry is not None:
-                    walls = geometry.axis_edges(name)
-                    coordinates = walls if kind == "E" else geometry.centers(name)
-                    bounds = walls[0], walls[-1]
-                values = self._compute_fdtdx_staggered_profile_1d(
-                    samples,
-                    float(length) / max(cells, 1),
-                    low,
-                    high,
-                    sample_kind=kind,
-                    domain_cells=cells,
-                    sample_coordinates=coordinates,
-                    domain_bounds=bounds,
-                )
-                support = [1] * dims
-                support[term.axis] = samples
+                target = shapes.get(term.target)
+                if target is None:
+                    target = getattr(fields, term.target).shape
+                samples = int(target[term.axis])
+                key = name, samples
+                if key in profiles:
+                    values = tuple(value.copy() for value in profiles[key])
+                else:
+                    params, cells, walls, centers = axes[name]
+                    values = profiles[key] = self._compute_fdtdx_staggered_profile_1d(
+                        samples,
+                        *params,
+                        sample_kind=kind,
+                        domain_cells=cells,
+                        sample_coordinates=walls if kind == "E" else centers,
+                        domain_bounds=None if walls is None else (walls[0], walls[-1]),
+                    )
+                support = (1,) * term.axis + (samples,) + (1,) * (dims - 1 - term.axis)
                 for family, value in zip(families, values, strict=True):
                     staggered[f"{term.profile}_{family}"] = value.reshape(support)
         return out
@@ -551,23 +543,17 @@ def _extrusion_changes_material(material, edge_counts):
     """Check exact CPML extension without a full-volume copy or slab scratch."""
     if isinstance(material, np.ndarray):
         material = broadcast_base(material)
-    for _edge, axis, side, count in edge_counts:
-        if count <= 0 or count >= material.shape[axis]:
-            continue
-        slab, reference = _edge_regions(material.shape, axis, side, count)
+    for _, axis, slab, reference in _edge_slabs(material.shape, edge_counts):
         shape = list(material.shape)
-        shape[axis] = count
+        start = slab[axis].start
+        shape[axis] = slab[axis].stop - start
         for tile in tiles(shape, material.dtype):
-            start = slab[axis].start
             k = tile[axis]
-            values = (
-                *tile[:axis],
-                slice(start + k.start, start + k.stop),
-                *tile[axis + 1 :],
-            )
-            ref = (*tile[:axis], reference[axis], *tile[axis + 1 :])
-            a = material[values]
-            b = np.broadcast_to(material[ref], a.shape)
+            key = list(tile)
+            key[axis] = slice(start + k.start, start + k.stop)
+            a = material[tuple(key)]
+            key[axis] = reference[axis]
+            b = np.broadcast_to(material[tuple(key)], a.shape)
             if not np.array_equal(a, b) and not np.array_equal(a, b, equal_nan=True):
                 return True
     return False
@@ -576,11 +562,9 @@ def _extrusion_changes_material(material, edge_counts):
 def _extruded_yee_material(material, edge_counts):
     """Apply CPML copies as coordinate maps over the original Yee storage."""
     coordinates = tuple(np.arange(n) for n in material.shape)
-    for _, axis, side, count in edge_counts:
-        if 0 < count < material.shape[axis]:
-            slab, reference = _edge_regions(material.shape, axis, side, count)
-            indices = coordinates[axis]
-            indices[slab[axis]] = indices[reference[axis]]
+    for _, axis, slab, reference in _edge_slabs(material.shape, edge_counts):
+        indices = coordinates[axis]
+        indices[slab[axis]] = indices[reference[axis]]
 
     def read(region):
         indices = tuple(
@@ -614,39 +598,25 @@ def lower_boundaries(
         region_setup=region_setup,
         scalar_constants=_scalar_constants_allowed(material_grid, boundaries),
     )
-    profiles: Mapping[str, Any] | None = None
+    profiles = None
+    resolution = material_grid.resolution
     for boundary in boundaries:
         if not isinstance(boundary, (PML, Absorber)):
             continue
+        size = tuple(map(float, domain_size))
         contribution = compile_absorber_regions(
-            boundary,
-            workspace,
-            tuple(map(float, domain_size)),
-            material_grid.resolution,
-            dt,
+            boundary, workspace, size, resolution, dt
         )
-        profiles = (
-            dict(contribution)
-            if profiles is None
-            else cast(Mapping[str, Any], _merge_profiles(profiles, contribution))
-        )
+        profiles = _merge_profiles(profiles, contribution)
+    is_3d = len(material_grid.shape) == 3
+    edges = resolve_metallic_edges(boundaries, is_3d)
     return BoundaryData(
         workspace.permittivity,
         workspace.conductivity,
         workspace.permeability,
         workspace.yee_materials,
-        profiles,
-        compile_metallic_masks(
-            component_shapes,
-            material_grid.shape,
-            boundaries,
-            polarization_2d=polarization_2d,
-            region_setup=region_setup,
-        ),
-        resolve_metallic_edges(boundaries, len(material_grid.shape) == 3),
-        periodic_storage_axes(
-            boundaries,
-            is_3d=len(material_grid.shape) == 3,
-            plane_2d=plane_2d,
-        ),
+        cast(Mapping[str, Any] | None, profiles),
+        _metallic_masks(component_shapes, edges, is_3d, polarization_2d),
+        edges,
+        periodic_storage_axes(boundaries, is_3d=is_3d, plane_2d=plane_2d),
     )

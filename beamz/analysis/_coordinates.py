@@ -19,15 +19,17 @@ def _field_coordinates(metadata, name: str, shape: tuple[int, ...]):
         values = lattice.component_coordinates_rectilinear(
             name, grid, plane=plane, polarization=metadata.polarization_2d
         )
-    elif plane:
-        local = lattice.component_coordinates_2d_um(
-            name, raw_shape, metadata.resolution * 1e6, plane, metadata.polarization_2d
-        )
-        values = {axis: samples * 1e-6 for axis, samples in local.items()}
     else:
-        values = lattice._component_coordinates_m(
-            name, raw_shape if len(raw_shape) == 3 else shape, metadata.resolution, grid
-        )
+        dx = metadata.resolution
+        if plane:
+            values = lattice.component_coordinates_2d_um(
+                name, raw_shape, dx * 1e6, plane, metadata.polarization_2d
+            )
+        else:
+            domain = raw_shape if len(raw_shape) == 3 else shape
+            values = lattice.component_coordinates_3d_um(name, domain, float(dx / 1e-6))
+        for samples in values.values():
+            samples *= 1e-6
     return lattice.coordinates_in_public_frame(values, metadata.coordinate_offset)
 
 
@@ -48,10 +50,10 @@ def monitor_plane_coordinates_3d(
         region = _monitor_plane(
             monitor, grid, getattr(metadata, "resolution", None), shape
         )
-    coord0, coord1 = lattice.yee_plane_coordinates_3d(
+    rows, columns = lattice.yee_plane_coordinates_3d(
         monitor.center, monitor.size, monitor.plane_normal, region, grid=grid
     )
-    return region, np.asarray(coord0, dtype=float), np.asarray(coord1, dtype=float)
+    return region, rows, columns
 
 
 def _axis_extent(values: Any, *, fallback_step: float) -> tuple[float, float]:
@@ -71,41 +73,50 @@ def _image_extent_um(coords, horizontal, vertical, *, origin=None, resolution=No
         samples = np.asarray(coords[axis], dtype=float)
         if not samples.size and resolution is None:
             return 0.0, 1.0
-        values = (samples - offsets.get(axis, 0.0)) / 1e-6
-        return _axis_extent(values, fallback_step=step)
+        return _axis_extent(
+            (samples - offsets.get(axis, 0.0)) / 1e-6, fallback_step=step
+        )
 
     return (*limits(horizontal), *limits(vertical))
 
 
+def _edge_extent(x_edges, y_edges):
+    return x_edges[0], x_edges[-1], y_edges[0], y_edges[-1]
+
+
+def _um_labels(horizontal, vertical):
+    return dict(xlabel=f"{horizontal} (um)", ylabel=f"{vertical} (um)")
+
+
 def _monitor_plane_edges(metadata, monitor, region, origin):
     """Use the recorded aperture for both DFT images and recorder videos."""
-    region, rows, columns = monitor_plane_coordinates_3d(
-        metadata, monitor, region=region
-    )
-    shape = getattr(monitor, "_compiled_dft_shape_3d", None)
-    height, width = (rows.size, columns.size) if shape is None else map(int, shape)
     vertical, horizontal = lattice.plane_axes_3d(monitor.plane_normal)
-    offsets = dict(zip("xyz", map(float, origin), strict=True))
-
-    def edges(axis: str, coordinates: np.ndarray) -> np.ndarray:
-        if metadata.grid is None:
-            bounds = _axis_extent(coordinates, fallback_step=metadata.resolution)
-            values = np.asarray(bounds)
-        else:
-            interval = region.axis_interval(axis)
-            if interval is None:
-                raise ValueError(
-                    "A 3D DFT monitor is missing a tangential grid interval."
-                )
-            values = metadata.grid.axis_edges(axis)[interval.start : interval.stop + 1]
-        return (values - offsets[axis]) / 1e-6
-
-    return (
-        region,
-        (height, width),
-        edges(horizontal, columns[:width]),
-        edges(vertical, rows[:height]),
-    )
+    shape = getattr(monitor, "_compiled_dft_shape_3d", None)
+    grid = metadata.grid
+    if grid is None:
+        region, rows, columns = monitor_plane_coordinates_3d(
+            metadata, monitor, region=region
+        )
+        height, width = (rows.size, columns.size) if shape is None else map(int, shape)
+        x = _axis_extent(columns[:width], fallback_step=metadata.resolution)
+        y = _axis_extent(rows[:height], fallback_step=metadata.resolution)
+    else:
+        if region is None:
+            region = _monitor_plane(monitor, grid, None, None)
+        # Read only the saved aperture. The extra endpoint bounds its last cell.
+        y, x = (
+            grid.axis_edges(axis)[span.start : span.stop + 1]
+            for axis, _, span in lattice._plane_spans(monitor.plane_normal, region)
+        )
+        height, width = (
+            (max(0, len(y) - 1), max(0, len(x) - 1))
+            if shape is None
+            else map(int, shape)
+        )
+    public = lattice.coordinates_in_public_frame({horizontal: x, vertical: y}, origin)
+    for edges in public.values():
+        edges /= 1e-6
+    return region, (height, width), public[horizontal], public[vertical]
 
 
 __all__ = ["monitor_plane_coordinates_3d"]

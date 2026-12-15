@@ -38,12 +38,10 @@ def scan_local_map(plan, distribute, *, assemble):
     def collect(value):
         return jax.lax.psum(value[0], MESH_AXIS)
 
-    return shard_map(
-        collect if assemble else distribute,
-        mesh=plan.mesh,
-        in_specs=P(MESH_AXIS) if assemble else P(),
-        out_specs=P() if assemble else P(MESH_AXIS),
-    )
+    local = P(MESH_AXIS)
+    if assemble:
+        return shard_map(collect, mesh=plan.mesh, in_specs=local, out_specs=P())
+    return shard_map(distribute, mesh=plan.mesh, in_specs=P(), out_specs=local)
 
 
 def phase_shapes(layout, phase):
@@ -97,9 +95,7 @@ def exchange_faces(value, *, axis, num_devices, lower=True, upper=True):
         face = jax.lax.slice_in_dim(value, start, start + 1, axis=axis)
         if not enabled:
             return jnp.zeros_like(face)
-        routes = [
-            (rank, rank + direction) for rank in ranks if rank + direction in ranks
-        ]
+        routes = [(i, i + direction) for i in ranks if i + direction in ranks]
         return jax.lax.ppermute(face, MESH_AXIS, routes)
 
     return send(1, lower), send(-1, upper)
@@ -115,18 +111,18 @@ def exchange_halos(value, *, axis, num_devices, lower=True, upper=True):
 
 def phase_halos(layout, phase, sources, *, attach):
     """Exchange only transverse components, forward for H and backward for E."""
+    exchange = exchange_halos if attach else exchange_faces
     halos = []
     for component, value in enumerate(sources):
-        sides = dict(
+        transverse = component != 2 - layout.axis
+        faces = exchange(
+            value,
             axis=layout.axis,
             num_devices=layout.num_devices,
-            lower=phase == 1 and component != 2 - layout.axis,
-            upper=phase == 0 and component != 2 - layout.axis,
+            lower=phase == 1 and transverse,
+            upper=phase == 0 and transverse,
         )
-        if attach:
-            halos.append(exchange_halos(value, **sides))
-        else:
-            halos.extend(exchange_faces(value, **sides))
+        halos.extend((faces,) if attach else faces)
     return tuple(halos)
 
 
@@ -141,21 +137,26 @@ def pack_psi(original, updated, term, axis):
     return jax.lax.psum(updated, MESH_AXIS) if term.axis == axis else updated
 
 
+def _slab_indices(slab, stop, origin, extent):
+    """Local indices and ownership of the low and high physical CPML faces."""
+    positions = jnp.concatenate(
+        (jnp.arange(slab.low), jnp.arange(stop - slab.high, stop))
+    )
+    indices = positions - origin
+    return indices, (indices >= 0) & (indices < extent)
+
+
 def _owned_psi(value, term, layout, origin, extent):
     """Keep only this rank's physical recurrence entries; neutralize padding."""
+    # Only the partition axis can be padded. Normal slabs pack the two faces
+    # together, while transverse slabs already follow the local field slice.
     axis = layout.axis
-    logical = layout.logical_shapes[term.component]
-    mask = jnp.asarray(True)
-    for d, pos in enumerate(jnp.indices(value.shape, dtype=jnp.int32, sparse=True)):
-        if d == term.axis:
-            gap = logical[d] - term.slab.low - term.slab.high
-            pos = jnp.where(pos < term.slab.low, pos, pos + gap)
-        elif d == axis:
-            pos = pos + origin
-        mask &= (pos >= 0) & (pos < logical[d])
-        if d == axis == term.axis:
-            mask &= (pos >= origin) & (pos < origin + extent)
-    return jnp.where(mask, value, jnp.zeros_like(value))
+    stop = layout.logical_shapes[term.component][axis]
+    if term.axis == axis:
+        _, owned = _slab_indices(term.slab, stop, origin, extent)
+    else:
+        owned = origin + jnp.arange(value.shape[axis]) < stop
+    return mask_axis(value, owned, axis)
 
 
 def _map_psi(state, program, transform):
@@ -177,16 +178,14 @@ def scan_local_cpml(state, program, *, assemble=False):
     arrays. This is internal storage, never a change to SimulationState's API.
     """
     plan = program.sharding
-    layout = plan.layout
+    layout, axis = plan.layout, plan.layout.axis
 
     def convert(value, term):
-        if term.axis != layout.axis:
+        if term.axis != axis:
             return value
 
         def distribute(buffer):
-            extent = (
-                layout.padded_shapes[term.component][layout.axis] // layout.num_devices
-            )
+            extent = layout.padded_shapes[term.component][axis] // layout.num_devices
             origin = jax.lax.axis_index(MESH_AXIS) * extent
             return _owned_psi(buffer, term, layout, origin, extent)[None, ...]
 

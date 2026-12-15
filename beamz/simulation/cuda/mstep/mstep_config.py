@@ -1,7 +1,6 @@
 """Cacheable experimental launch choices for the shared two-step planner."""
 
-import os
-
+from beamz.simulation.compile.backend import _cuda_choice
 from beamz.simulation.compile.resources import _cuda_abi as abi
 
 TILES = {
@@ -22,13 +21,9 @@ ALLOWED_FLAGS = abi.CUDA_GRAPH_CACHE | VARIANT_FLAGS
 
 
 def variant_flags_from_env():
-    tile = os.environ.get("BEAMZ_CUDA_MSTEP_TILE", "16x32").strip().lower()
-    segment = os.environ.get("BEAMZ_CUDA_MSTEP_SEGMENT", "whole").strip().lower()
-    if tile not in TILES:
-        raise ValueError("BEAMZ_CUDA_MSTEP_TILE must be 16x32, 8x32, 8x16 or 16x16")
-    if segment not in SEGMENTS:
-        raise ValueError("BEAMZ_CUDA_MSTEP_SEGMENT must be whole, 32, 64, 128 or 256")
-    return TILES[tile] | SEGMENTS[segment]
+    tile = _cuda_choice("BEAMZ_CUDA_MSTEP_TILE", TILES, "16x32", join=" or ")
+    segment = _cuda_choice("BEAMZ_CUDA_MSTEP_SEGMENT", SEGMENTS, "whole", join=" or ")
+    return tile | segment
 
 
 def variant_summary(flags):

@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import os
 from collections import OrderedDict
+from collections.abc import Callable as _Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
+from dataclasses import fields as dataclass_fields
+from dataclasses import is_dataclass as _is_dataclass
 from types import SimpleNamespace
+from weakref import ref as _ref
 
 import jax
 
@@ -14,6 +18,9 @@ from beamz._cache_tokens import HashToken, cache_token
 from beamz._helpers import env_bool
 from beamz.design.discretization import MaterialGrid
 from beamz.devices._boundary_compile import lower_boundaries
+from beamz.devices.sources.specs import CustomSource as _CustomSource
+from beamz.devices.sources.time import GaussianPulse as _GaussianPulse
+from beamz.devices.sources.time import SampledSignal as _SampledSignal
 from beamz.lattice import component_shapes
 
 from ..execute.sharding import placement
@@ -23,6 +30,34 @@ from . import assembly
 from .arrays.coefficients import _compile_coefficients
 from .backend import _FIELD_PADDING, _CudaOptions, _resolve_run
 from .resources.preparation_trace import preparation_phase, trace_preparation
+
+
+def _index_kind(index):
+    # Boolean masks and integer gathers compare equal, even inside a tuple.
+    if isinstance(index, tuple):
+        return tuple(map(_index_kind, index))
+    return type(index).__name__
+
+
+def _source_token(source):
+    token = cache_token(source)
+    if isinstance(source, _CustomSource):
+        return token, _index_kind(source.index)
+    clock = getattr(source, "source_time", None)
+    if clock is None or type(clock) in (_GaussianPulse, _SampledSignal):
+        return token
+    # Respect explicit waveform keys. Otherwise private constructor inputs
+    # of a custom frozen pulse may also affect sample().
+    if not _is_dataclass(clock) or any(
+        callable(getattr(clock, hook, None))
+        for hook in ("cache_spec", "canonical_spec")
+    ):
+        return token
+    return token, tuple(
+        (f.name, cache_token(getattr(clock, f.name)))
+        for f in dataclass_fields(clock)
+        if f.init and f.name.startswith("_") and f.metadata.get("beamz_cache", True)
+    )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -40,7 +75,7 @@ class CompiledProgramKey(RunSpec):
             **assembly._run_fields(request.run),
             domain=request.domain,
             materials=request.materials,
-            sources=tuple(map(cache_token, request.sources)),
+            sources=tuple(map(_source_token, request.sources)),
             monitors=tuple(map(cache_token, request.monitors)),
             boundaries=tuple(map(cache_token, request.boundaries)),
             cuda_tuning_policy=tuning,
@@ -60,8 +95,23 @@ def _preparation_key(key: CompiledProgramKey):
     )
 
 
+def _compiler_ref(factory):
+    # Avoid retaining a compiler's closure when it supports weak references.
+    try:
+        return _ref(factory)
+    except TypeError:
+        return lambda: factory
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedProgram:
+    program: CompiledProgram
+    factory: _Callable[[], object]
+    owner: _ref
+
+
 _MAX_COMPILED_PROGRAMS = 4
-_PROGRAM_CACHE: OrderedDict[CompiledProgramKey, CompiledProgram] = OrderedDict()
+_PROGRAM_CACHE: OrderedDict[CompiledProgramKey, _CachedProgram] = OrderedDict()
 
 
 def _resolved_setup_device_context(resolved_device):
@@ -80,12 +130,13 @@ def clear_program_cache() -> None:
     _PROGRAM_CACHE.clear()
 
 
-def _cached(cache, key, capacity, prepare):
+def _cached(cache, key, capacity, prepare, *, matches=None):
     """Keep the most recently used immutable grids or programs alive."""
     value = cache.get(key)
     if value is not None:
         cache.move_to_end(key)
-        return value
+        if matches is None or matches(value):
+            return value
     value = cache[key] = prepare()
     if len(cache) > capacity:
         cache.popitem(last=False)
@@ -96,10 +147,10 @@ def _cached(cache, key, capacity, prepare):
 def compile_simulation(request: SimulationRequest) -> CompiledProgram:
     """Build an immutable executable plan from a simulation request."""
     assembly._check_magnetic_cfl(request)
-    vector = assembly._wavevector(request)
-    media, domain, bloch = request.materials, request.domain, any(vector)
+    media, domain = request.materials, request.domain
     full_tensor = media.uses_full_permittivity
-    assembly._validate_media(request, bloch=bloch, full_tensor=full_tensor)
+    vector = assembly._validate_media(request, full_tensor)
+    bloch = any(vector)
     # Resolve the actual mesh using shape metadata before any volume allocation.
     shapes = component_shapes(media.shape, domain.polarization_2d)
     metadata = SimpleNamespace(
@@ -138,8 +189,9 @@ def compile_simulation(request: SimulationRequest) -> CompiledProgram:
         complex_fields=bloch,
         region_setup=region_setup,
     )
-    config, sources, monitors = assembly._prepare_compilation(
-        request, logical_grid, sharding, vector
+    config = assembly._run_config(request, sharding)
+    sources, monitors = assembly._compile_devices(
+        request, logical_grid, sharding, config, vector
     )
     periodic = boundary_data.periodic_axes
     fields = logical_grid
@@ -205,19 +257,27 @@ def compile_simulation(request: SimulationRequest) -> CompiledProgram:
     return program
 
 
-def _lower_program(request, signature, factory):
-    """Share constitutive storage across horizons, not across custom compilers."""
+def _lower_program(request, signature, factory, simulation):
+    """Share constitutive storage only between standard compiler products."""
     if factory is compile_simulation:
         key = _preparation_key(signature)
-        for candidate, program in reversed(_PROGRAM_CACHE.items()):
-            if _preparation_key(candidate) != key:
+        for candidate, entry in reversed(_PROGRAM_CACHE.items()):
+            if entry.factory() is not factory or _preparation_key(candidate) != key:
                 continue
             with preparation_phase("reuse_material_preparation"):
-                config, sources, monitors = assembly._prepare_compilation(
-                    request,
-                    program.grid,
-                    program.sharding,
-                    assembly._wavevector(request),
+                program = entry.program
+                config = assembly._run_config(request, program.sharding)
+                # Only this same immutable simulation guarantees identical
+                # custom source behavior and device addresses across horizons.
+                if (
+                    entry.owner() is simulation
+                    and candidate.backend == signature.backend
+                ):
+                    return replace(program, config=config)
+                full_tensor = bool(program.coefficients.e_inverse_offdiagonal.size)
+                vector = assembly._validate_media(request, full_tensor)
+                sources, monitors = assembly._compile_devices(
+                    request, program.grid, program.sharding, config, vector
                 )
                 return replace(
                     program, config=config, sources=sources, monitors=monitors
@@ -278,7 +338,7 @@ def compile_program(
         budget = run._cuda_memory_budget_bytes
         device = "cpu" if budget or native_options else simulation.setup_device_resolved
         with setup_context_factory(device):
-            program = _lower_program(request, signature, compile_factory)
+            program = _lower_program(request, signature, compile_factory, simulation)
         if tuning is not None:
             from ..cuda.mstep.tuning import select_program
 
@@ -287,6 +347,12 @@ def compile_program(
             from .resources.memory import _cuda_working_set
 
             _cuda_working_set(program, donate_state=True, enforce=True)
-        return program
+        return _CachedProgram(program, _compiler_ref(compile_factory), _ref(simulation))
 
-    return _cached(_PROGRAM_CACHE, signature, _MAX_COMPILED_PROGRAMS, prepare)
+    return _cached(
+        _PROGRAM_CACHE,
+        signature,
+        _MAX_COMPILED_PROGRAMS,
+        prepare,
+        matches=lambda entry: entry.factory() is compile_factory,
+    ).program

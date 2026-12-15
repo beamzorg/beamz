@@ -13,6 +13,14 @@ def validate_selection(spec):
         raise TypeError("force_symmetry must be a bool")
 
 
+def _normalize_polarization(spec, message):
+    if spec.polarization is not None:
+        pol = str(spec.polarization).lower()
+        if pol not in {"te", "tm"}:
+            raise ValueError(message.format(pol=pol))
+        object.__setattr__(spec, "polarization", pol)
+
+
 def requested_modes(spec):
     return max(spec.num_modes or 1, spec.mode_index + 1)
 
@@ -64,14 +72,14 @@ def ranked_candidates(candidates, polarization, measure, aperture, minimum):
 
 def solve_interval(start, stop, limit, padding=0, min_cells=2):
     """Pad outward-snapped cell bounds, clip, and retain minimum solver support."""
-    start = max(0, min(int(start) - int(padding), int(limit)))
-    stop = max(start, min(int(stop) + int(padding), int(limit)))
-    need = max(1, int(min_cells))
-    while stop - start < need and (start > 0 or stop < int(limit)):
-        if start > 0:
-            start -= 1
-        if stop - start < need and stop < int(limit):
-            stop += 1
+    limit, padding = max(0, int(limit)), int(padding)
+    start = max(0, min(int(start) - padding, limit))
+    stop = max(start, min(int(stop) + padding, limit))
+    need = min(limit, max(1, int(min_cells)))
+    if stop - start < need:
+        # Center the expanded interval, giving an odd extra cell to the low side.
+        start = min(max(0, (start + stop - need) // 2), limit - need)
+        return start, start + need
     return start, stop
 
 

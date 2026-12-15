@@ -11,7 +11,7 @@ import numpy as np
 
 from beamz.devices._immutable import _convert, immutable_snapshot, readonly_array
 
-from .support.policy import validate_selection
+from .support.policy import _normalize_polarization, validate_selection
 
 
 @dataclass(frozen=True)
@@ -90,11 +90,7 @@ class ModeSpec:
         object.__setattr__(self, "mode_index", max(0, int(self.mode_index)))
         if self.num_freqs is not None:
             object.__setattr__(self, "num_freqs", max(1, int(self.num_freqs)))
-        if self.polarization is not None:
-            pol = str(self.polarization).lower()
-            if pol not in {"te", "tm"}:
-                raise ValueError(f"polarization must be 'te' or 'tm', got {pol!r}.")
-            object.__setattr__(self, "polarization", pol)
+        _normalize_polarization(self, "polarization must be 'te' or 'tm', got {pol!r}.")
 
 
 @dataclass(frozen=True)

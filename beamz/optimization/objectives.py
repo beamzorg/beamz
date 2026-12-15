@@ -13,7 +13,7 @@ from jax.scipy.special import logsumexp
 from beamz.analysis.data import analysis_data
 from beamz.analysis.modal_projection import geometry
 from beamz.analysis.mode_projection import _monitor_ports
-from beamz.analysis.sparameters import _projection_frame, _projection_group
+from beamz.analysis.sparameters import _projection_group
 from beamz.devices.monitors import ModeMonitor
 from beamz.lattice import _FIELD_COMPONENTS
 from beamz.simulation.results.observe import normalization_from_result
@@ -72,11 +72,10 @@ class ModalObjective:
     def __mul__(self, weight):
         if not isinstance(weight, Real):
             return NotImplemented
-        if not np.isfinite(float(weight)):
+        weight = float(weight)
+        if not np.isfinite(weight):
             raise ValueError("Objective weights must be finite.")
-        return WeightedObjective(
-            self.terms, tuple(float(weight) * w for w in self.weights)
-        )
+        return WeightedObjective(self.terms, (weight * w for w in self.weights))
 
     __rmul__ = __mul__
 
@@ -127,9 +126,8 @@ class ModePower(ModalObjective):
     def __post_init__(self):
         for name in ("monitor", "reference_monitor"):
             monitor = getattr(self, name)
-            if monitor is None and name == "reference_monitor":
-                continue
-            if not isinstance(monitor, str) or not monitor:
+            required = name == "monitor" or monitor is not None
+            if required and not (isinstance(monitor, str) and monitor):
                 raise ValueError(f"ModePower.{name} must be a nonempty name.")
         for name in ("direction", "reference_direction"):
             if getattr(self, name) not in {"+", "-"}:
@@ -139,9 +137,8 @@ class ModePower(ModalObjective):
             if (
                 isinstance(value, bool)
                 or not isinstance(value, Real)
-                or not np.isfinite(float(value))
+                or not 0 <= float(value) < np.inf
                 or int(float(value)) != value
-                or value < 0
             ):
                 raise ValueError(f"ModePower.{name} must be a nonnegative integer.")
             object.__setattr__(self, name, int(float(value)))
@@ -177,16 +174,12 @@ class ModePower(ModalObjective):
             return jnp.abs(amps.values) ** 2
 
         values = power(self.monitor, self.direction, self.mode_index)
-        if self.reference_monitor is not None:
-            incident = power(
-                self.reference_monitor,
-                self.reference_direction,
-                self.reference_mode_index,
-            )
-            values = _transmission(values, incident)
-        else:
-            values = values / data[self.monitor].source_power
-        return self._reduce(values)
+        if self.reference_monitor is None:
+            return self._reduce(values / data[self.monitor].source_power)
+        incident = power(
+            self.reference_monitor, self.reference_direction, self.reference_mode_index
+        )
+        return self._reduce(_transmission(values, incident))
 
     def _reduce(self, values):
         return jnp.mean(values)
@@ -226,15 +219,15 @@ class ModePower(ModalObjective):
 
     def _bind_amplitude(self, results, program, frequencies, cache):
         """Bind complex amplitudes using ordinary BeamZ modal normalization."""
-        key = ("amplitude", self.monitor, self.mode_index, self.direction, frequencies)
+        name, mode = self.monitor, self.mode_index
+        key = ("amplitude", name, mode, self.direction, frequencies)
         if key in cache:
             return cache[key]
-        name = self.monitor
         record = results[name]
         monitor = record.monitor
         if not isinstance(monitor, ModeMonitor):
             raise ValueError("ModePower requires a ModeMonitor.")
-        if self.mode_index >= monitor.mode_spec.num_modes:
+        if mode >= monitor.mode_spec.num_modes:
             raise ValueError("ModePower.mode_index exceeds the monitor's num_modes.")
         selected = _coordinate_indices(
             "f", record.get_dft_frequencies(), frequencies, monitor=name
@@ -256,9 +249,8 @@ class ModePower(ModalObjective):
                 raise ValueError(
                     "The source has no usable spectrum at the objective frequency."
                 )
-            norm = np.asarray(normalization.field_amplitude_norm)
-            cache[plan] = data, ports, spec, norm, {}
-        data, ports, spec, norm, mode_cache = cache[plan]
+            cache[plan] = data, ports, spec, normalization.field_amplitude_norm, {}
+        data, ports, spec, norm, basis = cache[plan]
         norm = norm[selected]
         if not np.isfinite(norm).all() or np.any(abs(norm) < 1e-12):
             raise ValueError(
@@ -266,44 +258,38 @@ class ModePower(ModalObjective):
             )
         if not 0 < float(results.sources[0].power) < np.inf:
             raise ValueError("The incident source power must be positive.")
-        rows, phase_rows = [], []
+        rows = []
         # Share physical mode bases across objectives, directions, and modes.
         # This cache belongs to one fixed simulation; it never follows updates.
         lane = int(self.direction == "-")
-        port = ports[self.mode_index]
-        for frequency in np.asarray(data.frequencies)[selected]:
-            freq = float(frequency)
+        bins = data.frequencies[selected]
+        for freq in map(float, bins):
             if data.is_3d:
                 projections, coefficients = _coupled_rows(
-                    data, ports, freq, spec.dft_point_count, mode_cache
+                    data, ports, freq, spec.dft_point_count, basis
                 )
-                projection = projections[self.mode_index]
-                row = coefficients[self.mode_index, lane]
+                projection = projections[mode]
+                rows.append(coefficients[mode, lane])
             else:
-                (projection,) = _projection_group(data, (port,), freq, mode_cache)
+                (projection,) = _projection_group(data, (ports[mode],), freq, basis)
                 pinv = projection["pinv"][lane]
-                row = pinv * projection.get("projection_weights", 1.0)
-            rows.append(row)
-            aligned = partial(
-                geometry._monitor_projection_phase, frequencies=freq, dt=data.dt
-            )
-            frame = _projection_frame(projection, freq, aligned)
-            phase_rows.append([phase[0] for phase in frame.values()])
-        indices = jnp.asarray([_FIELD_COMPONENTS.index(name) for name in frame])
+                rows.append(pinv * projection.get("projection_weights", 1.0))
+        components = geometry._projection_components(projection)
+        indices = jnp.asarray([_FIELD_COMPONENTS.index(c) for c in components])
         rows = jnp.asarray(np.stack(rows))
-        phases = jnp.asarray(phase_rows)[:, :, None]
-        norm = jnp.asarray(norm)[:, None, None]
-        selected = jnp.asarray(selected)
+        phases = [
+            geometry._monitor_projection_phase(c, bins, data.dt) for c in components
+        ]
+        phases = jnp.asarray(np.stack(phases, axis=1)[:, :, None])
+        norm = jnp.asarray(norm[:, None, None])
+        offsets = jnp.asarray(np.add(spec.dft_weight_offset, selected)[:, None, None])
+        selected = jnp.asarray(np.expand_dims(selected, 1))
 
         def amplitude_spectrum(state):
-            fields = spec.complex_dft(state)[indices, selected[:, None]]
-            window_sum = jnp.maximum(
-                state.dft_weight_sum[spec.dft_weight_offset + selected], 1e-18
-            )
-            vector = (fields * phases * (2 / window_sum[:, None, None]) / norm).reshape(
-                len(frequencies), -1
-            )
-            return jnp.sum(rows * vector, axis=1)
+            fields = spec.complex_dft(state)[indices, selected]
+            window_sum = jnp.maximum(state.dft_weight_sum[offsets], 1e-18)
+            vector = fields * phases * (2 / window_sum) / norm
+            return jnp.sum(rows * vector.reshape(len(selected), -1), axis=1)
 
         cache[key] = amplitude_spectrum
         return amplitude_spectrum
@@ -351,7 +337,7 @@ class WeightedObjective(ModalObjective):
     _weights: tuple[float, ...]
 
     def __init__(self, terms, weights):
-        terms, weights = tuple(terms), tuple(float(w) for w in weights)
+        terms, weights = tuple(terms), tuple(map(float, weights))
         if not terms or not all(isinstance(t, ModePower) for t in terms):
             raise ValueError("WeightedObjective requires nonempty ModePower terms.")
         if len(terms) != len(weights) or not np.isfinite(weights).all():

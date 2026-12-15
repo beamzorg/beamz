@@ -13,6 +13,8 @@ can be grouped by frequency or a numerically verified broadband spatial basis.
 
 from __future__ import annotations
 
+import operator
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -41,7 +43,7 @@ class SpectralAdjoint:
         self._validate()
         cfg = program.config
         active = _FIELD_COMPONENTS if cfg.is_3d else _ACTIVE_2D[cfg.polarization_2d]
-        self.names = tuple(c.lower() for c in active)
+        self.names = tuple(map(str.lower, active))
         self.e_names = tuple(c for c in self.names if c.startswith("e"))
 
         # Index adjoint sources only on the union of monitor stencils. The
@@ -50,8 +52,8 @@ class SpectralAdjoint:
         self.size = 0
         for name in self.names:
             ci = _COMPONENTS.index(name)
-            points = [np.asarray(m.dft_flat_idx[ci]).ravel() for m in program.monitors]
-            sites = np.unique(np.concatenate(points))
+            points = [m.dft_flat_idx[ci] for m in program.monitors]
+            sites = np.unique(np.concatenate(points, axis=None))
             self.sites[name] = (sites, slice(self.size, self.size + sites.size))
             self.size += sites.size
         # Only frequencies that influence the objective require stored fields or
@@ -63,13 +65,12 @@ class SpectralAdjoint:
         )
         self.frequencies = np.unique([float(v) for group in requested for v in group])
         mask = problem._mask.astype(jnp.float32)
-        electric_masks = (
-            _cell_centers_to_yee(mask, name.capitalize(), cfg.polarization_2d)
-            for name in self.e_names
-        )
-        self.design_indices = tuple(
-            jnp.asarray(np.flatnonzero(m)) for m in electric_masks
-        )
+
+        def design_indices(name):
+            support = _cell_centers_to_yee(mask, name.capitalize(), cfg.polarization_2d)
+            return jnp.asarray(np.flatnonzero(support))
+
+        self.design_indices = tuple(map(design_indices, self.e_names))
         self._build_solves()
 
         def objective(density, beta):
@@ -80,15 +81,13 @@ class SpectralAdjoint:
                 program, problem._permittivity(density, beta), problem._mask
             )
             return tuple(
-                eps["xyz".index(name[-1])].ravel()[idx]
+                eps[_COMPONENTS.index(name)].ravel()[idx]
                 for name, idx in zip(self.e_names, self.design_indices, strict=True)
             )
 
         self._material_map = jax.jit(material_map)
         self._pullback = jax.jit(
-            lambda density, beta, cotangent: jax.vjp(material_map, density, beta)[1](
-                cotangent
-            )
+            lambda rho, beta, seed: jax.vjp(material_map, rho, beta)[1](seed)
         )
 
         def monitor_forward(density, beta):
@@ -121,12 +120,13 @@ class SpectralAdjoint:
             raise ValueError(
                 "adjoint does not support periodic boundaries; use gradient_backend='autodiff'."
             )
+        time = self.problem.simulation.time
         for mon in program.monitors:
             if (
                 mon.dft_window_code != 0
                 or mon.dft_record_interval != 1
-                or mon.dft_t_start > float(self.problem.simulation.time[0])
-                or mon.dft_t_end < float(self.problem.simulation.time[-1])
+                or mon.dft_t_start > float(time[0])
+                or mon.dft_t_end < float(time[-1])
             ):
                 raise ValueError(
                     "adjoint requires full-run rectangular DFT monitors sampled every timestep."
@@ -140,6 +140,7 @@ class SpectralAdjoint:
         indices = self.design_indices
         frequencies = jnp.asarray(self.frequencies)
         steps = program.config.num_steps
+        field_scales = {n: 1.0 if n in self.e_names else _IMPEDANCE for n in self.names}
 
         def empty_dfts(count: int) -> tuple:
             return tuple(jnp.zeros((count, idx.size), jnp.complex64) for idx in indices)
@@ -152,9 +153,8 @@ class SpectralAdjoint:
 
         def energy(state):
             return sum(
-                jnp.sum(getattr(state, name) ** 2)
-                * (1 if name in self.e_names else _IMPEDANCE**2)
-                for name in self.names
+                jnp.sum(getattr(state, name) ** 2) * scale**2
+                for name, scale in field_scales.items()
             )
 
         def forward(density, beta):
@@ -180,39 +180,38 @@ class SpectralAdjoint:
         dx = program.config.resolution
         # Balance the state units before transposition: E, Z0 H, dx psi_H,
         # Z0 dx psi_E. Adjoint arrays are dual variables in this scaled basis.
-        fields = tuple(getattr(initial, name) for name in self.names)
-        h_psi, e_psi = initial.cpml_psi_h_terms, initial.cpml_psi_e_terms
-        zero = tuple(
-            jnp.zeros_like(v, dtype=jnp.complex64) for v in fields + h_psi + e_psi
+        names = (*self.names, "cpml_psi_h_terms", "cpml_psi_e_terms")
+        physics_fields = operator.attrgetter(*names)
+        zero = jax.tree.map(
+            lambda v: jnp.zeros_like(v, dtype=jnp.complex64), physics_fields(initial)
         )
-        nfields = len(fields)
-        nhpsi = len(h_psi)
-        scales = tuple(1.0 if n in self.e_names else _IMPEDANCE for n in self.names)
-        scales += (dx,) * nhpsi + (_IMPEDANCE * dx,) * len(e_psi)
+        scales = (
+            *field_scales.values(),
+            (dx,) * len(initial.cpml_psi_h_terms),
+            (_IMPEDANCE * dx,) * len(initial.cpml_psi_e_terms),
+        )
+
+        def dual_energy(physics):
+            return sum(jnp.sum(jnp.abs(v) ** 2) for v in jax.tree.leaves(physics))
 
         def transition(physics, coefficients):
-            values = tuple(v / scale for v, scale in zip(physics, scales, strict=True))
-            state = initial._replace(
-                **dict(zip(self.names, values[:nfields], strict=True)),
-                cpml_psi_h_terms=values[nfields : nfields + nhpsi],
-                cpml_psi_e_terms=values[nfields + nhpsi :],
-            )
+            values = jax.tree.map(operator.truediv, physics, scales)
+            state = initial._replace(**dict(zip(names, values, strict=True)))
             for phase, update in (("h", kernel.update_h), ("e", kernel.update_e)):
-                state = constrain_phase(
-                    update(state, ctx, coefficients), ctx.boundary, phase
-                )
-            fields = tuple(getattr(state, name) for name in self.names)
-            values = fields + state.cpml_psi_h_terms + state.cpml_psi_e_terms
-            return tuple(v * scale for v, scale in zip(values, scales, strict=True))
+                state = update(state, ctx, coefficients)
+                state = constrain_phase(state, ctx.boundary, phase)
+            return jax.tree.map(operator.mul, physics_fields(state), scales)
 
         def run(coefficients, compact, frequencies):
             # Expand once per solve on device, after source grouping.
-            source = list(zero)
-            for i, (sites, region) in enumerate(self.sites.values()):
-                field = zero[i]
-                source[i] = (
-                    field.ravel().at[sites].set(compact[region]).reshape(field.shape)
+            # Only the fields have source sites. Both CPML banks remain zero.
+            fields = tuple(
+                field.ravel().at[sites].set(compact[region]).reshape(field.shape)
+                for field, (sites, region) in zip(
+                    zero[:-2], self.sites.values(), strict=True
                 )
+            )
+            source = fields + zero[-2:]
             frequency = jnp.mean(frequencies)
             # One complex simulation is two real quadrature simulations sharing
             # the same real Maxwell operator. Normalize the pulse's measured DFT.
@@ -227,17 +226,16 @@ class SpectralAdjoint:
             center = 8.0 * sigma
 
             def carrier(t):
-                return jnp.exp(-0.5 * ((t - center) / sigma) ** 2) * jnp.exp(
-                    -2j * jnp.pi * frequency * t
-                )
+                envelope = jnp.exp(-0.5 * ((t - center) / sigma) ** 2)
+                return envelope * jnp.exp(-2j * jnp.pi * frequency * t)
 
             # Stop after 512 quiet steps beyond the pulse, checking the complete
             # dual state. Long forward windows need not force long adjoint runs.
             stopping_ratio = min(1e-7, self.decay_tolerance * 1e-3)
 
             def condition(carry):
-                i, _, _, _, _, quiet = carry
-                return (i < program.config.num_steps) & (quiet < 512)
+                i, *_, quiet = carry
+                return (i < steps) & (quiet < 512)
 
             def advance(carry):
                 i, physics, dfts, pulse_dft, peak, quiet = carry
@@ -247,12 +245,11 @@ class SpectralAdjoint:
                 # component that can excite stationary dual Maxwell/CPML states.
                 # Its measured DFT still normalizes the desired frequency exactly.
                 pulse = carrier(t) - jnp.where(i == 0, 0.0j, carrier(i * ctx.dt_scalar))
-                physics = tuple(
-                    v + pulse * src
-                    for v, src in zip(transpose_step(physics)[0], source, strict=True)
+                physics = jax.tree.map(
+                    lambda v, src: v + pulse * src, transpose_step(physics)[0], source
                 )
                 dfts = observe(dfts, phase, physics[: len(indices)])
-                energy = sum(jnp.sum(jnp.abs(v) ** 2) for v in physics)
+                energy = dual_energy(physics)
                 peak = jnp.maximum(peak, energy)
                 small = (energy < stopping_ratio**2 * peak) & (t > center + 8 * sigma)
                 return (
@@ -265,15 +262,12 @@ class SpectralAdjoint:
                 )
 
             pulse = jnp.zeros(frequencies.size, dtype=jnp.complex64)
-            steps, physics, dfts, pulse_dft, peak, _ = jax.lax.while_loop(
+            count, physics, dfts, pulse_dft, peak, _ = jax.lax.while_loop(
                 condition, advance, (0, zero, dfts, pulse, 0.0, 0)
             )
-            terminal = sum(jnp.sum(jnp.abs(v) ** 2) for v in physics)
-            return (
-                tuple(v / pulse_dft[:, None] for v in dfts),
-                jnp.sqrt(terminal / jnp.maximum(peak, 1e-30)),
-                steps,
-            )
+            terminal = dual_energy(physics)
+            normalized = tuple(v / pulse_dft[:, None] for v in dfts)
+            return normalized, jnp.sqrt(terminal / jnp.maximum(peak, 1e-30)), count
 
         self._adjoint_run = jax.jit(run)
 
@@ -382,10 +376,9 @@ class SpectralAdjoint:
         assert self.last_diagnostics is not None  # populated by the custom VJP forward
         sources = self._adjoint_sources(grad_re, grad_im)
         coefficients = self.problem._coefficients(density, beta)
-        material = tuple(np.asarray(v) for v in self._material_map(density, beta))
+        material = tuple(map(np.asarray, self._material_map(density, beta)))
         cotangent = tuple(np.zeros_like(v, dtype=np.float64) for v in material)
-        adjoint_tails = []
-        adjoint_steps = []
+        tails, counts = (), ()
         for freq_indices, source, weights in self._source_groups(sources):
             frequencies = self.frequencies[freq_indices]
             adjoint, adjoint_tail, steps = self._adjoint_run(
@@ -394,12 +387,12 @@ class SpectralAdjoint:
                 jnp.asarray(frequencies, dtype=jnp.float32),
             )
             adjoint_tail = float(adjoint_tail)
-            adjoint_tails.append(adjoint_tail)
-            adjoint_steps.append(int(steps))
+            tails += (adjoint_tail,)
+            counts += (int(steps),)
             self.last_diagnostics.update(
-                adjoint_solves=len(adjoint_tails),
-                adjoint_terminal_field_ratios=tuple(adjoint_tails),
-                adjoint_timesteps=tuple(adjoint_steps),
+                adjoint_solves=len(tails),
+                adjoint_terminal_field_ratios=tails,
+                adjoint_timesteps=counts,
             )
             if not np.isfinite(adjoint_tail) or adjoint_tail > self.decay_tolerance:
                 raise ValueError(

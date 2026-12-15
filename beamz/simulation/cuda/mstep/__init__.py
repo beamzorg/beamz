@@ -10,14 +10,16 @@ from __future__ import annotations
 import hashlib
 import threading
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
 from beamz.simulation.compile.backend import CudaBackendUnavailable
+from beamz.simulation.cuda.engine._contracts import _FIELDS
 
 TILE_Y, TILE_X = 16, 32
 QUAD_Y, QUAD_X = TILE_Y // 2, TILE_X // 2
+_QUAD_BITS = np.array(((1, 2), (4, 8)), np.int32)
 _PLAN_CACHE = OrderedDict()
 _PLAN_LOCK = threading.RLock()
 _PLAN_CACHE_BYTES = 256 << 20
@@ -36,7 +38,7 @@ class MstepGeometry:
             "active_tiles": int(np.count_nonzero(self.core_masks)),
             "column_depth": max(0, int(self.bounds[1] - self.bounds[0])),
             "owned_quadrants": sum(
-                int(np.count_nonzero(self.core_masks & (1 << bit))) for bit in range(4)
+                int(np.count_nonzero(self.core_masks & bit)) for bit in _QUAD_BITS.flat
             ),
         }
 
@@ -84,12 +86,10 @@ def build_mstep_geometry(field_shapes, cpml, groups):
     high = np.asarray(shape) - 3
     for term in (*cpml.h_terms, *cpml.e_terms):
         axis = int(term.axis)
-        c = "xyz".index(term.component[1]) + (0 if term.component[0] == "H" else 3)
         low[axis] = max(low[axis], int(term.slab.low))
         if term.slab.high:
-            high[axis] = min(
-                high[axis], field_shapes[c][axis] - int(term.slab.high) - 1
-            )
+            size = field_shapes[_FIELDS.index(term.component.lower())][axis]
+            high[axis] = min(high[axis], size - int(term.slab.high) - 1)
     zb, zt = int(low[0] + 2), int(high[0])
     # A two-cell halo must fit inside the uniform region and avoid all sources.
     step = np.asarray((QUAD_Y, QUAD_X))
@@ -108,16 +108,10 @@ def build_mstep_geometry(field_shapes, cpml, groups):
             upper = (ends[active, 1:] + 2 + step - 1) // step
             for (y, x), (yy, xx) in zip(lower, upper, strict=True):
                 core[y:yy, x:xx] = False
-    masks = sum(
-        core[dy::2, dx::2].astype(np.int32) << (2 * dy + dx)
-        for dy in range(2)
-        for dx in range(2)
-    )
+    masks = sum(core[y::2, x::2] * bit for (y, x), bit in np.ndenumerate(_QUAD_BITS))
+    cells = int(core.sum()) * QUAD_Y * QUAD_X * max(0, zt - zb)
     return MstepGeometry(
-        shape,
-        np.asarray((zb, zt), np.int32),
-        np.asarray(masks, dtype=np.int32),
-        int(core.sum()) * QUAD_Y * QUAD_X * max(0, zt - zb),
+        shape, np.asarray((zb, zt), np.int32), np.asarray(masks, np.int32), cells
     )
 
 
@@ -152,16 +146,16 @@ def build_mstep_plan(
     # additional cells, while source columns already exclude their halo.
     from scipy.ndimage import maximum_filter
 
-    shape = geometry.shape
-    nz, ny, nx = shape
+    nz, ny, nx = shape = geometry.shape
+    plane = ny * nx
     zb, zt = map(int, geometry.bounds)
     masks = geometry.core_masks
     nq_y, nq_x = masks.shape[0] * 2, masks.shape[1] * 2
     # Split the four quadrant bits into their physical 2x2 arrangement.
-    bits = np.array([[1, 2], [4, 8]], dtype=masks.dtype)
-    quadrants = masks[:, None, :, None] & bits[:, None, :]
-    core = quadrants.reshape(nq_y, nq_x) != 0
-    edge_xy = ~np.repeat(np.repeat(core, QUAD_Y, axis=0), QUAD_X, axis=1)[:ny, :nx]
+    edge_quads = ((masks[:, None, :, None] & _QUAD_BITS[:, None, :]) == 0).reshape(
+        nq_y, nq_x
+    )
+    edge_xy = np.repeat(np.repeat(edge_quads, QUAD_Y, axis=0), QUAD_X, axis=1)[:ny, :nx]
     first_xy = maximum_filter(edge_xy, size=3, mode="constant", cval=1)
     # DFT gathers use E,H order. Map each sample and its three negative
     # neighbours into the common volume before grouping them by plane.
@@ -173,51 +167,59 @@ def build_mstep_plan(
             coords = np.unravel_index(indices, dims)
             rows = np.ravel_multi_index(coords, shape).astype(np.int32)
             requests.append(rows)
-            for position, stride in zip(coords, (ny * nx, nx, 1), strict=True):
+            for position, stride in zip(coords, (plane, nx, 1), strict=True):
                 requests.append(rows[position > 0] - stride)
     watched = np.unique(np.concatenate(requests)) if requests else np.empty(0, np.int32)
-    watched = watched[np.logical_not(first_xy.ravel()[watched % (ny * nx)])]
-    cuts = watched.searchsorted(np.arange(nz + 1) * ny * nx)
-    slots = np.full((nz, nq_y, nq_x), -1, dtype=np.int32)
-    first, edge = [], []
-    all_xy = np.arange(ny * nx, dtype=np.int32)
+    # Full planes and the shell already supply these requests.
+    watched = watched[
+        watched.searchsorted((zb + 1) * plane) : watched.searchsorted((zt - 1) * plane)
+    ]
+    watched = watched[np.logical_not(first_xy.ravel()[watched % plane])]
+    cuts = watched.searchsorted(np.arange(nz + 1) * plane)
+    all_xy = np.arange(plane, dtype=np.int32)
+
+    # Outer planes are full. Interior planes omit exactly their owned columns.
     edge_rows = np.flatnonzero(edge_xy).astype(np.int32)
-
-    def queue(rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        y, x = np.divmod(rows, nx)
-        return rows, np.unique(y // QUAD_Y * nq_x + x // QUAD_X)
-
-    # Only planes with interior monitor requests need a custom queue.
-    full = queue(all_xy)
-    shell = queue(np.flatnonzero(first_xy).astype(np.int32))
-    slot_count = 0
+    shell_rows = np.flatnonzero(first_xy).astype(np.int32)
+    del requests, edge_xy, first_xy
+    edge = np.empty(nz * plane - geometry.core_cells, np.int32)
+    omitted = max(0, zt - zb - 2) * (plane - shell_rows.size)
+    first = np.empty(nz * plane - omitted + watched.size, np.int32)
+    # A one-cell margin touches every quadrant adjacent to an edge quadrant.
+    # Exclude storage padding but retain any partially occupied quadrant.
+    slots = np.zeros((nz, nq_y, nq_x), np.int32)
+    slots[:, : (ny + QUAD_Y - 1) // QUAD_Y, : (nx + QUAD_X - 1) // QUAD_X] = 1
+    slots[zb + 1 : zt - 1] &= np.asarray(
+        maximum_filter(edge_quads, size=3, mode="constant", cval=1), bool
+    )
+    first_start = edge_start = 0
     for z in range(nz):
-        offset = z * ny * nx
-        edge.append((edge_rows if zb <= z < zt else all_xy) + offset)
-        rows, occupied = full
-        if zb + 1 <= z < zt - 1:
-            rows, occupied = shell
-            if cuts[z] != cuts[z + 1]:
-                extra = watched[cuts[z] : cuts[z + 1]] - offset
-                rows, occupied = queue(np.union1d(rows, extra))
-        first.append(rows + offset)
-        slots[z].ravel()[occupied] = np.arange(slot_count, slot_count + occupied.size)
-        slot_count += occupied.size
+        offset = z * plane
+        boundary = edge_rows if zb <= z < zt else all_xy
+        rows = shell_rows if zb < z < zt - 1 else all_xy
+        if cuts[z] != cuts[z + 1]:
+            extra = watched[cuts[z] : cuts[z + 1]] - offset
+            y, x = np.divmod(extra, nx)
+            slots[z, y // QUAD_Y, x // QUAD_X] = 1
+            rows = np.concatenate((rows, extra))
+            rows.sort()
+        np.add(boundary, offset, out=edge[edge_start : edge_start + boundary.size])
+        np.add(rows, offset, out=first[first_start : first_start + rows.size])
+        edge_start += boundary.size
+        first_start += rows.size
+    # Number active slots in the same C order as the first-step queue.
+    missing = slots == 0
+    np.cumsum(slots, dtype=np.int32, out=slots.ravel())
+    slot_count = int(slots.flat[-1]) if slots.size else 0
+    slots -= 1
     # Missing intermediate cells map to one initialized spare quadrant. Values
     # from it may feed discarded edge calculations, never an owned result.
-    slots[slots < 0] = slot_count
+    slots[missing] = slot_count
     scratch = (slot_count + 1) * QUAD_Y * QUAD_X
     if scratch >= np.iinfo(np.int32).max:
         raise CudaBackendUnavailable("cuda_mstep scratch offsets exceed int32")
     plan = MstepPlan(
-        shape,
-        geometry.bounds,
-        masks,
-        geometry.core_cells,
-        slots,
-        np.concatenate(first),
-        np.concatenate(edge),
-        scratch,
+        shape, geometry.bounds, masks, geometry.core_cells, slots, first, edge, scratch
     )
     for array in _plan_arrays(plan):
         array.setflags(write=False)
@@ -254,8 +256,6 @@ def run_mstep(
     if nsteps < 2 or not plan.core_cells:
         # Ordinary execution has no pair workspace, including a one-step tail
         # after native chunks. Force the shared in-place program here.
-        from dataclasses import replace
-
         return rt.run_native_steps(
             state,
             replace(ctx, low_memory=True),
@@ -270,30 +270,26 @@ def run_mstep(
     if any(f.dtype != jnp.float32 for f in fields):
         raise CudaBackendUnavailable("cuda_mstep requires float32 fields")
     launch = rt._graph_io(state, ctx, coeffs)
-    state_count = len(launch.banks)
-    final = tuple(jnp.empty_like(f) for f in fields)
+    final = launch.inout(map(jnp.empty_like, fields))
     target, scratch_cells = plan.allocation
-    scratch = tuple(jnp.zeros((scratch_cells,), jnp.float32) for _ in fields)
-    launch.inout((*final, *scratch))
+    launch.inout(jnp.zeros((scratch_cells,), jnp.float32) for _ in fields)
     launch.arguments.extend(rt._source_group_arguments(groups))
     monitor_start = len(launch.banks)
     count = rt._add_monitors(
         launch, state, packed_monitors, observation_origin, observation_step_offset
     )
-    if plan_buffers is None:
-        plan_buffers = tuple(jnp.asarray(a) for a in _plan_arrays(plan))
-    launch.arguments.extend(plan_buffers)
+    buffers = (
+        map(jnp.asarray, _plan_arrays(plan)) if plan_buffers is None else plan_buffers
+    )
+    launch.arguments.extend(buffers)
     attributes = rt._mstep_attributes(
         ctx, coeffs, nsteps, count, rt._source_group_masks(groups)
     )
     outputs = launch.call(target, attributes)
-    bank = state_count if (nsteps // 2) % 2 else 0
+    bank = final.start if (nsteps // 2) % 2 else 0
+    dft = monitor_start if count else None
     return rt._finish_graph(
-        state,
-        outputs,
-        ctx.boundary.cpml.enabled,
-        monitor_start if count else None,
-        field_start=bank,
+        state, outputs, ctx.boundary.cpml.enabled, dft, field_start=bank
     )
 
 

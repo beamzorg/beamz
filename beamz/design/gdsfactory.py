@@ -23,8 +23,11 @@ from beamz.analysis import SParameterResult, s_parameters
 from beamz.const import LIGHT_SPEED, µm
 from beamz.design.gds import (
     ImportedComponent,
+    Layer,
+    _ImportView,
     _render_import,
-    _view_bounds,
+    _resolve_component,
+    _stack_source,
     import_component,
 )
 from beamz.design.grid_spec import GridSpec
@@ -35,7 +38,6 @@ from beamz.devices.modes import ModeSpec
 from beamz.devices.ports import Port
 from beamz.simulation import AutoTermination, Simulation, SimulationResults
 
-Layer = tuple[int, int]
 _EXTRUSION = ("n_core", "n_clad", "core_thickness", "clad_below", "clad_above")
 _PADDING = ("xy_padding", "z_padding", "port_overlap")
 
@@ -74,16 +76,14 @@ class Settings:
         wavelengths = tuple(map(float, self.wavelengths))
         if len(wavelengths) != 2:
             raise ValueError("wavelengths must contain exactly (start, stop).")
-        if not all(np.isfinite(value) and value > 0.0 for value in wavelengths):
+        if not all(0.0 < value < np.inf for value in wavelengths):
             raise ValueError("wavelengths must be finite and positive.")
         if wavelengths[0] >= wavelengths[1]:
             raise ValueError("wavelengths must be strictly increasing.")
         if int(self.wavelength_points) < 1:
             raise ValueError("wavelength_points must be at least one.")
-        for name in (*_EXTRUSION, "pml_thickness", "run_time"):
-            _positive(name, getattr(self, name))
-        for name in _PADDING:
-            _positive(name, getattr(self, name), allow_zero=True)
+        for name in (*_EXTRUSION, "pml_thickness", "run_time", *_PADDING):
+            _positive(name, getattr(self, name), allow_zero=name in _PADDING)
         if self.grid_spec is not None and not isinstance(self.grid_spec, GridSpec):
             raise TypeError("grid_spec must be a GridSpec or None.")
         if not isinstance(self.mode_spec, ModeSpec):
@@ -96,7 +96,7 @@ class Settings:
     def frequencies(self) -> np.ndarray:
         """Return ascending frequency samples shared by mode monitors."""
         wl = np.linspace(*self.wavelengths, self.wavelength_points, dtype=float)
-        return np.sort(LIGHT_SPEED / wl)
+        return LIGHT_SPEED / wl[::-1]
 
     @property
     def center_frequency(self) -> float:
@@ -225,7 +225,7 @@ class PreparedComponent:
         """
         port = self.ports[0].name if source_port is None else source_port
         simulation = self.simulation_for(port)
-        shape = tuple(int(value) for value in simulation.grid.shape)
+        shape = simulation.grid.shape
         cells = int(np.prod(shape))
         memory = cells * 12 * np.dtype(np.float32).itemsize
         # Six E/H fields plus common material and boundary work arrays.  This is a
@@ -275,10 +275,10 @@ class PreparedComponent:
             source_names = tuple(map(str, excitations))
         if not source_names:
             raise ValueError("excitations must select at least one source port.")
-        if len(set(source_names)) != len(source_names):
+        selected = set(source_names)
+        if len(selected) != len(source_names):
             raise ValueError("excitations must not contain duplicate port names.")
-        unknown = sorted(set(source_names).difference(order))
-        if unknown:
+        if unknown := sorted(selected.difference(order)):
             raise ValueError(f"excitations contains unknown port(s): {unknown}.")
 
         native_results, extracted, combined = {}, {}, {}
@@ -361,7 +361,7 @@ class ComponentSimulationResults:
             _, ax = plt.subplots()
         wavelength_um = LIGHT_SPEED / self.sparameters.frequencies / µm
         for (output, source), values in self.sparameters.s_matrix.items():
-            magnitude = np.abs(np.asarray(values))
+            magnitude = np.abs(values)
             data = 20.0 * np.log10(np.maximum(magnitude, 1e-15)) if db else magnitude
             ax.plot(wavelength_um, data, label=f"S{output},{source}")
         ax.set_xlabel("Wavelength (um)")
@@ -380,9 +380,7 @@ class ComponentSimulationResults:
         for (output, source), values in matrix.items():
             reverse = matrix.get((source, output))
             if reverse is not None and source <= output:
-                residuals[(output, source)] = float(
-                    np.max(np.abs(np.asarray(values) - np.asarray(reverse)))
-                )
+                residuals[(output, source)] = float(np.max(np.abs(values - reverse)))
         return MappingProxyType(
             {
                 "pairwise_max_abs_error": MappingProxyType(residuals),
@@ -400,7 +398,7 @@ class ComponentSimulationResults:
             for port in self.setup.ports:
                 coefficient = self.sparameters.s_matrix.get((port.name, source))
                 if coefficient is not None:
-                    total += np.abs(np.asarray(coefficient)) ** 2
+                    total += np.abs(coefficient) ** 2
             total.setflags(write=False)
             values[source] = total
         return MappingProxyType(values)
@@ -432,46 +430,48 @@ def prepare(
     resolved = Settings() if settings is None else settings
     if not isinstance(resolved, Settings):
         raise TypeError("settings must be beamz.design.gdsfactory.Settings or None.")
-    view = {name: getattr(resolved, name) for name in _PADDING}
-    view["extend_ports"] = True
-    if isinstance(component, ImportedComponent):
-        sources = (layer_stack, material_map, component_settings)
-        if any(value is not None for value in sources) or fill_levels or port_levels:
-            raise ValueError(
-                "ImportedComponent already resolves geometry; do not pass import options to prepare."
-            )
-        imported = component
-    else:
-        # Simple core/cladding extrusion can include the port extensions on
-        # first import. Process stacks also check port bounds before padding.
+    if layer_stack is None and not isinstance(component, ImportedComponent):
         imported = import_component(
             component,
             layer=resolved.layer,
             settings=component_settings,
-            layer_stack=layer_stack,
             material_map=material_map,
             bounds=bounds,
             fill_levels=fill_levels,
             port_levels=port_levels,
-            **{name: getattr(resolved, name) for name in _EXTRUSION},
-            **(view if layer_stack is None else {}),
+            extend_ports=True,
+            **{name: getattr(resolved, name) for name in (*_EXTRUSION, *_PADDING)},
         )
-    if isinstance(component, ImportedComponent) or layer_stack is not None:
-        source = imported._source
-        if source is None or imported.design is not source.design:
-            raise ValueError(
-                "Imported geometry was edited or has no cached source; use a native Simulation."
+    else:
+        if isinstance(component, ImportedComponent):
+            sources = (layer_stack, material_map, component_settings)
+            if any(v is not None for v in sources) or fill_levels or port_levels:
+                raise ValueError(
+                    "ImportedComponent already resolves geometry; "
+                    "do not pass import options to prepare."
+                )
+            source = component._source
+            if source is None or component.design is not source.design:
+                raise ValueError(
+                    "Imported geometry was edited or has no cached source; "
+                    "use a native Simulation."
+                )
+            name, render = component.component_name, source.render
+            if bounds is None:
+                bounds = source.bounds
+        else:
+            raw = _resolve_component(component, component_settings)
+            name = str(raw.name)
+            render = _stack_source(
+                raw, layer_stack, material_map, fill_levels, port_levels
             )
-        imported = _render_import(
-            source.render,
-            imported.component_name,
-            bounds=_view_bounds(
-                source.bounds if bounds is None else bounds,
-                resolved.xy_padding,
-                resolved.z_padding,
-            ),
-            **view,
+        view = _ImportView(
+            bounds,
+            (resolved.xy_padding, resolved.z_padding),
+            resolved.port_overlap,
+            validate_source=layer_stack is not None,
         )
+        imported = _render_import(render, name, view, extend_ports=True)
     if not imported.ports:
         raise ValueError("GDSFactory component has no optical ports to simulate.")
     ports = tuple(p.updated_copy(mode_spec=resolved.mode_spec) for p in imported.ports)

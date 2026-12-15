@@ -47,8 +47,8 @@ def _layout(cpml: bool = True) -> _Layout:
     count = monitor + abi.MONITOR_INPUT_COUNT + abi.MSTEP_PLAN_BUFFER_COUNT
     electric = abi.CPML_E_INPUT_OFFSET if cpml else 2 * abi.FIELD_COUNT
     metrics = (abi.CPML_H_METRIC_OFFSET, abi.CPML_E_METRIC_OFFSET) if cpml else (18,21)
-    indices = {**dict(zip(_FIELDS, range(abi.FIELD_COUNT), strict=True)),
-        **{f"{p}_psi_{i}":o+i for p,o in (("h",abi.CPML_H_PSI_INPUT_OFFSET),("e",abi.CPML_E_PSI_INPUT_OFFSET)) for i in range(abi.CPML_TERM_COUNT) if cpml},
+    psi = {f"{p}_psi_{i}":o+i for p,o in (("h",abi.CPML_H_PSI_INPUT_OFFSET),("e",abi.CPML_E_PSI_INPUT_OFFSET)) for i in range(abi.CPML_TERM_COUNT) if cpml}
+    indices = {**dict(zip(_FIELDS, range(abi.FIELD_COUNT), strict=True)), **psi,
         **{f"e_{kind}_{axis}":electric+k*3+i for k,kind in enumerate(("decay","source")) for i,axis in enumerate("xyz")},
         **{f"{p}_metric_{axis}":o+i for p,o in zip(("h","e"),metrics,strict=True) for i,axis in enumerate("zyx")},
         **{f"source_{p}_{axis}_coefficients":source+(k*3+i)*abi.SOURCE_GROUP_BUFFER_COUNT for k,p in enumerate(_PHASES) for i,axis in enumerate("xyz")},
@@ -57,9 +57,7 @@ def _layout(cpml: bool = True) -> _Layout:
         **{n:monitor+i for n,i in (("monitor_frequencies",abi.MONITOR_FREQUENCIES_INPUT),("time",abi.MONITOR_TIME_INPUT),("current_step",abi.MONITOR_CURRENT_STEP_INPUT),("elapsed_steps",abi.MONITOR_ELAPSED_STEPS_INPUT))},
         "e_term_metadata":electric+abi.FIELD_COUNT, "workspace_hx":graph, "workspace_psi_0":graph+abi.FIELD_COUNT}
     deferred = frozenset((*range(graph,source), *range(monitor+abi.MONITOR_INPUT_COUNT,count)))
-    physical = (*_FIELDS, *(f"{phase}_psi_{index}" for phase in ("h", "e")
-                            for index in range(abi.CPML_TERM_COUNT) if cpml))
-    outputs = MappingProxyType({**dict(zip(physical, range(state), strict=True)),
+    outputs = MappingProxyType({**dict(zip((*_FIELDS, *psi), range(state), strict=True)),
         **{n:state+2*abi.FIELD_COUNT+i for i,n in enumerate(_DFT)}})
     zeroable = deferred | frozenset(indices[name] for name in outputs)
     return _Layout(source,monitor,count,state+2*abi.FIELD_COUNT+2*len(_DFT),MappingProxyType(indices),outputs,deferred,zeroable)

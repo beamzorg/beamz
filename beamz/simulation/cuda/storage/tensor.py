@@ -3,28 +3,20 @@
 import jax.numpy as jnp
 
 from beamz.const import EPS_0
-from beamz.simulation.compile.arrays.tensor_regions import TensorRegion
+from beamz.lattice import component_shape_3d as _component_shape_3d
+from beamz.simulation.compile.arrays.tensor_regions import TensorRegion, _cell_support
+from beamz.simulation.cuda.storage.material_blocks import _with_electric
 
 
 def coefficients(ctx, coeffs):
     """Form the true inverse-diagonal update once per compiled invocation."""
     scale = jnp.float32(ctx.dt) / jnp.float32(EPS_0)
+    scaled = tuple(scale * getattr(coeffs, f"e_inverse_diagonal_{a}") for a in "xyz")
+    # Block headers stay in the source slots and address the scaled decay pool.
     if coeffs.e_source_x.ndim == 2 and coeffs.e_source_x.dtype == jnp.int32:
-        return coeffs._replace(
-            **{
-                f"e_decay_{c}": scale * getattr(coeffs, f"e_inverse_diagonal_{c}")
-                for c in "xyz"
-            }
-        )
-    return coeffs._replace(
-        **{
-            f"e_{kind}_{c}": jnp.float32(1)
-            if kind == "decay"
-            else scale * getattr(coeffs, f"e_inverse_diagonal_{c}")
-            for c in "xyz"
-            for kind in ("decay", "source")
-        }
-    )
+        headers = (coeffs.e_source_x, coeffs.e_source_y, coeffs.e_source_z)
+        return _with_electric(coeffs, scaled, headers)
+    return _with_electric(coeffs, tuple(jnp.float32(1) for _ in scaled), scaled)
 
 
 def payload(ctx, coeffs, *, scratch_factory=jnp.empty):
@@ -32,19 +24,9 @@ def payload(ctx, coeffs, *, scratch_factory=jnp.empty):
         raise ValueError("Full-tensor CUDA autodiff requires backend='jax'.")
     cross = coeffs.e_inverse_offdiagonal
     if isinstance(cross, TensorRegion):
-        outer = tuple(
-            (max(0, lo - 1), min(n, hi + 1))
-            for (lo, hi), n in zip(cross.bounds, cross.node_shape, strict=True)
-        )
-        values = jnp.pad(
-            cross.values,
-            tuple(
-                (lo - start, stop - hi)
-                for (lo, hi), (start, stop) in zip(cross.bounds, outer, strict=True)
-            )
-            + ((0, 0),),
-        )
-        origin = tuple(lo for lo, _ in outer)
+        cells, padding = _cell_support(cross.bounds, cross.node_shape)
+        values = jnp.pad(cross.values, (*padding, (0, 0)))
+        origin = tuple(cell.start for cell in cells)
     else:
         values, origin = cross, (0, 0, 0)
     widths = tuple(
@@ -53,12 +35,10 @@ def payload(ctx, coeffs, *, scratch_factory=jnp.empty):
         else jnp.reciprocal(getattr(ctx.metrics, "e_to_h_" + axis))
         for axis in "zyx"
     )
+    shape = tuple(size - 1 for size in values.shape[:3])
     scratch = tuple(
-        scratch_factory(
-            tuple(n - int(a == 2 - c) for a, n in enumerate(values.shape[:3])),
-            dtype=jnp.float32,
-        )
-        for c in range(3)
+        scratch_factory(_component_shape_3d(name, shape), dtype=jnp.float32)
+        for name in ("Ex", "Ey", "Ez")
     )
     return (values, jnp.asarray(origin, jnp.int32), *widths, *scratch)
 

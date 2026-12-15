@@ -74,9 +74,7 @@ def _simulation_grid_view(simulation: Any, materials: Any = None) -> Any:
 
 def _resolve_solver_direction(axis: str, direction=None) -> str:
     axis = str(axis).lower()
-    if direction is None:
-        return f"-{axis}"
-    direction_str = str(direction).lower()
+    direction_str = "-" if direction is None else str(direction).lower()
     if direction_str in {"+", "-"}:
         return f"{direction_str}{axis}"
     if direction_str not in SIGNED_AXES:
@@ -96,9 +94,7 @@ def _preview_port(plane, spec, direction, offset):
     axis, center, spans = plane_axis_and_spans(plane)
     signed = _resolve_solver_direction(axis, direction)
     return SimpleNamespace(
-        center=tuple(
-            value + delta for value, delta in zip(center, offset, strict=True)
-        ),
+        center=tuple(c + o for c, o in zip(center, offset, strict=True)),
         size=plane.size,
         mode_spec=spec,
         direction=signed[0],
@@ -116,6 +112,11 @@ def _public_edges(axes, edges, offset):
         np.asarray(values, float) - float(offset["xyz".index(axis)])
         for axis, values in zip(axes, edges, strict=True)
     )
+
+
+def _solver_grid(grid):
+    """Use the same solver-local frame as compilation for translated grids."""
+    return grid.translated(tuple(-v for v in grid.origin))
 
 
 @dataclass(frozen=True)
@@ -142,17 +143,16 @@ def mode_plane_context(*, simulation, plane) -> ModePlaneContext:
             "the solved mode would not match lossy FDTD propagation."
         )
     eps = np.asarray(grid.permittivity)
-    axis, center, _spans = plane_axis_and_spans(plane)
+    axis, position, _ = plane_axis_and_spans(plane)
     offset = getattr(simulation, "coordinate_offset", (0.0, 0.0, 0.0))
-    center = tuple(c + o for c, o in zip(center, offset, strict=True))
-    if len(center) != 3:
-        raise ValueError(f"Mode-plane centers require three coordinates: {center!r}")
+    x, y, z = (c + o for c, o in zip(position, offset, strict=True))
+    center = x, y, z
     axis_index = "zyx".index(axis)
     normal = center["xyz".index(axis)]
     geometry = getattr(grid, "grid", None)
     if geometry is None:
         nearest = round(normal / simulation.resolution)
-        grid_index = int(np.clip(nearest, 0, eps.shape[axis_index] - 1))
+        grid_index = min(max(nearest, 0), eps.shape[axis_index] - 1)
     else:
         grid_index = int(np.argmin(np.abs(np.asarray(geometry.centers(axis)) - normal)))
     eps_profile_full = np.moveaxis(eps, axis_index, 0)[grid_index]
@@ -180,7 +180,7 @@ def mode_plane_context(*, simulation, plane) -> ModePlaneContext:
     return ModePlaneContext(
         eps=eps,
         axis=axis,
-        center=(center[0], center[1], center[2]),
+        center=center,
         axis_index=axis_index,
         grid_index=grid_index,
         eps_profile_full=eps_profile_full,
@@ -235,16 +235,13 @@ def solve_mode_plane(
 
     fields = getattr(simulation, "fields", None)
     materials = getattr(fields, "material_grid", None)
-    window_grid = (
-        getattr(simulation, "_mode_window_grid", None) if materials is None else None
-    )
-    if (
-        materials is None
-        and window_grid is None
-        and hasattr(simulation, "_material_grid")
-    ):
-        materials = simulation._material_grid()
-    if window_grid is not None or (materials is not None and len(materials.shape) == 3):
+    window_grid = None
+    if materials is None:
+        window_grid = getattr(simulation, "_mode_window_grid", None)
+        if window_grid is None and hasattr(simulation, "_material_grid"):
+            materials = simulation._material_grid()
+    ndim = len(materials.shape) if materials is not None else None
+    if window_grid is not None or ndim == 3:
         from .tensor_preview import solve_tensor_mode_plane
 
         return solve_tensor_mode_plane(
@@ -262,15 +259,13 @@ def solve_mode_plane(
     offset = getattr(simulation, "coordinate_offset", (0.0, 0.0, 0.0))
     resolution = float(simulation.resolution)
     diagnostics: tuple[dict, ...] = tuple({} for _ in frequencies)
-    if (materials is not None and len(materials.shape) == 2) or (
-        fields is not None and np.ndim(fields.permittivity) == 2
-    ):
+    if ndim == 2 or (fields is not None and np.ndim(fields.permittivity) == 2):
         grid_view = _simulation_grid_view(simulation, materials)
         port = _preview_port(plane, spec, direction, offset)
         axis, signed = port.axis, port.signed_direction
         geometry = getattr(grid_view, "grid", None)
         if geometry is not None:
-            geometry = geometry.translated(tuple(-v for v in geometry.origin))
+            geometry = _solver_grid(geometry)
         if any_nonzero(grid_view.conductivity):
             raise ValueError("2D mode previews require lossless materials")
         polarization = spec.polarization or getattr(grid_view, "polarization", None)
@@ -287,24 +282,16 @@ def solve_mode_plane(
         region = mode_plane_context(simulation=simulation, plane=plane)
         axis, axes, crop = region.axis, region.transverse_axes, region.crop_slices
         signed = _resolve_solver_direction(axis, direction)
-        full = region.diagonal_permittivity.get("xx", region.eps_profile_full)
+        epsilon, mu = region.diagonal_permittivity, region.diagonal_permeability
+        full = epsilon.get("xx", region.eps_profile_full)
         profile = full[crop]
-        center_x, center_y, center_z = (
-            c - float(delta) for c, delta in zip(region.center, offset, strict=True)
-        )
-        public_center = center_x, center_y, center_z
+        x, y, z = (c - float(d) for c, d in zip(region.center, offset, strict=True))
+        public_center = x, y, z
         edges = region.profile_edges
         mirror = tuple(region.center["xyz".index(a)] for a in axes)
         # Diagonal component profiles are frequency independent.
-        diagonal = {
-            prefix + pair: values[crop]
-            for prefix, tensor in (
-                ("eps_", region.diagonal_permittivity),
-                ("mu_", region.diagonal_permeability),
-            )
-            for pair, values in tensor.items()
-            if prefix + pair != "eps_xx"
-        }
+        diagonal = {"eps_" + k: v[crop] for k, v in epsilon.items() if k != "xx"}
+        diagonal.update({"mu_" + k: v[crop] for k, v in mu.items()})
         raw = line.profile_solver(
             solve_modes, spec, resolution, cast(SignedAxis, signed), spec.polarization
         )
@@ -315,7 +302,7 @@ def solve_mode_plane(
                 eps=profile,
                 omega=2 * np.pi * frequency,
                 m=spec.num_modes,
-                grid_edges=region.profile_edges,
+                grid_edges=edges,
                 mirror_center=mirror,
                 diagnostics=diagnostics,
                 **diagonal,

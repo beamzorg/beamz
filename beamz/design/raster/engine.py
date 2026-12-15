@@ -108,13 +108,13 @@ class CompiledScene:
         options = RasterOptions() if options is None else options
         if not isinstance(options, RasterOptions):
             raise TypeError("options must be RasterOptions.")
-        metals = (
-            staircase_materials(self._scene, options)
-            if _staircase_materials is None
-            else _staircase_materials
-        )
+        metals = _staircase_materials
+        if metals is None:
+            metals = staircase_materials(self._scene, options)
+        edges = grid.edges
+        smoothing = options.smoothing
         components = options.components
-        if _for_solver and options.smoothing == "farjadpour_diagonal":
+        if _for_solver and smoothing == "farjadpour_diagonal":
             # The physical solver consumes one diagonal per Yee support and all
             # cell-centered tensor components. The standalone raster retains both.
             components = "solver_diagonal_" + components
@@ -126,25 +126,21 @@ class CompiledScene:
                 return RasterResult._from_cache(
                     cache_path,
                     scene_hash=self.hash,
-                    grid_edges=grid.edges,
-                    smoothing=options.smoothing,
+                    grid_edges=edges,
+                    smoothing=smoothing,
                 )
             except (EOFError, KeyError, OSError, ValueError, zipfile.BadZipFile):
                 cache_path.unlink(missing_ok=True)
 
         native = self._native.rasterize(
-            tuple(edges.tolist() for edges in grid.edges),
+            tuple(axis.tolist() for axis in edges),
             options.quality,
-            options.smoothing,
+            smoothing,
             components,
             metals,
             tuple(axis in options.periodic_axes for axis in "xyz"),
         )
-        result = RasterResult(
-            native,
-            grid_edges=grid.edges,
-            smoothing=options.smoothing,
-        )
+        result = RasterResult(native, grid_edges=edges, smoothing=smoothing)
         if cache_path is not None:
             temporary = cache_path.with_name(
                 f".{cache_path.name}.{os.getpid()}.{uuid.uuid4().hex}.npz"
@@ -170,18 +166,14 @@ class CompiledScene:
         digest.update(self.hash.encode())
         for edges in grid.edges:
             digest.update(edges.tobytes())
-        digest.update(
-            json.dumps(
-                {
-                    "schema": _CACHE_SCHEMA_VERSION,
-                    "engine": _ENGINE_VERSION,
-                    **asdict(options),
-                    "components": components,
-                    "staircase_materials": metals,
-                },
-                sort_keys=True,
-            ).encode()
+        identity = asdict(options)
+        identity.update(
+            schema=_CACHE_SCHEMA_VERSION,
+            engine=_ENGINE_VERSION,
+            components=components,
+            staircase_materials=metals,
         )
+        digest.update(json.dumps(identity, sort_keys=True).encode())
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
         return directory / f"{digest.hexdigest()}.npz"

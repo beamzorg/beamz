@@ -69,15 +69,14 @@ def _periodic_copies(interface, shape, periodic_axes, geometry):
     weights = np.asarray(interface.normal_squared)
     cells = geometry.shape_zyx[-len(shape) :] if periodic_axes else ()
     for axis, low, high in _seam_widths(shape, cells, periodic_axes, geometry):
-        coordinates = np.array(np.unravel_index(indices, shape))
+        coordinates = np.unravel_index(indices, shape)
         first = coordinates[axis] == 0
-        last = coordinates[axis] == shape[axis] - 1
-        seam = first | last
+        seam = first | (coordinates[axis] == shape[axis] - 1)
         if not np.any(seam):
             continue
         factors = np.where(first, low, high) / (low + high)
         weights = weights * np.where(seam, factors, 1)
-        mirrors = coordinates[:, seam].copy()
+        mirrors = [positions[seam] for positions in coordinates]
         mirrors[axis] = shape[axis] - 1 - mirrors[axis]
         indices = np.r_[indices, np.ravel_multi_index(mirrors, shape)]
         fractions = np.concatenate((fractions, fractions[:, seam]), axis=1)
@@ -88,7 +87,6 @@ def _periodic_copies(interface, shape, periodic_axes, geometry):
 def compile_interfaces(grid, dt, periodic_axes, *, complex_fields=False):
     plans = []
     for interface in grid.material_grid.dispersion_interfaces:
-        component = interface.component.lower()
         shape = grid.component_shapes[interface.component]
         indices, fractions, weights = _periodic_copies(
             interface, shape, periodic_axes, grid.geometry
@@ -103,16 +101,17 @@ def compile_interfaces(grid, dt, periodic_axes, *, complex_fields=False):
                 a[part], b[part] = _trapezoid(poles, dt)
         epsilon = np.array([medium.permittivity for medium in media], float)[:, None]
         a, b, response = _pole_coefficients(a, b, 1, complex_fields)
-        if np.any(epsilon + response <= 0):
+        epsilon_step = epsilon + response
+        if np.any(epsilon_step <= 0):
             raise ValueError(
                 "Dispersive interface has a nonpositive constituent step denominator."
             )
         harmonic_inf = 1 / np.sum(fractions / epsilon, axis=0)
-        harmonic_step = 1 / np.sum(fractions / (epsilon + response), axis=0)
+        harmonic_step = 1 / np.sum(fractions / epsilon_step, axis=0)
         delta = weights * (harmonic_step - harmonic_inf)
         plans.append(
             InterfacePlan(
-                component=component,
+                component=interface.component.lower(),
                 indices=jnp.asarray(indices, dtype=jnp.int32),
                 fractions=_as_material(fractions),
                 weight=_as_material(weights),

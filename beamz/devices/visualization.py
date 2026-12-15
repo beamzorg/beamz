@@ -24,30 +24,16 @@ class DeviceVisualSpec:
 def visual_spec_from_device(device: object) -> DeviceVisualSpec | None:
     """Return the built-in plot description for a canonical device spec."""
     from beamz.devices.monitors.monitors import _Monitor
-    from beamz.devices.sources.specs import (
-        GaussianBeamSource,
-        GaussianSource,
-        ModeSource,
-    )
+    from beamz.devices.sources import specs
 
-    if isinstance(device, GaussianSource):
+    if isinstance(device, specs.GaussianSource):
         return DeviceVisualSpec(
-            "source",
-            _center_tuple(device.position),
-            (float(device.width),) * 2,
-            style={"shape": "circle"},
+            "source", device.position, (device.width,) * 2, style={"shape": "circle"}
         )
-    if isinstance(device, (ModeSource, GaussianBeamSource)):
-        direction = (
-            device.signed_direction
-            if isinstance(device, ModeSource)
-            else device.direction
-        )
+    if isinstance(device, (specs.ModeSource, specs.GaussianBeamSource)):
+        direction = str(getattr(device, "signed_direction", device.direction)).lower()
         return DeviceVisualSpec(
-            "source",
-            _center_tuple(device.center),
-            _size_tuple(device.size),
-            str(direction).lower(),
+            "source", device.center, _size_tuple(device.size), direction
         )
     if not isinstance(device, _Monitor):
         return None
@@ -61,6 +47,7 @@ def visual_spec_from_device(device: object) -> DeviceVisualSpec | None:
             str(device.plane_normal).lower() or None,
             device.name,
         )
+    # Keep the endpoint arithmetic, including rounding and the zero normal span.
     start, end = _center_tuple(start), _center_tuple(end)
     return DeviceVisualSpec(
         "monitor-line",

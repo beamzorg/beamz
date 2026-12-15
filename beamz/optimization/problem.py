@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from functools import partial
 from typing import cast
 
 import jax
@@ -35,11 +36,12 @@ from beamz.simulation.execute.gradients.coefficients import (
 from beamz.simulation.execute.sharding import placement as sharding
 from beamz.simulation.execute.sharding.gradients import place_parameter
 
-from ._validation import check_density, step_count
+from ._validation import _readonly_array, check_density, step_count
 from .objectives import ModePower, WeightedObjective
+from .objectives import SoftMinModePower as _SoftMinModePower
 from .polygonize import density_to_polygons
 from .result import TopologyResult, _checkpoint_fingerprint, load_result
-from .topology import TopologySpec, _readonly_array
+from .topology import TopologySpec
 from .topology import TopologyState as TopologyState
 
 
@@ -106,7 +108,7 @@ class TopologyProblem:
         self.adjoint_source_grouping = adjoint_source_grouping
         self.gradient_backend = gradient_backend
         self.backend = backend
-        self.adjoint_decay_tolerance = float(adjoint_decay_tolerance)
+        self.adjoint_decay_tolerance = float(tolerance)
         self.simulation = simulation
         self.topology = topology
         self.objective = objective
@@ -149,25 +151,23 @@ class TopologyProblem:
         )
         self._distributed = program.sharding.layout.enabled
         self._validate()
-        self._transform_options = topology._transform_options
         scan = self._prepare_scan(float(simulation.time[0]))
-        self._mask = cast(jax.Array, self._transform_options["mask"])
-        self._binding_results = empty_results = _run_results(
-            simulation,
-            program,
-            self._initial,
-            steps=0,
-            runtime_s=None,
-            completed_steps=None,
-            store_full_materials=False,
+        # Built-in objectives bind coordinates and materials, never field samples.
+        # Let custom binders inspect the complete initial state as before.
+        builtin = (ModePower, _SoftMinModePower, WeightedObjective)
+        custom = objective is not None and any(
+            type(term) not in builtin for term in (objective, *terms)
+        )
+        self._binding_results = results = _run_results(
+            simulation, program, self._initial if custom else None
         )
         cache = {}
         reduce_objective = (
-            objective.bind(empty_results, program, cache)
+            objective.bind(results, program, cache)
             if objective is not None
             else lambda _: jnp.asarray(0.0)
         )
-        spectra = [term.bind_spectrum(empty_results, program, cache) for term in terms]
+        spectra = [term.bind_spectrum(results, program, cache) for term in terms]
 
         def simulate(density, beta):
             design = self._design
@@ -205,11 +205,12 @@ class TopologyProblem:
         self.fingerprint = self._fingerprint()
 
     def _prepare_scan(self, t0):
-        program, options = self.program, self._transform_options
+        program = self.program
         needs_ad = self._distributed or self.backend == "cuda"
         build = build_differentiable_scan if needs_ad else build_scan
         scan = build(program, checkpoint_interval=self.checkpoint_interval)
         self._initial = _initial_state(program, t0)
+        options = self.topology._transform_options
         if self._distributed:
             # Place the immutable masks once. Sharded runs never stage the whole
             # design on the default accelerator before distributing it.
@@ -219,7 +220,10 @@ class TopologyProblem:
                     options[name] = place_parameter(program, options[name])
         else:
             options["mask"] = jnp.asarray(options["mask"])
-            self._base_eps = jnp.asarray(program.grid.material_grid.permittivity)
+            if self._design is None:
+                self._base_eps = jnp.asarray(program.grid.material_grid.permittivity)
+        self._transform_options = options
+        self._mask = cast(jax.Array, options["mask"])
         return scan
 
     def _coefficients(self, density, beta):
@@ -251,16 +255,14 @@ class TopologyProblem:
         """
         from .data import bind_modal_data
 
-        names = (
-            tuple(monitor_names)
-            if monitor_names is not None
-            else tuple(
+        if monitor_names is None:
+            monitor_names = (
                 m.name for m in self.simulation.monitors if isinstance(m, ModeMonitor)
             )
-        )
-        if not names or len(set(names)) != len(names):
-            raise ValueError("monitor_names must be nonempty and unique.")
+        names = tuple(monitor_names)
         if names not in self._modal_data_bindings:
+            if not names or len(set(names)) != len(names):
+                raise ValueError("monitor_names must be nonempty and unique.")
             with jax.ensure_compile_time_eval():
                 self._modal_data_bindings[names] = bind_modal_data(
                     self._binding_results, self.program, names
@@ -273,12 +275,11 @@ class TopologyProblem:
             # The low-level problem plans frequencies from its objective. A
             # data-returning caller must not silently access unplanned outputs.
             available = self._spectral_adjoint.frequencies
-            for name in names:
-                mon = next(m for m in self.program.monitors if m.name == name)
-                if not np.isin(np.asarray(mon.freq_hz), available).all():
-                    raise ValueError(
-                        "Requested monitor frequencies are not included in this adjoint problem's objective."
-                    )
+            requested = (m for m in self.program.monitors if m.name in names)
+            if not all(np.isin(m.freq_hz, available).all() for m in requested):
+                raise ValueError(
+                    "Requested monitor frequencies are not included in this adjoint problem's objective."
+                )
             state = self._spectral_adjoint._monitor_state(values, beta)
         return self._modal_data_bindings[names](state)
 
@@ -301,7 +302,8 @@ class TopologyProblem:
             raise ValueError("TopologyProblem supports 2D xy or 3D simulations.")
         if grid.geometry.metric_kind_for(axes) != "isotropic_uniform":
             raise ValueError("TopologyProblem requires a uniform grid.")
-        if sim.design != spec.design:
+        design = sim.design
+        if design != spec.design:
             raise ValueError(
                 "TopologySpec.design must match the base simulation design."
             )
@@ -309,15 +311,12 @@ class TopologyProblem:
             raise ValueError(
                 "TopologyProblem currently requires design-rasterized materials."
             )
-        materials = [
-            sim.design.background,
-            *(s.material for s in sim.design.structures),
-        ]
+        materials = (design.background, *(s.material for s in design.structures))
         if any(
             not isinstance(m, Material) or np.ndim(m.permittivity) for m in materials
         ):
             raise ValueError("TopologyProblem requires scalar Material permittivity.")
-        if mask.shape != media.shape or not np.any(mask):
+        if mask.shape != media.shape or not mask.any():
             raise ValueError(
                 "Topology mask must be nonempty and match the simulation material grid."
             )
@@ -425,34 +424,32 @@ class TopologyProblem:
                 "gradient_backend='adjoint' does not support tensor permeability or "
                 "tensor-pole media; use the default differentiable scan."
             )
-        mask = np.asarray(mask, dtype=bool)
         # The design media's own regions are rebuilt from the density each run.
         fixed = (
             plan.electric_regions
             if design is None
-            else (
-                region
-                for region, owner in design._electric_regions(program)
-                if owner is None
-            )
+            else (r for r, owner in design._electric_regions(program) if owner is None)
         )
-        for region in (*fixed, *plan.magnetic_regions, plan.magnetic):
-            if region is not None and np.any(mask[region.box.cell_slices]):
-                raise ValueError(
-                    "TopologyProblem design regions must not overlap tensor permeability "
-                    "or tensor-pole media (including their two-cell coupling halo)."
-                )
+        if any(
+            region is not None and mask[region.box.cell_slices].any()
+            for region in (*fixed, *plan.magnetic_regions, plan.magnetic)
+        ):
+            raise ValueError(
+                "TopologyProblem design regions must not overlap tensor permeability "
+                "or tensor-pole media (including their two-cell coupling halo)."
+            )
 
     def _validate_clearance(self) -> None:
         sim = self.simulation
         # A fixed source or modal basis is valid only if its entire transverse
         # material slice is outside the design, with a two-cell sampling margin.
         mask = self.topology.region_mask
-        if any(np.take(mask, [0, -1], axis=i).any() for i in range(mask.ndim)):
+        planes = [np.moveaxis(mask, -1 - i, 0) for i in range(mask.ndim)]
+        if any(cells[0].any() or cells[-1].any() for cells in planes):
             raise ValueError("The design region must stay inside the domain boundary.")
         pml = self.program.grid.pml_data
-        planes = [m for m in sim.monitors if isinstance(m, ModeMonitor)]
-        for device in (*sim.sources, *planes):
+        monitors = (m for m in sim.monitors if isinstance(m, ModeMonitor))
+        for device in (*sim.sources, *monitors):
             if isinstance(device, GaussianBeamSource):
                 axis = "xyz".index(device.direction[-1])
                 clearance = max(2, device.max_shift + 1)
@@ -464,39 +461,48 @@ class TopologyProblem:
                     "Optimization mode planes must be normal to an active grid axis."
                 )
             position = float(device.center[axis]) / sim.resolution
+            index = round(position)
             sigma = None if pml is None else pml.get("sigma_" + "xyz"[axis])
             if sigma is not None:
                 profile = np.moveaxis(np.asarray(sigma), -1 - axis, 0)
-                index = round(position)
                 if 0 <= index < len(profile) and np.max(profile[index]) > 0:
                     raise ValueError(
                         "Keep source and mode-monitor planes outside the absorber along their normal axis."
                     )
-            # Inspect only the slab in range of this plane. Extracting a dense
-            # coordinate list scales with the occupied volume of the design.
-            cells = np.moveaxis(mask, -1 - axis, 0)
-            nearby = np.flatnonzero(
-                np.abs(np.arange(len(cells)) - position) <= clearance
-            )
-            if nearby.size and cells[nearby[0] : nearby[-1] + 1].any():
+            # Trim the outer cells by their actual distance. Rounding
+            # position +/- clearance first changes near-integer decisions.
+            lo, hi = index - clearance, index + clearance
+            start = max(0, lo + int(position - lo > clearance))
+            stop = max(0, hi + int(hi - position <= clearance))
+            if planes[axis][start:stop].any():
                 label = "two" if clearance == 2 else str(clearance)
                 raise ValueError(
                     f"Keep the design at least {label} cells away from source and mode-monitor planes."
                 )
         if pml is not None:
-            if "mask" in pml:
-                absorber = np.asarray(pml["mask"])
-            else:
-                x, y, z = (np.asarray(pml["sigma_" + a]) > 0 for a in "xyz")
-                absorber = x | y | z
-            if absorber.shape != mask.shape:
+            profiles = (
+                (np.asarray(pml["mask"]),)
+                if "mask" in pml
+                else tuple(np.asarray(pml["sigma_" + a]) > 0 for a in "xyz")
+            )
+            if np.broadcast_shapes(*(p.shape for p in profiles)) != mask.shape:
                 raise ValueError("Unsupported absorber mask for topology optimization.")
-            if np.any(absorber & mask):
-                raise ValueError("The design region must not overlap the absorber.")
+            for profile in profiles:
+                # Project the design onto each profile instead of broadcasting
+                # three 1D CPML profiles into a dense volume.
+                axes = tuple(
+                    i for i, n in enumerate(profile.shape, -profile.ndim) if n == 1
+                )
+                occupied = mask.any(axis=axes, keepdims=True) if axes else mask
+                if np.any(profile & occupied):
+                    raise ValueError("The design region must not overlap the absorber.")
 
     def _physical_density(self, density, beta):
-        selected = jnp.where(self._mask, density, 0.0)
-        return self.topology._transform(selected, beta, options=self._transform_options)
+        # Only a spatial filter can carry exterior samples across the mask.
+        # The transform itself always masks the filtered output.
+        if self.topology.filter_radius_cells:
+            density = jnp.where(self._mask, density, 0.0)
+        return self.topology._transform(density, beta, options=self._transform_options)
 
     def _permittivity(self, density, beta):
         physical = self._physical_density(density, beta)
@@ -614,12 +620,11 @@ class TopologyProblem:
 
         if steps is not None and num_steps is not None:
             raise ValueError("Supply steps or num_steps, not both.")
-        horizon = num_steps if steps is None else steps
-        num_steps = step_count(horizon, "num_steps", minimum=1)
-        limit = (
-            num_steps if stop_after is None else step_count(stop_after, "stop_after")
+        total = step_count(
+            num_steps if steps is None else steps, "num_steps", minimum=1
         )
-        if limit > num_steps:
+        limit = total if stop_after is None else step_count(stop_after, "stop_after")
+        if limit > total:
             raise ValueError(
                 "stop_after must be an integer between zero and num_steps."
             )
@@ -630,42 +635,41 @@ class TopologyProblem:
                 raise ValueError("Use initial_density or resume, not both.")
             result = resume if isinstance(resume, TopologyResult) else self.load(resume)
             self._check_result(result)
-            if result.total_steps != num_steps or limit < result.completed_steps:
+            if result.total_steps != total or limit < result.completed_steps:
                 raise ValueError(
                     "Resume must preserve the total beta schedule and completed steps."
                 )
         else:
             density = self._density(spec.initial_state(initial_density).density)
-            beta = spec.beta(0, num_steps)
+            beta = spec.beta(0, total)
             result = TopologyResult(
                 self,
                 (_readonly_array(self._logical(density), float),),
                 optimizer.init(density),
                 initial_objective=self.value(density, beta=beta),
                 fingerprint=self.fingerprint,
-                total_steps=num_steps,
+                total_steps=total,
                 _initial_beta=beta,
             )
 
-        def update(params, state, gradient):
-            if not self._distributed:
-                return spec._update_parameters(optimizer, params, state, gradient)
-            gradient = place_parameter(self.program, np.asarray(gradient, np.float32))
-            params = self._density(params)
-            updated, state, change = distributed_update(params, state, gradient)
-            return self._logical(updated), state, change
+        if self._distributed:
+            advance = jax.jit(partial(_bounded_update, optimizer, mask=self._mask))
 
-        @jax.jit
-        def distributed_update(params, state, gradient):
-            masked = jnp.where(self._mask, gradient, 0)
-            return _bounded_update(optimizer, params, state, masked)
+            def update(density, opt_state, gradient):
+                grad = place_parameter(self.program, np.asarray(gradient, np.float32))
+                updated, state, change = advance(
+                    self._density(density), opt_state, grad
+                )
+                return self._logical(updated), state, change
+        else:
+            update = partial(spec._update_parameters, optimizer)
 
         return _optimize(
             result,
             limit,
             evaluate=self.value_and_grad,
             optimizer=optimizer,
-            settings=lambda i: dict(beta=spec.beta(i, num_steps)),
+            settings=lambda i: dict(beta=spec.beta(i, total)),
             update=update,
             evaluate_after=self.value,
             checkpoint=checkpoint,
@@ -700,7 +704,7 @@ class TopologyProblem:
             materials = topology_material_grid(self.program, eps, self._mask)
         else:
             rho = self._physical_density(params, strength)
-            materials = self._design.material_grid_at(np.asarray(rho))
+            materials = self._design.material_grid_at(rho)
         return self.simulation.updated_copy(material_grid=materials)
 
     to_simulation = material_simulation

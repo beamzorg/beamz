@@ -30,11 +30,12 @@ def solver_materials(normal, axes, epsilon, mu, *, spec=None):
     coupled = spec is not None and (
         spec.offdiagonal_permittivity or spec.offdiagonal_permeability
     )
-    scalar = epsilon["xx"] if spec is None or coupled else spec.scalar_permittivity
-    vacuum = None if spec is None or coupled else np.ones_like(scalar)
-    samples = {}
     if spec is not None and not coupled:
+        scalar = spec.scalar_permittivity
+        vacuum = np.ones_like(scalar)
         samples = {**spec.component_permittivity, **spec.component_permeability}
+    else:
+        scalar, vacuum = epsilon["xx"], None
     tensors = {}
     for local, physical in tensor_pairs((*tangents, normal)).items():
         diagonal = local[0] == local[1]
@@ -106,6 +107,15 @@ def _center_component(values, name, axes, *, pec_dims=None):
     return values
 
 
+def _collocated(data, name, axes):
+    if data.attrs.get("grid_sampling") == "cell_centres":
+        return data
+    values = _center_component(data.values, name, axes, pec_dims=data.dims)
+    centered = data.copy(data=values)
+    centered.attrs["grid_sampling"] = "cell_centres"
+    return centered
+
+
 def collocate_result(result, axes, edges):
     """Interpolate native Yee fields onto common transverse cell centres.
 
@@ -117,27 +127,23 @@ def collocate_result(result, axes, edges):
     }
     fields = {}
     for name, data in result.field_components.items():
-        if data.attrs.get("grid_sampling") == "cell_centres":
-            fields[name] = data
-            continue
-        values = _center_component(
-            np.asarray(data.values), name, axes, pec_dims=data.dims
-        )
-        fields[name] = data.copy(data=values).assign_coords(coordinates)
-        fields[name].attrs = {**data.attrs, "grid_sampling": "cell_centres"}
+        field = _collocated(data, name, axes)
+        fields[name] = data if field is data else field.assign_coords(coordinates)
     return replace(result, field_components=fields)
 
 
 def _mode_planes(
-    result: Result, normal: str, axes: tuple[str, ...]
+    result: Result, normal: str, axes: tuple[str, ...], *, center: bool | tuple = False
 ) -> dict[str, np.ndarray]:
     """Select the frequency and normal plane once per component for all modes."""
-    return {
-        name: data.isel({"f": 0, normal: 0}, missing_dims="ignore")
-        .transpose("mode_index", *axes)
-        .values
-        for name, data in result.field_components.items()
-    }
+    planes = {}
+    for name, data in result.field_components.items():
+        # A candidate pool needs just the values, without rebuilding coordinates.
+        plane = data.variable.isel({"f": 0, normal: 0}, missing_dims="ignore")
+        if center:
+            plane = _collocated(plane, name, axes if center is True else center)
+        planes[name] = plane.transpose("mode_index", *axes).values
+    return planes
 
 
 def plane_material_samples(spec, component, values, fallback):

@@ -12,7 +12,7 @@ from beamz.const import LIGHT_SPEED as _C0
 from beamz.const import MU_0 as _MU0
 from beamz.lattice import _FIELD_COMPONENTS
 
-from ..spatial.fields import _dominant_phase, _modal_power
+from ..spatial.fields import _complex_profiles, _dominant_phase, _modal_power
 
 _E_COMPONENTS, _H_COMPONENTS = _FIELD_COMPONENTS[:3], _FIELD_COMPONENTS[3:]
 
@@ -24,19 +24,19 @@ def transverse_grid_metrics(indices, grid):
     averaging their dual widths does not recover the derivative's primal width.
     Neighboring cells outside the aperture still contribute to the dual metric.
     """
+    if grid is None:
+        return None, None
     distances, averages = [], []
     for dimension, axis in enumerate(("z", "y")):
-        selector = indices["Ex"][dimension]
         widths = np.asarray(grid.cell_widths(axis), dtype=float)
-        nodes = np.arange(widths.size + 1)[selector]
+        nodes = np.arange(widths.size + 1)[indices["Ex"][dimension]]
         left_width = widths[np.maximum(nodes - 1, 0)]
-        right_width = widths[np.minimum(nodes, widths.size - 1)]
-        dual = 0.5 * (left_width + right_width)
-        left = left_width / (left_width + right_width)
+        total = left_width + widths[np.minimum(nodes, widths.size - 1)]
+        left = left_width / total
         right = 1.0 - left
         left = np.where(nodes == widths.size, 1.0, left)
         right = np.where(nodes == 0, 1.0, right)
-        distances.append((widths[nodes[:-1]], dual))
+        distances.append((widths[nodes[:-1]], 0.5 * total))
         averages.append((left, right))
     return tuple(distances), tuple(averages)
 
@@ -63,8 +63,7 @@ def refine_x_mode_at_fixed_beta(
     from scipy.sparse import linalg as spla
 
     out = _complex_profiles(profiles)
-    shape = out["Ex"].shape
-    longitudinal_size = out["Ex"].size
+    longitudinal = out["Ex"]
     d = float(resolution)
     sign = 1.0 if float(direction_sign) >= 0.0 else -1.0
     # The transverse stencil and the material sampling are independent of beta.
@@ -83,8 +82,7 @@ def refine_x_mode_at_fixed_beta(
     target = (omega_d / _C0) ** 2
     seed = _component_vector(out, _E_COMPONENTS)
     magnetic_seed = _component_vector(out, _H_COMPONENTS)
-    if _prior_factor is None:
-        _prior_factor = {}
+    prior = {} if _prior_factor is None else _prior_factor
     initial = None
     while True:
         q = 2.0 * np.sin(0.5 * float(k_num) * d) / d
@@ -92,7 +90,7 @@ def refine_x_mode_at_fixed_beta(
         curl_e, curl_h = base_e + delta * e_beta, base_h + delta * h_beta
         eig = None
         # The reduced transverse system must reach the factorization reuse threshold.
-        if seed.size - longitudinal_size >= 16384:
+        if seed.size - longitudinal.size >= 16384:
             eig = _transverse_eigenpairs(
                 sparse,
                 spla,
@@ -103,21 +101,19 @@ def refine_x_mode_at_fixed_beta(
                 delta,
                 seed,
                 target,
-                shape,
-                _prior_factor,
+                longitudinal.shape,
+                prior,
             )
         if eig is None:
-            operator = curl_h @ sparse.diags(1.0 / mu) @ curl_e
             eig = _converged_shift_invert_eigenpairs(
                 spla,
-                operator,
+                curl_h @ sparse.diags(1.0 / mu) @ curl_e,
                 sparse.diags(eps),
                 target=target,
                 seed=seed,
-                count=min(4, seed.size - 2),
-                longitudinal_size=longitudinal_size,
-                transverse_shape=shape,
-                prior_factor=_prior_factor,
+                longitudinal_size=longitudinal.size,
+                transverse_shape=longitudinal.shape,
+                prior_factor=prior,
             )
         values, vectors = eig
         # Both field families distinguish nearby branches with similar E profiles.
@@ -126,12 +122,12 @@ def refine_x_mode_at_fixed_beta(
             np.argmax(_overlaps(seed, vectors) * _overlaps(magnetic_seed, candidates))
         )
         value = values[selected]
-        if _prior_factor:
+        if prior:
             gaps = np.abs(np.delete(values, selected) - value)
             if not gaps.size or gaps.min() <= max(
                 1e-6 * target, 16 * abs(value - target)
             ):
-                _prior_factor.clear()
+                prior.clear()
         electric = np.asarray(vectors[:, selected], dtype=np.complex128)
         phase = np.vdot(seed, electric)
         if abs(phase) > 1e-30:
@@ -153,11 +149,11 @@ def refine_x_mode_at_fixed_beta(
             np.real(np.vdot(electric, probe_e) / np.vdot(electric, eps * electric))
         )
         slope = (estimate - eigenvalue) / (probe**2 - q**2)
-        if not np.isfinite(slope) or abs(slope) <= np.finfo(float).eps:
+        if not np.finfo(float).eps < abs(slope) < np.inf:
             slope = 0.5
         corrected = np.sqrt(max(q**2 - (eigenvalue - target) / slope, 0.0))
         beta = 2.0 * np.arcsin(np.clip(0.5 * corrected * d, -1.0, 1.0)) / d
-        if not np.isfinite(beta) or beta <= 0:
+        if not 0 < beta < np.inf:
             break
         seed, magnetic_seed = electric.copy(), magnetic
         k_num = beta
@@ -182,9 +178,8 @@ def _mode_fields(profiles: dict, electric: np.ndarray, magnetic: np.ndarray) -> 
     for names, vector in ((_E_COMPONENTS, electric), (_H_COMPONENTS, magnetic)):
         start = 0
         for name in names:
-            shape = profiles[name].shape
             end = start + profiles[name].size
-            result[name] = vector[start:end].reshape(shape)
+            result[name] = vector[start:end].reshape(profiles[name].shape)
             start = end
     return result
 
@@ -241,7 +236,6 @@ def _transverse_eigenpairs(
             mass,
             target=target,
             seed=transverse.real,
-            count=min(4, operator.shape[0] - 2),
             transverse_shape=shape,
             prior_factor=prior_factor,
         )
@@ -268,19 +262,14 @@ def _track_corrected_mode(operator, mass, target, seed, factor):
     seed_norm = np.linalg.norm(seed)
     if not 0 < seed_norm < np.inf:
         return None
-    reference = seed / seed_norm
-    vector = reference
+    vector = reference = seed / seed_norm
     for _ in range(5):
         applied = operator @ vector
         weighted = mass @ vector
         value = np.vdot(vector, applied) / np.vdot(vector, weighted)
         residual = applied - value * weighted
         relative = np.linalg.norm(residual) / np.linalg.norm(value * weighted)
-        if (
-            not np.isfinite(relative)
-            or relative > 1e-3
-            or abs(np.vdot(reference, vector)) < 0.99999
-        ):
+        if not 0 <= relative <= 1e-3 or abs(np.vdot(reference, vector)) < 0.99999:
             break
         if relative < 2e-12 and abs(value / target - 1) < 1e-6:
             return value, vector
@@ -299,7 +288,7 @@ def _converged_shift_invert_eigenpairs(
     *,
     target,
     seed,
-    count,
+    count=None,
     longitudinal_size=0,
     transverse_shape=None,
     prior_factor=None,
@@ -331,18 +320,15 @@ def _converged_shift_invert_eigenpairs(
                 seed = seed_in_basis.real
                 phases = phase
     real = np.isrealobj(operator.data) and np.isrealobj(seed)
-    if prior_factor and real and prior_factor["OPinv"].shape == operator.shape:
-        tracked = _track_corrected_mode(
-            operator, mass, target, seed, prior_factor["OPinv"]
-        )
+    inverse = {} if prior_factor is None else prior_factor
+    if inverse and real and inverse["OPinv"].shape == operator.shape:
+        tracked = _track_corrected_mode(operator, mass, target, seed, inverse["OPinv"])
         if tracked is not None:
             value, vector = tracked
             if phases is not None:
                 vector = phases * vector
             return np.array([value]), vector[:, None]
-    if prior_factor:
-        prior_factor.clear()
-    inverse = {}
+    inverse.clear()
     if real and transverse_shape:
         from ._ordering import shift_inverse
 
@@ -350,10 +336,9 @@ def _converged_shift_invert_eigenpairs(
         components = ((nz, ny - 1), (nz - 1, ny))
         if longitudinal_size:
             components = ((nz, ny), *components)
-        inverse = shift_inverse(spla, operator, target, components, mass)
-    if prior_factor is not None:
-        prior_factor.update(inverse)
-    attempts = (count, min(8, operator.shape[0] - 2))
+        inverse.update(shift_inverse(spla, operator, target, components, mass))
+    limit = operator.shape[0] - 2
+    attempts = (min(4, limit) if count is None else count, min(8, limit))
     for candidate_count in dict.fromkeys(attempts):
         eigenpairs = spla.eigs(
             operator,
@@ -418,6 +403,7 @@ def validate_x_mode_refinement(
     eps, mu = _component_material_vectors(
         candidate_profiles, indices, component_permittivity, component_permeability
     )
+    area = resolution**2 if integration_weights is None else integration_weights
     eps_weight, mu_weight = eps, mu
     if integration_weights is not None:
         eps_weight = _component_vector(integration_weights, _E_COMPONENTS, float) * eps
@@ -434,13 +420,12 @@ def validate_x_mode_refinement(
             _EPS0 * float(np.vdot(electric, eps_weight * electric).real),
             _MU0 * float(np.vdot(magnetic, mu_weight * magnetic).real),
         )
-        area = resolution**2 if integration_weights is None else integration_weights
         diagnostics[label + "_signed_power"] = _modal_power(
             profiles, "x", area, direction_sign
         )
         return electric, magnetic
 
-    seed_e, seed_h = measure("seed", _complex_profiles(seed_profiles))
+    seed_e, seed_h = measure("seed", seed_profiles)
     electric, magnetic = measure("candidate", candidate_profiles)
     diagnostics["electric_overlap"] = _overlap(seed_e, electric)
     diagnostics["magnetic_overlap"] = _overlap(seed_h, magnetic)
@@ -452,16 +437,13 @@ def validate_x_mode_refinement(
         ratio, diagnostics["seed_energy_ratio"]
     )
     diagnostics["candidate_energy_imbalance"] = _ratio_change(ratio, 1.0)
-    candidate_power = diagnostics["candidate_signed_power"]
-
+    spacing = float(resolution)
     sign = 1.0 if float(direction_sign) >= 0.0 else -1.0
-    delta = (
-        -2j * sign * np.sin(0.5 * float(k_num) * float(resolution)) / float(resolution)
-    )
+    delta = -2j * sign * np.sin(0.5 * float(k_num) * spacing) / spacing
     curl_e, curl_h, *_ = _yee_curl_operators(
         sparse,
         candidate_profiles,
-        resolution=float(resolution),
+        resolution=spacing,
         delta=delta,
         transverse_cell_widths=transverse_cell_widths,
         transverse_metrics=transverse_metrics,
@@ -487,7 +469,7 @@ def validate_x_mode_refinement(
         rejection_reasons.append("electric/magnetic energy change")
     if diagnostics["candidate_energy_imbalance"] > float(maximum_energy_imbalance):
         rejection_reasons.append("electric/magnetic energy imbalance")
-    if not np.isfinite(candidate_power) or candidate_power <= np.finfo(float).tiny:
+    if not np.finfo(float).tiny < diagnostics["candidate_signed_power"] < np.inf:
         rejection_reasons.append("non-forward signed power")
     if diagnostics["faraday_residual"] > float(maximum_maxwell_residual):
         rejection_reasons.append("Faraday residual")
@@ -495,7 +477,7 @@ def validate_x_mode_refinement(
         rejection_reasons.append("Ampere residual")
     diagnostics["accepted"] = not rejection_reasons
     diagnostics["rejection_reason"] = ", ".join(rejection_reasons)
-    return not rejection_reasons, diagnostics
+    return diagnostics["accepted"], diagnostics
 
 
 def _yee_curl_operators(
@@ -550,16 +532,11 @@ def _yee_curl_operators(
 
 def _component_material_vectors(profiles, indices, permittivity, permeability):
     def vector(names, materials):
-        def samples(name):
-            return _material(materials[name], indices[name], profiles[name].shape)
-
-        return np.concatenate([samples(name) for name in names])
+        return np.concatenate(
+            [_material(materials[n], indices[n], profiles[n].shape) for n in names]
+        )
 
     return vector(_E_COMPONENTS, permittivity), vector(_H_COMPONENTS, permeability)
-
-
-def _complex_profiles(profiles: dict) -> dict[str, np.ndarray]:
-    return {name: np.asarray(value, complex) for name, value in profiles.items()}
 
 
 def _component_vector(
@@ -572,7 +549,7 @@ def _component_vector(
 
 def _overlap(left: np.ndarray, right: np.ndarray) -> float:
     denominator = np.linalg.norm(left) * np.linalg.norm(right)
-    if not np.isfinite(denominator) or denominator <= np.finfo(float).tiny:
+    if not np.finfo(float).tiny < denominator < np.inf:
         return 0.0
     return float(abs(np.vdot(left, right)) / denominator)
 

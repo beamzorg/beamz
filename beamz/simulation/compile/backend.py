@@ -44,48 +44,51 @@ def _env_enabled(name: str, *, default: bool) -> bool:
     return value not in {"0", "false", "no", "off"} if value else default
 
 
+_PADDING = {
+    "none": 0,
+    "32": CUDA_FIELD_PAD32,
+    "64": CUDA_FIELD_PAD64,
+    "32x8": CUDA_FIELD_PAD32 | CUDA_FIELD_PAD_Y8,
+    "64x8": CUDA_FIELD_PAD64 | CUDA_FIELD_PAD_Y8,
+}
+_SHELLS = {"64x4": 0, "32x8": CUDA_SHELL32X8, "32x4": CUDA_SHELL32X4}
+_STEPS = {"1": 0, "2": CUDA_TEMPORAL_PAIR}
+_ORDERS = {"012": (0, 1, 2), "120": (1, 2, 0), "201": (2, 0, 1)}
+
+
+def _cuda_choice(name, options, default, *, normalize=None, join=", or "):
+    value = os.environ.get(name)
+    if value is None:
+        return options[default]
+    key = value.strip().lower() if normalize is None else normalize(value)
+    if key not in options:
+        *items, last = options
+        raise ValueError(f"{name} must be {', '.join(items)}{join}{last}")
+    return options[key]
+
+
 def cuda_flags_from_env() -> int:
     """Snapshot CUDA execution choices into one cacheable bitset."""
+    from ..cuda.mstep.mstep_config import variant_flags_from_env
+
     flags = CUDA_DEFAULT_FLAGS
     if _env_enabled("BEAMZ_CUDA_DISABLE_GRAPH_CACHE", default=False):
         flags &= ~CUDA_GRAPH_CACHE
-    padding = os.environ.get("BEAMZ_CUDA_FIELD_PADDING", "none").lower()
-    layouts = {
-        "none": 0,
-        "32": CUDA_FIELD_PAD32,
-        "64": CUDA_FIELD_PAD64,
-        "32x8": CUDA_FIELD_PAD32 | CUDA_FIELD_PAD_Y8,
-        "64x8": CUDA_FIELD_PAD64 | CUDA_FIELD_PAD_Y8,
-    }
-    if padding not in layouts:
-        raise ValueError("BEAMZ_CUDA_FIELD_PADDING must be none, 32, 64, 32x8, or 64x8")
-    flags |= layouts[padding]
-    temporal_steps = os.environ.get("BEAMZ_CUDA_TEMPORAL_STEPS", "1")
-    if temporal_steps not in {"1", "2"}:
-        raise ValueError("BEAMZ_CUDA_TEMPORAL_STEPS must be 1 or 2")
-    if temporal_steps == "2":
-        flags |= CUDA_TEMPORAL_PAIR
+    flags |= _cuda_choice(
+        "BEAMZ_CUDA_FIELD_PADDING", _PADDING, "none", normalize=str.lower
+    )
+    flags |= _cuda_choice(
+        "BEAMZ_CUDA_TEMPORAL_STEPS", _STEPS, "1", normalize=str, join=" or "
+    )
     if _env_enabled("BEAMZ_CUDA_CPML_TEMPORAL", default=False):
         flags |= CUDA_TEMPORAL_PAIR | CUDA_CPML_PAIR
-    shell_tile = os.environ.get("BEAMZ_CUDA_CPML_SHELL_TILE", "64x4")
-    shell_tiles = {"64x4": 0, "32x8": CUDA_SHELL32X8, "32x4": CUDA_SHELL32X4}
-    if shell_tile not in shell_tiles:
-        raise ValueError("BEAMZ_CUDA_CPML_SHELL_TILE must be 64x4, 32x8, or 32x4")
-    flags |= shell_tiles[shell_tile]
-    from ..cuda.mstep.mstep_config import variant_flags_from_env
-
+    flags |= _cuda_choice("BEAMZ_CUDA_CPML_SHELL_TILE", _SHELLS, "64x4", normalize=str)
     return flags | variant_flags_from_env()
 
 
 def cuda_storage_axes_from_env(*, sharded: bool = False) -> tuple[int, int, int]:
     """Snapshot an experimental, right-handed CUDA storage-axis order."""
-    value = os.environ.get(
-        "BEAMZ_CUDA_STORAGE_AXES", "201" if sharded else "012"
-    ).strip()
-    orders = {"012": (0, 1, 2), "120": (1, 2, 0), "201": (2, 0, 1)}
-    if value not in orders:
-        raise ValueError("BEAMZ_CUDA_STORAGE_AXES must be 012, 120, or 201")
-    return orders[value]
+    return _cuda_choice("BEAMZ_CUDA_STORAGE_AXES", _ORDERS, "201" if sharded else "012")
 
 
 def _cuda_legacy_schedule_options() -> tuple[tuple[str, str], ...]:
