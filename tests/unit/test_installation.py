@@ -50,7 +50,7 @@ def test_doctor_cpu_fallback_and_explicit_cuda(cpu_only, monkeypatch, capsys):
     assert cli.main(["doctor"]) == 0
     report = capsys.readouterr().out
     assert "backend=jax" in report
-    assert 'pip install -U "beamz[cuda12]"' in report
+    assert 'pip install -U "beamz[cuda]"' in report
     assert cli.main(["doctor", "--require-cuda"]) == 1
     assert "Native CUDA extension unavailable" in capsys.readouterr().out
 
@@ -95,7 +95,7 @@ def test_doctor_checks_actual_execution_after_device_discovery(monkeypatch, caps
     monkeypatch.setattr(cli, "_probe", native)
     assert cli.main(["doctor", "--require-cuda"]) == 0
     report = capsys.readouterr().out
-    assert "beamz-cuda12: 0.7.0" in report and "/wheel/_cuda.so" in report
+    assert "beamz-cuda: 0.7.0" in report and "/wheel/_cuda.so" in report
     assert "binding=native" in report
 
     def failed(backend):

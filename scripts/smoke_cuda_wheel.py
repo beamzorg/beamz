@@ -25,7 +25,7 @@ def main() -> None:
     for module in (beamz, extension):
         assert not Path(module.__file__).resolve().is_relative_to(ROOT / "beamz")
     assert (
-        Version(version("beamz-cuda12"))
+        Version(version("beamz-cuda"))
         == Version(version("beamz"))
         == Version(beamz.__version__)
     )

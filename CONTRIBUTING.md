@@ -116,7 +116,7 @@ supported NVIDIA GPU and driver. Its default label is `h100`. Set the repository
 variable `BEAMZ_CUDA_RUNNER_LABEL` to use another GPU label for releases.
 The longer H100 benchmarks remain opt-in for branch builds.
 
-The workflow publishes `beamz-cuda12` before `beamz`. Set `PYPI_CUDA_API_TOKEN`
+The workflow publishes `beamz-cuda` before `beamz`. Set `PYPI_CUDA_API_TOKEN`
 for the CUDA project if the existing `PYPI_API_TOKEN` only covers `beamz`.
 Confirm ownership and upload permissions for both projects before tagging.
 

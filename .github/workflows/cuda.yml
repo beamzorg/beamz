@@ -105,7 +105,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: cuda-wheel-${{ matrix.python }}
-          path: dist/beamz_cuda12-*.whl
+          path: dist/beamz_cuda-*.whl
           if-no-files-found: error
 
   qualify:
@@ -140,7 +140,7 @@ jobs:
           wheel=$(realpath dist/beamz-*.whl)
           cd "$RUNNER_TEMP"
           uv pip install --python smoke/bin/python --only-binary=:all: \
-            --find-links "$GITHUB_WORKSPACE/dist" "$wheel[cuda12]"
+            --find-links "$GITHUB_WORKSPACE/dist" "$wheel[cuda]"
           uv pip check --python smoke/bin/python
           smoke/bin/beamz doctor
           smoke/bin/python "$GITHUB_WORKSPACE/scripts/smoke_cuda_wheel.py"
@@ -182,7 +182,7 @@ jobs:
           wheel=$(realpath dist/beamz-*.whl)
           cd "$RUNNER_TEMP"
           uv pip install --python gpu/bin/python --only-binary=:all: \
-            --find-links "$GITHUB_WORKSPACE/dist" "$wheel[cuda12]"
+            --find-links "$GITHUB_WORKSPACE/dist" "$wheel[cuda]"
           uv pip check --python gpu/bin/python
           gpu/bin/beamz doctor --require-cuda
           gpu/bin/python "$GITHUB_WORKSPACE/scripts/smoke_cuda_wheel.py" --gpu
@@ -218,8 +218,8 @@ jobs:
           path: dist
       - name: Build the checkout's rasterizer and reuse the verified CUDA wheel
         run: |
-          uv sync --locked --python 3.11 --extra test --extra cuda12 --no-install-package beamz-cuda12
-          uv pip install --python .venv/bin/python dist/beamz_cuda12-*.whl
+          uv sync --locked --python 3.11 --extra test --extra cuda --no-install-package beamz-cuda
+          uv pip install --python .venv/bin/python dist/beamz_cuda-*.whl
           .venv/bin/beamz doctor --require-cuda
       - name: Run complete-state numerical parity
         run: >-

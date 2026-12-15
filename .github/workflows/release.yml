@@ -124,7 +124,7 @@ jobs:
       - name: Require each supported CPython wheel
         run: |
           for abi in 311 312 313 314; do
-            test -f dist/beamz_cuda12-*-cp${abi}-cp${abi}-*manylinux*x86_64.whl
+            test -f dist/beamz_cuda-*-cp${abi}-cp${abi}-*manylinux*x86_64.whl
           done
       - name: Store distributions
         uses: actions/upload-artifact@v7

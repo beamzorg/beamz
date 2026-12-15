@@ -34,7 +34,7 @@ JAX describes CUDA under WSL2 as
 experimental. Follow the Linux instructions inside WSL2.
 
 ```bash
-python -m pip install -U "beamz[cuda12]"
+python -m pip install -U "beamz[cuda]"
 beamz doctor --require-cuda
 ```
 
@@ -47,9 +47,8 @@ operations on the first run.
 The doctor command checks the driver, JAX devices, native extension and
 binary interface (ABI), then runs a small 3D simulation. A working native
 installation reports `backend=cuda`. The basic example below is 2D and uses
-JAX even with CUDA installed. JAX can run on a GPU independently of the
-BeamZ extension. For JAX GPU acceleration alone, install
-`python -m pip install beamz "jax[cuda12]"`.
+JAX even with CUDA installed. For JAX GPU acceleration alone, install base
+BeamZ and follow the [JAX GPU instructions](https://docs.jax.dev/en/latest/installation.html#nvidia-gpu).
 
 ### Troubleshooting
 
@@ -64,7 +63,7 @@ BeamZ extension. For JAX GPU acceleration alone, install
   products from the import path and repeat `beamz doctor --require-cuda`.
 - **No matching CUDA wheel.** Check Python, operating system, CPU architecture
   and glibc. Pip may also select an older BeamZ release and warn about the
-  missing extra. Check `python -m pip show beamz beamz-cuda12` and use the
+  missing extra. Check `python -m pip show beamz beamz-cuda` and use the
   base install on other platforms. To build from source,
   see the [CUDA build guide](https://github.com/beamzorg/beamz/blob/main/cuda/README.md#build-from-source).
 - **The simulation runs on JAX.** Automatic selection falls back to JAX for

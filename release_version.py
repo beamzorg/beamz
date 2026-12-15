@@ -106,8 +106,8 @@ def verify_version_sync(expected_version=None):
         "cuda/pyproject.toml": _version_in_file(
             "cuda/pyproject.toml", r'(?m)^version = "([^"]+)"$', "CUDA package"
         ),
-        "cuda12 extra": _version_in_file(
-            "pyproject.toml", r'"beamz-cuda12==([^"]+)"', "CUDA wheel pin"
+        "cuda extra": _version_in_file(
+            "pyproject.toml", r'"beamz-cuda==([^"]+)"', "CUDA wheel pin"
         ),
         "beamz/__init__.py": _version_in_file(
             "beamz/__init__.py", r'(?m)^__version__ = "([^"]+)"$', "Python runtime"
@@ -171,8 +171,8 @@ def update_version(version):
         update_version_in_file(
             "pyproject.toml",
             version,
-            r'"beamz-cuda12==[^"]+"',
-            '"beamz-cuda12=={version}"',
+            r'"beamz-cuda==[^"]+"',
+            '"beamz-cuda=={version}"',
         )
     )
 

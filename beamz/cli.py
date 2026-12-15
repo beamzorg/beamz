@@ -70,16 +70,16 @@ def _doctor(require_cuda: bool) -> int:
     print(f"Rust rasterizer: {_native.ENGINE_VERSION}")
     print(f"JAX {jax.__version__}: {jax.default_backend()} {jax.devices()}")
     try:
-        print(f"beamz-cuda12: {version('beamz-cuda12')}")
+        print(f"beamz-cuda: {version('beamz-cuda')}")
     except PackageNotFoundError:
-        print("beamz-cuda12: optional wheel not installed")
+        print("beamz-cuda: optional wheel not installed")
     try:
         extension = _load_extension()
     except (ImportError, OSError) as exc:
         if not isinstance(exc, ModuleNotFoundError) or require_cuda:
             print(f"Native CUDA extension unavailable: {exc}")
         if platform.system() == "Linux" and platform.machine() == "x86_64":
-            print('For NVIDIA GPUs install: python -m pip install -U "beamz[cuda12]"')
+            print('For NVIDIA GPUs install: python -m pip install -U "beamz[cuda]"')
         elif require_cuda:
             print("Native CUDA wheels require Linux x86-64. Use JAX on this platform.")
         if require_cuda:

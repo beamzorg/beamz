@@ -30,7 +30,7 @@ poles require `backend="jax"` or the streamed CUDA FFI path
 ## Install a release
 
 On Linux x86-64 with glibc 2.35 or newer and a compatible NVIDIA driver, use
-`python -m pip install -U "beamz[cuda12]"`, then `beamz doctor --require-cuda`.
+`python -m pip install -U "beamz[cuda]"`, then `beamz doctor --require-cuda`.
 See [installation and troubleshooting](../docs/getting-started.md#nvidia-gpu).
 The first release with this extra follows 0.7.0. For a development checkout
 or unreleased changes, build both extensions together.
@@ -47,19 +47,19 @@ From the repository root, build for the installed GPU. The example uses SM86
 (RTX 3090). Use 90 for an H100 or omit the architecture option for all defaults.
 
 ```sh
-uv sync --locked --extra cuda12 \
-  --config-settings-package=beamz-cuda12:cmake.define.BEAMZ_CUDA_ARCHITECTURES=86
+uv sync --locked --extra cuda \
+  --config-settings-package=beamz-cuda:cmake.define.BEAMZ_CUDA_ARCHITECTURES=86
 uv run --no-sync beamz doctor --require-cuda
 ```
 
 To use an existing CUDA and cuDNN installation instead of pip-managed libraries,
 install from the checkout with `python -m pip install . ./cuda "jax[cuda12-local]"`.
 Follow [JAX's local toolkit instructions](https://docs.jax.dev/en/latest/installation.html#nvidia-gpu).
-For a changed checkout, rebuild with `--reinstall-package beamz-cuda12` on
+For a changed checkout, rebuild with `--reinstall-package beamz-cuda` on
 the sync command. Remove manually copied `beamz/_cuda.*.so` files from older
 setups first. New editable installs find the wheel in site-packages.
 
-The `beamz-cuda12` distribution version tracks the BeamZ release. The compiled
+The `beamz-cuda` distribution version tracks the BeamZ release. The compiled
 extension reports its own component and ABI versions from [abi_layout.json](abi_layout.json).
 
 CUDA component ABI 32 includes the tensor-media FFI target and stores CPML

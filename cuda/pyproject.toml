@@ -7,9 +7,9 @@ requires = [
 build-backend = "scikit_build_core.build"
 
 [project]
-name = "beamz-cuda12"
+name = "beamz-cuda"
 version = "0.7.0"
-description = "Native CUDA 12 backend for BeamZ. Install via beamz[cuda12]."
+description = "Native CUDA 12 backend for BeamZ. Install via beamz[cuda]."
 requires-python = ">=3.11,<3.15"
 license = "Apache-2.0"
 dependencies = [

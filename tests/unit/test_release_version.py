@@ -11,11 +11,11 @@ def _write_release_fixture(root: Path) -> None:
     (root / "beamz").mkdir()
     (root / "cuda").mkdir()
     (root / "cuda" / "pyproject.toml").write_text(
-        '[project]\nname = "beamz-cuda12"\nversion = "0.4.3"\n'
+        '[project]\nname = "beamz-cuda"\nversion = "0.4.3"\n'
     )
     (root / "pyproject.toml").write_text(
         '[project]\nname = "beamz"\nversion = "0.4.3"\n\n'
-        '[project.optional-dependencies]\ncuda12 = ["beamz-cuda12==0.4.3"]\n'
+        '[project.optional-dependencies]\ncuda = ["beamz-cuda==0.4.3"]\n'
         '[tool.ruff]\ntarget-version = "py310"\n'
     )
     (root / "beamz" / "__init__.py").write_text('__version__ = "0.4.3"\n')
@@ -54,7 +54,7 @@ def test_update_version_keeps_python_and_native_engine_versions_in_sync(
 
     pyproject = (tmp_path / "pyproject.toml").read_text()
     assert 'version = "0.5.0"' in pyproject
-    assert '"beamz-cuda12==0.5.0"' in pyproject
+    assert '"beamz-cuda==0.5.0"' in pyproject
     assert release_version.verify_version_sync("0.5.0") == "0.5.0"
     assert 'target-version = "py310"' in pyproject
     assert '__version__ = "0.5.0"' in (tmp_path / "beamz" / "__init__.py").read_text()

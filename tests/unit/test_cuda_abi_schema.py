@@ -53,11 +53,13 @@ def test_cuda_abi_layout_relationships_are_explicit():
 def test_cuda_wheel_matches_release_and_jax_stack():
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
     wheel = tomllib.loads((ROOT / "cuda" / "pyproject.toml").read_text())
-    extra = project["optional-dependencies"]["cuda12"]
-    assert wheel["project"]["name"] == "beamz-cuda12"
+    extras = project["optional-dependencies"]
+    assert {name for name in extras if name.startswith("cuda")} == {"cuda"}
+    extra = extras["cuda"]
+    assert wheel["project"]["name"] == "beamz-cuda"
     assert wheel["project"]["version"] == project["version"]
     assert wheel["project"]["requires-python"] == project["requires-python"]
-    assert f"beamz-cuda12=={project['version']}" in extra
+    assert f"beamz-cuda=={project['version']}" in extra
     jax_pin = next(pin for pin in extra if pin.startswith("jax[cuda12]=="))
     assert jax_pin.replace("[cuda12]", "") in wheel["build-system"]["requires"]
     assert jax_pin.replace("[cuda12]", "") in wheel["project"]["dependencies"]

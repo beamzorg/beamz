@@ -63,10 +63,10 @@ mkdir -p "$repo_dir/.cache/runpod"
 export PATH="${venv_dir}/bin:$PATH"
 # Keep the environment's pip and uv. Rebuild both binaries from this snapshot.
 CMAKE_BUILD_PARALLEL_LEVEL="$build_jobs" uv sync --locked --inexact --python "$py" \
-    --extra dev --extra test --extra gds --extra cuda12 \
-    --reinstall-package beamz --reinstall-package beamz-cuda12 \
-    --config-settings-package="beamz-cuda12:build-dir=$build_scratch/cuda" \
-    --config-settings-package=beamz-cuda12:cmake.define.BEAMZ_CUDA_ARCHITECTURES=90
+    --extra dev --extra test --extra gds --extra cuda \
+    --reinstall-package beamz --reinstall-package beamz-cuda \
+    --config-settings-package="beamz-cuda:build-dir=$build_scratch/cuda" \
+    --config-settings-package=beamz-cuda:cmake.define.BEAMZ_CUDA_ARCHITECTURES=90
 uv export --frozen --no-emit-project --no-hashes --extra dev --extra test --extra gds \
     --output-file "$repo_dir/.cache/runpod/constraints.txt" >/dev/null
 uv pip install --python "$py" --constraint "$repo_dir/.cache/runpod/constraints.txt" jupyterlab

@@ -83,10 +83,10 @@ python -m pip install beamz
 beamz doctor
 ```
 
-For **NVIDIA GPUs on Linux x86-64** with a compatible driver, use the CUDA 12 extra instead.
+For **NVIDIA GPUs on Linux x86-64** with a compatible driver, use the CUDA extra.
 
 ```bash
-python -m pip install -U "beamz[cuda12]"
+python -m pip install -U "beamz[cuda]"
 beamz doctor --require-cuda
 ```
 

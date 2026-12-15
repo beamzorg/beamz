@@ -133,8 +133,8 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
-cuda12 = [
-    { name = "beamz-cuda12" },
+cuda = [
+    { name = "beamz-cuda" },
     { name = "jax", extra = ["cuda12"] },
 ]
 dev = [
@@ -194,7 +194,7 @@ gds-json = [
 
 [package.metadata]
 requires-dist = [
-    { name = "beamz-cuda12", marker = "extra == 'cuda12'", directory = "cuda" },
+    { name = "beamz-cuda", marker = "extra == 'cuda'", directory = "cuda" },
     { name = "diff-cover", marker = "extra == 'test'", specifier = ">=9.0.0" },
     { name = "gdsfactory", marker = "python_full_version >= '3.14' and extra == 'gds'", specifier = ">=9.0" },
     { name = "gdsfactory", marker = "python_full_version >= '3.14' and extra == 'gdsfactory'", specifier = ">=9.0" },
@@ -205,7 +205,7 @@ requires-dist = [
     { name = "hypothesis", marker = "extra == 'test'", specifier = ">=6.100.0" },
     { name = "ipykernel", marker = "extra == 'dev'", specifier = ">=6.29.0" },
     { name = "jax", specifier = ">=0.4.0" },
-    { name = "jax", extras = ["cuda12"], marker = "extra == 'cuda12'", specifier = "==0.10.2" },
+    { name = "jax", extras = ["cuda12"], marker = "extra == 'cuda'", specifier = "==0.10.2" },
     { name = "matplotlib", specifier = ">=3.8.0" },
     { name = "maturin", marker = "extra == 'dev'", specifier = ">=1.9,<2" },
     { name = "meshio", marker = "extra == 'dev'", specifier = ">=5.3" },
@@ -239,13 +239,13 @@ requires-dist = [
     { name = "vulture", marker = "extra == 'lint'", specifier = ">=2.14" },
     { name = "xarray", specifier = ">=2024.0.0" },
 ]
-provides-extras = ["cuda12", "mma", "gds", "gdsfactory", "mesh", "dev", "lint", "ubc", "test"]
+provides-extras = ["cuda", "mma", "gds", "gdsfactory", "mesh", "dev", "lint", "ubc", "test"]
 
 [package.metadata.requires-dev]
 gds-json = [{ name = "meteorjson", extras = ["orjson"], specifier = ">=3.13,<4" }]
 
 [[package]]
-name = "beamz-cuda12"
+name = "beamz-cuda"
 version = "0.7.0"
 source = { directory = "cuda" }
 dependencies = [
