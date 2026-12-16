@@ -2014,7 +2014,9 @@ mod tests {
         assert!(!samples[0].indices.is_empty());
         assert!(samples[1].indices.is_empty());
         assert!(samples[2].indices.is_empty());
-        for fractions in samples[0].fractions.chunks_exact(2) {
+        let (pairs, remainder) = samples[0].fractions.as_chunks::<2>();
+        assert!(remainder.is_empty());
+        for fractions in pairs {
             assert_abs_diff_eq!(fractions[0], 0.5, epsilon = 1e-12);
             assert_abs_diff_eq!(fractions[1], 0.5, epsilon = 1e-12);
         }
