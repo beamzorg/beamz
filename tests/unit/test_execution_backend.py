@@ -43,6 +43,42 @@ def test_auto_preserves_jax_when_cuda_is_not_visible(monkeypatch):
         backend_runtime.resolve_backend("cuda")
 
 
+def test_unsupported_gpu_falls_back_before_loading_kernels(monkeypatch):
+    from beamz.simulation.cuda.engine._runtime import _dispatch
+
+    extension = _extension("beamz_cuda_streamed")
+    extension.coherent_backend_version = 1
+    extension.cuda_architectures = "80-real,86-real,89-real,90"
+    extension.device_info = lambda: {"name": "T4", "major": 7, "minor": 5}
+    monkeypatch.delenv("JAX_PLATFORMS", raising=False)
+    monkeypatch.setattr(backend_runtime, "_load_extension", lambda: extension)
+    monkeypatch.setattr(
+        backend_runtime,
+        "_gpu_devices",
+        lambda: (SimpleNamespace(compute_capability="7.5"),),
+    )
+    status = backend_runtime.cuda_backend_status()
+    assert not status.available and "SM75" in status.reason
+    assert backend_runtime.resolve_backend("auto") == "jax"
+    simulation = SimpleNamespace(is_3d=True)
+    _, plan = _dispatch(simulation)
+    assert plan.binding == "jax" and "SM75" in plan.reason
+    with pytest.raises(backend_runtime.CudaBackendUnavailable, match="SM75"):
+        _dispatch(simulation, backend="cuda")
+    with pytest.raises(backend_runtime.CudaBackendUnavailable, match="SM75"):
+        backend_runtime.resolve_backend("cuda_streamed")
+
+
+def test_cuda_custom_build_honors_real_and_virtual_architectures():
+    extension = SimpleNamespace(cuda_architectures="75-real,80-virtual,90")
+    backend_runtime._require_cuda_architecture(extension, 75)
+    backend_runtime._require_cuda_architecture(extension, 90)
+    with pytest.raises(backend_runtime.CudaBackendUnavailable, match="SM86"):
+        backend_runtime._require_cuda_architecture(extension, 86)
+    with pytest.raises(backend_runtime.CudaBackendUnavailable, match="SM100"):
+        backend_runtime._require_cuda_architecture(extension, 100)
+
+
 def test_coherent_cuda_status_honors_optional_ffi_registration(monkeypatch):
     extension = _extension("beamz_cuda_streamed", "beamz_cuda_program")
     extension.coherent_backend_version = 1

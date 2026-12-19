@@ -10,6 +10,10 @@ if [[ "${1:-}" == "--help" ]]; then
 fi
 
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+if compgen -G "$repo_dir/beamz/_cuda.*.so" >/dev/null; then
+    echo "Move the old beamz/_cuda.*.so out of the checkout so it cannot hide the installed wheel." >&2
+    exit 1
+fi
 venv_dir="${BEAMZ_RUNPOD_VENV:-/workspace/.venvs/beamz-h100}"
 build_jobs="${BEAMZ_BUILD_JOBS:-2}"
 # /workspace may be network-backed and fail concurrent compiler writes.
@@ -48,7 +52,7 @@ rustc --version
 mkdir -p "$(dirname "$venv_dir")"
 python3 -m venv "$venv_dir"
 py="${venv_dir}/bin/python"
-"$py" -m pip install --upgrade pip 'uv==0.9.7'
+"$py" -m pip install --upgrade pip 'uv==0.13.15'
 cd "$repo_dir"
 export UV_PROJECT_ENVIRONMENT="$venv_dir"
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
@@ -56,45 +60,17 @@ export XLA_PYTHON_CLIENT_MEM_FRACTION=.80
 # Use JAX's pip CUDA libraries rather than inherited PyTorch/cuDNN search paths.
 unset LD_LIBRARY_PATH
 mkdir -p "$repo_dir/.cache/runpod"
-"${venv_dir}/bin/uv" export --frozen --no-emit-project --no-hashes \
-    --extra dev --extra test --extra gds \
+export PATH="${venv_dir}/bin:$PATH"
+# Keep the environment's pip and uv. Rebuild both binaries from this snapshot.
+CMAKE_BUILD_PARALLEL_LEVEL="$build_jobs" uv sync --locked --inexact --python "$py" \
+    --extra dev --extra test --extra gds --extra cuda \
+    --reinstall-package beamz --reinstall-package beamz-cuda \
+    --config-settings-package="beamz-cuda:build-dir=$build_scratch/cuda" \
+    --config-settings-package=beamz-cuda:cmake.define.BEAMZ_CUDA_ARCHITECTURES=90
+uv export --frozen --no-emit-project --no-hashes --extra dev --extra test --extra gds \
     --output-file "$repo_dir/.cache/runpod/constraints.txt" >/dev/null
-"${venv_dir}/bin/uv" pip install --python "$py" \
-    --requirement "$repo_dir/.cache/runpod/constraints.txt"
-"${venv_dir}/bin/uv" pip install --python "$py" --no-deps --editable "$repo_dir"
-"${venv_dir}/bin/uv" pip install --python "$py" \
-    --constraint "$repo_dir/.cache/runpod/constraints.txt" \
-    'jax[cuda12]==0.9.0' jupyterlab ipykernel \
-    'scikit-build-core>=0.10' 'nanobind>=2.4' 'cmake>=3.24' ninja
-# Use fresh objects: transferred source snapshots can predate cached binaries.
-wheel_dir="$(mktemp -d "$repo_dir/.cache/runpod/wheels.XXXXXX")"
-export PATH="${venv_dir}/bin:${PATH}"
-CMAKE_BUILD_PARALLEL_LEVEL="$build_jobs" "$py" -m pip wheel "$repo_dir/cuda" \
-    --no-deps --no-build-isolation --wheel-dir "$wheel_dir" \
-    --config-settings=build-dir="$build_scratch/cuda" \
-    --config-settings=cmake.define.BEAMZ_CUDA_ARCHITECTURES=90 \
-    --config-settings=cmake.define.BEAMZ_CUDA_FAST_MATH=OFF \
-    --config-settings=cmake.build-type=Release
-"$py" -m pip install --no-deps --force-reinstall "$wheel_dir"/*.whl
-# Editable BeamZ resolves to the source package. Place the freshly built module
-# there atomically; never overwrite the contents of a loaded shared library.
-"$py" - "$repo_dir" "$wheel_dir" <<'PY'
-import os
-import sys
-import tempfile
-import zipfile
-from pathlib import Path
-
-repo, wheels = map(Path, sys.argv[1:])
-wheel, = wheels.glob('*.whl')
-with zipfile.ZipFile(wheel) as archive:
-    module, = [n for n in archive.namelist() if n.startswith('beamz/_cuda.') and n.endswith('.so')]
-    target = repo / module
-    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as handle:
-        handle.write(archive.read(module))
-        temporary = handle.name
-    os.replace(temporary, target)
-PY
+uv pip install --python "$py" --constraint "$repo_dir/.cache/runpod/constraints.txt" jupyterlab
+beamz doctor --require-cuda
 "$py" -m ipykernel install --user --name beamz-h100 --display-name 'BeamZ H100 (CUDA)'
 "$py" - "$repo_dir" <<'PY'
 import json

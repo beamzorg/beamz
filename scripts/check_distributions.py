@@ -41,6 +41,7 @@ REQUIRED = {
 }
 
 for required_files in REQUIRED.values():
+    required_files.update({"beamz/cli.py", "beamz/_cuda/__init__.py"})
     required_files.update(
         f"beamz/material_library/data/{name}"
         for name in (
@@ -94,6 +95,7 @@ def _forbidden(name: str) -> bool:
             part in FORBIDDEN_FILES or part.startswith(".coverage.") for part in parts
         )
         or name.endswith((".pyc", ".pyo"))
+        or (name.startswith("beamz/_cuda.") and name.endswith((".so", ".pyd")))
     )
 
 

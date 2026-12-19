@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import subprocess
+import tempfile
 import venv
 from pathlib import Path
 
@@ -29,17 +30,19 @@ def main() -> None:
             f"Expected one BeamZ wheel in {args.wheel_directory}, found {len(wheels)}"
         )
 
-    # The child process runs outside the checkout to prove it imports the
-    # installed wheel.  Make the interpreter path absolute before changing
-    # its working directory, otherwise a relative wheel directory is resolved
-    # a second time (for example, ``dist/dist/.wheel-smoke/bin/python``).
-    environment = (args.wheel_directory / ".wheel-smoke").resolve()
-    venv.EnvBuilder(with_pip=True).create(environment)
+    with tempfile.TemporaryDirectory() as directory:
+        smoke_wheel(wheels[0].resolve(), Path(directory).resolve())
+
+
+def smoke_wheel(wheel: Path, environment: Path) -> None:
+    # Match python -m venv. A copied macOS interpreter can lose libpython.
+    venv.EnvBuilder(with_pip=True, symlinks=os.name != "nt").create(environment)
     python = _venv_python(environment)
     subprocess.run(
-        [python, "-m", "pip", "install", "--disable-pip-version-check", wheels[0]],
+        [python, "-m", "pip", "install", "--disable-pip-version-check", wheel],
         check=True,
     )
+    subprocess.run([python, "-m", "pip", "check"], check=True, cwd=environment)
     smoke = """
 import json
 import beamz
@@ -57,6 +60,8 @@ assert report["triangles"] == 1
 print(f"Loaded Rust extension {_native.__file__}")
 """
     subprocess.run([python, "-c", smoke], check=True, cwd=environment)
+    doctor = python.with_name("beamz.exe" if os.name == "nt" else "beamz")
+    subprocess.run([doctor, "doctor"], check=True, cwd=environment)
 
 
 if __name__ == "__main__":

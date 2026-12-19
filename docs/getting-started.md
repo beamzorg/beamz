@@ -5,24 +5,43 @@
 
 ## Install
 
-BeamZ requires Python 3.11–3.14. Python 3.10 is no longer supported because
-the patched Pillow image backend requires Python 3.11 or newer. Upgrade your
-Python environment before installing this version.
+Use a fresh Python 3.11–3.14 environment (3.11–3.13 on Intel Macs).
+The CUDA extra and `beamz doctor` require a release newer than 0.7.0.
+For unreleased changes, follow the [source build guide](https://github.com/beamzorg/beamz/blob/main/cuda/README.md#build-from-source).
 
-Install BEAMZ using pip:
-
-```bash
-pip install beamz
-```
-
-For development installation, clone the repository and install in editable mode:
+### CPU
 
 ```bash
-git clone https://github.com/quentinwach/beamz
-cd beamz
-pip install -e ".[dev]"
+python -m pip install beamz
+beamz doctor
 ```
 
+### NVIDIA GPU
+
+Use Linux x86-64 with glibc 2.35+, an NVIDIA driver compatible with CUDA 12
+and an SM80, SM86, SM89 or SM90 GPU. The extra includes JAX GPU, the CUDA
+libraries and the native extension. Allow several gigabytes for downloads.
+You do not need a compiler or system CUDA toolkit.
+
+```bash
+python -m pip install -U "beamz[cuda]"
+python -m pip check
+beamz doctor --require-cuda
+```
+
+The strict check runs the same 3D simulation on JAX CPU, JAX GPU and native
+CUDA and compares the fields. If it fails, check `nvidia-smi`, `JAX_PLATFORMS`
+and [JAX driver requirements](https://docs.jax.dev/en/latest/installation.html#nvidia-gpu).
+To run on CPU in this environment, launch Python with `JAX_PLATFORMS=cpu`
+and select `simulation.run(backend="jax")`. The 2D example below uses JAX.
+
+### Upgrade an existing environment
+
+If you installed the old private wheel, run
+`python -m pip uninstall beamz-cuda-component` **before** the GPU commands
+above. It pins an incompatible JAX version. For a base installation, run
+the GPU commands directly. Restart notebook kernels after upgrading.
+If other packages require conflicting versions, use a fresh environment.
 
 ## Basic Workflow
 
