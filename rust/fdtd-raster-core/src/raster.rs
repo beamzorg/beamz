@@ -1437,10 +1437,10 @@ fn farjadpour_average(
         .zip(fractions)
         .filter(|(_, fraction)| **fraction > 32.0 * f64::EPSILON)
         .map(|(material, _)| property(material));
-    if let Some(first) = participating.next()
-        && participating.all(|value| value == first)
-    {
-        return first;
+    if let Some(first) = participating.next() {
+        if participating.all(|value| value == first) {
+            return first;
+        }
     }
     let basis = interface_basis(normal);
     let mut averaged_tau = [[0.0; 3]; 3];
@@ -2014,9 +2014,7 @@ mod tests {
         assert!(!samples[0].indices.is_empty());
         assert!(samples[1].indices.is_empty());
         assert!(samples[2].indices.is_empty());
-        let (pairs, remainder) = samples[0].fractions.as_chunks::<2>();
-        assert!(remainder.is_empty());
-        for fractions in pairs {
+        for fractions in samples[0].fractions.chunks_exact(2) {
             assert_abs_diff_eq!(fractions[0], 0.5, epsilon = 1e-12);
             assert_abs_diff_eq!(fractions[1], 0.5, epsilon = 1e-12);
         }

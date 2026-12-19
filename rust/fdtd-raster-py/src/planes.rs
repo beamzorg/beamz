@@ -70,7 +70,7 @@ fn storage(
         || z == 0
         || c == 0
         || indices.len() != product(c, z)?
-        || !values.len().is_multiple_of(n)
+        || values.len() % n != 0
         || indices.iter().any(|&i| i >= values.len() / n)
     {
         return Err(PyValueError::new_err(

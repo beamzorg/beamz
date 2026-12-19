@@ -21,8 +21,7 @@ BeamZ supports Python 3.11 through 3.14 and uses
 [uv](https://docs.astral.sh/uv/) for environments and dependencies. The default
 development version is defined in `.python-version`.
 
-A checkout builds the Rust rasterizer locally. Install [stable Rust](https://rustup.rs/)
-(1.89 or newer) and a recent uv. The wheel already contains the rasterizer.
+Install [stable Rust](https://rustup.rs/) to build the rasterizer and install uv:
 
 ```bash
 curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -35,11 +34,10 @@ Clone BeamZ and install its contributor tooling:
 ```bash
 git clone https://github.com/beamzorg/beamz.git
 cd beamz
-uv sync --locked --extra dev --extra test
-uv run --no-sync beamz doctor
+uv sync --extra dev --extra test
 ```
 
-CPU JAX is sufficient for the contributor checks. See the [CUDA guide](cuda/README.md#build-from-source) for native builds. For CUDA notebooks on RunPod,
+CPU JAX is sufficient for the contributor checks. For CUDA notebooks on RunPod,
 use the environment described in [`docker/runpod/README.md`](docker/runpod/README.md).
 
 ## Make a change
@@ -111,15 +109,9 @@ the author.
 
 ## Releases and Zenodo citations
 
-The release workflow qualifies the installed BeamZ and CUDA wheels together
-before publication. Provide a trusted Linux x86-64 self-hosted runner with a
-supported NVIDIA GPU and driver. Its default label is `h100`. Set the repository
-variable `BEAMZ_CUDA_RUNNER_LABEL` to use another GPU label for releases.
-The longer H100 benchmarks remain opt-in for branch builds.
-
-The workflow publishes `beamz-cuda` before `beamz`. Set `PYPI_CUDA_API_TOKEN`
-for the CUDA project if the existing `PYPI_API_TOKEN` only covers `beamz`.
-Confirm ownership and upload permissions for both projects before tagging.
+CUDA releases need a trusted Linux GPU runner (label `h100` or
+`BEAMZ_CUDA_RUNNER_LABEL`) and PyPI upload rights for both packages.
+Set `PYPI_CUDA_API_TOKEN` if `PYPI_API_TOKEN` cannot publish `beamz-cuda`.
 
 `CITATION.cff` is the citation metadata source for GitHub and Zenodo. Keep
 its title, authors, ORCIDs, abstract, and license accurate. Additional authors

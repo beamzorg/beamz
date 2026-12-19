@@ -66,32 +66,30 @@ BeamZ is used by several other OSS packages as an FDTD engine and integrates wit
 
 ## Installation
 
-Use a fresh environment with **Python 3.11–3.14**. BeamZ 0.7.0 and earlier
-lack the CUDA extra and `beamz doctor`. If your release lacks these features,
-follow the [source build instructions](https://github.com/beamzorg/beamz/blob/main/cuda/README.md#build-from-source).
-
-For CPU use or a first simulation on a laptop, run
-
-```bash
-python -m pip install beamz
-beamz doctor
-```
-
-For **NVIDIA GPUs on Linux x86-64** with a compatible driver, use the CUDA extra.
+Use Python 3.11–3.14. For CPU, run `python -m pip install beamz` and
+`beamz doctor`. For supported NVIDIA GPUs on Linux x86-64, run
 
 ```bash
 python -m pip install -U "beamz[cuda]"
 beamz doctor --require-cuda
 ```
 
-This installs GPU-enabled JAX, CUDA libraries and the matching precompiled BeamZ extension.
-The check runs the same 3D simulation on JAX CPU, JAX GPU and native CUDA
-and compares their fields. If you built the old `beamz-cuda-component` package,
-[remove it before upgrading](docs/getting-started.md#upgrade-an-existing-environment).
+The CUDA extra and diagnostics require a release newer than 0.7.0.
+See [installation and migration](docs/getting-started.md#install) or
+[build from source](cuda/README.md#build-from-source).
 
-See [Getting Started](https://www.beamz.tech/docs/getting-started/#install) for supported systems and
-troubleshooting, [Contributing](https://github.com/beamzorg/beamz/blob/main/CONTRIBUTING.md#set-up-your-environment) for
-source builds, and [RunPod](https://github.com/beamzorg/beamz/blob/main/docker/runpod/README.md) for GPU notebooks.
+Development uses [uv](https://docs.astral.sh/uv/). Clone the repository and sync
+the package with its contributor dependencies:
+
+```bash
+git clone https://github.com/beamzorg/beamz
+cd beamz
+uv sync --extra dev --extra test
+```
+
+For a ready-to-use CUDA and Jupyter development environment, see the
+[Docker and RunPod guide](docker/runpod/README.md).
+
 
 ## Mission
 

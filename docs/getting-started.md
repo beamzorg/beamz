@@ -5,10 +5,9 @@
 
 ## Install
 
-Start with a fresh virtual environment and standard CPython 3.11–3.14.
-The CUDA extra and diagnostic command are new since BeamZ 0.7.0. If pip warns
-about an unknown extra, check the installed version with `python -m pip show beamz`.
-Before the next release, use the [source build](https://github.com/beamzorg/beamz/blob/main/cuda/README.md#build-from-source).
+Use a fresh Python 3.11–3.14 environment (3.11–3.13 on Intel Macs).
+The CUDA extra and `beamz doctor` require a release newer than 0.7.0.
+For unreleased changes, follow the [source build guide](https://github.com/beamzorg/beamz/blob/main/cuda/README.md#build-from-source).
 
 ### CPU
 
@@ -17,67 +16,12 @@ python -m pip install beamz
 beamz doctor
 ```
 
-A successful CPU check reports `backend=jax` and a CPU device. Missing NVIDIA
-tools are expected here. The base wheels include the Rust rasterizer on Linux
-x86-64 and Arm64, macOS Apple silicon and Intel, and Windows x86-64.
-On Intel Macs, use Python 3.11–3.13 because jaxlib lacks a Python 3.14 wheel.
-
 ### NVIDIA GPU
 
-Use Linux x86-64, glibc 2.35 or newer and a current NVIDIA driver. JAX requires
-at least driver 525 for CUDA 12 on Linux. See the
-[JAX installation guide](https://docs.jax.dev/en/latest/installation.html#nvidia-gpu)
-for driver and library compatibility. The BeamZ wheels target SM80, SM86,
-SM89 and SM90 GPUs, including A100, RTX 3090, RTX 4090 and H100. For other
-GPU generations use JAX or build for your GPU from source. For Windows,
-JAX describes CUDA under WSL2 as
-experimental. Follow the Linux instructions inside WSL2.
-
-```bash
-python -m pip install -U "beamz[cuda]"
-beamz doctor --require-cuda
-```
-
-The extra installs the matching native extension, GPU-enabled JAX and
-pip-managed CUDA libraries. Allow several gigabytes for the download.
-A system CUDA toolkit, nvcc and a C++ compiler
-are unnecessary for a wheel install. JAX can still compile simulation-specific
-operations on the first run.
-
-The strict check runs a small 3D simulation on JAX CPU, JAX GPU and native
-CUDA. It verifies the device holding each JAX field and compares the recorded
-fields against the CPU result. All three must pass. The basic 2D example below
-uses JAX even with CUDA installed.
-
-To choose a JAX device for a single simulation in a GPU environment, use
-`jax.default_device` and explicitly select the JAX backend.
-
-```python
-import jax
-
-def run_on_device(simulation, platform):
-    device = jax.local_devices(backend=platform)[0]
-    with jax.default_device(device):
-        return simulation.run(backend="jax")
-
-# After creating the simulation below, call run_on_device(simulation, "cpu")
-# or run_on_device(simulation, "gpu") on a GPU host.
-```
-
-For JAX GPU acceleration alone, install base BeamZ and follow the
-[JAX GPU instructions](https://docs.jax.dev/en/latest/installation.html#nvidia-gpu).
-
-### Upgrade an existing environment
-
-If you installed the former private CUDA package from source, remove it
-**before upgrading**. It pins a different version of JAX. Skip this step if
-you only installed base BeamZ.
-
-```bash
-python -m pip uninstall beamz-cuda-component
-```
-
-For either a CPU-to-GPU upgrade or a migration, run
+Use Linux x86-64 with glibc 2.35+, an NVIDIA driver compatible with CUDA 12
+and an SM80, SM86, SM89 or SM90 GPU. The extra includes JAX GPU, the CUDA
+libraries and the native extension. Allow several gigabytes for downloads.
+You do not need a compiler or system CUDA toolkit.
 
 ```bash
 python -m pip install -U "beamz[cuda]"
@@ -85,45 +29,19 @@ python -m pip check
 beamz doctor --require-cuda
 ```
 
-The CUDA extra selects matching versions of JAX, jaxlib, the CUDA plugin and
-the native extension. If another package requires incompatible versions, use
-a separate environment. Restart running notebooks after changing packages.
-To return to CPU execution, select the CPU as shown above. To remove the GPU
-libraries completely, use a fresh environment with the base installation.
-Installing the base package again leaves previously installed extras in place.
+The strict check runs the same 3D simulation on JAX CPU, JAX GPU and native
+CUDA and compares the fields. If it fails, check `nvidia-smi`, `JAX_PLATFORMS`
+and [JAX driver requirements](https://docs.jax.dev/en/latest/installation.html#nvidia-gpu).
+To run on CPU in this environment, launch Python with `JAX_PLATFORMS=cpu`
+and select `simulation.run(backend="jax")`. The 2D example below uses JAX.
 
-### Troubleshooting
+### Upgrade an existing environment
 
-- **JAX sees only a CPU.** Check `nvidia-smi` and verify the active environment.
-  When using pip-managed libraries, check whether `LD_LIBRARY_PATH` points
-  to a conflicting toolkit. Restart the notebook kernel after installation.
-- **The GPU is temporarily unavailable.** JAX can print a CUDA initialization
-  error before falling back to CPU. Run `CUDA_VISIBLE_DEVICES="" JAX_PLATFORMS=cpu beamz doctor`
-  to check the CPU installation without initializing the GPU.
-- **The extension is missing or its ABI differs.** Run the GPU install command
-  in a clean environment outside the source checkout. Remove stale local build
-  products from the import path and repeat `beamz doctor --require-cuda`.
-- **No matching CUDA wheel.** Check Python, operating system, CPU architecture
-  and glibc. Pip may also select an older BeamZ release and warn about the
-  missing extra. Check `python -m pip show beamz beamz-cuda` and use the
-  base install on other platforms. To build from source,
-  see the [CUDA build guide](https://github.com/beamzorg/beamz/blob/main/cuda/README.md#build-from-source).
-- **The simulation runs on JAX.** Automatic selection falls back to JAX for
-  unsupported problems or unavailable CUDA. Inspect `results.cuda_plan` after
-  a run. Use `simulation.run(backend="cuda")` on an eligible 3D scene to
-  require native execution and get an explicit error if it cannot run.
-
-### Development
-
-Install [uv](https://docs.astral.sh/uv/) and a current stable Rust toolchain
-(1.89 or newer) to build the rasterizer. Then run
-
-```bash
-git clone https://github.com/beamzorg/beamz
-cd beamz
-uv sync --locked --extra dev --extra test
-uv run --no-sync beamz doctor
-```
+If you installed the old private wheel, run
+`python -m pip uninstall beamz-cuda-component` **before** the GPU commands
+above. It pins an incompatible JAX version. For a base installation, run
+the GPU commands directly. Restart notebook kernels after upgrading.
+If other packages require conflicting versions, use a fresh environment.
 
 ## Basic Workflow
 

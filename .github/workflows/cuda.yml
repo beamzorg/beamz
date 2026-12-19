@@ -63,7 +63,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ${{ fromJSON(inputs.release && '["3.11","3.12","3.13","3.14"]' || '["3.11"]') }}
+        python: &python-versions ${{ fromJSON(inputs.release && '["3.11","3.12","3.13","3.14"]' || '["3.11"]') }}
     timeout-minutes: 120
     container: nvidia/cuda:12.9.1-devel-ubuntu22.04
     steps:
@@ -116,23 +116,26 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ${{ fromJSON(inputs.release && '["3.11","3.12","3.13","3.14"]' || '["3.11"]') }}
+        python: *python-versions
         installer: [pip, uv]
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
         with:
           version: "latest"
-      - uses: actions/download-artifact@v8
+      - &download-cuda
+        uses: actions/download-artifact@v8
         with:
           name: cuda-wheel-${{ matrix.python }}
           path: dist
-      - if: inputs.release
+      - &download-beamz
+        if: inputs.release
         uses: actions/download-artifact@v8
         with:
           name: python-wheel-x86_64-unknown-linux-gnu
           path: dist
-      - if: ${{ !inputs.release }}
+      - &build-beamz
+        if: ${{ !inputs.release }}
         run: uv build --wheel --python 3.11
       - name: Verify the base wheel, CUDA upgrade and CPU fallback without a toolkit
         env:
@@ -170,7 +173,7 @@ jobs:
       max-parallel: 1
       fail-fast: false
       matrix:
-        python: ${{ fromJSON(inputs.release && '["3.11","3.12","3.13","3.14"]' || '["3.11"]') }}
+        python: *python-versions
     runs-on: [self-hosted, linux, x64, "${{ inputs.release && vars.BEAMZ_CUDA_RUNNER_LABEL || 'h100' }}"]
     timeout-minutes: 60
     steps:
@@ -183,17 +186,9 @@ jobs:
           enable-cache: true
       - if: ${{ !inputs.release }}
         uses: dtolnay/rust-toolchain@stable
-      - uses: actions/download-artifact@v8
-        with:
-          name: cuda-wheel-${{ matrix.python }}
-          path: dist
-      - if: inputs.release
-        uses: actions/download-artifact@v8
-        with:
-          name: python-wheel-x86_64-unknown-linux-gnu
-          path: dist
-      - if: ${{ !inputs.release }}
-        run: uv build --wheel --python 3.11
+      - *download-cuda
+      - *download-beamz
+      - *build-beamz
       - name: Verify native execution from installed wheels on the GPU
         env:
           XLA_PYTHON_CLIENT_PREALLOCATE: "false"

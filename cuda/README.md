@@ -27,24 +27,13 @@ Set `BEAMZ_CUDA_MEMORY_BUDGET_BYTES` to constrain the native plan or
 poles require `backend="jax"` or the streamed CUDA FFI path
 (`backend="cuda_streamed"`).
 
-## Install a release
-
-On Linux x86-64 with glibc 2.35 or newer and a compatible NVIDIA driver, use
-`python -m pip install -U "beamz[cuda]"`, then `beamz doctor --require-cuda`.
-See [installation and troubleshooting](../docs/getting-started.md#nvidia-gpu).
-The first release with this extra follows 0.7.0. For a development checkout
-or unreleased changes, build both extensions together.
+For prebuilt wheels see [GPU installation](../docs/getting-started.md#nvidia-gpu).
 
 ## Build from source
 
-Use a current stable Rust toolchain, uv, the CUDA 12.9.1 development toolkit
-with nvcc and a compatible C++ compiler. This matches the release builder.
-In testing on an RTX 3090, a multi-architecture CUDA 12.4.1 build passed the
-small installation check but failed a rectilinear Gaussian-beam simulation
-with `invalid device function`. Rebuilding with CUDA 12.9.1 fixed that case.
-
-From the repository root, build for the installed GPU. The example uses SM86
-(RTX 3090). Use 90 for an H100 or omit the architecture option for all defaults.
+Use stable Rust, uv, CUDA 12.9.1 with nvcc and a compatible C++ compiler.
+From the repository root, select the GPU architecture (86 for RTX 3090,
+90 for H100) or omit the architecture option for all defaults.
 
 ```sh
 uv sync --locked --extra cuda \

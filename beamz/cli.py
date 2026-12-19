@@ -3,7 +3,6 @@
 import argparse
 import os
 import platform
-import subprocess
 from collections.abc import Sequence
 from importlib.metadata import PackageNotFoundError, version
 
@@ -11,22 +10,14 @@ import jax
 import numpy as np
 
 import beamz as bz
-from beamz.simulation._cuda_abi import CUDA_ABI_VERSION
 from beamz.simulation.backend import _load_extension, cuda_backend_status
 
 
-def _driver() -> str:
+def _installed(package):
     try:
-        return subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"],
-            text=True,
-            stderr=subprocess.STDOUT,
-            timeout=5,
-        ).strip()
-    except FileNotFoundError:
-        return "nvidia-smi not found"
-    except (OSError, subprocess.SubprocessError) as exc:
-        return f"unavailable ({exc})"
+        return version(package)
+    except PackageNotFoundError:
+        return None
 
 
 def _probe(backend: str, *, device=None):
@@ -88,28 +79,14 @@ def _doctor(require_cuda: bool) -> int:
         f"BeamZ {bz.__version__} | Python {platform.python_version()} | "
         f"{platform.system()} {platform.machine()}"
     )
-    try:
-        legacy = version("beamz-cuda-component")
-    except PackageNotFoundError:
-        pass
-    else:
-        print(
-            f"Legacy beamz-cuda-component {legacy} detected. "
-            "Uninstall it before installing the CUDA extra:\n"
-            "python -m pip uninstall beamz-cuda-component\n"
-            'python -m pip install -U "beamz[cuda]"\n'
-            "python -m pip check"
+    if _installed("beamz-cuda-component"):
+        raise RuntimeError(
+            "Run 'python -m pip uninstall beamz-cuda-component' before "
+            'installing "beamz[cuda]", then run python -m pip check.'
         )
-        return 1
-    print(f"NVIDIA GPU and driver: {_driver()}")
-    try:
-        from beamz.design.raster import _native  # type: ignore[attr-defined]
-    except (ImportError, OSError) as exc:
-        print(f"Rust rasterizer unavailable: {exc}")
-        print("Install a BeamZ wheel or run 'uv sync' with Rust in your checkout.")
-        return 1
-    print(f"Rust rasterizer: {_native.ENGINE_VERSION}")
-    print(f"JAX {jax.__version__}: {jax.default_backend()} {jax.devices()}")
+    from beamz.design.raster import _native  # type: ignore[attr-defined]
+
+    print(f"Rust rasterizer {_native.ENGINE_VERSION} | JAX {jax.__version__}")
     reference = _jax_probe(jax.local_devices(backend="cpu")[0])
     try:
         gpus = jax.local_devices(backend="gpu")
@@ -121,40 +98,22 @@ def _doctor(require_cuda: bool) -> int:
     elif require_cuda:
         print("JAX GPU execution is required. Check JAX_PLATFORMS and the CUDA plugin.")
         return 1
-    try:
-        installed = version("beamz-cuda")
-        print(f"beamz-cuda: {installed}")
-        if installed != bz.__version__:
-            print("BeamZ and beamz-cuda versions differ. Reinstall the CUDA extra.")
-            return 1
-    except PackageNotFoundError:
-        installed = None
-        print("beamz-cuda: optional wheel not installed")
+    installed = _installed("beamz-cuda")
+    if installed and installed != bz.__version__:
+        raise RuntimeError(f"BeamZ and beamz-cuda {installed} versions differ.")
     try:
         extension = _load_extension()
     except (ImportError, OSError) as exc:
-        if installed or not isinstance(exc, ModuleNotFoundError) or require_cuda:
-            print(f"Native CUDA extension unavailable: {exc}")
-        if platform.system() == "Linux" and platform.machine() == "x86_64":
-            print('For NVIDIA GPUs install: python -m pip install -U "beamz[cuda]"')
-        elif require_cuda:
-            print("Native CUDA wheels require Linux x86-64. Use JAX on this platform.")
-        return int(require_cuda or installed is not None)
-    else:
-        print(f"Loaded {getattr(extension, '__file__', 'beamz._cuda')}")
-        print(
-            f"Native CUDA extension: {getattr(extension, '__version__', 'unknown')} "
-            f"(ABI {getattr(extension, '__abi_version__', 'unknown')}, expected {CUDA_ABI_VERSION})"
-        )
-        status = cuda_backend_status()
-        print(
-            f"Native CUDA: {status.gpu_devices if status.available else status.reason}"
-        )
-        if not status.available:
-            print(
-                "Check the NVIDIA driver, GPU architecture and installed wheel versions."
-            )
-            return int(require_cuda)
+        if installed or require_cuda:
+            raise RuntimeError(f"Native CUDA extension unavailable: {exc}") from exc
+        print("Native CUDA optional wheel not installed.")
+        return 0
+
+    print(f"Native CUDA: {extension.__file__}")
+    status = cuda_backend_status()
+    if not status.available:
+        print(f"Native CUDA unavailable: {status.reason}")
+        return int(require_cuda)
     plan, fields = _probe("cuda")
     if plan["binding"] != "native":
         print(f"Expected native CUDA execution, got {plan['binding']}.")
@@ -166,11 +125,8 @@ def _doctor(require_cuda: bool) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="beamz")
-    commands = parser.add_subparsers(required=True)
-    doctor = commands.add_parser(
-        "doctor", help="Check the installation and run a small 3D simulation"
-    )
-    doctor.add_argument(
+    parser.add_argument("command", choices=["doctor"], help="Check the installation")
+    parser.add_argument(
         "--require-cuda",
         action="store_true",
         help="Require JAX CPU, JAX GPU and native CUDA to agree",
