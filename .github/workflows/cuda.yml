@@ -13,6 +13,10 @@ on:
       - "beamz/simulation/kernels.py"
       - "beamz/simulation/model.py"
       - "cuda/**"
+      - "pyproject.toml"
+      - "uv.lock"
+      - "beamz/cli.py"
+      - "scripts/smoke_cuda_wheel.py"
       - "scripts/generate_cuda_abi.py"
       - "tests/cuda_cases.py"
       - "tests/hardware/test_cuda_backends.py"
@@ -29,23 +33,35 @@ on:
       - "beamz/simulation/kernels.py"
       - "beamz/simulation/model.py"
       - "cuda/**"
+      - "pyproject.toml"
+      - "uv.lock"
+      - "beamz/cli.py"
+      - "scripts/smoke_cuda_wheel.py"
       - "scripts/generate_cuda_abi.py"
       - "tests/cuda_cases.py"
       - "tests/hardware/test_cuda_backends.py"
       - "tests/hardware/test_cuda_mstep.py"
       - "tests/performance/**"
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   component:
-    name: Build private CUDA 12 component
+    name: CUDA 12 wheel (Python ${{ matrix.python }})
     runs-on: ubuntu-latest
-    # The full architecture build can exceed 30 minutes on hosted runners.
-    timeout-minutes: 90
-    container: nvidia/cuda:12.4.1-devel-ubuntu22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ${{ fromJSON(inputs.release && '["3.11","3.12","3.13","3.14"]' || '["3.11"]') }}
+    timeout-minutes: 120
+    container: nvidia/cuda:12.9.1-devel-ubuntu22.04
     steps:
       - name: Install host build tools
         run: >-
@@ -57,44 +73,131 @@ jobs:
         with:
           version: "latest"
           enable-cache: true
-      - run: uv python install 3.11
-      - name: Install BeamZ test dependencies
-        run: uv sync --python 3.11 --extra test --no-install-project
-      - name: Build optional private component
+      - name: Build native kernels and retain SM90 PTX
         env:
-          UV_PYTHON: "3.11"
-        run: uv build --wheel cuda
-      - name: Import component through the BeamZ namespace
+          CMAKE_BUILD_PARALLEL_LEVEL: "2"
+        # Let the wheel's ZIP compressor see the uncompressed device code.
+        # Compressing twice makes the multi-architecture wheel much larger.
         run: |
-          uv pip install --python .venv/bin/python \
-            --no-deps cuda/dist/*.whl
-          cd /tmp
-          "$GITHUB_WORKSPACE"/.venv/bin/python - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-
-          import beamz._cuda as cuda
-
-          schema = json.loads(
-              (Path(os.environ["GITHUB_WORKSPACE"]) / "cuda/abi_layout.json").read_text()
-          )
-          assert cuda.__version__ == schema["component_version"]
-          assert cuda.__abi_version__ == schema["abi_version"]
-          assert set(cuda.registrations()) == set(schema["targets"].values())
-          print(cuda.__version__)
-          PY
+          uv python install "${{ matrix.python }}"
+          uv build --python "${{ matrix.python }}" --wheel --out-dir raw \
+            --config-setting="cmake.define.CMAKE_CUDA_FLAGS=--no-compress" \
+            --config-setting=cmake.define.BEAMZ_CUDA_LINEINFO=OFF \
+            --config-setting="cmake.define.BEAMZ_CUDA_ARCHITECTURES=80-real;86-real;89-real;90" cuda
+      - name: Inspect the device code shipped in the wheel
+        run: |
+          uv run --no-project --python "${{ matrix.python }}" python -m zipfile -e raw/*.whl unpacked
+          cuobjdump -lelf unpacked/beamz/_cuda.*.so > cubins.txt
+          for arch in 80 86 89 90; do
+            grep -F "sm_${arch}.cubin" cubins.txt
+          done
+          cuobjdump -lptx unpacked/beamz/_cuda.*.so | grep -F 'sm_90.ptx'
+      - name: Check shared libraries and produce a manylinux wheel
+        run: |
+          uv tool run auditwheel show raw/*.whl
+          # Ubuntu 22.04 ships patchelf 0.14.3, which auditwheel rejects.
+          uv tool run --with "patchelf>=0.14.5" auditwheel repair --plat manylinux_2_35_x86_64 -w dist raw/*.whl
+          uv tool run auditwheel show dist/*.whl
+          test "$(stat -c %s dist/*.whl)" -le 100000000
       - uses: actions/upload-artifact@v7
         with:
-          name: beamz-private-cuda-component
-          path: cuda/dist/*.whl
+          name: cuda-wheel-${{ matrix.python }}
+          path: dist/beamz_cuda-*.whl
+          if-no-files-found: error
+
+  qualify:
+    name: Install CUDA extra without a toolkit (Python ${{ matrix.python }})
+    needs: component
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ${{ fromJSON(inputs.release && '["3.11","3.12","3.13","3.14"]' || '["3.11"]') }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "latest"
+      - uses: actions/download-artifact@v8
+        with:
+          name: cuda-wheel-${{ matrix.python }}
+          path: dist
+      - if: inputs.release
+        uses: actions/download-artifact@v8
+        with:
+          name: python-wheel-x86_64-unknown-linux-gnu
+          path: dist
+      - if: ${{ !inputs.release }}
+        run: uv build --wheel --python 3.11
+      - name: Install both wheels and verify ABI, registrations and CPU fallback
+        env:
+          JAX_PLATFORMS: cpu
+        run: |
+          uv venv --python "${{ matrix.python }}" "$RUNNER_TEMP/smoke"
+          wheel=$(realpath dist/beamz-*.whl)
+          cd "$RUNNER_TEMP"
+          uv pip install --python smoke/bin/python --only-binary=:all: \
+            --find-links "$GITHUB_WORKSPACE/dist" "$wheel[cuda]"
+          uv pip check --python smoke/bin/python
+          smoke/bin/beamz doctor
+          smoke/bin/python "$GITHUB_WORKSPACE/scripts/smoke_cuda_wheel.py"
+
+  gpu:
+    name: Verify the installed wheels on a GPU
+    if: >-
+      ${{ github.event_name != 'pull_request' &&
+          (inputs.release || vars.BEAMZ_H100_RUNNER_ENABLED == 'true') }}
+    needs: qualify
+    runs-on: [self-hosted, linux, x64, "${{ inputs.release && vars.BEAMZ_CUDA_RUNNER_LABEL || 'h100' }}"]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "latest"
+          enable-cache: true
+      - if: ${{ !inputs.release }}
+        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v8
+        with:
+          name: cuda-wheel-3.11
+          path: dist
+      - if: inputs.release
+        uses: actions/download-artifact@v8
+        with:
+          name: python-wheel-x86_64-unknown-linux-gnu
+          path: dist
+      - if: ${{ !inputs.release }}
+        run: uv build --wheel --python 3.11
+      - name: Verify native execution from installed wheels on the GPU
+        env:
+          XLA_PYTHON_CLIENT_PREALLOCATE: "false"
+        run: |
+          uv venv --clear --python 3.11 "$RUNNER_TEMP/gpu"
+          wheel=$(realpath dist/beamz-*.whl)
+          cd "$RUNNER_TEMP"
+          uv pip install --python gpu/bin/python --only-binary=:all: \
+            --find-links "$GITHUB_WORKSPACE/dist" "$wheel[cuda]"
+          uv pip check --python gpu/bin/python
+          gpu/bin/beamz doctor --require-cuda
+          gpu/bin/python "$GITHUB_WORKSPACE/scripts/smoke_cuda_wheel.py" --gpu
+      - name: Check rectilinear Gaussian-beam flux with the installed wheel
+        env:
+          XLA_PYTHON_CLIENT_PREALLOCATE: "false"
+        run: |
+          cd "$(mktemp -d)"
+          cp -R "$GITHUB_WORKSPACE/tests" "$GITHUB_WORKSPACE/pytest.ini" .
+          python="$RUNNER_TEMP/gpu/bin/python"
+          uv pip install --python "$python" --only-binary=:all: pytest
+          "$python" -m pytest --noconftest --tb=short \
+            tests/hardware/test_cuda_backends.py::test_native_cuda_gaussian_beam_flux_on_rectilinear_grid
 
   h100:
     name: H100 parity and canonical benchmarks
-    if: >-
-      ${{ vars.BEAMZ_H100_RUNNER_ENABLED == 'true' &&
-          github.event_name != 'pull_request' }}
-    needs: component
+    if: ${{ !inputs.release && vars.BEAMZ_H100_RUNNER_ENABLED == 'true' && github.event_name != 'pull_request' }}
+    needs: gpu
     runs-on: [self-hosted, linux, x64, h100]
     timeout-minutes: 60
     steps:
@@ -105,19 +208,16 @@ jobs:
         with:
           version: "latest"
           enable-cache: true
-      - run: uv python install 3.11
-      - name: Install test environment with CUDA JAX
-        run: |
-          uv sync --python 3.11 --extra test --no-install-project
-          uv pip install --python .venv/bin/python "jax[cuda12]>=0.4.31"
+      - uses: dtolnay/rust-toolchain@stable
       - uses: actions/download-artifact@v8
         with:
-          name: beamz-private-cuda-component
-          path: ${{ runner.temp }}/cuda-dist
-      - name: Install private CUDA component
-        run: >-
-          uv pip install --python .venv/bin/python --target "${GITHUB_WORKSPACE}"
-          --no-deps "${RUNNER_TEMP}"/cuda-dist/*.whl
+          name: cuda-wheel-3.11
+          path: dist
+      - name: Build the checkout's rasterizer and reuse the verified CUDA wheel
+        run: |
+          uv sync --locked --python 3.11 --extra test --extra cuda --no-install-package beamz-cuda
+          uv pip install --python .venv/bin/python dist/beamz_cuda-*.whl
+          .venv/bin/beamz doctor --require-cuda
       - name: Run complete-state numerical parity
         run: >-
           uv run --no-sync --no-active --python 3.11 python -m pytest

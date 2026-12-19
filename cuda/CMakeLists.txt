@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.24)
 project(beamz_cuda LANGUAGES CXX CUDA)
 
+option(BEAMZ_CUDA_LINEINFO "Include CUDA source locations for profiling" ON)
+if(BEAMZ_CUDA_LINEINFO)
+  add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
+endif()
+
 option(BEAMZ_CUDA_BUILD_FFI "Build the JAX FFI component" ON)
 option(BEAMZ_CUDA_BUILD_NATIVE "Build the independent NumPy/CUDA runner" OFF)
 
@@ -57,8 +62,11 @@ if(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" AND CMAKE_CUDA_COMPILER_VERSION VERS
 endif()
 set(BEAMZ_CUDA_ARCHITECTURES "${beamz_default_architectures}" CACHE STRING
     "CUDA architectures to compile (use 90 for an H100-only build)")
+string(REPLACE ";" "," beamz_cuda_targets "${BEAMZ_CUDA_ARCHITECTURES}")
+set_property(SOURCE src/bindings/extension.cc APPEND PROPERTY COMPILE_DEFINITIONS
+  BEAMZ_CUDA_TARGETS="${beamz_cuda_targets}")
 
-find_package(Python 3.10 REQUIRED COMPONENTS Interpreter Development.Module)
+find_package(Python 3.11 REQUIRED COMPONENTS Interpreter Development.Module)
 find_package(nanobind CONFIG REQUIRED)
 # Release moving kernels omit bulky debug payloads; profiling builds retain them.
 include(CheckCompilerFlag)
@@ -102,7 +110,7 @@ if(BEAMZ_CUDA_BUILD_FFI OR BEAMZ_CUDA_BUILD_NATIVE)
     CUDA_ARCHITECTURES "${BEAMZ_CUDA_ARCHITECTURES}"
     CUDA_SEPARABLE_COMPILATION ON)
   target_compile_options(beamz_cuda_core PRIVATE
-    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;-lineinfo;-Xcompiler=-fvisibility=hidden>)
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;-Xcompiler=-fvisibility=hidden>)
   if(BEAMZ_CUDA_FAST_MATH)
     target_compile_options(beamz_cuda_core PRIVATE
       $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
@@ -127,7 +135,7 @@ set_target_properties(beamz_cuda_native PROPERTIES POSITION_INDEPENDENT_CODE ON
   CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_SEPARABLE_COMPILATION OFF
   CUDA_ARCHITECTURES "${BEAMZ_CUDA_ARCHITECTURES}")
 target_compile_options(beamz_cuda_native PRIVATE
-  $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;--extended-lambda;-lineinfo;-Xcompiler=-fvisibility=hidden>)
+  $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;--extended-lambda;-Xcompiler=-fvisibility=hidden>)
 set_property(SOURCE src/bindings/native_extension.cc APPEND PROPERTY COMPILE_DEFINITIONS
   BEAMZ_CUDA_NATIVE_MOVING=1 BEAMZ_CUDA_NATIVE_MOVING_POLICIES=1
   BEAMZ_CUDA_NATIVE_MOVING_PARALLEL_POLICIES=1 BEAMZ_CUDA_NATIVE_SPARSE_OBSERVATION=1)
@@ -158,6 +166,7 @@ target_link_libraries(_cuda PRIVATE beamz_cuda_core beamz_cuda_native)
 set_target_properties(
   _cuda
   PROPERTIES
+    CUDA_RUNTIME_LIBRARY Static
     CUDA_STANDARD 17
     CUDA_STANDARD_REQUIRED ON
     CUDA_ARCHITECTURES "${BEAMZ_CUDA_ARCHITECTURES}"
@@ -166,7 +175,7 @@ set_target_properties(
 target_compile_options(
   _cuda
   PRIVATE
-    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;-lineinfo>
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
 )
 if(BEAMZ_CUDA_FAST_MATH)
   target_compile_options(_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
@@ -191,7 +200,7 @@ if(BEAMZ_CUDA_BUILD_NATIVE)
     CUDA_ARCHITECTURES "${BEAMZ_CUDA_ARCHITECTURES}"
     CUDA_SEPARABLE_COMPILATION ON)
   target_compile_options(_cuda_native PRIVATE
-    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;-lineinfo>)
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
   if(BEAMZ_CUDA_FAST_MATH)
     target_compile_options(_cuda_native PRIVATE
       $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)

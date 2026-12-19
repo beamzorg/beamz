@@ -28,10 +28,10 @@ installation is recommended.
 
 ```bash
 uv sync --extra dev
-# Optional NVIDIA GPU support, using the CUDA version supported by your machine:
-uv pip install 'jax[cuda12]==0.9.0'  # Match this repository's locked JAX version.
-uv run python -m ipykernel install --user --name beamz-notebooks --display-name Beamz
-uv run python -m jupyter nbconvert --to notebook --execute --output-dir examples/results \
+# Optional JAX GPU support without compiling the native BeamZ backend
+uv sync --locked --extra dev --extra cuda --no-install-package beamz-cuda
+uv run --no-sync python -m ipykernel install --user --name beamz-notebooks --display-name Beamz
+uv run --no-sync python -m jupyter nbconvert --to notebook --execute --output-dir examples/results \
   --ExecutePreprocessor.kernel_name=beamz-notebooks \
   --ExecutePreprocessor.timeout=-1 examples/notebooks/huygens_surface.ipynb \
   examples/notebooks/dielectric_metasurface_absorber.ipynb
