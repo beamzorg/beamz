@@ -42,6 +42,7 @@ def smoke_wheel(wheel: Path, environment: Path) -> None:
         [python, "-m", "pip", "install", "--disable-pip-version-check", wheel],
         check=True,
     )
+    subprocess.run([python, "-m", "pip", "check"], check=True, cwd=environment)
     smoke = """
 import json
 import beamz

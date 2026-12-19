@@ -85,7 +85,9 @@ beamz doctor --require-cuda
 ```
 
 This installs GPU-enabled JAX, CUDA libraries and the matching precompiled BeamZ extension.
-The check runs a small 3D simulation and reports the backend it used.
+The check runs the same 3D simulation on JAX CPU, JAX GPU and native CUDA
+and compares their fields. If you built the old `beamz-cuda-component` package,
+[remove it before upgrading](docs/getting-started.md#upgrade-an-existing-environment).
 
 See [Getting Started](https://www.beamz.tech/docs/getting-started/#install) for supported systems and
 troubleshooting, [Contributing](https://github.com/beamzorg/beamz/blob/main/CONTRIBUTING.md#set-up-your-environment) for

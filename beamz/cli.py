@@ -29,7 +29,7 @@ def _driver() -> str:
         return f"unavailable ({exc})"
 
 
-def _probe(backend: str):
+def _probe(backend: str, *, device=None):
     """Exercise rasterization, source injection and field recording on a tiny grid."""
     dx = 0.1 * bz.um
     steps = np.arange(12)
@@ -47,11 +47,39 @@ def _probe(backend: str):
         boundaries=[],
         monitors=[bz.FieldRecorder(components=("Ez",), interval=2, name="frames")],
     )
-    result = simulation.run(backend=backend, performance=False)
+    if device is None:
+        result = simulation.run(backend=backend, performance=False)
+    else:
+        # Monitor frames live on the host. Check the actual solver state instead.
+        run = simulation.advance(backend=backend, performance=False)
+        actual = run.state.ez.devices()
+        if actual != {device}:
+            raise RuntimeError(f"Requested {device}, but the fields ran on {actual}.")
+        result = run.results
     frames = np.asarray(result.monitor("frames").fields["Ez"])
     if not np.isfinite(frames).all() or not np.any(frames):
         raise RuntimeError("The test simulation returned invalid or empty fields.")
     return result.cuda_plan, frames
+
+
+def _jax_probe(device):
+    with jax.default_device(device):
+        plan, fields = _probe("jax", device=device)
+    if plan["binding"] != "jax":
+        raise RuntimeError(f"Expected JAX execution on {device}, got {plan}.")
+    print(
+        f"JAX {device.platform.upper()} 3D simulation passed on {device} | backend=jax"
+    )
+    return fields
+
+
+def _check_fields(reference, fields, label):
+    tolerance = 1e-6 * np.max(np.abs(reference))
+    if reference.shape != fields.shape or not np.allclose(
+        fields, reference, rtol=1e-4, atol=tolerance
+    ):
+        raise RuntimeError(f"{label} fields disagree with the JAX CPU simulation.")
+    print(f"{label} fields match JAX CPU.")
 
 
 def _doctor(require_cuda: bool) -> int:
@@ -60,6 +88,19 @@ def _doctor(require_cuda: bool) -> int:
         f"BeamZ {bz.__version__} | Python {platform.python_version()} | "
         f"{platform.system()} {platform.machine()}"
     )
+    try:
+        legacy = version("beamz-cuda-component")
+    except PackageNotFoundError:
+        pass
+    else:
+        print(
+            f"Legacy beamz-cuda-component {legacy} detected. "
+            "Uninstall it before installing the CUDA extra:\n"
+            "python -m pip uninstall beamz-cuda-component\n"
+            'python -m pip install -U "beamz[cuda]"\n'
+            "python -m pip check"
+        )
+        return 1
     print(f"NVIDIA GPU and driver: {_driver()}")
     try:
         from beamz.design.raster import _native  # type: ignore[attr-defined]
@@ -69,21 +110,36 @@ def _doctor(require_cuda: bool) -> int:
         return 1
     print(f"Rust rasterizer: {_native.ENGINE_VERSION}")
     print(f"JAX {jax.__version__}: {jax.default_backend()} {jax.devices()}")
+    reference = _jax_probe(jax.local_devices(backend="cpu")[0])
     try:
-        print(f"beamz-cuda: {version('beamz-cuda')}")
+        gpus = jax.local_devices(backend="gpu")
+    except RuntimeError as exc:
+        print(f"JAX GPU unavailable: {exc}")
+        gpus = []
+    if gpus:
+        _check_fields(reference, _jax_probe(gpus[0]), "JAX GPU")
+    elif require_cuda:
+        print("JAX GPU execution is required. Check JAX_PLATFORMS and the CUDA plugin.")
+        return 1
+    try:
+        installed = version("beamz-cuda")
+        print(f"beamz-cuda: {installed}")
+        if installed != bz.__version__:
+            print("BeamZ and beamz-cuda versions differ. Reinstall the CUDA extra.")
+            return 1
     except PackageNotFoundError:
+        installed = None
         print("beamz-cuda: optional wheel not installed")
     try:
         extension = _load_extension()
     except (ImportError, OSError) as exc:
-        if not isinstance(exc, ModuleNotFoundError) or require_cuda:
+        if installed or not isinstance(exc, ModuleNotFoundError) or require_cuda:
             print(f"Native CUDA extension unavailable: {exc}")
         if platform.system() == "Linux" and platform.machine() == "x86_64":
             print('For NVIDIA GPUs install: python -m pip install -U "beamz[cuda]"')
         elif require_cuda:
             print("Native CUDA wheels require Linux x86-64. Use JAX on this platform.")
-        if require_cuda:
-            return 1
+        return int(require_cuda or installed is not None)
     else:
         print(f"Loaded {getattr(extension, '__file__', 'beamz._cuda')}")
         print(
@@ -98,17 +154,13 @@ def _doctor(require_cuda: bool) -> int:
             print(
                 "Check the NVIDIA driver, GPU architecture and installed wheel versions."
             )
-            if require_cuda:
-                return 1
-    plan, _ = _probe("cuda" if require_cuda else "auto")
-    print(
-        f"3D simulation passed | backend={plan['backend']} | binding={plan['binding']}"
-    )
-    if plan.get("reason") and plan["binding"] != "jax":
-        print(f"Selection: {plan['reason']}")
-    if require_cuda and plan["binding"] == "jax":
-        print("Native CUDA was required but the simulation used JAX.")
+            return int(require_cuda)
+    plan, fields = _probe("cuda")
+    if plan["binding"] != "native":
+        print(f"Expected native CUDA execution, got {plan['binding']}.")
         return 1
+    _check_fields(reference, fields, "Native CUDA")
+    print(f"3D simulation passed | backend={plan['backend']} | binding=native")
     return 0
 
 
@@ -119,7 +171,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "doctor", help="Check the installation and run a small 3D simulation"
     )
     doctor.add_argument(
-        "--require-cuda", action="store_true", help="Fail unless the CUDA backend runs"
+        "--require-cuda",
+        action="store_true",
+        help="Require JAX CPU, JAX GPU and native CUDA to agree",
     )
     args = parser.parse_args(argv)
     try:

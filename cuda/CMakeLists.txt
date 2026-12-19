@@ -180,7 +180,7 @@ target_compile_options(
 if(BEAMZ_CUDA_FAST_MATH)
   target_compile_options(_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
 endif()
-install(TARGETS _cuda LIBRARY DESTINATION beamz)
+install(TARGETS _cuda LIBRARY DESTINATION beamz_cuda)
 endif()
 
 if(BEAMZ_CUDA_BUILD_NATIVE)

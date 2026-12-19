@@ -5,12 +5,12 @@ import json
 from importlib.metadata import version
 from pathlib import Path
 
-import beamz._cuda as extension
 import jax
 import numpy as np
 from packaging.version import Version
 
 import beamz
+import beamz._cuda as extension
 from beamz.cli import _probe
 from beamz.simulation.backend import cuda_backend_status
 
@@ -29,6 +29,9 @@ def main() -> None:
         == Version(version("beamz"))
         == Version(beamz.__version__)
     )
+    assert Path(extension.__file__).parent.name == "beamz_cuda"
+    for package in ("jaxlib", "jax-cuda12-plugin", "jax-cuda12-pjrt"):
+        assert version(package) == jax.__version__, (package, version(package))
     assert extension.cuda_architectures == "80-real,86-real,89-real,90"
     schema = json.loads((ROOT / "cuda/abi_layout.json").read_text())
     assert extension.__version__ == schema["component_version"]

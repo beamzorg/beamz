@@ -6,6 +6,7 @@ on:
     paths:
       - ".github/workflows/cuda.yml"
       - "beamz/simulation/backend.py"
+      - "beamz/simulation/sharding.py"
       - "beamz/simulation/_cuda_abi.py"
       - "beamz/simulation/compile.py"
       - "beamz/simulation/cuda/**"
@@ -16,6 +17,7 @@ on:
       - "pyproject.toml"
       - "uv.lock"
       - "beamz/cli.py"
+      - "beamz/_cuda/**"
       - "scripts/smoke_cuda_wheel.py"
       - "scripts/generate_cuda_abi.py"
       - "tests/cuda_cases.py"
@@ -26,6 +28,7 @@ on:
     paths:
       - ".github/workflows/cuda.yml"
       - "beamz/simulation/backend.py"
+      - "beamz/simulation/sharding.py"
       - "beamz/simulation/_cuda_abi.py"
       - "beamz/simulation/compile.py"
       - "beamz/simulation/cuda/**"
@@ -36,6 +39,7 @@ on:
       - "pyproject.toml"
       - "uv.lock"
       - "beamz/cli.py"
+      - "beamz/_cuda/**"
       - "scripts/smoke_cuda_wheel.py"
       - "scripts/generate_cuda_abi.py"
       - "tests/cuda_cases.py"
@@ -87,11 +91,11 @@ jobs:
       - name: Inspect the device code shipped in the wheel
         run: |
           uv run --no-project --python "${{ matrix.python }}" python -m zipfile -e raw/*.whl unpacked
-          cuobjdump -lelf unpacked/beamz/_cuda.*.so > cubins.txt
+          cuobjdump -lelf unpacked/beamz_cuda/_cuda.*.so > cubins.txt
           for arch in 80 86 89 90; do
             grep -F "sm_${arch}.cubin" cubins.txt
           done
-          cuobjdump -lptx unpacked/beamz/_cuda.*.so | grep -F 'sm_90.ptx'
+          cuobjdump -lptx unpacked/beamz_cuda/_cuda.*.so | grep -F 'sm_90.ptx'
       - name: Check shared libraries and produce a manylinux wheel
         run: |
           uv tool run auditwheel show raw/*.whl
@@ -106,13 +110,14 @@ jobs:
           if-no-files-found: error
 
   qualify:
-    name: Install CUDA extra without a toolkit (Python ${{ matrix.python }})
+    name: CUDA install (${{ matrix.installer }}, Python ${{ matrix.python }})
     needs: component
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         python: ${{ fromJSON(inputs.release && '["3.11","3.12","3.13","3.14"]' || '["3.11"]') }}
+        installer: [pip, uv]
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
@@ -129,25 +134,43 @@ jobs:
           path: dist
       - if: ${{ !inputs.release }}
         run: uv build --wheel --python 3.11
-      - name: Install both wheels and verify ABI, registrations and CPU fallback
+      - name: Verify the base wheel, CUDA upgrade and CPU fallback without a toolkit
         env:
           JAX_PLATFORMS: cpu
+          INSTALLER: ${{ matrix.installer }}
         run: |
-          uv venv --python "${{ matrix.python }}" "$RUNNER_TEMP/smoke"
+          uv venv --seed --python "${{ matrix.python }}" "$RUNNER_TEMP/smoke"
           wheel=$(realpath dist/beamz-*.whl)
           cd "$RUNNER_TEMP"
-          uv pip install --python smoke/bin/python --only-binary=:all: \
-            --find-links "$GITHUB_WORKSPACE/dist" "$wheel[cuda]"
+          if [[ "$INSTALLER" == pip ]]; then
+            install=(smoke/bin/python -m pip install --no-cache-dir)
+          else
+            install=(uv pip install --python smoke/bin/python)
+          fi
+          "${install[@]}" --only-binary=:all: "$wheel"
+          smoke/bin/python -m pip check
+          smoke/bin/beamz doctor
+          "${install[@]}" --only-binary=:all: --find-links "$GITHUB_WORKSPACE/dist" "$wheel[cuda]"
+          smoke/bin/python -m pip check
           uv pip check --python smoke/bin/python
           smoke/bin/beamz doctor
+          if smoke/bin/beamz doctor --require-cuda; then
+            echo "Strict CUDA check unexpectedly succeeded with JAX restricted to CPU"
+            exit 1
+          fi
           smoke/bin/python "$GITHUB_WORKSPACE/scripts/smoke_cuda_wheel.py"
 
   gpu:
-    name: Verify the installed wheels on a GPU
+    name: Verify the installed wheels on a GPU (Python ${{ matrix.python }})
     if: >-
       ${{ github.event_name != 'pull_request' &&
           (inputs.release || vars.BEAMZ_H100_RUNNER_ENABLED == 'true') }}
     needs: qualify
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        python: ${{ fromJSON(inputs.release && '["3.11","3.12","3.13","3.14"]' || '["3.11"]') }}
     runs-on: [self-hosted, linux, x64, "${{ inputs.release && vars.BEAMZ_CUDA_RUNNER_LABEL || 'h100' }}"]
     timeout-minutes: 60
     steps:
@@ -162,7 +185,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - uses: actions/download-artifact@v8
         with:
-          name: cuda-wheel-3.11
+          name: cuda-wheel-${{ matrix.python }}
           path: dist
       - if: inputs.release
         uses: actions/download-artifact@v8
@@ -175,13 +198,18 @@ jobs:
         env:
           XLA_PYTHON_CLIENT_PREALLOCATE: "false"
         run: |
-          uv venv --clear --python 3.11 "$RUNNER_TEMP/gpu"
+          uv venv --clear --seed --python "${{ matrix.python }}" "$RUNNER_TEMP/gpu"
           wheel=$(realpath dist/beamz-*.whl)
           cd "$RUNNER_TEMP"
           uv pip install --python gpu/bin/python --only-binary=:all: \
             --find-links "$GITHUB_WORKSPACE/dist" "$wheel[cuda]"
           uv pip check --python gpu/bin/python
+          gpu/bin/python -m pip check
           gpu/bin/beamz doctor --require-cuda
+          if JAX_PLATFORMS=cpu gpu/bin/beamz doctor --require-cuda; then
+            echo "Native CUDA masked a missing JAX GPU"
+            exit 1
+          fi
           gpu/bin/python "$GITHUB_WORKSPACE/scripts/smoke_cuda_wheel.py" --gpu
       - name: Check rectilinear Gaussian-beam flux with the installed wheel
         env:
@@ -217,6 +245,7 @@ jobs:
         run: |
           uv sync --locked --python 3.11 --extra test --extra cuda --no-install-package beamz-cuda
           uv pip install --python .venv/bin/python dist/beamz_cuda-*.whl
+          uv pip check --python .venv/bin/python
           .venv/bin/beamz doctor --require-cuda
       - name: Run complete-state numerical parity
         run: >-

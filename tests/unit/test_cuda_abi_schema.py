@@ -63,13 +63,17 @@ def test_cuda_wheel_matches_release_and_jax_stack():
     jax_pin = next(pin for pin in extra if pin.startswith("jax[cuda12]=="))
     assert jax_pin.replace("[cuda12]", "") in wheel["build-system"]["requires"]
     assert jax_pin.replace("[cuda12]", "") in wheel["project"]["dependencies"]
+    locked = tomllib.loads((ROOT / "uv.lock").read_text())["package"]
+    versions = {pkg["name"]: pkg["version"] for pkg in locked}
+    for name in ("jax", "jaxlib", "jax-cuda12-plugin", "jax-cuda12-pjrt"):
+        assert versions[name] == jax_pin.split("==")[1]
 
 
 def test_cuda_component_version_matches_abi_schema():
     schema = json.loads((ROOT / "cuda" / "abi_layout.json").read_text())
     cmake_config = (ROOT / "cuda" / "CMakeLists.txt").read_text()
     assert schema["component_version"] == abi.CUDA_COMPONENT_VERSION
-    assert "install(TARGETS _cuda LIBRARY DESTINATION beamz)" in cmake_config
+    assert "install(TARGETS _cuda LIBRARY DESTINATION beamz_cuda)" in cmake_config
     assert schema["abi_version"] == abi.CUDA_ABI_VERSION
 
 

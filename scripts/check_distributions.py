@@ -41,7 +41,7 @@ REQUIRED = {
 }
 
 for required_files in REQUIRED.values():
-    required_files.add("beamz/cli.py")
+    required_files.update({"beamz/cli.py", "beamz/_cuda/__init__.py"})
     required_files.update(
         f"beamz/material_library/data/{name}"
         for name in (

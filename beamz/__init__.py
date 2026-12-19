@@ -2,12 +2,6 @@
 BeamZ - A Python package for electromagnetic simulations.
 """
 
-from pkgutil import extend_path
-
-# The CUDA wheel can live in site-packages while an editable BeamZ lives
-# in a checkout. Keep both locations importable without copying binaries.
-__path__ = extend_path(__path__, __name__)
-
 import beamz.design as design
 import beamz.optimization as optimization
 from beamz._helpers import (

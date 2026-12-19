@@ -44,11 +44,53 @@ A system CUDA toolkit, nvcc and a C++ compiler
 are unnecessary for a wheel install. JAX can still compile simulation-specific
 operations on the first run.
 
-The doctor command checks the driver, JAX devices, native extension and
-binary interface (ABI), then runs a small 3D simulation. A working native
-installation reports `backend=cuda`. The basic example below is 2D and uses
-JAX even with CUDA installed. For JAX GPU acceleration alone, install base
-BeamZ and follow the [JAX GPU instructions](https://docs.jax.dev/en/latest/installation.html#nvidia-gpu).
+The strict check runs a small 3D simulation on JAX CPU, JAX GPU and native
+CUDA. It verifies the device holding each JAX field and compares the recorded
+fields against the CPU result. All three must pass. The basic 2D example below
+uses JAX even with CUDA installed.
+
+To choose a JAX device for a single simulation in a GPU environment, use
+`jax.default_device` and explicitly select the JAX backend.
+
+```python
+import jax
+
+def run_on_device(simulation, platform):
+    device = jax.local_devices(backend=platform)[0]
+    with jax.default_device(device):
+        return simulation.run(backend="jax")
+
+# After creating the simulation below, call run_on_device(simulation, "cpu")
+# or run_on_device(simulation, "gpu") on a GPU host.
+```
+
+For JAX GPU acceleration alone, install base BeamZ and follow the
+[JAX GPU instructions](https://docs.jax.dev/en/latest/installation.html#nvidia-gpu).
+
+### Upgrade an existing environment
+
+If you installed the former private CUDA package from source, remove it
+**before upgrading**. It pins a different version of JAX. Skip this step if
+you only installed base BeamZ.
+
+```bash
+python -m pip uninstall beamz-cuda-component
+```
+
+For either a CPU-to-GPU upgrade or a migration, run
+
+```bash
+python -m pip install -U "beamz[cuda]"
+python -m pip check
+beamz doctor --require-cuda
+```
+
+The CUDA extra selects matching versions of JAX, jaxlib, the CUDA plugin and
+the native extension. If another package requires incompatible versions, use
+a separate environment. Restart running notebooks after changing packages.
+To return to CPU execution, select the CPU as shown above. To remove the GPU
+libraries completely, use a fresh environment with the base installation.
+Installing the base package again leaves previously installed extras in place.
 
 ### Troubleshooting
 
@@ -56,7 +98,7 @@ BeamZ and follow the [JAX GPU instructions](https://docs.jax.dev/en/latest/insta
   When using pip-managed libraries, check whether `LD_LIBRARY_PATH` points
   to a conflicting toolkit. Restart the notebook kernel after installation.
 - **The GPU is temporarily unavailable.** JAX can print a CUDA initialization
-  error before falling back to CPU. Run `JAX_PLATFORMS=cpu beamz doctor`
+  error before falling back to CPU. Run `CUDA_VISIBLE_DEVICES="" JAX_PLATFORMS=cpu beamz doctor`
   to check the CPU installation without initializing the GPU.
 - **The extension is missing or its ABI differs.** Run the GPU install command
   in a clean environment outside the source checkout. Remove stale local build
