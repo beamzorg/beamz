@@ -23,7 +23,7 @@
 ## Core Features
 - **Python-first** with an intuitive and **familiar API**.
 - **Free and open-source** FDTD simulation in **true 2D and 3D**.
-- **GPU-accelerated**, with [measured throughput and inverse-design timings](docs/performance.md).
+- **GPU-accelerated**, achieving high **GCUPS performance**.
 - **Multi-GPU** runs, handling **large-scale simulations** with _billions of cells_.
 - CPU-capable for **fast prototyping**, even on your laptop.
 - Dedicated CUDA backend for acceleration beyond default JAX.
@@ -56,13 +56,7 @@ Try out notebooks from our growing **[example library](https://beamz.tech/simula
 - [11) Scheduled Four-channel WDM](examples/notebooks/topology_wdm_4channel.ipynb)
 - [12) Choosing Interface Smoothing: Volume, Diagonal or Full Tensor (3D)](examples/notebooks/interface_smoothing_choice.ipynb)
 
-The notebooks in this checkout contain source only. Browse the
-[archived notebooks with plots](https://github.com/beamzorg/beamz/tree/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/examples/notebooks)
-to inspect previous runs without executing them.
-
 ## Integration 
-
-[Export S-parameters to Touchstone](docs/gdsfactory.md#export-s-parameters-to-touchstone).
 
 BeamZ is used by several other OSS packages as an FDTD engine and integrates with workflows across the open-source photonics ecosystem:
 + [SiEPIC's GDS FDTD](https://github.com/SiEPIC/gds_fdtd), an EDA- and solver-agnostic 3D FDTD compact modeling framework using BeamZ as the default engine.
@@ -71,10 +65,6 @@ BeamZ is used by several other OSS packages as an FDTD engine and integrates wit
 
 
 ## Installation
-
-BeamZ requires Python 3.11–3.14. Python 3.10 is no longer supported because
-the patched Pillow image backend requires Python 3.11 or newer. Upgrade your
-Python environment before installing this version.
 
 Install BeamZ using pip:
 
