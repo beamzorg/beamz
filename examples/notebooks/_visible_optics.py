@@ -5,7 +5,7 @@ import numpy as np
 import beamz as bz
 
 
-def post_library(wavelengths, heights, pitch, width, dx=25e-9):
+def post_library(wavelengths, heights, pitch, width, dx=25e-9, run_time=90e-15):
     """Measure co-polarized complex field relative to an air cell at a fixed plane."""
     freqs = bz.LIGHT_SPEED / np.asarray(wavelengths)
     f0 = np.mean(freqs)
@@ -24,13 +24,14 @@ def post_library(wavelengths, heights, pitch, width, dx=25e-9):
             design=design,
             size=(pitch, pitch, 2 * top + 2.0e-6),
             grid_spec=bz.GridSpec.uniform(dx, courant=0.85),
-            run_time=65e-15,
+            run_time=run_time,
             sources=[
                 bz.PlaneWaveSource(
                     center=(0, 0, -top - 0.45e-6),
                     size=aperture,
                     direction="+z",
-                    source_time=bz.GaussianPulse(f0, 0.18 * f0),
+                    # Launch early enough to collect delayed light from the tallest posts.
+                    source_time=bz.GaussianPulse(f0, 0.18 * f0, offset=1.0),
                 )
             ],
             boundaries=[
@@ -75,7 +76,9 @@ def propagator(n, pitch, wavelengths, distance, pad=3):
 def propagate(field, transfer, xp=np):
     """Pad, propagate and return the original window, one plane per wavelength."""
     n = field.shape[-1]
-    margin = (transfer.shape[-1] - n) // 2
-    padded = xp.pad(field, ((0, 0), (margin, margin), (margin, margin)))
+    extra = transfer.shape[-1] - n
+    margin = extra // 2
+    padding = (margin, extra - margin)
+    padded = xp.pad(field, ((0, 0), padding, padding))
     out = xp.fft.ifft2(xp.fft.fft2(padded) * transfer)
     return out[:, margin : margin + n, margin : margin + n]

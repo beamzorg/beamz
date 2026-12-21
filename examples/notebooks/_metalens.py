@@ -50,16 +50,10 @@ def angular_spectrum(monitor, i, wavelength, dx, padding=5):
         impedance = np.sqrt(bz.MU_0 / bz.EPS_0)
         spectrum = np.vstack([spectrum, spectrum * longitudinal / (k * impedance)])
 
-    last_x = None
-    basis = None
-
     def evaluate(distance, x, *, plane=False):
         """Return the co-polarized electric phasor and signed axial power density."""
         waves = spectrum * np.exp(1j * longitudinal * distance)
-        nonlocal last_x, basis
-        if x is not last_x:
-            last_x = x
-            basis = np.exp(1j * np.outer(q, x))
+        basis = np.exp(1j * np.outer(q, x))
         if volume:
             waves = basis.T @ waves @ basis if plane else waves.sum(axis=1) @ basis
             ex, ey, hx, hy = waves
@@ -290,7 +284,7 @@ def plot_focus(u, distances, f, results, wavelengths, mid, radius_limit):
     left, right = focus["bounds"] / bz.um
     ax.plot([left, right], [0.5, 0.5], color="#111d2a", marker="|", ms=10, lw=1.4)
     ax.set(
-        title=f"1550 nm   ·   x FWHM {(right - left):.2f} µm",
+        title=f"{wavelengths[mid] / bz.nm:.0f} nm   ·   x FWHM {(right - left):.2f} µm",
         xlabel="Transverse position (µm)",
         ylabel="Flux / peak focal flux",
         xlim=(-2 * radius_limit / bz.um, 2 * radius_limit / bz.um),

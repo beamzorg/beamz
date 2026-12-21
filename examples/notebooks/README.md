@@ -20,20 +20,34 @@ runs independently. Keep the adjacent Python helpers with the notebooks.
 | [Three-color metalens](topology_achromatic_metalens.ipynb) | Optimize post heights to reduce the separation of three axial intensity peaks. |
 | [RGB hologram](topology_rgb_hologram.ipynb) | Optimize a shared height map and measure leakage between three letter masks. |
 
+## Run the optics notebooks
+
 From the repository root, launch JupyterLab with the development dependencies.
 
 ```bash
 uv run --extra dev --with jupyterlab jupyter lab examples/notebooks
 ```
 
-Select the project Python kernel and run the cells in order. The default
-examples work on CPU. The two silicon lenses offer a more expensive `FULL`
-setting. They simulate the finite device and propagate its exit fields through
-air using [_metalens.py](_metalens.py). The metagrating notebooks share the
-periodic solver and order analysis in [_metagrating.py](_metagrating.py).
-The three-color lens and hologram use [_visible_optics.py](_visible_optics.py)
-to combine simulated periodic cells with scalar propagation. Their aperture
-model omits interactions between dissimilar neighbors.
+Select the project Python kernel and run the cells in order. All eleven
+examples work on CPU at their default settings. If you copy a notebook to
+another folder, put its helper in the same folder and use a kernel with
+BeamZ installed.
+
+| Notebook pair | Companion file | Model |
+|---|---|---|
+| Beam deflector and binary metagrating | [_metagrating.py](_metagrating.py) | A periodic cell resolves the power in the −1, 0 and +1 orders. |
+| 2D and 3D silicon metalenses | [_metalens.py](_metalens.py) | Angular-spectrum propagation extends the simulated exit fields into air. The optional `FULL` setting uses a finer mesh. |
+| Three-color lens and RGB hologram | [_visible_optics.py](_visible_optics.py) | Scalar diffraction combines periodic cell responses. This approximation omits coupling between dissimilar neighbors. |
+
+The other five notebooks are self-contained.
+
+## Check the results
+
+The notebooks include numerical checks alongside the figures. For example,
+the visible-light designs repeat a subset of post simulations for 135 fs
+to check that the 90 fs recording captures the transmitted field.
+To check diffraction orders, phase and padding without running FDTD, run
+`uv run --extra dev python -m pytest tests/docs/test_optics_examples.py`.
 
 Use a separate directory for executed notebooks so that source notebooks stay
 free of outputs. For example, run the following from the repository root.

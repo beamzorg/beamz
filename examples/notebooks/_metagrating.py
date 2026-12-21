@@ -105,7 +105,11 @@ def unit_cell(dx, wavelengths, duration_fs, *, field_map=False):
 def efficiencies(field, incident, wavelengths, index):
     """Return fractions of incident normal power, sorted by wavelength then m."""
     tangential = np.asarray(wavelengths)[:, None] * ORDERS / PERIOD
-    assert np.all(2 * np.asarray(wavelengths) / PERIOD > index)  # |m| >= 2 is closed
-    normal = np.sqrt(index**2 - tangential**2)
+    if np.any(2 * np.asarray(wavelengths) / PERIOD < index):
+        raise ValueError(
+            "Higher diffraction orders propagate outside the three-order model."
+        )
+    # Evanescent and grazing orders carry zero power normal to the interface.
+    normal = np.sqrt(np.maximum(index**2 - tangential**2, 0))
     amplitude = np.fft.fft(np.asarray(field), axis=1, norm="forward")[:, ORDERS]
     return np.abs(amplitude / np.asarray(incident)[:, None]) ** 2 * normal / SILICA
