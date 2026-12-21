@@ -1,4 +1,50 @@
-# Metasurface notebooks
+# BeamZ optics notebooks
+
+![Simulated steering by two ridges, focusing by a pillar array and dipole radiation](optics.png)
+
+Start with the photonic crystal to watch a pulse turn a corner, or the thin
+film to check the numerical solution against an exact result. Each notebook
+runs independently. Keep the adjacent Python helpers with the notebooks.
+
+| Experiment | What to look for |
+|---|---|
+| [Photonic crystal waveguide](photonic_crystal_waveguide.ipynb) | Compare a straight channel, a blocked channel and a bend. Measure pulse velocity and animate the signed field. |
+| [Thin-film interference](thin_film_interference.ipynb) | Predict the reflection minima of a slab and an antireflection coating. |
+| [Dispersive material fitting](dispersive_material_fitting.ipynb) | Separate fitting and mesh errors using synthetic optical constants. |
+| [Mie scattering](mie_scattering_sphere.ipynb) | Integrate scattered flux on six faces and compare two grids against the sphere solution. |
+| [Dipole far field](dipole_far_field.ipynb) | Reconstruct the radiation pattern from two enclosing surfaces and test the angular dependence. |
+| [Metagrating beam deflector](metagrating_beam_deflector.ipynb) | Resolve all propagating diffraction orders and check energy conservation. |
+| [Binary metagrating design](topology_metagrating.ipynb) | Use gradients to choose edits and verify the resulting mask on a finer grid. |
+| [2D metalens](metalens_2d.ipynb) | Choose 33 ridge widths from a phase library and find the line focus. |
+| [3D metalens](metalens_3d.ipynb) | Illuminate 112 pillars and compare the measured peak with the design plane. |
+| [Three-color metalens](topology_achromatic_metalens.ipynb) | Optimize post heights to reduce the separation of three axial intensity peaks. |
+| [RGB hologram](topology_rgb_hologram.ipynb) | Optimize a shared height map and measure leakage between three letter masks. |
+
+From the repository root, launch JupyterLab with the development dependencies.
+
+```bash
+uv run --extra dev --with jupyterlab jupyter lab examples/notebooks
+```
+
+Select the project Python kernel and run the cells in order. The default
+examples work on CPU. The two silicon lenses offer a more expensive `FULL`
+setting. They simulate the finite device and propagate its exit fields through
+air using [_metalens.py](_metalens.py). The metagrating notebooks share the
+periodic solver and order analysis in [_metagrating.py](_metagrating.py).
+The three-color lens and hologram use [_visible_optics.py](_visible_optics.py)
+to combine simulated periodic cells with scalar propagation. Their aperture
+model omits interactions between dissimilar neighbors.
+
+Use a separate directory for executed notebooks so that source notebooks stay
+free of outputs. For example, run the following from the repository root.
+
+```bash
+uv run --extra dev jupyter nbconvert --to notebook --execute \
+  --ExecutePreprocessor.timeout=-1 --output-dir examples/results \
+  examples/notebooks/photonic_crystal_waveguide.ipynb
+```
+
+## Metasurface notebooks
 
 These two independently implemented Beamz notebooks follow the linked Tidy3D
 examples' physical setups, experiment order, and plot layouts. To see the
@@ -20,7 +66,7 @@ copying a notebook.
   and a comparison against a periodic cell at the same coarse mesh target.
   [Tidy3D example source](https://www.flexcompute.com/tidy3d/examples/notebooks/DielectricMetasurfaceAbsorber/).
 
-## Run
+### Run the metasurface notebooks
 
 From the repository root, install the development environment and register its
 kernel. CPU JAX works; for the finite array a GPU with a compatible JAX CUDA
@@ -47,7 +93,7 @@ and JAX 0.10.2. The 93 focused solver regression tests passed separately in the
 repository's CPU JAX 0.9.0 environment. Execution and validation details are in
 [the archived validation record](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/examples/results/metasurface_notebooks_validation.json).
 
-## Differences from the source notebooks
+### Differences from the source notebooks
 
 The main periodic cases use explicit graded rectilinear meshes and Beamz's native
 cylinder rasterization/subpixel averaging. Their interfaces are snapped to grid edges;
