@@ -113,3 +113,52 @@ def efficiencies(field, incident, wavelengths, index):
     normal = np.sqrt(np.maximum(index**2 - tangential**2, 0))
     amplitude = np.fft.fft(np.asarray(field), axis=1, norm="forward")[:, ORDERS]
     return np.abs(amplitude / np.asarray(incident)[:, None]) ** 2 * normal / SILICA
+
+
+def fourier_orders(wavelengths, ridges, harmonics):
+    """Solve the scalar Ez Helmholtz equation in one patterned layer.
+
+    Ridges are nonoverlapping (center, width) pairs in nm. Keep harmonics
+    from -harmonics to +harmonics and return T[-1,0,1] then R[-1,0,1].
+    """
+    if harmonics < 1 or np.any(2 * np.asarray(wavelengths) / PERIOD <= SILICA):
+        raise ValueError(
+            "Use at least three harmonics and stay above the order-2 cutoff."
+        )
+    m = np.arange(-harmonics, harmonics + 1)
+    delta = m[:, None] - m
+    eps = np.eye(len(m), dtype=complex)
+    for x, width in ridges:
+        fraction = width / PERIOD
+        phase = np.exp(-2j * np.pi * delta * x / PERIOD)
+        eps += (SILICON**2 - 1) * fraction * np.sinc(delta * fraction) * phase
+
+    incident = (m == 0).astype(float)
+    orders = []
+    for wavelength in wavelengths:
+        kx2 = (m * wavelength / PERIOD) ** 2
+        lower = np.sqrt(SILICA**2 - kx2 + 0j)
+        upper = np.sqrt(1 - kx2 + 0j)
+        values, modes = np.linalg.eigh(eps - np.diag(kx2))
+        q = np.sqrt(values.astype(complex))
+        phase = np.exp(2j * np.pi * HEIGHT * q / wavelength)
+
+        # Match Ez and its normal derivative at both interfaces.
+        # Reference each wave at its entrance to avoid growing exponentials.
+        bottom = lower[:, None] * modes
+        top = upper[:, None] * modes
+        slopes = modes * q
+        system = np.block(
+            [
+                [bottom + slopes, (bottom - slopes) * phase],
+                [(top - slopes) * phase, top + slopes],
+            ]
+        )
+        rhs = np.r_[2 * SILICA * incident, np.zeros_like(incident)]
+        up, down = np.split(np.linalg.solve(system, rhs), 2)
+        r = modes @ (up + phase * down) - incident
+        t = modes @ (phase * up + down)
+        T = upper.real * abs(t) ** 2 / SILICA
+        R = lower.real * abs(r) ** 2 / SILICA
+        orders.append(np.r_[T[harmonics + ORDERS], R[harmonics + ORDERS]])
+    return np.array(orders)

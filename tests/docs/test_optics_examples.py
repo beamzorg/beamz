@@ -23,6 +23,23 @@ def test_grating_order_direction_and_cutoff():
         grating.efficiencies(field[None], [1], [0.4 * grating.PERIOD], 1.0)
 
 
+def test_fourier_orders_recover_bare_interface():
+    orders = grating.fourier_orders([1500, 1550, 1600], [], harmonics=3)
+    reflection = ((grating.SILICA - 1) / (grating.SILICA + 1)) ** 2
+    expected = np.tile([0, 1 - reflection, 0, 0, reflection, 0], (3, 1))
+    np.testing.assert_allclose(orders, expected, atol=1e-14)
+
+
+def test_mirrored_grating_reverses_orders_and_conserves_power():
+    ridges = [(-930, 80), (-320, 220)]
+    mirrored = [(-x, width) for x, width in ridges]
+    orders = grating.fourier_orders([1550], ridges, harmonics=20)
+    reverse = grating.fourier_orders([1550], mirrored, harmonics=20)
+    np.testing.assert_allclose(orders.sum(axis=1), 1, atol=1e-12, rtol=0)
+    np.testing.assert_allclose(orders, reverse[:, [2, 1, 0, 5, 4, 3]], atol=1e-12)
+    assert orders[0, 2] > 0.7
+
+
 def test_metalens_tilted_wave_on_centered_samples():
     # One period across the monitor. With no padding the Fourier sum is exact.
     wavelength = 1.55 * bz.um

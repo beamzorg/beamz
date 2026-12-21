@@ -11,7 +11,7 @@ runs independently. Keep the adjacent Python helpers with the notebooks.
 | [Photonic crystal waveguide](photonic_crystal_waveguide.ipynb) | Compare a straight channel, a blocked channel and a bend. Measure pulse velocity and animate the signed field. |
 | [Thin-film interference](thin_film_interference.ipynb) | Predict the reflection minima of a slab and an antireflection coating. |
 | [Dispersive material fitting](dispersive_material_fitting.ipynb) | Separate fitting and mesh errors using synthetic optical constants. |
-| [Mie scattering](mie_scattering_sphere.ipynb) | Integrate scattered flux on six faces and compare two grids against the sphere solution. |
+| [Mie scattering](mie_scattering_sphere.ipynb) | Integrate scattered flux on six faces and compare three grids against the sphere solution. |
 | [Dipole far field](dipole_far_field.ipynb) | Reconstruct the radiation pattern from two enclosing surfaces and test the angular dependence. |
 | [Metagrating beam deflector](metagrating_beam_deflector.ipynb) | Resolve all propagating diffraction orders and check energy conservation. |
 | [Binary metagrating design](topology_metagrating.ipynb) | Use gradients to choose edits and verify the resulting mask on a finer grid. |
@@ -43,9 +43,13 @@ The other five notebooks are self-contained.
 
 ## Check the results
 
-The notebooks include numerical checks alongside the figures. For example,
-the visible-light designs repeat a subset of post simulations for 135 fs
-to check that the 90 fs recording captures the transmitted field.
+Use the checks alongside the figures to decide which conclusions the simulations support.
+
+- **Recording time.** Compare the waveguide flux at 170, 260 and 360 fs. The blocked channel carries very little net power. Its sign can change, so the example reports signed flux and avoids assigning a precise rejection in dB.
+- **Independent calculations.** The metagratings compare all six reflected and transmitted powers at 41 wavelengths against a Fourier solution of the layer boundary conditions. A small power imbalance alone cannot detect an incorrect split between orders.
+- **Mesh sensitivity.** The visible-light examples repeat selected post simulations for 135 fs, then recompute the full library at 12.5 nm spacing. The final check keeps the designs from the 25 nm grid fixed. It cannot test the local periodic approximation itself.
+- **Focus and collection.** The silicon lenses report both the peak position and the power collected by a finite detector. A broad detector can collect substantial power even when the peak misses the design plane.
+
 To check diffraction orders, phase and padding without running FDTD, run
 `uv run --extra dev python -m pytest tests/docs/test_optics_examples.py`.
 
