@@ -326,7 +326,9 @@ def test_region_physical_conductivity_keeps_magnetic_update_lossless(scalar):
 
 
 @pytest.mark.parametrize("component", ["Ex", "Ey", "Ez"])
-def test_layered_material_packet_matches_dense_at_every_yee_interface(monkeypatch, component):
+def test_layered_material_packet_matches_dense_at_every_yee_interface(
+    monkeypatch, component
+):
     from beamz.simulation import region_materials
 
     native = pytest.importorskip("beamz.design.raster._native")

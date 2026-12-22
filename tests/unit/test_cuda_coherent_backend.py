@@ -1020,7 +1020,14 @@ def test_layered_sweep_prices_compression_and_guard(name, major, minor, side):
     speed_cap = 64 if major == 8 else 128
     preferred = 34 if major == 8 and side >= 1280 else speed_cap
     bytes_per_xy = {
-        4: 128, 8: 256, 16: 512, 21: 768, 32: 1024, 34: 1536, 64: 2048, 128: 3072
+        4: 128,
+        8: 256,
+        16: 512,
+        21: 768,
+        32: 1024,
+        34: 1536,
+        64: 2048,
+        128: 3072,
     }
     widths = {band: size * side**2 for band, size in bytes_per_xy.items()}
 

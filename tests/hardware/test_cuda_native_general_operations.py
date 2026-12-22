@@ -836,12 +836,19 @@ def test_rolling_pec_source_with_monitor(request, band, nonzero, compact):
     time = np.arange(176) * (0.95 * dx / (bz.LIGHT_SPEED * np.sqrt(3)))
     pulse = np.exp(-(((np.arange(176) - 24) / 8) ** 2)) * np.sin(2 * np.pi * f * time)
     grid = MaterialGrid(
-        permittivity=np.full(shape, 1.44**2, np.float32), conductivity=np.float32(0),
-        permeability=np.float32(1), resolution=dx, shape=shape,
+        permittivity=np.full(shape, 1.44**2, np.float32),
+        conductivity=np.float32(0),
+        permeability=np.float32(1),
+        resolution=dx,
+        shape=shape,
     )
     point = bz.CustomSource(
-        "Ez", "e", tuple(slice(n // 2, n // 2 + 1) for n in shape),
-        np.ones((1, 1, 1), np.float32), pulse.astype(np.float32), (nz, ny + 1, nx + 1),
+        "Ez",
+        "e",
+        tuple(slice(n // 2, n // 2 + 1) for n in shape),
+        np.ones((1, 1, 1), np.float32),
+        pulse.astype(np.float32),
+        (nz, ny + 1, nx + 1),
     )
     # Core, off-band, both Z walls, and a shell/core boundary.
     locations = (
@@ -862,8 +869,12 @@ def test_rolling_pec_source_with_monitor(request, band, nonzero, compact):
         for j, (center, extent) in enumerate(locations)
     ]
     sim = bz.Simulation(
-        material_grid=grid, size=(nx * dx, ny * dx, nz * dx), time=time,
-        sources=[point], monitors=monitors, boundaries=[bz.PEC(edges="all")],
+        material_grid=grid,
+        size=(nx * dx, ny * dx, nz * dx),
+        time=time,
+        sources=[point],
+        monitors=monitors,
+        boundaries=[bz.PEC(edges="all")],
     )
     packet, create = _rolling_case(request, module, sim, compact_monitors=compact)
     args = list(packet.arguments)
@@ -877,7 +888,9 @@ def test_rolling_pec_source_with_monitor(request, band, nonzero, compact):
     def compare(steps):
         state = _compare_rolling(ordinary, rolling, layout, [steps], 16)
         assert any(np.any(a) for a in state[:6])
-        assert any(np.any(state[i]) for k, i in layout.outputs.items() if "dft_vec" in k)
+        assert any(
+            np.any(state[i]) for k, i in layout.outputs.items() if "dft_vec" in k
+        )
         return state
 
     for steps in (16, 16, 37, 97):

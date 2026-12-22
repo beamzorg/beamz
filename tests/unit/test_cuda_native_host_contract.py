@@ -848,6 +848,8 @@ def test_source_waveforms_share_only_identical_bits():
     wave = np.zeros((2, 2048), np.float32)
     different = wave.copy()
     different[0, -1] = -0.0
-    shared = _share_waveforms((None, wave, None, None, wave.copy(), None, None, different, None))
+    shared = _share_waveforms(
+        (None, wave, None, None, wave.copy(), None, None, different, None)
+    )
     assert shared[1] is shared[4]
     assert shared[7] is different
