@@ -21,7 +21,7 @@ BeamZ supports Python 3.11 through 3.14 and uses
 [uv](https://docs.astral.sh/uv/) for environments and dependencies. The default
 development version is defined in `.python-version`.
 
-Install uv if needed:
+Install [stable Rust](https://rustup.rs/) to build the rasterizer and install uv:
 
 ```bash
 curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -108,6 +108,10 @@ The pull request template asks for the same evidence and must be completed by
 the author.
 
 ## Releases and Zenodo citations
+
+CUDA releases need a trusted Linux GPU runner (label `h100` or
+`BEAMZ_CUDA_RUNNER_LABEL`) and PyPI upload rights for both packages.
+Set `PYPI_CUDA_API_TOKEN` if `PYPI_API_TOKEN` cannot publish `beamz-cuda`.
 
 `CITATION.cff` is the citation metadata source for GitHub and Zenodo. Keep
 its title, authors, ORCIDs, abstract, and license accurate. Additional authors

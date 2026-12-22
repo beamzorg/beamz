@@ -66,11 +66,17 @@ BeamZ is used by several other OSS packages as an FDTD engine and integrates wit
 
 ## Installation
 
-Install BeamZ using pip:
+Use Python 3.11–3.14. For CPU, run `python -m pip install beamz` and
+`beamz doctor`. For supported NVIDIA GPUs on Linux x86-64, run
 
 ```bash
-pip install beamz
+python -m pip install -U "beamz[cuda]"
+beamz doctor --require-cuda
 ```
+
+The CUDA extra and diagnostics require a release newer than 0.7.0.
+See [installation and migration](docs/getting-started.md#install) or
+[build from source](cuda/README.md#build-from-source).
 
 Development uses [uv](https://docs.astral.sh/uv/). Clone the repository and sync
 the package with its contributor dependencies:

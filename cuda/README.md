@@ -27,15 +27,29 @@ Set `BEAMZ_CUDA_MEMORY_BUDGET_BYTES` to constrain the native plan or
 poles require `backend="jax"` or the streamed CUDA FFI path
 (`backend="cuda_streamed"`).
 
+For prebuilt wheels see [GPU installation](../docs/getting-started.md#nvidia-gpu).
+
 ## Build from source
 
-Build the private component against the supported JAX version in a CUDA
-development environment.
+Use stable Rust, uv, CUDA 12.9.1 with nvcc and a compatible C++ compiler.
+From the repository root, select the GPU architecture (86 for RTX 3090,
+90 for H100) or omit the architecture option for all defaults.
 
 ```sh
-python -m pip wheel ./cuda --no-deps
-python -m pip install beamz_cuda_component-*.whl
+uv sync --locked --extra cuda \
+  --config-settings-package=beamz-cuda:cmake.define.BEAMZ_CUDA_ARCHITECTURES=86
+uv run --no-sync beamz doctor --require-cuda
 ```
+
+To use an existing CUDA and cuDNN installation instead of pip-managed libraries,
+install from the checkout with `python -m pip install . ./cuda "jax[cuda12-local]"`.
+Follow [JAX's local toolkit instructions](https://docs.jax.dev/en/latest/installation.html#nvidia-gpu).
+For a changed checkout, rebuild with `--reinstall-package beamz-cuda` on
+the sync command. Remove manually copied `beamz/_cuda.*.so` files from older
+setups first. New editable installs find the wheel in site-packages.
+
+The `beamz-cuda` distribution version tracks the BeamZ release. The compiled
+extension reports its own component and ABI versions from [abi_layout.json](abi_layout.json).
 
 CUDA component ABI 32 includes the tensor-media FFI target and stores CPML
 auxiliary fields in FP32. Rebuild and reinstall the optional component when
