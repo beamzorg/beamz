@@ -6,6 +6,7 @@
 
 #include "kernels.h"
 #include "launch.h"
+#include "mstep_index.h"
 #include "yee_primitives.cuh"
 
 namespace {
@@ -55,6 +56,14 @@ struct MaterialAdjoint {
   int metallic_edges;
   int psi_bank_stride[6];
   const int *reverse_iteration;
+};
+
+// This material-only path has no PEC masks or warp reductions, so a warp
+// can span multiple rows without mixing profile or metric gradients.
+struct OpenAdjoint : MaterialAdjoint {
+  static constexpr int metallic_edges = 0;
+  MstepDivisor nx;
+  unsigned plane;
 };
 
 struct GeneralAdjoint : MaterialAdjoint {
@@ -368,9 +377,17 @@ __device__ __forceinline__ void TransposeComponent(const Data &data, const int *
 
 template <int Phase, int Metric, bool Cpml, bool UniformSlabs, bool SavedCurl, class Data>
 __global__ void PhaseAdjoint(const __grid_constant__ Data data, float inv_dx) {
-  const int point[3] = {static_cast<int>(blockIdx.z),
-                        static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y),
-                        static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x)};
+  int point[3] = {static_cast<int>(blockIdx.z),
+                  static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y),
+                  static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x)};
+  if constexpr (std::is_same_v<Data, OpenAdjoint>) {
+    if (data.plane) {
+      const unsigned index = point[2];
+      if (index >= data.plane) return;
+      point[1] = MstepQuotient(index, data.nx);
+      point[2] = index - point[1] * data.nx.divisor;
+    }
+  }
   const int bank = data.reverse_iteration ? (*data.reverse_iteration & 1) : 0;
   TransposeComponent<Phase, 0, Metric, Cpml, UniformSlabs, SavedCurl>(data, point, inv_dx, bank);
   TransposeComponent<Phase, 1, Metric, Cpml, UniformSlabs, SavedCurl>(data, point, inv_dx, bank);
@@ -380,6 +397,28 @@ __global__ void PhaseAdjoint(const __grid_constant__ Data data, float inv_dx) {
 template <int Phase, bool SavedCurl, class Data>
 cudaError_t DispatchAdjoint(cudaStream_t stream, const BeamzLaunch& phase, dim3 blocks,
                             dim3 threads, const Data& data) {
+  if constexpr (!Data::general) {
+    if (phase.metric_kind == 0 && phase.nterms && phase.uniform_cpml_thickness &&
+        !phase.metallic_edges) {
+      const auto shape = Geometry(phase.inputs, 6);
+      const int64_t cells = int64_t(shape.max_y) * shape.max_x;
+      // Pack rows when padding wastes at least 1/8 of the lanes. For wide,
+      // well-filled rows the original kernel performs better on dense media.
+      const bool pack = cells <= INT32_MAX && shape.max_x <= 28 * int(blocks.x);
+      if (pack || shape.max_x <= 128) {
+        OpenAdjoint open{data, {}, 0};
+        if (pack) {
+          open.nx = MakeMstepDivisor(shape.max_x);
+          open.plane = static_cast<unsigned>(cells);
+          threads = dim3(128);
+          blocks = dim3((open.plane + 127) / 128, 1, shape.max_z);
+        }
+        PhaseAdjoint<Phase, 0, true, true, SavedCurl>
+            <<<blocks, threads, 0, stream>>>(open, phase.inv_resolution);
+        return cudaPeekAtLastError();
+      }
+    }
+  }
   WithBoundary(phase, [&](auto metric, auto treatment) {
     constexpr int cpml = decltype(treatment)::value;
     PhaseAdjoint<Phase, decltype(metric)::value, cpml != 0, !Data::general && cpml == 2, SavedCurl>
