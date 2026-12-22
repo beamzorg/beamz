@@ -101,7 +101,8 @@ def _layered_candidate(inputs, module, layout, attributes, tensor):
     """Check whether diagonal CPML can use compact electric coefficient planes."""
     return (
         layout is _CPML and not tensor and attributes.get("boundary_code") == 12 << 8
-        and not attributes.get("metric_kind", 0)
+        and (not attributes.get("metric_kind", 0) or
+             attributes.get("metric_kind") == 2 and getattr(module, "compiled_rectilinear_planes", False))
         and getattr(module, "compiled_layered_material", False)
         and len(inputs[layout.inputs["e_decay_x"]].shape) == 3
         and len(inputs[layout.inputs["e_source_x"]].shape) == 3
@@ -503,7 +504,7 @@ def _schedule(
     capability = (int(device.get("major", 0)), int(device.get("minor", 0)))
     hardware = model, capability
     if (not explicit and hardware in (("RTX 3090", (8, 6)), ("H100 80GB HBM3", (9, 0)))
-            and layered and shape[0] <= 128 and min(shape[1:]) >= 256):
+            and layered and not attributes.get("metric_kind") and shape[0] <= 128 and min(shape[1:]) >= 256):
         if (requested == "auto" and steps >= 512 and shape[0] >= 64 and min(shape[1:]) >= 512
                 and getattr(module, "compiled_layered_rolling", False)
                 and not (recorders or scatters or direct_volume_recording or boundary_gather_bytes)):

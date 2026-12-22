@@ -819,3 +819,35 @@ def test_native_preparation_leaves_program_lru_untouched(
             sim.run(backend="cuda", sharding=sharding).cuda_plan["binding"] == "native"
         )
     assert tuple(cache.items()) == before
+
+
+def test_affine_gather_requires_every_neighbor_and_weight_to_translate():
+    from beamz.simulation.cuda.engine._prepare import _affine_gathers
+
+    points = 65 * 33
+    indices = np.full((points + 3, 2), -1, np.int32)
+    weights = np.zeros_like(indices, dtype=np.float32)
+    indices.flat[1] = 3
+    y, x = np.divmod(np.arange(points), 65)
+    indices[3:] = (200 + 101 * y + x)[:, None] + [0, 7]
+    weights[3:] = [0.75, 0.25]
+    args = (indices, weights, None, np.eye(1, 6, 1), np.array([[9, points, 1, -1, 0]]))
+    maps, scales = _affine_gathers(*args)
+    np.testing.assert_array_equal(maps[1, :6], [65, 1, 101, 2, 200, 207])
+    np.testing.assert_array_equal(scales[1, :2], weights[3])
+    indices[-1, 1] += 1
+    assert _affine_gathers(*args) is None
+    indices[-1, 1] -= 1
+    weights[-1, 1] = np.nextafter(np.float32(0.25), np.float32(1))
+    assert _affine_gathers(*args) is None
+
+
+def test_source_waveforms_share_only_identical_bits():
+    from beamz.simulation.cuda.engine._prepare import _share_waveforms
+
+    wave = np.zeros((2, 2048), np.float32)
+    different = wave.copy()
+    different[0, -1] = -0.0
+    shared = _share_waveforms((None, wave, None, None, wave.copy(), None, None, different, None))
+    assert shared[1] is shared[4]
+    assert shared[7] is different

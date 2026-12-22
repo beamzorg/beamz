@@ -28,6 +28,7 @@ from ._contracts import (
 from ._plan import _choose, _effective_budget, _layered_candidate, _Plan
 from ._prepare import (
     _CHUNK_STEPS,
+    _affine_gathers,
     _capture,
     _compile,
     _diagnostic_inputs,
@@ -225,20 +226,41 @@ class _Session:
                 raise _Unsupported("Installed CUDA component lacks native tensor energy diagnostics")
             diagnostic_inputs = _diagnostic_inputs(self.program) if diagnostics else None
             diagnostic_bytes = diagnostic_inputs[3] if diagnostic_inputs is not None else 0
-            self.plan = _choose(
-                self.packet.arguments, module, device, steps=simulation.num_steps,
-                requested=requested, budget=cuda.budget, temporal_reason=temporal_reason, memory_policy=cuda.memory_policy,
-                extra_payload_bytes=diagnostic_bytes + effects_bytes,
+            arguments = self.packet.arguments
+            native_attributes = dict(self.packet.attributes)
+            options = dict(
+                steps=simulation.num_steps, budget=cuda.budget, temporal_reason=temporal_reason,
+                memory_policy=cuda.memory_policy, extra_payload_bytes=diagnostic_bytes + effects_bytes,
                 recorder_staging_bytes=effects_bytes if recorders and not (tensor or scatters) else 0,
-                scatters=scatters, recorders=recorders, tensor=bool(tensor), attributes=self.packet.attributes,
+                scatters=scatters, recorders=recorders, tensor=bool(tensor), attributes=native_attributes,
             )
+            self._affine = None
+            if (self._compact_monitors and requested != "temporal" and native_attributes.get("metric_kind") == 2
+                    and getattr(module, "compiled_affine_dft", False)):
+                slot = self.packet._layout.monitor
+                self._affine = _affine_gathers(*arguments[slot:slot + 5])
+
+            # Temporal planning needs every neighbor. A compact ordinary solve
+            # can still fit when the original gather table exceeds the budget.
+            plan = None
+            if self._affine and requested == "auto":
+                with suppress(MemoryError):
+                    plan = _choose(arguments, module, device, requested=requested, **options)
+            if plan and plan.schedule == "temporal":
+                self._affine = None
+                self.plan = plan
+            else:
+                if self._affine:
+                    arguments = arguments[:slot] + self._affine + arguments[slot + 2:]
+                    native_attributes["affine_dft"] = 1
+                    requested = "ordinary"
+                self.plan = _choose(arguments, module, device, requested=requested, **options)
             if self.plan.ordinary_general and not getattr(module,"compiled_general_ordinary",False):
                 raise _Unsupported("Installed component lacks general native ordinary execution: " + self.plan.reason)
             if self.plan.payload_bytes + self.plan.reserve_bytes > int(device["free_memory_bytes"]):
                 raise MemoryError("The frozen CUDA plan does not fit currently free GPU memory")
             self.initial = self.initial._replace(**self.packet._state_inputs())
             gc.collect()
-            native_attributes = dict(self.packet.attributes)
             temporal = self.plan.schedule == "temporal"
             if temporal and getattr(module, "compiled_rolling_tiles", False):
                 native_attributes.update(moving_macros=self.plan.macro_slab_count, rolling_band=self.plan.rolling_band)
@@ -247,7 +269,7 @@ class _Session:
             )
             if layered:
                 native_attributes["layered_material"] = 1
-            self.native = module.NativeSession(self.packet.arguments, native_attributes, preserve_inputs=False,
+            self.native = module.NativeSession(arguments, native_attributes, preserve_inputs=False,
                 kind="mstep" if temporal else "generated", initialize_scratch=False)
             try:
                 if layered:
@@ -431,8 +453,9 @@ class _Session:
 
     def _observation_report(self):
         layout = self.packet._layout
-        gathers = tuple(self.packet.arguments[layout.monitor + i]
-                        for i in (abi.MONITOR_INDICES_INPUT, abi.MONITOR_WEIGHTS_INPUT))
+        gathers = self._affine or self.packet.arguments[layout.monitor:layout.monitor + 2]
+        gather_layout = "ragged" if len(gathers[0].shape) == 2 else "rectangular"
+        waves = (self.packet.arguments[i] for i in layout.source_slots(abi.SOURCE_GROUP_WAVEFORMS_INPUT))
         return {
             "temporal_blocks": self._temporal_blocks,
             "rolling_source_support": self._rolling_source_support,
@@ -440,10 +463,8 @@ class _Session:
             "dft_storage": "compact" if self._compact_monitors else "dense",
             "dft_accumulator_bytes": sum(self.packet._buffer(name).nbytes for name in _DFT),
             "dft_gather_bytes": sum(value.nbytes for value in gathers),
-            "dft_gather_layout": "ragged" if len(gathers[0].shape) == 2 else "rectangular",
-            "source_waveform_bytes": sum(
-                self.packet.arguments[i].nbytes for i in layout.source_slots(abi.SOURCE_GROUP_WAVEFORMS_INPUT)
-            ),
+            "dft_gather_layout": "affine" if self._affine else gather_layout,
+            "source_waveform_bytes": sum({id(wave): wave.nbytes for wave in waves}.values()),
         }
 
     def _run(self, simulation, *, segment=None, state=None, state_only=False, termination=None, **options):

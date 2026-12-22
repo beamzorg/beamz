@@ -206,10 +206,22 @@ __global__ void PrepareDftPhases(float dt, BeamzDftGroupLaunch monitors,
   static_cast<float*>(monitors.phase_cos.data)[offset] = phase.cosine;
 }
 
-template <class Visit>
+template <bool Affine = false, class Visit>
 __device__ __forceinline__ void ForDftNeighbors(
     const BeamzDftGroupLaunch& monitors, int monitor, int component, int point,
     int64_t elements, Visit visit) {
+  if constexpr (Affine) {
+    const int base = (6 * monitor + component) * kAffineDftColumns;
+    const auto* map = static_cast<const int32_t*>(monitors.indices.data) + base;
+    const auto* weights = static_cast<const float*>(monitors.weights.data) + base;
+    const unsigned row = point / map[0];
+    const unsigned shift = row * map[2] + (point - row * map[0]) * map[1];
+    for (int i = 0; i < map[3]; ++i) {
+      const unsigned index = shift + map[4 + i];
+      if (index < elements) visit(int(index), weights[i]);
+    }
+    return;
+  }
   const int neighbors = BeamzDftNeighbors(monitors.indices);
   const int base = BeamzDftGatherBase(monitors.indices, monitor, component, point);
   for (int neighbor = 0; neighbor < neighbors; ++neighbor) {
@@ -225,7 +237,7 @@ __device__ __forceinline__ bool ValidDftPoint(
          point < row.points && row.points <= BeamzDftPointCapacity(monitors.indices);
 }
 
-template <bool Paired>
+template <bool Paired, bool Affine = false>
 __device__ __forceinline__ float2 GatherDftSample(
     const BeamzDftGroupLaunch& monitors, int monitor, int component, int point,
     const DftFields& first, const DftFields& second, bool active0, bool active1) {
@@ -233,7 +245,7 @@ __device__ __forceinline__ float2 GatherDftSample(
   int64_t elements = 1;
   for (int axis = 0; axis < field.rank; ++axis) elements *= field.dims[axis];
   float2 sample{};
-  ForDftNeighbors(monitors, monitor, component, point, elements, [&](int index, float weight) {
+  ForDftNeighbors<Affine>(monitors, monitor, component, point, elements, [&](int index, float weight) {
     if (active0) sample.x += static_cast<const float*>(field.data)[BeamzPhysicalIndex(field, index)] * weight;
     if (Paired && active1) {
       const auto& other = second.values[component];
@@ -277,7 +289,7 @@ ScatterDftTranspose(const __grid_constant__ DftFields fields,
   });
 }
 
-template <bool CachedPhase, int Batch = 1>
+template <bool CachedPhase, int Batch = 1, bool Affine = false>
 __device__ __forceinline__ void AccumulateDftSample(
     const DftFields& fields, const BeamzDftGroupLaunch& monitors, const DftRow& row,
     int monitor, int component, int point, int first, bool owns_weight, int step = 0,
@@ -301,7 +313,8 @@ __device__ __forceinline__ void AccumulateDftSample(
   if (component < 0) return;
   const int slot = BeamzDftSlot(monitors, monitor, component, row.storage.compact);
   if (slot < 0) return;
-  const float sample = GatherDftSample<false>(monitors, monitor, component, point, fields, fields, true, false).x;
+  const float sample = GatherDftSample<false, Affine>(monitors, monitor, component, point,
+                                                      fields, fields, true, false).x;
   float scale = phase.window;
   if (!ScaleDft(monitors, monitor, fields.dt, scale)) return;
   for (int frequency = first; frequency < stop; ++frequency) {
@@ -408,6 +421,31 @@ __global__ void AccumulateDftPacked(
   AccumulateDftSample<true>(fields, monitors, row, monitor, component, point, frequency, slot == 0, 0, offset);
 }
 
+// A block owns one component and reuses a single interpolation across frequencies.
+// The host validates the compact slot order and prices exactly this block grid.
+__global__ void AccumulateAffine(const __grid_constant__ DftFields fields,
+                                 const __grid_constant__ BeamzDftGroupLaunch monitors) {
+  int block = blockIdx.x;
+  for (int m = 0; m < monitors.monitor_count; ++m) {
+    const DftRow row(monitors, m);
+    if (!row.Valid(monitors)) return;
+    const int np = (row.points - 1) / kAffineDftThreads + 1;
+    const int nf = (row.frequencies - 1) / kAffineDftBatch + 1;
+    const int slots = row.storage.count / (row.points * row.frequencies);
+    const int blocks = np * nf * slots;
+    if (block < blocks) {
+      const int slot = block / (np * nf);
+      const int component = BeamzDftComponent(monitors, m, slot, true);
+      const int point = (block % np) * kAffineDftThreads + threadIdx.x;
+      const int first = (block / np % nf) * kAffineDftBatch;
+      AccumulateDftSample<true, kAffineDftBatch, true>(fields, monitors, row, m, component,
+                                                       point, first, slot == 0);
+      return;
+    }
+    block -= blocks;
+  }
+}
+
 cudaError_t LaunchDftGroups(cudaStream_t stream, const BeamzLaunch &h_launch,
                             const BeamzLaunch &e_launch,
                             BeamzDftGroupLaunch monitors, int32_t step,
@@ -421,8 +459,9 @@ cudaError_t LaunchDftGroups(cudaStream_t stream, const BeamzLaunch &h_launch,
   // For monitor-heavy work, one tiny producer launch removes repeated sincosf
   // calls from every 32-point block. Small plans keep the original fused path
   // so an extra kernel launch cannot dominate a short gather.
+  const int affine_blocks = monitors.indices.rank == 2 ? monitors.indices.plane_stride : 0;
   const bool cache_phase =
-      batched_phases || BeamzDftPointCapacity(monitors.indices) > kTileX ||
+      batched_phases || affine_blocks || BeamzDftPointCapacity(monitors.indices) > kTileX ||
       monitors.monitor_count * monitors.frequencies.dims[1] >= 32;
   if (batched_phases) {
     const int offset =
@@ -440,7 +479,9 @@ cudaError_t LaunchDftGroups(cudaStream_t stream, const BeamzLaunch &h_launch,
       monitors.dft_re.dims[0] > 0 &&
       monitors.dft_re.dims[0] <= std::numeric_limits<int>::max() &&
       monitors.dft_re.dims[0] * 4 < rectangular_values;
-  if (packed_launch) {
+  if (affine_blocks) {
+    AccumulateAffine<<<affine_blocks, kAffineDftThreads, 0, stream>>>(fields, monitors);
+  } else if (packed_launch) {
     const int threads = 256;
     const int blocks = (monitors.dft_re.dims[0] + threads - 1) / threads;
     AccumulateDftPacked<<<blocks, threads, 0, stream>>>(fields, monitors);

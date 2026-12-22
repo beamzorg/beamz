@@ -442,7 +442,7 @@ struct PreparedPacket {
   size_t bytes[Plan + 1]{};
 
   // Validate the host row table once before using it for ownership or device gathers.
-  void BindPackedDftGather() {
+  void BindPackedDftGather(bool affine) {
     auto& indices = inputs[monitor];
     const int monitors = attributes.monitor_count;
     const auto* descriptors = host.data() + monitor;
@@ -458,6 +458,33 @@ struct PreparedPacket {
         !masks.Is(kBeamzF32, 2) || masks.descriptor.dims[0] != monitors || masks.descriptor.dims[1] != 6 ||
         !descriptors[kMonitorIndicesInput].data || !counts.data || !masks.data)
       throw std::invalid_argument("invalid packed DFT gather descriptors");
+    if (affine) {
+      if (indices.dims[0] != 6LL * monitors || neighbors != kAffineDftColumns || !weights.data)
+        throw std::invalid_argument("invalid affine DFT table");
+      int64_t blocks = 0, end = 0;
+      for (int i = 0; i < monitors; ++i) {
+        const auto* row = counts.Values<int32_t>() + 5 * i;
+        const int freqs = row[0], points = row[1];
+        if (freqs < 1 || points < 1 || ~row[3] != end || int64_t(freqs) * points > INT_MAX)
+          throw std::invalid_argument("invalid affine DFT counts");
+        indices.row_stride = std::max(indices.row_stride, points);
+        int slots = 0;
+        for (int c = 0; c < 6; ++c) {
+          const float slot = masks.Values<float>()[6 * i + c];
+          if (!slot) continue;
+          const auto* r = descriptors->Values<int32_t>() + (6 * i + c) * kAffineDftColumns;
+          if (slot != ++slots || r[0] <= 0 || r[3] < 1 || r[3] > kAffineDftColumns - 4)
+            throw std::invalid_argument("invalid affine DFT stencil");
+        }
+        end += int64_t(slots) * points * freqs;
+        if (!slots || end > INT_MAX) throw std::invalid_argument("invalid affine DFT capacity");
+        blocks += slots * ((points - 1LL) / kAffineDftThreads + 1) * ((freqs - 1LL) / kAffineDftBatch + 1);
+      }
+      if (end != inputs[monitor + kMonitorDftReInput].dims[0])
+        throw std::invalid_argument("affine DFT accumulator size differs");
+      indices.plane_stride = int(blocks);
+      return;
+    }
     int64_t next = (int64_t(6) * monitors + neighbors - 1) / neighbors;
     if (next > indices.dims[0])
       throw std::invalid_argument("packed DFT gather omits its row header");
@@ -483,7 +510,7 @@ struct PreparedPacket {
     indices.row_stride = maximum;
   }
 
-  void Read(nb::sequence values, const nb::module_& numpy, bool moving, bool price = false) {
+  void Read(nb::sequence values, const nb::module_& numpy, bool moving, bool price = false, bool affine = false) {
     const auto count = nb::len(values);
     constexpr size_t workspace = 2 * kFieldCount + kMstepPlanBufferCount;
     if (price) attributes.cpml_enabled = count != attributes.InputCount() + workspace;
@@ -503,7 +530,7 @@ struct PreparedPacket {
       inputs.push_back(host.back().descriptor);
     }
     if (price) attributes.monitor_count = int(inputs[monitor + kMonitorCountsInput].dims[0]);
-    BindPackedDftGather();
+    BindPackedDftGather(affine);
     for (int group = 0; group < int(kSourceGroupCount); ++group) {
       const int offset = source + group * kSourceGroupBufferCount;
       const auto& coefficients = inputs[offset];
@@ -595,7 +622,8 @@ struct PreparedPacket {
 };
 
 bool CanLayer(const PreparedPacket& packet) {
-  return !packet.attributes.metric_kind && packet.attributes.cpml_enabled &&
+  return (packet.attributes.metric_kind == 0 || packet.attributes.metric_kind == 2) &&
+      packet.attributes.cpml_enabled &&
       packet.attributes.boundary_code == (12 << 8) &&
       !(packet.attributes.schedule_flags & kNativeScheduleCombinedCpmlCore) &&
       packet.host[packet.electric].Is(kBeamzF32, 3) &&
@@ -657,7 +685,7 @@ struct LayerMap {
 // before allocating on the GPU. Count each immutable array once.
 size_t LayeredSavings(nb::sequence inputs, nb::dict attributes) {
   PreparedPacket packet{Attributes(attributes)};
-  packet.Read(inputs, nb::module_::import_("numpy"), false);
+  packet.Read(inputs, nb::module_::import_("numpy"), false, false, AttributeInt(attributes, "affine_dft", 0));
   if (!CanLayer(packet)) return 0;
   size_t savings = 0;
   std::set<PyObject*> seen;
@@ -1237,7 +1265,8 @@ class NativeSession {
     if (mstep_ && (AttributeInt(attributes, "temporal_steps", 2) != 2 ||
         AttributeInt(attributes, "program_layout", 0) != 0))
       throw std::invalid_argument("mstep requires the Cartesian two-step layout");
-    packet_.Read(inputs, numpy_, mstep_);
+    packet_.Read(inputs, numpy_, mstep_, false,
+                 kind == "generated" && AttributeInt(attributes, "affine_dft", 0));
     if (rolling_band_ && !beamz::cuda::rolling::ValidBand(
         rolling_band_, packet_.host[packet_.electric+3].Is(kBeamzF32,3)))
       throw std::invalid_argument("invalid CUDA rolling band");
@@ -2660,6 +2689,12 @@ class NativeSession {
 
   int LaunchOrdinary(const BeamzProgramLaunch& program) {
     const auto recorder_key = RecordingKey(program.nsteps);
+    if (generated_ && !shard_layout_ && program.h_ab.metric_kind == 2 && program.h_ab.nterms == 6 &&
+        program.h_ab.uniform_cpml_thickness != 12 && scatters_.empty() && recorder_key.empty()) {
+      return BeamzLaunchTracedProgramEffects(stream_.value, program, nullptr,
+          packet_.CpmlTerms(0, "missing magnetic CPML widths"),
+          packet_.CpmlTerms(1, "missing electric CPML widths"));
+    }
     if (scatters_.empty() && recorder_key.empty()) {
       return generated_ ? BeamzLaunchTracedProgram(stream_.value, program)
                         : BeamzLaunchProgram(stream_.value, program);
@@ -3259,7 +3294,7 @@ class NativeSession {
   }
 
   void PrepareBuffers(bool layered) {
-    layered = layered && ((generated_ && !mstep_) || rolling_band_) &&
+    layered = layered && ((generated_ && !mstep_) || (rolling_band_ && !packet_.attributes.metric_kind)) &&
               !shard_layout_ && !preserve_ && CanLayer(packet_);
     auto& upload = allocations_;
     upload.stream = stream_.value;
@@ -3497,13 +3532,14 @@ void RegisterNativeCuda(nb::module_& module) {
       "compiled_rectilinear", "compiled_one_field_bank", "compiled_zero_descriptors", "compiled_shard_rows",
       "generated_ordinary", "temporal_dft", "unified_temporal", "moving_key_only_observations",
       "moving_observation_row_rank", "moving_terminal_e_pruning", "moving_unified_sources",
-      "compiled_mapped_electric_planes", "compiled_layered_rolling", "compiled_layered_depth4", "compiled_rolling_tiles", "compiled_rolling_pec", "compiled_deep_rolling", "compiled_layered_material", "compiled_rolling_material_trace", "compiled_rolling_volume_windows",
+      "compiled_rectilinear_planes", "compiled_mapped_electric_planes",
+      "compiled_layered_rolling", "compiled_layered_depth4", "compiled_rolling_tiles", "compiled_rolling_pec", "compiled_deep_rolling", "compiled_layered_material", "compiled_rolling_material_trace", "compiled_rolling_volume_windows",
       "compiled_rolling_source_bounds", "compiled_rolling_cpml_bounds", "compiled_boundary_acquisition", "moving_block_uniform_e",
       "dynamic_macro_pipeline", "native_lazy_mstep_scratch", "moving_noio_uniform_e",
       "moving_observer_uniform_1024", "moving_compact_observer_dispatch", "moving_compact_noio_dispatch",
       "moving_noio_axis_bundle", "moving_noio_uniform_1024", "moving_noio_uniform_isotropic_only",
 #if BEAMZ_CUDA_NATIVE_SPARSE_OBSERVATION
-      "compiled_ragged_dft_gather",
+      "compiled_ragged_dft_gather", "compiled_affine_dft",
 #endif
 #if BEAMZ_CUDA_NATIVE_MOVING
       "compiled_temporal_boundary_widths", "compiled_temporal_packet_links", "compiled_transparent_halos",

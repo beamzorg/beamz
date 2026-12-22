@@ -451,7 +451,7 @@ __device__ __forceinline__ float FullPecValue(const Launch& launch, int componen
   return yee::AdvanceYeeField(Phase, old, decay, source, curl);
 }
 
-template <int Phase, bool SingleEntry = false>
+template <int Phase, bool SingleEntry = false, int Metric = 0>
 __global__ void UpdateFusedFullPecScalarComponents(FusedYeePhase launch) {
   const int x = blockIdx.x * blockDim.x + threadIdx.x;
   const int y = blockIdx.y * blockDim.y + threadIdx.y;
@@ -461,7 +461,7 @@ __global__ void UpdateFusedFullPecScalarComponents(FusedYeePhase launch) {
     constexpr int component = decltype(tag)::value;
     const auto& output = launch.outputs[component];
     if (z < int(output.dims[0]) && y < int(output.dims[1]) && x < int(output.dims[2]))
-      Store3D(output, z, y, x, FullPecValue<Phase, true, 0, SingleEntry>(launch, component, z, y, x, read));
+      Store3D(output, z, y, x, FullPecValue<Phase, true, Metric, SingleEntry>(launch, component, z, y, x, read));
   });
 }
 
@@ -737,11 +737,13 @@ int BeamzLaunchStreamed(void* raw_stream, const BeamzLaunch& launch) {
     WithIndex(launch.metric_kind, [&](auto metric) {
       EnqueueTensorElectric<decltype(metric)::value>(stream, launch, blocks, threads);
     });
-  } else if (!launch.metric_kind && !launch.nterms && launch.metallic_edges == 63 &&
+  } else if (!launch.nterms && launch.metallic_edges == 63 &&
              ScalarMaterial(launch)) {
     WithFlag(launch.phase != 0, [&](auto electric) {
-      UpdateFusedFullPecScalarComponents<decltype(electric)::value>
-          <<<blocks, threads, 0, stream>>>(FusedYeePhase(launch));
+      WithIndex(launch.metric_kind, [&](auto metric) {
+        UpdateFusedFullPecScalarComponents<decltype(electric)::value, false, decltype(metric)::value>
+            <<<blocks, threads, 0, stream>>>(FusedYeePhase(launch));
+      });
     });
   } else {
     auto submit = [&](auto update) {
@@ -756,10 +758,16 @@ int BeamzLaunchStreamed(void* raw_stream, const BeamzLaunch& launch) {
       const bool block = launch.inputs[9].rank == 2 && launch.inputs[10].rank == 2 &&
                          launch.inputs[11].rank == 2;
       if (uniform && block) LaunchUniformCpml<1>(stream, launch);
-      else if (block && !launch.nterms && !launch.metric_kind && launch.metallic_edges == 63 &&
+      else if (block && !launch.nterms && launch.metallic_edges == 63 &&
                launch.inputs[6].dims[0] == 1 && launch.inputs[7].dims[0] == 1 && launch.inputs[8].dims[0] == 1) {
-        UpdateFusedFullPecScalarComponents<1, true><<<blocks, threads, 0, stream>>>(FusedYeePhase(launch));
+        WithIndex(launch.metric_kind, [&](auto metric) {
+          UpdateFusedFullPecScalarComponents<1, true, decltype(metric)::value>
+              <<<blocks, threads, 0, stream>>>(FusedYeePhase(launch));
+        });
       } else WithUpdate<1, true>(launch, submit);
+    } else if (launch.metric_kind == 2 && launch.uniform_cpml_thickness == 12 && !launch.metallic_edges &&
+               std::any_of(launch.inputs + 6, launch.inputs + 12, [](const auto& b) { return b.compact_slots; })) {
+      submit(YeeUpdate<1, true, 2, false, false, true, false, -1, -2>{});
     } else if (uniform) {
       bool layered = false;
       for (int k = 6; k < 12; ++k) layered |= launch.inputs[k].compact_slots != nullptr;

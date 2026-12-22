@@ -411,6 +411,64 @@ def _host_program(module, state, ctx, coeffs, graph, sources, specs, steps, *,
     return _host_buffers(module, graph.arguments, attributes, zeroable, known_zero=known_zero)
 
 
+def _affine_gathers(indices, weights, _frequencies, masks, counts):
+    """Compress only planes whose entire interpolation stencil translates exactly."""
+    if len(indices.shape) not in (2, 4) or indices.shape[-1] > 8 or indices.nbytes < 16384:
+        return None
+    active = masks != 0
+    if len(masks) > 8 or np.any(counts[:, 3] >= 0) or not np.all(np.any(active, axis=1)):
+        return None
+    if not np.array_equal(masks, np.cumsum(active, axis=1) * active):
+        return None
+    if indices.ndim == 4:
+        starts = np.arange(masks.size) * indices.shape[2]
+        indices = indices.reshape(-1, indices.shape[-1])
+        weights = weights.reshape(indices.shape)
+    else:
+        starts = indices.ravel()[:masks.size]
+    maps = np.zeros((masks.size, 12), np.int32)
+    scales = np.zeros_like(maps, dtype=np.float32)
+    for k in np.flatnonzero(masks):
+        start, size = int(starts[k]), int(counts[k // 6, 1])
+        if start < 0 or size < 1 or start + size > len(indices):
+            return None
+        rows = indices[start:start + size]
+        bits = weights[start:start + size].view(np.uint32)
+        n = np.count_nonzero(rows[0] >= 0)
+        if not n or np.any(rows[:, n:] >= 0) or np.any(rows[:, :n] < 0) or not np.all(bits == bits[0]):
+            return None
+        first = rows[:, 0]
+        dx = first[1] - first[0] if size > 1 else 0
+        jumps = np.flatnonzero(np.diff(first) != dx)
+        width = int(jumps[0]) + 1 if jumps.size else size
+        dy = first[width] - first[0] if width < size else 0
+        points = np.arange(size, dtype=np.int64)
+        shift = points // width * dy + points % width * dx
+        if any(not np.array_equal(rows[:, i], rows[0, i] + shift) for i in range(n)):
+            return None
+        maps[k, :4] = width, dx, dy, n
+        maps[k, 4:4 + n] = rows[0, :n]
+        scales[k, :n] = weights[start, :n]
+    return maps, scales
+
+
+def _share_waveforms(arguments):
+    """Keep signed zero and NaN bits when sharing immutable source samples."""
+    arguments = list(arguments)
+    unique = []
+    for i in range(abi.SOURCE_GROUP_WAVEFORMS_INPUT, len(arguments), abi.SOURCE_GROUP_BUFFER_COUNT):
+        wave = arguments[i]
+        if wave.nbytes < 1024:
+            continue
+        for other in unique:
+            if wave.shape == other.shape and np.array_equal(wave.view(np.uint32), other.view(np.uint32)):
+                arguments[i] = other
+                break
+        else:
+            unique.append(wave)
+    return arguments
+
+
 def _capture(module, program, state, steps, *, minimum_recorder_chunk=1):
     from beamz.simulation.cuda import runtime as rt
 
@@ -421,6 +479,8 @@ def _capture(module, program, state, steps, *, minimum_recorder_chunk=1):
     graph = rt._graph_io(state, ctx, coeffs)
     clamp_source_tails = getattr(module, "compiled_clamped_source_tails", False)
     source_arguments = rt._source_group_arguments(groups, clamp_source_tails=clamp_source_tails)
+    if getattr(module, "compiled_immutable_aliases", False):
+        source_arguments = _share_waveforms(source_arguments)
     sources = (source_arguments, *rt._source_group_masks(groups))
     buffers, attributes = _host_program(module, state, ctx, coeffs, graph, sources, spectral, steps)
     recorders, chunk, recording_bytes = _recorder_inputs(
