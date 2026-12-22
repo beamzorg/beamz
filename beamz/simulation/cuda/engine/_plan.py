@@ -484,8 +484,8 @@ def _schedule(
     savings = 0
     layered = _layered_candidate(inputs, module, layout, attributes, tensor)
     if (layered and requested != "temporal" and payload + _RESERVE_BYTES > budget
-            and hasattr(module, "layered_savings")):
-        savings = int(module.layered_savings(inputs, dict(attributes)))
+            and (layered_savings := getattr(module, "layered_savings", None)) is not None):
+        savings = int(layered_savings(inputs, dict(attributes)))
         payload -= savings
     if payload + _RESERVE_BYTES > budget:
         raise MemoryError(f"CUDA ordinary payload {payload} plus reserve {_RESERVE_BYTES} exceeds budget {budget}")
