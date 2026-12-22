@@ -1,13 +1,15 @@
 """Region-wise Yee material preparation for partitioned three-dimensional grids."""
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from math import prod
 from typing import Any
 
 import numpy as np
 
 from beamz import lattice
-from beamz._region_array import TILE_BYTES, RegionArray, broadcast_base
+from beamz._plane_array import plane_dictionary
+from beamz._region_array import TILE_BYTES, RegionArray, broadcast_base, tiles
 from beamz.const import EPS_0, MU_0
 
 _DTYPE = np.dtype(np.float32)
@@ -15,6 +17,66 @@ _DTYPE = np.dtype(np.float32)
 
 def _fits_tile(shape):
     return prod(shape) * _DTYPE.itemsize <= TILE_BYTES
+
+
+@dataclass(frozen=True, eq=False)
+class _LayeredMaterial(RegionArray):
+    """Reuse identical XY planes when materializing a complete volume."""
+
+    changes: Callable[[dict], np.ndarray]
+
+    def mapped_planes(self, cache):
+        from beamz._plane_array import mapped_planes
+
+        changes = self.changes(cache)
+        starts = np.flatnonzero(changes)
+        if len(starts) * 2 > self.shape[0]:
+            return None
+        bank = np.empty((len(starts), *self.shape[1:]), dtype=self.dtype)
+        # Interpolation can produce the same electric plane even at
+        # distinct material boundaries. Compare only a bounded set.
+        used = 0
+        lookup = []
+        bits = bank.view(np.uint32)
+        for z in starts:
+            for tile in tiles(self.shape[1:], self.dtype):
+                bank[(used, *tile)] = self[(z, *tile)]
+            for prior in range(used) if used < 8 else (used - 1,):
+                if np.array_equal(bits[prior], bits[used]):
+                    lookup.append(prior)
+                    break
+            else:
+                lookup.append(used)
+                used += 1
+        bank = bank[:used]
+        ids = np.asarray(lookup, np.int32)[np.cumsum(changes, dtype=np.int32) - 1]
+        try:
+            return mapped_planes(bank, ids[None, :])[0]
+        except (ImportError, AttributeError):
+            return None
+
+
+def _layer_changes(grid, planes, average_z, cache):
+    # Both coefficients of all three components share the input grids.
+    # Limit reuse to a single packet so the next capture sees any edits.
+    key = id(grid)
+    if key not in cache:
+        dictionary = plane_dictionary(grid)
+        if dictionary is not None:
+            ids = dictionary[1]
+            cache[key] = ids[1:] != ids[:-1]
+        else:
+            raw = grid.view(np.uint32)
+            cache[key] = [
+                not np.array_equal(raw[z], raw[z - 1]) for z in range(1, len(grid))
+            ]
+    changes = np.zeros(planes, dtype=bool)
+    changes[0] = True
+    changes[1 : len(grid)] = cache[key]
+    if average_z:
+        # The lower sample crosses the same interface one plane later.
+        changes[2:] |= changes[1:-1]
+    return changes
 
 
 def sample_material(grid, component, shape):
@@ -25,16 +87,36 @@ def sample_material(grid, component, shape):
 
     def read(region):
         # Read the bounding cells and one lower neighbor on averaged E axes.
-        bounds, indices = [], []
+        bounds, padding, averaged = [], [], []
         for axis, key, n in zip("zyx", region, grid.shape, strict=True):
             if key.start == key.stop:
                 return np.empty(lattice._YeeWindow(region).shape, np.float32)
             halo = int(component.startswith("E") and offsets[axis] == 0)
             start = min(n - 1, max(0, key.start - halo))
-            bounds.append(slice(start, min(n, key.stop)))
-            indices.append(np.arange(key.start - start, key.stop - start))
+            stop = min(n, key.stop)
+            bounds.append(slice(start, stop))
+            # Include exactly one additional sample along each averaged
+            # axis. A tile entirely above the grid repeats its last cell.
+            left = max(0, halo - key.start)
+            right = key.stop - key.start + halo - left - (stop - start)
+            padding.append((left, right))
+            if halo:
+                averaged.append(len(bounds) - 1)
         local = np.asarray(grid[tuple(bounds)], dtype=np.float32)
-        return lattice._sample_yee_axes(local, component, indices, np)
+        if any(left or right for left, right in padding):
+            local = np.pad(local, padding, mode="edge")
+        elif not averaged:
+            # Even an unpadded magnetic sample must not alias the input raster.
+            return local.copy()
+        # Adjacent views replace full-volume index gathers. Keep the same
+        # axis and FP32 operation order as lattice._sample_yee_axes.
+        for axis in averaged:
+            prefix = (slice(None),) * axis
+            local = (
+                local[prefix + (slice(None, -1),)] + local[prefix + (slice(1, None),)]
+            )
+            local *= np.float32(0.5)
+        return local
 
     if isinstance(grid, np.ndarray) and 0 in grid.strides:
         # Translation along a repeated axis does not change Yee interpolation.
@@ -46,6 +128,24 @@ def sample_material(grid, component, shape):
         if _fits_tile(base_shape):
             values = read(tuple(slice(0, n) for n in base_shape))
             return np.broadcast_to(values, shape)
+    if (
+        isinstance(grid, np.ndarray)
+        and grid.dtype == _DTYPE
+        and (grid.flags.c_contiguous or plane_dictionary(grid) is not None)
+        and not grid.flags.writeable
+        and grid.ndim == 3
+        and 4 <= len(grid) <= 128
+        and grid.nbytes >= TILE_BYTES
+        and grid[0].size <= TILE_BYTES  # Limit the boolean comparison mask.
+        and shape[0] in (len(grid), len(grid) + 1)
+    ):
+        average_z = component.startswith("E") and offsets["z"] == 0
+        return _LayeredMaterial(
+            shape,
+            _DTYPE,
+            read,
+            lambda cache: _layer_changes(grid, shape[0], average_z, cache),
+        )
     return RegionArray(shape, _DTYPE, read)
 
 
@@ -64,6 +164,15 @@ def mapped_material(shape, function, *values):
     def read(region):
         return function(*(value[region] if value.ndim else value for value in values))
 
+    layers = [value for value in values if value.ndim]
+    if layers and all(
+        isinstance(v, _LayeredMaterial) and v.shape == shape for v in layers
+    ):
+
+        def changes(cache):
+            return np.logical_or.reduce([v.changes(cache) for v in layers])
+
+        return _LayeredMaterial(shape, _DTYPE, read, changes)
     return RegionArray(shape, _DTYPE, read)
 
 

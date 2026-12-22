@@ -10,8 +10,14 @@ import numpy.typing as npt
 
 from beamz import lattice
 from beamz._cache_tokens import HashToken, dataclass_cache_spec
-from beamz._plane_array import mean_diagonal, plane_owner
-from beamz._region_array import _material_tiles, broadcast_base, tiles, uniform_value
+from beamz._plane_array import mapped_planes, mean_diagonal, plane_owner
+from beamz._region_array import (
+    TILE_BYTES,
+    _material_tiles,
+    broadcast_base,
+    tiles,
+    uniform_value,
+)
 from beamz.design.anisotropic import _needs_fraction
 from beamz.design.grid import _AXES, RectilinearGrid, _coordinates
 from beamz.devices._immutable import readonly_array
@@ -147,6 +153,31 @@ def _magnetic_coupling(tensor, start=0):
     return not _allclose_bounded(cross, 0, rtol=0, atol=1e-10)
 
 
+def _layered_snapshot(array):
+    """Own repeated float32 planes once, retaining the exact input bits."""
+    if not (
+        array.ndim == 3
+        and 4 <= len(array) <= 128
+        and array.dtype == np.float32
+        and array.flags.c_contiguous
+        and array.nbytes >= TILE_BYTES
+        and array[0].size <= TILE_BYTES
+    ):
+        return None
+    bits = array.view(np.uint32)
+    starts = [0]
+    for z in range(1, len(bits)):
+        if not np.array_equal(bits[z], bits[z - 1]):
+            starts.append(z)
+            if 4 * len(starts) > len(array):
+                return None
+    ids = np.searchsorted(starts, np.arange(len(array)), side="right") - 1
+    try:
+        return mapped_planes(array[starts], ids[None, :])[0]
+    except (ImportError, AttributeError):
+        return None
+
+
 def _material_snapshot(value, *, owned=False) -> np.ndarray:
     """Own an exact snapshot, storing large bitwise-constant arrays once."""
     array = np.asarray(value)
@@ -164,6 +195,10 @@ def _material_snapshot(value, *, owned=False) -> np.ndarray:
             scalar = np.array(array.flat[0], dtype=array.dtype)
             scalar.setflags(write=False)
             return np.broadcast_to(scalar, array.shape)
+    if not owned:
+        layered = _layered_snapshot(array)
+        if layered is not None:
+            return layered
     if owned:
         root = array
         while isinstance(root.base, np.ndarray):

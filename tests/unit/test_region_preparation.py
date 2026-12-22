@@ -323,3 +323,50 @@ def test_region_physical_conductivity_keeps_magnetic_update_lossless(scalar):
             np.asarray(getattr(regional, "sig_" + axis)),
             np.asarray(getattr(eager, "sig_" + axis)),
         )
+
+
+@pytest.mark.parametrize("component", ["Ex", "Ey", "Ez"])
+def test_layered_material_packet_matches_dense_at_every_yee_interface(
+    monkeypatch, component
+):
+    from beamz.simulation import region_materials
+
+    native = pytest.importorskip("beamz.design.raster._native")
+    if not hasattr(native, "map_planes"):
+        pytest.skip("Plane mapping unavailable")
+    monkeypatch.setattr(region_materials, "TILE_BYTES", 4096)
+    monkeypatch.setattr("beamz._region_array.TILE_BYTES", 512)
+    # A single changed sample splits both staggered targets on averaged axes.
+    eps = np.full((30, 17, 19), 2.5, np.float32)
+    eps[5:19, 3:14, 2:9] = 4
+    eps[8, 8, 7] = np.nextafter(np.float32(4), np.float32(0))
+    sigma = np.zeros_like(eps)
+    sigma[22:26] = np.float32(1e6)
+    sigma[25, 4, 1] = 0
+    eps.setflags(write=False)
+    sigma.setflags(write=False)
+    shape = component_shapes(eps.shape)[component]
+    coefficients = electric_coefficients(
+        shape,
+        sample_material(sigma, component, shape),
+        sample_material(eps, component, shape),
+        1e-16,
+    )
+    cache = {}
+    for coefficient in coefficients:
+        mapped = coefficient.mapped_planes(cache)
+        assert mapped is not None
+        np.testing.assert_array_equal(
+            mapped.view(np.uint32), np.asarray(coefficient).view(np.uint32)
+        )
+
+
+def test_layered_material_skips_unrepeated_or_mutable_input(monkeypatch):
+    from beamz.simulation import region_materials
+
+    monkeypatch.setattr(region_materials, "TILE_BYTES", 1024)
+    grid = np.arange(30 * 7 * 9, dtype=np.float32).reshape(30, 7, 9)
+    shape = component_shapes(grid.shape)["Ez"]
+    assert not hasattr(sample_material(grid, "Ez", shape), "mapped_planes")
+    grid.setflags(write=False)
+    assert sample_material(grid, "Ez", shape).mapped_planes({}) is None

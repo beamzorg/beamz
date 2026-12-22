@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cuda_pipeline.h>
+#include <iterator>
 #include <limits>
 #include <type_traits>
 #include <utility>
@@ -28,6 +29,7 @@ constexpr int kTileX = 32;
 constexpr int kTileY = 4;
 constexpr int kTileZ = 2;
 constexpr int kPressureTileZ = 1;
+constexpr int kPecStripBlocks = 8;
 
 template <int X_, int Y_, int Z_, int Planes>
 struct FusedTile {
@@ -247,6 +249,14 @@ __device__ __forceinline__ float MaterialUpdate(const Launch& launch, int compon
   } else {
     auto coefficient = [&](const BeamzBuffer& field) {
       if (Layout == -1 || field.rank == 0) return *static_cast<const float*>(field.data);
+      if constexpr (Layout == -2) {
+        if (field.compact_slots) {
+          const int offset = __ldg(field.compact_slots + z);
+          const int index = offset < 0 ? ~offset : offset +
+              (field.dims[1] == 1 ? 0 : y*field.row_stride) + (field.dims[2] == 1 ? 0 : x);
+          return __ldg(static_cast<const float*>(field.data) + index);
+        }
+      }
       return Read3D<Compact>(field, field.dims[0] == 1 ? 0 : z,
                             field.dims[1] == 1 ? 0 : y, field.dims[2] == 1 ? 0 : x);
     };
@@ -394,26 +404,39 @@ __device__ __forceinline__ void ForComponents(Function apply) {
   apply(std::integral_constant<int, 2>{});
 }
 
-template <int Phase, int Layout>
+template <int Phase, int Metric, class Launch, class Read>
+__device__ __forceinline__ float ScaledCurl(const Launch& launch, int component,
+                                            int z, int y, int x, Read read) {
+  auto difference = [&](yee::CurlTerm term) {
+    const int axis = term.derivative_axis;
+    const int coordinate = axis == 0 ? z : axis == 1 ? y : x;
+    const float scale = yee::MetricScale<Metric>(launch.metrics, launch.inv_resolution, axis, coordinate);
+    return yee::Difference<Phase>(term, read, scale);
+  };
+  return difference(yee::FirstCurlTerm(component)) - difference(yee::SecondCurlTerm(component));
+}
+
+template <int Phase, int Layout, int Metric, bool AcrossPlanes = false>
 __global__ void UpdateUniformCpml(const __grid_constant__ StreamedYeePhase launch,
                                   int high_z, int high_y, int high_x) {
   const int cell_x = blockIdx.x * blockDim.x + threadIdx.x;
-  const int cell_y = blockIdx.y * blockDim.y + threadIdx.y;
-  const int cell_z = blockIdx.z * blockDim.z + threadIdx.z;
+  const int row = AcrossPlanes ? blockIdx.z * 4 + (blockIdx.y & 3) : blockIdx.y;
+  const int cell_y = row * blockDim.y + threadIdx.y;
+  const int cell_z = AcrossPlanes ? blockIdx.y / 4 : blockIdx.z;
   const int low = launch.uniform_cpml_thickness;
   if (cell_x >= low && cell_x < high_x && cell_y >= low && cell_y < high_y &&
       cell_z >= low && cell_z < high_z) {
     const FieldReader<> read{launch.inputs, cell_z, cell_y, cell_x};
     ForComponents([&](auto tag) {
       constexpr int component = decltype(tag)::value;
-      const float curl = yee::InteriorCurl<Phase>(component, read, launch.inv_resolution);
+      const float curl = ScaledCurl<Phase, Metric>(launch, component, cell_z, cell_y, cell_x, read);
       const float old = Read3D(launch.inputs[component], cell_z, cell_y, cell_x);
-      const float next = MaterialUpdate<Phase, Phase == 1, Layout>(
+      const float next = MaterialUpdate<Phase, Layout == 2, Layout>(
           launch, component, cell_z, cell_y, cell_x, old, curl);
       Store3D(launch.outputs[component], cell_z, cell_y, cell_x, next);
     });
   } else {
-    YeeUpdate<Phase, true, 0, Phase == 1, false, true, false, -1, Layout>::Apply(
+    YeeUpdate<Phase, true, Metric, Layout == 2, false, true, false, -1, Layout>::Apply(
         launch, cell_z, cell_y, cell_x);
   }
 }
@@ -423,14 +446,7 @@ __device__ __forceinline__ float FullPecValue(const Launch& launch, int componen
                                               int z, int y, int x, ReadField read) {
   const auto& output = launch.outputs[component];
   if (yee::PecConstrained(output, Phase, component, 63, z, y, x)) return 0.f;
-  auto difference = [&](yee::CurlTerm term) {
-    const int axis = term.derivative_axis;
-    const int coordinate = axis == 0 ? z : axis == 1 ? y : x;
-    const float scale = yee::MetricScale<Metric>(launch.metrics, launch.inv_resolution, axis, coordinate);
-    return yee::Difference<Phase>(term, read, scale);
-  };
-  const float curl = difference(yee::FirstCurlTerm(component)) -
-                     difference(yee::SecondCurlTerm(component));
+  const float curl = ScaledCurl<Phase, Metric>(launch, component, z, y, x, read);
   auto material = [&](int base) {
     const auto& value = launch.inputs[base + component];
     return Scalar ? *static_cast<const float*>(value.data) : Read3D(value, z, y, x);
@@ -438,20 +454,22 @@ __device__ __forceinline__ float FullPecValue(const Launch& launch, int componen
   const float old = Read3D(launch.inputs[component], z, y, x);
   if constexpr (SingleEntry) return yee::AdvanceYeeField<true>(Phase, old, 1.f, material(6), curl);
   const float decay = material(6), source = material(9);
-  return Phase == 0 ? decay * old - source * curl : decay * old + source * curl;
+  return yee::AdvanceYeeField(Phase, old, decay, source, curl);
 }
 
-template <int Phase, bool SingleEntry = false>
-__global__ void UpdateFusedFullPecScalarComponents(FusedYeePhase launch) {
+template <int Phase, bool SingleEntry = false, int Metric = 0>
+__global__ void UpdateFusedFullPecScalarComponents(FusedYeePhase launch, bool strips) {
   const int x = blockIdx.x * blockDim.x + threadIdx.x;
-  const int y = blockIdx.y * blockDim.y + threadIdx.y;
-  const int z = blockIdx.z * blockDim.z + threadIdx.z;
+  const bool across = Metric == 2 && strips;
+  const int row = across ? blockIdx.z * kPecStripBlocks + blockIdx.y % kPecStripBlocks : blockIdx.y;
+  const int y = row * blockDim.y + threadIdx.y;
+  const int z = (across ? blockIdx.y / kPecStripBlocks : blockIdx.z) * blockDim.z + threadIdx.z;
   const FieldReader<> read{launch.inputs, z, y, x};
   ForComponents([&](auto tag) {
     constexpr int component = decltype(tag)::value;
     const auto& output = launch.outputs[component];
     if (z < int(output.dims[0]) && y < int(output.dims[1]) && x < int(output.dims[2]))
-      Store3D(output, z, y, x, FullPecValue<Phase, true, 0, SingleEntry>(launch, component, z, y, x, read));
+      Store3D(output, z, y, x, FullPecValue<Phase, true, Metric, SingleEntry>(launch, component, z, y, x, read));
   });
 }
 
@@ -470,18 +488,28 @@ CpmlGeometry MakeCpmlGeometry(const BeamzLaunch& launch) {
   return {Geometry(launch.outputs), low, high(0), high(1), high(2)};
 }
 
-template <int Phase>
+template <int Phase, bool Packed = (Phase == 1), bool Layered = false, int Metric = 0>
 void LaunchUniformCpml(cudaStream_t stream, const BeamzLaunch& launch) {
-  constexpr int layout = Phase == 0 ? -1 : 2;
+  constexpr int layout = Phase == 0 ? -1 : (Packed ? 2 : (Layered ? -2 : 0));
   const auto geometry = MakeCpmlGeometry(launch);
   auto volume = [](PhaseGeometry shape) { return int64_t(shape.max_z) * shape.max_y * shape.max_x; };
   if (2 * volume(geometry.Interior()) > volume(geometry.field)) {
     const dim3 threads(kTileX, kTileY, 1);
     const auto blocks = geometry.field.Blocks(kTileX, kTileY, 1);
-    UpdateUniformCpml<Phase, layout><<<blocks, threads, 0, stream>>>(
+    // Visit a narrow strip through Z while the neighboring fields and
+    // repeated material planes are still resident in L2.
+    if constexpr (Layered || Phase == 0) {
+      if (blocks.z <= 129 && blocks.x >= 8 && blocks.y >= 64) {
+        const dim3 grid(blocks.x, blocks.z * 4, (blocks.y + 3) / 4);
+        UpdateUniformCpml<Phase, layout, Metric, true><<<grid, threads, 0, stream>>>(
+            StreamedYeePhase(launch), geometry.high_z, geometry.high_y, geometry.high_x);
+        return;
+      }
+    }
+    UpdateUniformCpml<Phase, layout, Metric><<<blocks, threads, 0, stream>>>(
         StreamedYeePhase(launch), geometry.high_z, geometry.high_y, geometry.high_x);
   } else {
-    using Update = YeeUpdate<Phase, true, 0, Phase == 1, false, true, false, -1, layout>;
+    using Update = YeeUpdate<Phase, true, Metric, Packed, false, true, false, -1, layout>;
     const int depth = geometry.field.max_y > 65535 * (kTileY / kTileZ) ? 1 : kTileZ;
     const dim3 threads(kTileX, kTileY / depth, depth);
     const auto blocks = geometry.field.Blocks(threads.x, threads.y, threads.z);
@@ -713,15 +741,22 @@ int BeamzLaunchStreamed(void* raw_stream, const BeamzLaunch& launch) {
   const int tile_z = launch.nterms || launch.metric_kind ? kPressureTileZ : kTileZ;
   const dim3 threads(kTileX, kTileY, tile_z);
   const dim3 blocks = Geometry(launch.outputs).Blocks(kTileX, kTileY, tile_z);
+  // Cover 32 rows per Z plane on broad rectilinear PEC grids.
+  const bool strips = launch.metric_kind == 2 && blocks.x * blocks.y >= 1024 &&
+                      blocks.z <= 65535 / kPecStripBlocks;
+  const dim3 pec_blocks = strips ? dim3(blocks.x, blocks.z * kPecStripBlocks,
+                                        (blocks.y - 1) / kPecStripBlocks + 1) : blocks;
   if (launch.tensor) {
     WithIndex(launch.metric_kind, [&](auto metric) {
       EnqueueTensorElectric<decltype(metric)::value>(stream, launch, blocks, threads);
     });
-  } else if (!launch.metric_kind && !launch.nterms && launch.metallic_edges == 63 &&
+  } else if (!launch.nterms && launch.metallic_edges == 63 &&
              ScalarMaterial(launch)) {
     WithFlag(launch.phase != 0, [&](auto electric) {
-      UpdateFusedFullPecScalarComponents<decltype(electric)::value>
-          <<<blocks, threads, 0, stream>>>(FusedYeePhase(launch));
+      WithIndex(launch.metric_kind, [&](auto metric) {
+        UpdateFusedFullPecScalarComponents<decltype(electric)::value, false, decltype(metric)::value>
+            <<<pec_blocks, threads, 0, stream>>>(FusedYeePhase(launch), strips);
+      });
     });
   } else {
     auto submit = [&](auto update) {
@@ -729,17 +764,30 @@ int BeamzLaunchStreamed(void* raw_stream, const BeamzLaunch& launch) {
           StreamedYeePhase(launch), nullptr);
     };
     const bool uniform = launch.uniform_cpml_thickness && !launch.metric_kind && !launch.metallic_edges;
+    const bool graded = launch.metric_kind == 2 && launch.uniform_cpml_thickness == 12 && !launch.metallic_edges;
     if (launch.phase == 0) {
-      if (uniform && ScalarMaterial(launch)) LaunchUniformCpml<0>(stream, launch);
+      if (graded && ScalarMaterial(launch)) LaunchUniformCpml<0, false, false, 2>(stream, launch);
+      else if (uniform && ScalarMaterial(launch)) LaunchUniformCpml<0>(stream, launch);
       else WithUpdate<0, false>(launch, submit);
     } else if (BeamzHasPackedTables(launch)) {
       const bool block = launch.inputs[9].rank == 2 && launch.inputs[10].rank == 2 &&
                          launch.inputs[11].rank == 2;
       if (uniform && block) LaunchUniformCpml<1>(stream, launch);
-      else if (block && !launch.nterms && !launch.metric_kind && launch.metallic_edges == 63 &&
+      else if (block && !launch.nterms && launch.metallic_edges == 63 &&
                launch.inputs[6].dims[0] == 1 && launch.inputs[7].dims[0] == 1 && launch.inputs[8].dims[0] == 1) {
-        UpdateFusedFullPecScalarComponents<1, true><<<blocks, threads, 0, stream>>>(FusedYeePhase(launch));
+        WithIndex(launch.metric_kind, [&](auto metric) {
+          UpdateFusedFullPecScalarComponents<1, true, decltype(metric)::value>
+              <<<pec_blocks, threads, 0, stream>>>(FusedYeePhase(launch), strips);
+        });
       } else WithUpdate<1, true>(launch, submit);
+    } else if (graded &&
+               std::any_of(launch.inputs + 6, launch.inputs + 12, [](const auto& b) { return b.compact_slots; })) {
+      LaunchUniformCpml<1, false, true, 2>(stream, launch);
+    } else if (uniform) {
+      bool layered = false;
+      for (int k = 6; k < 12; ++k) layered |= launch.inputs[k].compact_slots != nullptr;
+      if (layered) LaunchUniformCpml<1, false, true>(stream, launch);
+      else LaunchUniformCpml<1, false>(stream, launch);
     } else WithUpdate<1, false>(launch, submit);
   }
   return static_cast<int>(cudaPeekAtLastError());

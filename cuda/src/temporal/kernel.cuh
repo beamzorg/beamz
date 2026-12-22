@@ -604,6 +604,9 @@ inline bool Prepare(const BeamzProgramLaunch&program,const BeamzBuffer*final,
  if(w.raw_slots<1||w.raw_slots>16)return false;
  *out={};int h_layout=0;out->raw_slots=w.raw_slots;
  const bool dense_e=e.inputs[9].element_type==kBeamzF32;
+ // The slab launch carries the layer maps separately. Validate the logical
+ // dense strides here, as for an uncompressed diagonal update.
+ if(w.rolling && dense_e)for(int j=6;j<12;++j)e.inputs[j].compact_slots=nullptr;
  if(!MakeMstepCompactEdge(h,&out->phase[0],&h_layout,false,w.cpml_widths.data())||
     !MakeMstepCompactEdge(e,&out->phase[1],&out->material_layout,dense_e,w.cpml_widths.data()+6))return false;
  out->depth=w.depth;
@@ -782,12 +785,21 @@ int BeamzPrepareNativeRolling(void*opaque,const BeamzProgramLaunch&program,
  const BeamzBuffer*final,const BeamzNativeMovingWorkspace&w){
  using namespace beamz::cuda;
  moving_native::Parameters p;
- if(!w.rolling||!w.rolling_masks||!moving_native::Prepare(program,final,w,0,&p)||
-    program.e_ab.tensor||p.general_effects&(moving_native::WideBoundary|moving_native::DenseMaterial)||
-    p.material_layout!=2||!p.isotropic_h||p.phase[0].metric_kind||p.phase[1].metric_kind||
-    w.depth%8)return cudaErrorNotSupported;
+ if(!w.rolling||!moving_native::Prepare(program,final,w,0,&p)||
+    program.e_ab.tensor||
+    ((p.general_effects&moving_native::WideBoundary)&&
+     (program.h_ab.nterms||program.e_ab.nterms||program.h_ab.metallic_edges!=63||program.e_ab.metallic_edges!=63))||
+    p.phase[0].metric_kind||p.phase[1].metric_kind||
+    w.depth%(p.phase[1].dense_e ? 4 : 8))return cudaErrorNotSupported;
+ if(p.phase[1].dense_e) {
+   if(p.physical_n[0]>128 || p.phase[0].metallic_edges || p.pre_e_mask || p.scatters || p.volumes)
+     return cudaErrorNotSupported;
+   return cudaSuccess; // The slab sweep uses plane maps instead of tile masks.
+ }
+ if(!w.rolling_masks||(p.general_effects&moving_native::DenseMaterial)||p.material_layout!=2||!p.isotropic_h)
+   return cudaErrorNotSupported;
  for(const auto& band:w.rolling->bands){
-  const auto status=rolling::Prepare(static_cast<cudaStream_t>(opaque),p,band,w.rolling_masks);
+  const auto status=rolling::Prepare(static_cast<cudaStream_t>(opaque),p,band,w.rolling_masks,w.rolling->support);
   if(status!=cudaSuccess)return status;
  }
  return cudaSuccess;
@@ -807,20 +819,27 @@ int BeamzEnqueueNativeAsymmetric(void*opaque_stream,const BeamzProgramLaunch&pro
   // canonical addresses before observations, peer copies or the ordinary tail.
   for(int field=0;field<6;++field){
    const auto& f=InitialField(p,field);
-   p.phase[field/3].output[field%3].data=const_cast<float*>(f.data)-size_t(w.rolling_band+4)*f.plane;
+   const int guard=beamz::cuda::rolling::FieldGuard(f.z,w.rolling_band,p.phase[1].dense_e);
+   p.phase[field/3].output[field%3].data=const_cast<float*>(f.data)-size_t(guard)*f.plane;
   }
   for(int i=0;i<12;++i){
    auto& psi=p.phase[i/6].psi[i%6];
-   const int planes=beamz::cuda::moving::kCpmlAxes[i%6]==0?psi.low+psi.high:w.rolling_band+4;
+   const int nz=InitialField(p,i/2).z;
+   const int planes=beamz::cuda::moving::kCpmlAxes[i%6]==0
+       ?beamz::cuda::rolling::ZHistoryGuard(nz,w.rolling_band,psi.low+psi.high,p.phase[1].dense_e)
+       :beamz::cuda::rolling::FieldGuard(nz,w.rolling_band,p.phase[1].dense_e);
    if(psi.input)psi.output=const_cast<float*>(psi.input)-size_t(planes)*psi.plane;
   }
   const auto& bands=w.rolling->bands;
-  for(int phase=0;phase<w.depth;phase+=4){
+  const int stride=p.phase[1].dense_e ? beamz::cuda::rolling::SlabSteps : beamz::cuda::rolling::Steps;
+  for(int phase=0;phase<w.depth;phase+=stride){
    for(size_t k=0;k<bands.size();++k){
-    const size_t index=(phase/4)%2?bands.size()-1-k:k;
+    const size_t index=(phase/stride)%2?bands.size()-1-k:k;
     const auto [pieces,count]=w.rolling->View(index,macro_step+phase);
     for(size_t i=0;i<count;++i){
-     const auto status=beamz::cuda::rolling::Launch(stream,p,pieces[i],phase,w.rolling_masks);
+     const auto status=p.phase[1].dense_e
+         ? beamz::cuda::rolling::LaunchSlab(stream,p,pieces[i],phase,program.e_ab)
+         : beamz::cuda::rolling::Launch(stream,p,pieces[i],phase,w.rolling_masks,w.rolling->support);
      if(status!=cudaSuccess)return status;
     }
    }

@@ -1319,6 +1319,7 @@ def _run_results(
     completed_steps,
     store_full_materials,
     termination=None,
+    effective_gcups=False,
     **decode_options,
 ) -> SimulationResults:
     """Detach observations and report execution-only timing for every backend."""
@@ -1344,7 +1345,8 @@ def _run_results(
     )
     if stats is not None:
         print(f"Simulation runtime: {stats.runtime_s:.2f} s")
-        print(f"GCUPS: {stats.gcups:.3f}")
+        unit = "Effective GCUPS" if effective_gcups else "GCUPS"
+        print(f"{unit}: {stats.gcups:.3f}")
     return results if termination is None else replace(results, termination=termination)
 
 
@@ -1763,6 +1765,7 @@ def _run_schedule(
         state,
         steps=steps,
         runtime_s=elapsed if performance else None,
+        effective_gcups=getattr(stepper, "_rolling_source_support", False),
         completed_steps=completed,
         store_full_materials=store_full_materials,
         termination=termination,

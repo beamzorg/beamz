@@ -82,10 +82,10 @@ def _carrier(field_profile, fields, resolution, t_e, t_h):
     return phase
 
 
-def _launched(profile, name, coordinate):
+def _launched(profile, name, coordinate, *, origin=0.0):
     stagger = lattice.component_axis_offsets_3d(name)[profile.axis]
     reference = profile.phase_ref_coord if stagger else profile.phase_plane_coord
-    return profile.direction_sign * (coordinate - reference) >= -1e-12
+    return profile.direction_sign * (coordinate - (reference - origin)) >= -1e-12
 
 
 def _metric_grid(grid: RectilinearGrid | None) -> RectilinearGrid | None:
@@ -104,6 +104,7 @@ def build_incident_3d_phasor_state(
     masked: bool,
     max_shift: int,
     dtype: DTypeLike = np.complex128,
+    plane_offset: int = 0,
 ) -> dict[str, np.ndarray]:
     """Construct a complex carrier phasor for a local 3D incident field."""
     axis = field_profile.axis
@@ -119,9 +120,11 @@ def build_incident_3d_phasor_state(
             continue
         target = field_arrays[name]
         source = np.asarray(profile, dtype=np.complex128)
+        if source.size and not any(source.strides):
+            source = source[(0,) * source.ndim]
         support = list(index)
         for plane in _shifted_planes(index, axis, target.shape, max_shift):
-            coordinate, angle = phase(name, plane)
+            coordinate, angle = phase(name, plane + plane_offset)
             if not masked or _launched(field_profile, name, coordinate):
                 support[pos] = plane
                 target[tuple(support)] = source * np.exp(1j * angle)
@@ -176,13 +179,14 @@ def launched_side_component_mask_3d(
     shape: tuple[int, int, int],
     *,
     resolution: float,
+    plane_offset: int = 0,
 ) -> np.ndarray:
     """Return a broadcast mask for the component-local launched side."""
     axis = field_profile.axis
     position = "zyx".index(axis)
     coordinates = _axis_positions(
         component,
-        np.arange(shape[position]),
+        np.arange(plane_offset, plane_offset + shape[position]),
         axis,
         resolution,
         _metric_grid(field_profile.grid),
@@ -193,14 +197,22 @@ def launched_side_component_mask_3d(
 
 
 def mask_incident_3d_state_to_launched_side(
-    field_profile: FieldProfile3D, state: dict[str, np.ndarray], *, resolution: float
+    field_profile: FieldProfile3D,
+    state: dict[str, np.ndarray],
+    *,
+    resolution: float,
+    plane_offset: int = 0,
 ) -> dict[str, np.ndarray]:
     """Keep only the side of an incident state that should enter the grid."""
     out: dict[str, np.ndarray] = {}
     for component, values in state.items():
         arr = np.asarray(values)
         mask = launched_side_component_mask_3d(
-            field_profile, component, arr.shape, resolution=resolution
+            field_profile,
+            component,
+            arr.shape,
+            resolution=resolution,
+            plane_offset=plane_offset,
         )
         out[component] = np.where(mask, arr, np.zeros((), dtype=arr.dtype))
     return out
@@ -311,8 +323,45 @@ def _incident_tensors(fields, family):
     return getattr(getattr(fields, "material_grid", None), family, {})
 
 
+def _interface_window(window, profile, resolution):
+    """Keep the two curl stencils that straddle the launch discontinuity."""
+    pos = "zyx".index(profile.axis)
+    origin = window.origin[pos]
+    # The two complementary Yee offsets cover all six component masks.
+    cuts = []
+    for name in ("Ex", "Hx"):
+        length = lattice.component_shape_3d(name, window.shape)[pos]
+        coords = _axis_positions(
+            name, np.arange(length), profile.axis, resolution, None
+        )
+        mask = _launched(profile, name, coords, origin=origin * resolution)
+        changes = np.flatnonzero(mask[1:] != mask[:-1])
+        if changes.size != 1:
+            return window
+        cuts.append(origin + int(changes[0]) + 1)
+    # A same-side stencil cancels exactly. An E update at the interface
+    # needs H on either side, and H itself reads two adjacent E planes.
+    lo, hi = min(cuts) - 1, max(cuts) + 1
+    if lo <= origin or hi >= window.cells[pos].stop:
+        return window
+    if any(
+        isinstance(index[pos], slice) or not lo <= int(index[pos]) < hi
+        for index in profile.indices.values()
+        if index is not None
+    ):
+        return window
+    cells = list(window.cells)
+    cells[pos] = slice(lo, hi)
+    return lattice._YeeWindow(tuple(cells))
+
+
 def local_3d_phasor_context(
-    field_profile: FieldProfile3D, fields, *, resolution: float, max_shift: int
+    field_profile: FieldProfile3D,
+    fields,
+    *,
+    resolution: float,
+    max_shift: int,
+    residual_only: bool = False,
 ):
     geometry = _metric_grid(getattr(fields, "geometry", None))
     axis = field_profile.axis
@@ -354,6 +403,17 @@ def local_3d_phasor_context(
         )
         for size, spans in zip(grid_shape, zip(*boxes, strict=True), strict=True)
     )
+    # Preserve the original coordinate gauge, including its rounding, when
+    # reducing the material and incident buffers to the interface.
+    original = window.origin[axis_pos]
+    offset = 0.0 if geometry is not None else float(original) * float(resolution)
+    if (
+        residual_only
+        and geometry is None
+        and not _incident_tensors(fields, "yee_tensors")
+        and not _incident_tensors(fields, "magnetic_tensors")
+    ):
+        window = _interface_window(window, field_profile, resolution)
     cell_shape = window.shape
     component_slices = {}
     for name, shape in field_shapes.items():
@@ -373,6 +433,7 @@ def local_3d_phasor_context(
         )
 
     local_fields = SimpleNamespace(
+        plane_offset=window.origin[axis_pos] - original,
         boundaries=getattr(fields, "boundaries", None),
         permittivity=np.empty(cell_shape, dtype=fields.permittivity.dtype),
     )
@@ -412,11 +473,6 @@ def local_3d_phasor_context(
             cropped[name] = np.asarray(values[(slice(None), *region)])
         setattr(local_fields, family, cropped)
 
-    offset = (
-        0.0
-        if local_geometry is not None
-        else float(window.origin[axis_pos]) * float(resolution)
-    )
     local_indices = {
         component: shift_3d_component_index_to_local(
             index, component_slices[component], field_shapes[component]
@@ -626,6 +682,112 @@ def compute_discrete_3d_phasor_residuals(
     return _incident_residuals(**locals())[0]
 
 
+def _constant_aperture(profile, fields):
+    """Contract only translationally identical interior Yee stencils."""
+    if (
+        getattr(fields, "geometry", None) is not None
+        or fields.yee_tensors
+        or fields.magnetic_tensors
+        or set(profile.components) != set(lattice._FIELD_COMPONENTS)
+        or any(
+            not isinstance(v, np.ndarray) or v.ndim != 2 or any(v.strides)
+            for v in profile.components.values()
+        )
+        or set(profile.indices) != set(lattice._FIELD_COMPONENTS)
+    ):
+        return None
+    pos = "zyx".index(profile.axis)
+    bounds = {}
+    slices = list(profile.indices.values())
+    if any(idx is None or len(idx) != 3 for idx in slices):
+        return None
+    for axis in range(3):
+        if axis == pos:
+            continue
+        spans = [idx[axis] for idx in slices]
+        if any(
+            not isinstance(span, slice) or span.step not in (1, None) for span in spans
+        ):
+            return None
+        # The H and E differences move at most two sites transversely.
+        # Leave three unchanged sites on each side and repeat the center.
+        lo = max(span.start for span in spans) + 3
+        hi = min(span.stop for span in spans) - 3
+        if hi - lo < 16:
+            return None
+        bounds[axis] = lo, hi - lo - 1
+
+    def trim(shape):
+        return tuple(
+            slice(0, n - bounds.get(i, (0, 0))[1]) for i, n in enumerate(shape)
+        )
+
+    data = vars(fields).copy()
+    for c in lattice._FIELD_COMPONENTS:
+        shp = getattr(fields, c).shape
+        data[c] = getattr(fields, c)[trim(shp)]
+        if c[0] == "E":
+            region = "region_" + c[-1]
+            if any(
+                k.indices(n) != (0, n, 1)
+                for k, n in zip(data[region], shp, strict=True)
+            ):
+                return None
+            data[region] = trim(shp)
+        for family in ("eps_", "sig_") if c[0] == "E" else ("sigma_m_h",):
+            key = family + c[-1]
+            v = data[key]
+            if v.dtype not in (np.float32, np.float64) or v.shape != shp:
+                return None
+            bits = v.view("u" + str(v.itemsize))
+            ref = tuple(slice(None) if i == pos else slice(0, 1) for i in range(3))
+            if not np.all(bits == bits[ref]):
+                return None
+            data[key] = v[trim(shp)]
+    data["permittivity"] = fields.permittivity[trim(fields.permittivity.shape)]
+    indices = {}
+    components = {}
+    for c, v in profile.components.items():
+        index = list(profile.indices[c])
+        for i, (_, n) in bounds.items():
+            index[i] = slice(index[i].start, index[i].stop - n)
+        indices[c] = tuple(index)
+        lengths = tuple(index[i].stop - index[i].start for i in bounds)
+        if v.ndim != 2 or tuple(v.shape) != tuple(
+            profile.indices[c][i].stop - profile.indices[c][i].start for i in bounds
+        ):
+            return None
+        components[c] = np.broadcast_to(v[0, 0], lengths)
+    return (
+        replace(profile, indices=indices, components=components),
+        SimpleNamespace(**data),
+        bounds,
+    )
+
+
+def _expand_aperture(residual, indices, bounds):
+    index = list(residual.index)
+    values = residual.residual
+    # Compare complex bits, including the sign of an otherwise zero component.
+    # A uniform residual needs no expansion until source batching.
+    bits = values.view("V16")
+    constant = np.all(bits == bits.flat[0])
+    for axis, (middle, extra) in bounds.items():
+        center = middle + indices[residual.component][axis].start
+        span = index[axis]
+        if not constant and span.start <= center < span.stop:
+            copies = np.ones(values.shape[axis], np.int64)
+            copies[center - span.start] += extra
+            values = np.repeat(values, copies, axis=axis)
+        index[axis] = slice(
+            span.start + extra * (span.start > center),
+            span.stop + extra * (span.stop > center),
+        )
+    if constant:
+        values = np.broadcast_to(values.flat[0], tuple(s.stop - s.start for s in index))
+    return replace(residual, index=tuple(index), residual=values)
+
+
 def _incident_residuals(
     field_profile,
     fields,
@@ -639,11 +801,23 @@ def _incident_residuals(
 ):
     # Keep the actual solve window with its masked half-steps for launch power.
     context = local_3d_phasor_context(
-        field_profile, fields, resolution=resolution, max_shift=max_shift
+        field_profile,
+        fields,
+        resolution=resolution,
+        max_shift=max_shift,
+        residual_only=masked_state is None,
     )
     component_indices = None
+    plane_offset = 0
     if context is not None:
         field_profile, fields, component_indices = context
+        plane_offset = fields.plane_offset
+
+    bounds = {}
+    if context is not None and masked_state is None:
+        compact = _constant_aperture(field_profile, fields)
+        if compact is not None:
+            field_profile, fields, bounds = compact
 
     def residuals(target, current, timing):
         if masked_state is not None:
@@ -664,11 +838,15 @@ def _incident_residuals(
             dtype=jax.dtypes.canonicalize_dtype(np.complex128),
             t_h=-0.5 * dt,
             masked=masked,
+            plane_offset=plane_offset,
             max_shift=max_shift,
         )
 
     launched = partial(
-        mask_incident_3d_state_to_launched_side, field_profile, resolution=resolution
+        mask_incident_3d_state_to_launched_side,
+        field_profile,
+        resolution=resolution,
+        plane_offset=plane_offset,
     )
     advance_h = partial(advance_incident_h_3d, fields, dt=dt, resolution=resolution)
     advance_e = partial(advance_incident_e_3d, fields, dt=dt, resolution=resolution)
@@ -692,4 +870,6 @@ def _incident_residuals(
         for component in _H_COMPONENTS_3D:
             del masked[component]
         result += residuals(e_target, advance_e(masked, h_target), "e")
+    if bounds:
+        result = tuple(_expand_aperture(r, component_indices, bounds) for r in result)
     return result, context
