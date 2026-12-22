@@ -71,13 +71,27 @@ void CheckImmutableHaloViews() {
         const auto& box=t.boxes[k];
         if (z<box.lo[0] || z>=box.hi[0] || y<box.lo[1] || y>=box.hi[1] ||
             x<box.lo[2] || x>=box.hi[2]) continue;
-        const int iz=(z-box.lo[0])/roll::ZPlanes, iy=(y-box.lo[1])/(shell?16:24);
+        const int iz=(z-box.lo[0])/box.z_planes, iy=(y-box.lo[1])/(shell?16:24);
         return int(start)+t.first[k]+(iz*t.ny[k]+iy)*t.nx[k]+(x-box.lo[2])/24;
       }
       start+=t.size();
     }
     return -1;
   };
+  // Deep, unpartitioned bands use twice the plane count. Check both
+  // sides of each 64-plane tile boundary and the shortened final band.
+  const auto deep=roll::MakePlan(shape,128,{-1,-1,-1},0,{},8);
+  assert(deep.bands.front().core.boxes[0].z_planes==64);
+  assert(full.bands.front().core.boxes[0].z_planes==32);
+  std::set<int> covered;
+  for (const auto& band : deep.bands)
+    for (int z=band.first;z<band.end;++z) for (int y=0;y<=shape[1];++y)
+      for (int x=0;x<=shape[2];++x) {
+        const int key=trace(band,z,y,x);
+        assert(key>=0 && size_t(key)<deep.mask_bytes/sizeof(roll::TileTrace));
+        covered.insert(key);
+      }
+  assert(covered.size()*sizeof(roll::TileTrace)==deep.mask_bytes);
   for (int axis : {0,1,2}) for (int low : {-1,47}) for (int high : {-1,112}) {
     const auto plan=roll::MakePlan(shape,64,{axis,low,high},32);
     assert(plan.mask_bytes==full.mask_bytes);

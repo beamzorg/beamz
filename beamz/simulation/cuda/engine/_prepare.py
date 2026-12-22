@@ -296,8 +296,23 @@ def _recorder_inputs(program, state, *, minimum_chunk=1):
 
 def _host_buffers(module, arguments, attributes, zeroable, *, known_zero=False):
     """Use virtual zero storage without discarding signed zero or restored inputs."""
+    from beamz.simulation.region_materials import _LayeredMaterial
+
+    layered = (
+        attributes.get("cpml_enabled")
+        and attributes.get("boundary_code") == 12 << 8
+        and not attributes.get("metric_kind", 0)
+        and getattr(module, "compiled_mapped_electric_planes", False)
+    )
+    changes = {}
+    first = abi.CPML_E_INPUT_OFFSET
     buffers = []
     for index, value in enumerate(arguments):
+        if layered and first <= index < first + 6 and isinstance(value, _LayeredMaterial):
+            planes = value.mapped_planes(changes)
+            if planes is not None:
+                buffers.append(planes)
+                continue
         host = np.asarray(value)
         if host.ndim and index in zeroable:
             if known_zero or not host.size:

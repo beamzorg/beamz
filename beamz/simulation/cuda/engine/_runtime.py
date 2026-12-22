@@ -25,7 +25,7 @@ from ._contracts import (
     _graph_leaves,
     _StateContract,
 )
-from ._plan import _choose, _effective_budget, _Plan
+from ._plan import _choose, _effective_budget, _layered_candidate, _Plan
 from ._prepare import (
     _CHUNK_STEPS,
     _capture,
@@ -190,6 +190,7 @@ class _Session:
         self._checkpoint_tree = None
         self._completed = 0
         self._temporal_blocks = self._ordinary_tail_steps = 0
+        self._rolling_source_support = False
         self._on_grid = True
         self._compact_monitors = False
         self._monitor_check_bytes = -1
@@ -241,9 +242,20 @@ class _Session:
             temporal = self.plan.schedule == "temporal"
             if temporal and getattr(module, "compiled_rolling_tiles", False):
                 native_attributes.update(moving_macros=self.plan.macro_slab_count, rolling_band=self.plan.rolling_band)
+            layered = (not temporal or bool(self.plan.rolling_band and self.plan.layered_savings_bytes)) and _layered_candidate(
+                self.packet.arguments, module, self.packet._layout, native_attributes, bool(tensor)
+            )
+            if layered:
+                native_attributes["layered_material"] = 1
             self.native = module.NativeSession(self.packet.arguments, native_attributes, preserve_inputs=False,
                 kind="mstep" if temporal else "generated", initialize_scratch=False)
             try:
+                if layered:
+                    savings = int(self.native.metadata()["layered_savings_bytes"])
+                    if self.plan.layered_savings_bytes and savings != self.plan.layered_savings_bytes:
+                        raise RuntimeError("Layered CUDA allocation differs from its admitted size")
+                    dense = self.plan.payload_bytes + self.plan.layered_savings_bytes
+                    self.plan = replace(self.plan, payload_bytes=dense - savings, layered_savings_bytes=savings)
                 if any(effects) and not self.plan.direct_volume_recording:
                     tensor_inputs = tuple(
                         module.ZeroBuffer(a.shape, "float32") if i >= 5
@@ -290,6 +302,7 @@ class _Session:
                 if report is not None:
                     self._temporal_blocks += int(report["moving_macro_count"])
                     self._ordinary_tail_steps += int(report["ordinary_tail_steps"])
+                    self._rolling_source_support |= bool(report.get("rolling_source_support"))
                 step += length
                 if interval and step % interval == 0:
                     self._download_volume_frames(step)
@@ -422,6 +435,7 @@ class _Session:
                         for i in (abi.MONITOR_INDICES_INPUT, abi.MONITOR_WEIGHTS_INPUT))
         return {
             "temporal_blocks": self._temporal_blocks,
+            "rolling_source_support": self._rolling_source_support,
             "ordinary_tail_steps": self._ordinary_tail_steps,
             "dft_storage": "compact" if self._compact_monitors else "dense",
             "dft_accumulator_bytes": sum(self.packet._buffer(name).nbytes for name in _DFT),
@@ -435,6 +449,7 @@ class _Session:
     def _run(self, simulation, *, segment=None, state=None, state_only=False, termination=None, **options):
         self._reset_recording_destination()
         self._temporal_blocks = self._ordinary_tail_steps = 0
+        self._rolling_source_support = False
         if state is None:
             self.native.reset()
             self._completed = 0

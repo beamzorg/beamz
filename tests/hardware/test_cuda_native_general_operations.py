@@ -643,7 +643,13 @@ def test_ordinary_material_capture_retirement_preserves_owned_gpu_state(
         simulation.clear_compiled_cache()
 
 
-def test_rolling_material_trace_checks_each_staggered_plane_and_its_halo():
+@pytest.mark.parametrize(
+    "nz, width, overlap, uniform",
+    [(33, 12, 4, True), (83, 32, 4, False), (157, 128, 8, False), (42, 32, 4, True)],
+)
+def test_rolling_material_trace_checks_each_staggered_plane_and_its_halo(
+    nz, width, overlap, uniform
+):
     from beamz.simulation.cuda.storage.material_blocks import pack_material_blocks
 
     module = _load_extension()
@@ -651,7 +657,7 @@ def test_rolling_material_trace_checks_each_staggered_plane_and_its_halo():
         pytest.skip("Rolling CUDA build required")
     dx = 20e-9
     sim = bz.Simulation(
-        domain=tuple(n * dx for n in (94, 89, 83)),
+        domain=tuple(n * dx for n in (104 if nz <= 64 else 94, 89, nz)),
         resolution=dx,
         time=np.arange(35) * 1e-17,
         boundaries=[bz.PML(formulation="cpml", thickness=12 * dx)],
@@ -670,10 +676,20 @@ def test_rolling_material_trace_checks_each_staggered_plane_and_its_halo():
     try:
         args = list(prepared.packet.arguments)
         rng = np.random.default_rng(20261119)
-        for field in range(6):
+        layout = prepared.packet._layout
+        histories = [
+            layout.inputs[f"{phase}_psi_{i}"] for phase in ("h", "e") for i in range(6)
+        ]
+        for field in [*range(6), *histories]:
             args[field] = rng.uniform(-1e-5, 1e-5, args[field].shape).astype(np.float32)
         profiles = []
         for component, field in enumerate(args[3:6]):
+            if uniform:
+                # Exercise the paired exchanges with nonzero fields and histories.
+                profiles.append(
+                    np.full(field.shape, 2e-7 + component * 1e-8, np.float32)
+                )
+                continue
             z, y, x = np.ogrid[tuple(slice(n) for n in field.shape)]
             # One region is uniform on every XY plane, another is uniform along Z.
             values = np.where(x < 54, 1 + (z // 5 + component) % 3, 1 + (y // 7) % 2)
@@ -683,7 +699,7 @@ def test_rolling_material_trace_checks_each_staggered_plane_and_its_halo():
             profiles.append(values)
         pools, codes = pack_material_blocks(profiles, max_bytes=np.inf, host=True)
         args[37:40], args[40:43] = pools, codes
-        for kind, band in (("generated", 0), ("mstep", 32)):
+        for kind, band in (("generated", 0), ("mstep", width)):
             owners.append(
                 module.NativeSession(
                     tuple(args),
@@ -695,13 +711,221 @@ def test_rolling_material_trace_checks_each_staggered_plane_and_its_halo():
             )
         ordinary, rolling = owners
         ordinary.run_schedule([35])
-        rolling.run_moving([32, 3], 16, 4)
+        rolling.run_moving([32, 3], 16, overlap)
         expected, actual = ordinary.download(), rolling.download()
         for field in (*range(18), 30, 31, 32):
             np.testing.assert_array_equal(
                 actual[field].view(np.uint8), expected[field].view(np.uint8)
             )
         assert ordinary.clocks() == rolling.clocks()
+    finally:
+        for owner in owners:
+            owner.close()
+        prepared._close()
+        sim.clear_compiled_cache()
+
+
+@pytest.mark.parametrize("shape,band", [((64, 83, 91), 4), ((125, 97, 106), 42)])
+@pytest.mark.parametrize("depth", (4, 8))
+def test_layered_rolling_preserves_all_outputs(shape, band, depth):
+    from tests.performance.cuda_workload import build_simulation
+
+    module = _load_extension()
+    if not getattr(module, "compiled_layered_rolling", False):
+        pytest.skip("Layered rolling CUDA build required")
+    if depth == 4 and not getattr(module, "compiled_layered_depth4", False):
+        pytest.skip("Four-step DFT blocks require updated layered support")
+    sim = build_simulation(
+        shape, 35, material="lossy", source="gaussian", monitors=1, monitor_type="field"
+    ).updated_copy(sources=[])
+    prepared = _Session(sim, module, requested="ordinary")
+    owners = []
+    try:
+        args = list(prepared.packet.arguments)
+        layout = prepared.packet._layout
+        rng = np.random.default_rng(20261222)
+        histories = [
+            layout.inputs[f"{phase}_psi_{i}"] for phase in ("h", "e") for i in range(6)
+        ]
+        for field in [*range(6), *histories]:
+            args[field] = rng.uniform(-1e-5, 1e-5, args[field].shape).astype(np.float32)
+        # Mix dense strides and repeated maps, including a one-bit change
+        # within the two-plane interior reuse interval.
+        source = layout.inputs["e_source_z"]
+        args[source] = rng.uniform(1e-8, 2e-8, args[source].shape).astype(
+            np.float32
+        )
+        decay = layout.inputs["e_decay_y"]
+        args[decay] = args[decay].copy()
+        args[decay][20, 38, 40] = np.nextafter(np.float32(1), np.float32(0))
+        # An immutable mapped packet may have page padding between its XY
+        # planes. Exercise both layer compression and a dense upload fallback.
+        material = layout.inputs["e_source_z"]
+        dense = list(args)
+        for key in ("e_source_", "e_decay_"):
+            for axis in "xyz":
+                i = layout.inputs[key + axis]
+                dense[i] = np.ascontiguousarray(args[i])
+        if band == 4:
+            nz, ny, nx = args[material].shape
+            storage = np.full((nz, ny * nx + 5), np.nan, np.float32)
+            padded = storage[:, : ny * nx].reshape(nz, ny, nx)
+            padded[:] = args[material]
+            args[material] = padded
+            invalid = list(args)
+            invalid[material] = padded[:, :, ::-1]
+            with pytest.raises(ValueError, match="contiguous XY planes"):
+                module.layered_savings(tuple(invalid), dict(prepared.packet.attributes))
+        for kind, width in (("generated", 0), ("mstep", band)):
+            owners.append(
+                module.NativeSession(
+                    tuple(args if width else dense),
+                    dict(
+                        prepared.packet.attributes,
+                        rolling_band=width,
+                        layered_material=int(bool(width)),
+                    ),
+                    preserve_inputs=False,
+                    kind=kind,
+                    initialize_scratch=False,
+                )
+            )
+        ordinary, rolling = owners
+        ordinary.run_schedule([35])
+        rolling.run_moving([16, 19], depth, 4)
+        resource = module.moving_resource_plan(
+            tuple(args),
+            depth=depth,
+            raw_slots=4,
+            macro_slab_count=4,
+            boundary_code=prepared.packet.attributes["boundary_code"],
+            rolling_band=band,
+            minimum_overlap=2,
+        )
+        allocated = rolling.metadata()
+        assert (
+            allocated["resident_bytes"] + allocated["layered_savings_bytes"]
+            == ordinary.metadata()["resident_bytes"] + resource["layered_band_bytes"][band]
+        )
+        expected, actual = ordinary.download(), rolling.download()
+        for field in layout.outputs.values():
+            np.testing.assert_array_equal(
+                actual[field].view(np.uint8),
+                expected[field].view(np.uint8),
+                err_msg=f"output {field}",
+            )
+        assert ordinary.clocks() == rolling.clocks()
+    finally:
+        for owner in owners:
+            owner.close()
+        prepared._close()
+        sim.clear_compiled_cache()
+
+
+@pytest.mark.parametrize(
+    "band, nonzero",
+    [(8, False), (32, True), (64, False)],
+)
+@pytest.mark.parametrize("compact", (False, True))
+def test_rolling_pec_source_with_monitor(band, nonzero, compact):
+    from beamz.design import MaterialGrid
+
+    module = _load_extension()
+    if not getattr(module, "compiled_rolling_pec", False):
+        pytest.skip("Rolling PEC build required")
+    nz, ny, nx = 135, 87, 91
+    dx = 80e-9
+    f = bz.LIGHT_SPEED / 1.55e-6
+    shape = (nz, ny, nx)
+    time = np.arange(176) * (0.95 * dx / (bz.LIGHT_SPEED * np.sqrt(3)))
+    pulse = np.exp(-(((np.arange(176) - 24) / 8) ** 2)) * np.sin(2 * np.pi * f * time)
+    grid = MaterialGrid(
+        permittivity=np.full(shape, 1.44**2, np.float32), conductivity=np.float32(0),
+        permeability=np.float32(1), resolution=dx, shape=shape,
+    )
+    point = bz.CustomSource(
+        "Ez", "e", tuple(slice(n // 2, n // 2 + 1) for n in shape),
+        np.ones((1, 1, 1), np.float32), pulse.astype(np.float32), (nz, ny + 1, nx + 1),
+    )
+    monitors = []
+    # One illuminated core tile, an off-band detector, both Z walls
+    # and a monitor straddling a shell/core boundary.
+    for j, (center, extent) in enumerate(
+        (
+            ((50, 43, 67), (6, 6, 0)),
+            ((43, 45, 28), (6, 0, 6)),
+            ((44, 44, 4), (0, 8, 6)),
+            ((85, 44, 130), (0, 6, 4)),
+            ((16, 43, 65), (8, 0, 8)),
+        )
+    ):
+        monitors.append(
+            bz.FieldMonitor(
+                center=tuple(v * dx for v in center),
+                size=tuple(v * dx for v in extent),
+                freqs=[f * 0.99, f, f * 1.01],
+                fields=("Ez",) if compact else ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz"),
+                name=f"probe{j}",
+            )
+        )
+    sim = bz.Simulation(
+        material_grid=grid, size=(nx * dx, ny * dx, nz * dx), time=time,
+        sources=[point], monitors=monitors, boundaries=[bz.PEC(edges="all")],
+    )
+    prepared = _Session(sim, module, requested="ordinary", compact_monitors=compact)
+    owners = []
+    try:
+        args = list(prepared.packet.arguments)
+        if nonzero:
+            # A second signal far outside the source bounds requires a dense sweep.
+            args[0] = np.zeros(args[0].shape, dtype=np.float32)
+            args[0][91, 24, 40] = np.float32(0.125)
+        layout = prepared.packet._layout
+        for kind, width in (("generated", 0), ("mstep", band)):
+            owners.append(
+                module.NativeSession(
+                    tuple(args),
+                    dict(prepared.packet.attributes, rolling_band=width),
+                    preserve_inputs=False,
+                    kind=kind,
+                    initialize_scratch=False,
+                )
+            )
+        ordinary, rolling = owners
+
+        def compare(steps):
+            ordinary.run_schedule([steps])
+            rolling.run_moving([steps], 16, 4)
+            expected, actual = ordinary.download(), rolling.download()
+            assert any(np.any(a) for a in actual[:6])
+            assert any(
+                np.any(actual[i])
+                for key, i in layout.outputs.items()
+                if "dft_vec" in key
+            )
+            for i in layout.outputs.values():
+                np.testing.assert_array_equal(
+                    actual[i].view(np.uint8),
+                    expected[i].view(np.uint8),
+                    err_msg=f"output {i}",
+                )
+            assert ordinary.clocks() == rolling.clocks()
+            return expected
+
+        for steps in (16, 16, 37, 97):
+            compare(steps)
+        assert rolling.metadata()["rolling_source_support"] == (
+            not nonzero and module.device_info()["name"] == "NVIDIA GeForce RTX 3090"
+        )
+        for owner in owners:
+            owner.reset()
+        state = compare(16)
+        checkpoint = tuple(state[i].copy() for i in layout.outputs.values())
+        checkpoint[0][91, 24, 40] = np.float32(0.125)
+        for owner in owners:
+            owner.restore_state(checkpoint, 0.0, 16, 16)
+        compare(16)
+        assert not rolling.metadata()["rolling_source_support"]
     finally:
         for owner in owners:
             owner.close()

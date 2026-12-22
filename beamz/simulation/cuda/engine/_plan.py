@@ -36,6 +36,7 @@ class _Plan:
     scheduling_sms: int = 0
     observation_slots: int = 0
     payload_bytes: int = 0
+    layered_savings_bytes: int = 0
     memory_budget_bytes: int = 0
     memory_policy: str = "auto"
     reserve_bytes: int = _RESERVE_BYTES
@@ -66,7 +67,19 @@ def _resident_packet_bytes(inputs, module, layout):
     starts = layout.source_slots(abi.SOURCE_GROUP_STARTS_INPUT)
     phases_and_clocks = range(layout.monitor + abi.MONITOR_PHASE_SIN_INPUT, layout.monitor + abi.MONITOR_INPUT_COUNT)
     payload = 4
+    headers = range(electric + 3, electric + 6)
+    shared = False
+    if getattr(module, "compiled_shared_material_headers", False):
+        codes = [inputs[i] for i in headers]
+        shared = all(
+            isinstance(a, np.ndarray) and a.dtype == np.int32 and a.ndim == 2
+            and a.ctypes.data == codes[0].ctypes.data for a in codes
+        )
+        if shared:
+            payload += max(a.nbytes for a in codes)
     for index, value in enumerate(inputs):
+        if shared and index in headers:
+            continue
         if index in layout.deferred:
             continue
         mutable = index in layout.zeroable or index in phases_and_clocks
@@ -84,19 +97,76 @@ def _resident_packet_bytes(inputs, module, layout):
     return payload
 
 
+def _layered_candidate(inputs, module, layout, attributes, tensor):
+    """Check whether diagonal CPML can use compact electric coefficient planes."""
+    return (
+        layout is _CPML and not tensor and attributes.get("boundary_code") == 12 << 8
+        and not attributes.get("metric_kind", 0)
+        and getattr(module, "compiled_layered_material", False)
+        and len(inputs[layout.inputs["e_decay_x"]].shape) == 3
+        and len(inputs[layout.inputs["e_source_x"]].shape) == 3
+    )
+
+
+def _layered_plan(base, module, inputs, attributes, shape, savings, band, *, compact_dft):
+    """Price the short Z sweep independently of general wavefront storage."""
+    cells = math.prod(shape)
+    if not savings:
+        savings = int(module.layered_savings(inputs, dict(attributes)))
+        base = replace(base, payload_bytes=base.payload_bytes - savings, layered_savings_bytes=savings)
+    # Require substantial reuse of the six FP32 coefficient arrays. A
+    # non-repeating grid retains the in-place solver and its smaller footprint.
+    available = base._available
+    if savings < cells * 12 or available < 4 * shape[1] * shape[2] * 24:
+        return base
+    depth = 4 if compact_dft else 8
+    resource = module.moving_resource_plan(
+        inputs, depth=depth, raw_slots=4, macro_slab_count=4, rolling_band=band,
+        boundary_code=attributes["boundary_code"], budget=available, minimum_overlap=2,
+    )
+    for width, extra in sorted(resource.get("layered_band_bytes", {}).items(), reverse=True):
+        if extra <= available:
+            return replace(
+                base, schedule="temporal", rolling_band=width, depth=depth, raw_slots=4,
+                macro_slab_count=4, observation_slots=int(bool(resource.get("observation_keys"))),
+                payload_bytes=base.payload_bytes + extra,
+                reason="two-step slab sweep reuses repeated electric coefficient planes",
+            )
+    return replace(base, reason="layered slab workspace exceeds the available memory")
+
+
 def _rolling_band(shape, device, steps):
     """Width of a sliding z-band for measured large, regular GPU workloads."""
-    if steps < 128 or math.prod(shape) < 100_000_000 or min(shape) < 128:
+    if steps < 128:
         return 0
     name = device.get("name", "")
-    if name in ("NVIDIA A100-SXM4-80GB", "NVIDIA H100 80GB HBM3") and shape[0] >= 512:
+    hopper = name == "NVIDIA H100 80GB HBM3" and (device.get("major"), device.get("minor")) == (9, 0)
+    nz, ny, nx = shape
+    cells = math.prod(shape)
+    if hopper and nz < 512:
+        # Broad XY cross-sections fill Hopper with one or two Z tiles.
+        # Longer runs also amortize the startup cost on smaller guides.
+        area = ny * nx
+        if min(ny, nx) < 128 or nz < 64:
+            return 0
+        if nz <= 128:
+            enough_steps = steps >= 512 or (nz == 128 and cells >= 100_000_000)
+            return 32 if area >= 512 * 1024 and enough_steps else 0
+        if cells >= 100_000_000 and area >= 512 * 1024:
+            return 64
+        return 64 if steps >= 512 and cells >= 64 * 1024**2 and area >= 256 * 1024 else 0
+    if cells < 100_000_000 or min(shape) < 128:
+        return 0
+    if hopper:
+        return 256 if nz >= 1024 else 128
+    if name == "NVIDIA A100-SXM4-80GB" and shape[0] >= 512:
         return 256 if shape[0] >= 1024 else 128
     if name == "NVIDIA GeForce RTX 5090":
         return 128 if shape[0] < 1024 else 256
     return 0
 
 
-def _admit_rolling(resource, cells, preferred, available, *, envelope=None):
+def _admit_rolling(resource, cells, preferred, available, *, envelope=None, minimum=32):
     """Price the widest measured rolling band against the live frontier and the device limit."""
     # A compact group of mode apertures can profit from rolling even when it
     # observes several components. Dense box monitors favor the wavefront.
@@ -110,7 +180,7 @@ def _admit_rolling(resource, cells, preferred, available, *, envelope=None):
     if choices is None:
         choices = {preferred: resource.get("rolling_extra_bytes")}
     for width, extra in sorted(choices.items(), reverse=True):
-        if width <= preferred and extra is not None and extra <= min(available, envelope):
+        if minimum <= width <= preferred and extra is not None and extra <= min(available, envelope):
             return width, extra
     return 0, None
 
@@ -120,11 +190,25 @@ def _volume_frame_density(recorders):
                if not indices.size and history.shape[0])
 
 
+def _rolling_grid(module, layout, attributes, effects):
+    code = attributes.get("boundary_code")
+    cpml = layout is _CPML and code == 12 << 8
+    pec = (
+        layout is _YEE and code == 63 and getattr(module, "compiled_rolling_pec", False)
+        and not (effects.get("recorders") or effects.get("scatters"))
+    )
+    return (
+        (cpml or pec) and not effects.get("tensor")
+        and not attributes.get("metric_kind", 0)
+        and getattr(module, "compiled_rolling_tiles", False)
+    )
+
+
 def _single_rolling_band(shape, device, steps, module, layout, attributes, effects, direct_volume=False):
     """Check the regular-grid rolling contract and any full-frame acquisition."""
-    if (layout is not _CPML or effects.get("tensor")
-            or attributes.get("boundary_code") != 12 << 8 or attributes.get("metric_kind", 0)
-            or not getattr(module, "compiled_rolling_tiles", False)):
+    if not _rolling_grid(module, layout, attributes, effects):
+        return 0
+    if layout is _YEE and device.get("name") != "NVIDIA H100 80GB HBM3":
         return 0
     recorders = effects.get("recorders")
     scatters = effects.get("scatters")
@@ -167,7 +251,8 @@ def _choose(inputs: tuple[_Buffer, ...] = (), module: _ResourcePlanner | str = "
             device: Mapping[str, Any] = MappingProxyType({}), *, recorders: tuple = (),
             recorder_staging_bytes: int = 0, **options: Any) -> _Plan:
     """Compare a boundary download with ordinary/staged execution at its own memory cost."""
-    if isinstance(module, str): raise ValueError("A native CUDA resource planner is required")
+    if isinstance(module, str):
+        raise ValueError("A native CUDA resource planner is required")
     if options.get("memory_policy") == "capacity" and options.get("requested") == "temporal":
         from beamz.simulation.backend import CudaBackendUnavailable
         raise CudaBackendUnavailable("Temporal CUDA requires extra workspace; memory policy 'capacity' requires ordinary execution")
@@ -198,7 +283,37 @@ def _choose(inputs: tuple[_Buffer, ...] = (), module: _ResourcePlanner | str = "
     return prior or schedule()
 
 
-def _fit_overlap(base, inputs, module, depth, slots, effects, *, steps, measured, cells, boundary, limit):
+def _rolling_graph_reserve(base, reserve, nz, steps, depth, effects, resource):
+    """Bound storage for the distinct graphs captured by RunMoving."""
+    windows = (nz // 32 + 1) * (steps // 4) if nz else 0
+    if 0 < windows <= 1024:
+        return base.reserve_bytes
+    # A single CPML rolling graph enqueues blocks in order and reuses
+    # one observation buffer. Reducing wavefront overlap under a tight
+    # limit must not charge its extra graph levels to the rolling path.
+    if (0 < windows <= 2048 and effects.get("boundary_code") == 12 << 8
+            and depth == 16 and steps <= _SLAB_MACROS * depth and not steps % depth
+            and resource.get("observation_keys", 0) <= 8192):
+        return base.reserve_bytes
+    if (not nz or effects.get("boundary_code") != 63 or resource.get("observation_keys")
+            or steps % depth):
+        return reserve
+    # The 3090 single-device PEC path replays one full graph and at most
+    # one shorter graph. Widths >= 32 need at most one extra high face.
+    # Do not charge the unused wavefront levels when overlap was reduced.
+    batches, tail = divmod(steps, _SLAB_MACROS * depth)
+    captured = (_SLAB_MACROS * depth if batches else 0) + tail
+    windows = (nz // 32 + 1) * (captured // 4)
+    if windows > 3072:
+        return reserve
+    # Keep the existing floor and budget up to 128 KiB per band window
+    # over the fixed context cost within the measured graph range.
+    graph = (320 << 20) + windows * (128 << 10)
+    return min(reserve, max(base.reserve_bytes, graph))
+
+
+def _fit_overlap(base, inputs, module, depth, slots, effects, *, steps, measured, cells,
+                 boundary, limit, rolling_nz=0, deep_rolling=False):
     if getattr(module, "compiled_rolling_tiles", False):
         effects["macro_slab_count"] = max(2, min(_SLAB_MACROS, (steps // depth) // 2 * 2))
     while slots >= 2:
@@ -211,17 +326,75 @@ def _fit_overlap(base, inputs, module, depth, slots, effects, *, steps, measured
             reserve = max(reserve, (320 << 20) + int(resource["macro_levels"]) * (256 << 10))
         width, rolling_bytes = 0, None
         if effects.get("rolling_band"):
-            available = base.memory_budget_bytes - reserve
+            rolling_reserve = _rolling_graph_reserve(base, reserve, rolling_nz, steps, depth, effects, resource)
+            available = base.memory_budget_bytes - rolling_reserve
             if limit is not None:
                 available = min(available, limit)
-            width, rolling_bytes = _admit_rolling(resource, cells, effects["rolling_band"],
-                available - base.payload_bytes, envelope=resource["extra_gpu_bytes"] if boundary else None)
+            workspace = available - base.payload_bytes
+            # On flat domains the small wavefront underprices a rolling
+            # workspace. Use the actual budget even for a narrower sweep.
+            envelope = resource["extra_gpu_bytes"] if boundary else None
+            if deep_rolling or 0 < rolling_nz <= max(128, effects["rolling_band"]):
+                envelope = workspace
+            width, rolling_bytes = _admit_rolling(
+                resource, cells, effects["rolling_band"], workspace, envelope=envelope
+            )
+            if width:
+                reserve = rolling_reserve
+            elif rolling_nz and resource.get("rolling_band_bytes"):
+                # Only the measured 3090 single-device path may use sub-tile
+                # bands. More graph launches require the full reserve.
+                workspace = min(available, base.memory_budget_bytes - reserve) - base.payload_bytes
+                width, rolling_bytes = _admit_rolling(
+                    resource, cells, 24, workspace, envelope=envelope, minimum=8
+                )
         payload = base.payload_bytes + (int(resource["extra_gpu_bytes"]) if rolling_bytes is None else rolling_bytes)
         if payload + reserve <= base.memory_budget_bytes:
             return resource, replace(base, schedule="temporal", depth=depth, raw_slots=slots,
                                      payload_bytes=payload, reserve_bytes=reserve, rolling_band=width)
         slots -= 1
     return None
+
+
+def _short_pec_point(inputs, module, attributes):
+    """Match the zero-field, single-site drive without scanning a field."""
+    zero = getattr(module, "ZeroBuffer", ())
+    if attributes.get("monitor_count") or not all(isinstance(a, zero) for a in inputs[:6]):
+        return False
+    if not all(tuple(inputs[_YEE.inputs[f"e_decay_{axis}"]].shape) == (1,) for axis in "xyz"):
+        return False
+    return sum(int(inputs[i].size) for i in _YEE.source_slots(abi.SOURCE_GROUP_COEFFICIENTS_INPUT)) == 1
+
+
+def _compact_cpml_drive(inputs, module):
+    """Recognize small apertures from descriptors. Native code proves each skipped tile."""
+    if not getattr(module, "compiled_rolling_cpml_bounds", False):
+        return False
+    zero = getattr(module, "ZeroBuffer", ())
+    if not all(isinstance(a, zero) for a in inputs[:6]):
+        return False
+    if not all(isinstance(inputs[_CPML.inputs[f"{phase}_psi_{i}"]], zero)
+               for phase in ("h", "e") for i in range(abi.CPML_TERM_COUNT)):
+        return False
+    sources = _CPML.source_slots(abi.SOURCE_GROUP_COEFFICIENTS_INPUT)
+    return 0 < sum(int(inputs[i].size) for i in sources) <= 4096
+
+
+def _rolling_rate(shape, layout, band):
+    """Estimate cell updates per second for regular RTX 3090 sweeps."""
+    nz, ny, nx = shape
+    rate = {
+        8: 8e9, 12: 9e9, 16: 10e9, 24: 12e9,
+        32: 13e9, 64: 16e9, 128: 19e9, 256: 23e9,
+    }[band]
+    # Wide PEC planes amortize even the smallest scratch window.
+    if layout is _YEE and nz >= 64 and ny * nx >= 256 * 1024:
+        rate = max(rate, 10e9)
+    if band >= 32 and nz >= 64 and ny * nx >= 512 * 1024:
+        rate = max(rate, 16e9)
+    if nz < 48 or min(ny, nx) < 96:
+        rate = min(rate, 12e9)
+    return rate
 
 
 def _wavefront_seconds(resource, depth, steps, cells, sms, hardware, startup):
@@ -267,6 +440,23 @@ def _short_slab(fit_depth, fit, steps, cells, effects, compiled):
     return fit
 
 
+def _ordinary_preference(base, inputs, layout, module, temporal_reason, requested, tensor):
+    """Apply packet restrictions and explicit choices before pricing GPU schedules."""
+    reason = _packet_restriction(inputs, layout, module, temporal_reason)
+    if reason:
+        if requested == "temporal":
+            raise _Unsupported("Temporal CUDA unsupported: " + reason)
+        return replace(base, ordinary_general=True, reason=reason)
+
+    if base.memory_policy == "capacity":
+        return replace(base, reason="capacity policy selects minimum-memory ordinary execution")
+    if requested == "ordinary":
+        return replace(base, reason="ordinary explicitly requested")
+    if tensor and requested != "temporal":
+        return replace(base, reason="ordinary CUDA is faster for measured full tensor workloads")
+    return None
+
+
 def _schedule(
     inputs: tuple[_Buffer, ...],
     module: _ResourcePlanner,
@@ -288,29 +478,51 @@ def _schedule(
     attributes: Mapping[str, Any] = MappingProxyType({}),
 ) -> _Plan:
     payload = resident + extra_payload_bytes
+    # Dense coefficients are an upper bound. Only rescan the host arrays if
+    # the ordinary solver would otherwise be rejected for lack of memory.
+    savings = 0
+    layered = _layered_candidate(inputs, module, layout, attributes, tensor)
+    if (layered and requested != "temporal" and payload + _RESERVE_BYTES > budget
+            and hasattr(module, "layered_savings")):
+        savings = int(module.layered_savings(inputs, dict(attributes)))
+        payload -= savings
     if payload + _RESERVE_BYTES > budget:
         raise MemoryError(f"CUDA ordinary payload {payload} plus reserve {_RESERVE_BYTES} exceeds budget {budget}")
     shape = tuple(map(min, *(value.shape for value in inputs[:len(_FIELDS)])))
     cells = math.prod(shape)
     ordinary = cells * steps / 6e9 + steps * 6e-6
-    base = _Plan(payload_bytes=payload, memory_budget_bytes=budget, memory_policy=memory_policy,
+    base = _Plan(payload_bytes=payload, layered_savings_bytes=savings,
+                 memory_budget_bytes=budget, memory_policy=memory_policy,
                  physics_sha256=str(module.compiled_program_sha256),
                  estimated_ordinary_s=ordinary, estimated_first_solve_s=ordinary)
-    reason = _packet_restriction(inputs, layout, module, temporal_reason)
+    ordinary_plan = _ordinary_preference(base, inputs, layout, module, temporal_reason, requested, tensor)
+    if ordinary_plan is not None:
+        return ordinary_plan
     explicit = requested == "temporal"
-    if reason:
-        if explicit:
-            raise _Unsupported("Temporal CUDA unsupported: " + reason)
-        return replace(base, ordinary_general=True, reason=reason)
-    if memory_policy == "capacity":
-        return replace(base, reason="capacity policy selects minimum-memory ordinary execution")
-    if requested == "ordinary":
-        return replace(base, reason="ordinary explicitly requested")
-    if tensor and not explicit:
-        return replace(base, reason="ordinary CUDA is faster for measured full tensor workloads")
     model = str(device.get("name", "")).removeprefix("NVIDIA ").removeprefix("GeForce ")
     capability = (int(device.get("major", 0)), int(device.get("minor", 0)))
     hardware = model, capability
+    if (not explicit and hardware in (("RTX 3090", (8, 6)), ("H100 80GB HBM3", (9, 0)))
+            and layered and shape[0] <= 128 and min(shape[1:]) >= 256):
+        if (requested == "auto" and steps >= 512 and shape[0] >= 64 and min(shape[1:]) >= 512
+                and getattr(module, "compiled_layered_rolling", False)
+                and not (recorders or scatters or direct_volume_recording or boundary_gather_bytes)):
+            # Wide XY planes fill the 3090 with three shorter launches.
+            # Keep the larger cap for smaller apertures and the speed policy.
+            band = 128 if capability == (9, 0) and shape[0] > 64 else 64
+            if (capability == (8, 6) and memory_policy == "auto"
+                    and shape[0] >= 96 and min(shape[1:]) >= 1280):
+                band = 1 + shape[0] // 3
+            # A forward and reverse two-step sweep restore the original
+            # field addresses. Accumulate the DFT at that point so only
+            # four samples per observation site have to remain resident.
+            short = (capability == (8, 6) and memory_policy == "auto"
+                     and attributes.get("monitor_count")
+                     and getattr(module, "compiled_layered_depth4", False))
+            return _layered_plan(base, module, inputs, attributes, shape, savings, band, compact_dft=short)
+        return replace(base, reason="ordinary CUDA avoids dense temporal loads on wide conductive grids")
+    if savings:
+        return replace(base, reason="layered ordinary CUDA fits within the memory budget")
     # Cold setup scans material blocks and builds the graph. Measured costs
     # grow with the grid and the distinct field values gathered by monitors.
     startup = 0.04 + 4.5e-9 * cells if hardware == ("RTX 3090", (8, 6)) else 2.0
@@ -339,7 +551,58 @@ def _schedule(
             and getattr(module, "compiled_observation_spacing", False)):
         effects["scheduling_sms"] = sms
     direct = direct_volume_recording or bool(boundary_gather_bytes)
-    band = _single_rolling_band(shape, device, steps, module, layout, attributes, effects, direct)
+    # More concurrent macros shorten partially occupied wavefronts. Price
+    # their frontier and the rolling alternative against the same budget.
+    nz, ny, nx = shape
+    wide_wavefront = (
+        hardware == ("RTX 3090", (8, 6)) and requested == "auto"
+        and steps >= (64 if cells >= 32_000_000 else 96)
+        and cells >= 4_000_000 and nz >= 32 and min(ny, nx) >= 64
+        and not (recorders or scatters)
+        and _rolling_grid(module, layout, attributes, effects)
+        and getattr(module, "compiled_budgeted_overlap", False)
+    )
+    if wide_wavefront:
+        slots = speed_slots = 8
+        # The total XY area determines how many blocks a band can
+        # launch in parallel. Long guides can fill the GPU with few rows.
+        band = 0
+        # Long Z guides can fill the device with several tiles per band
+        # even when one XY plane has too little parallel work.
+        narrow = (layout is _CPML and nz >= 1024 and steps >= 256
+                  and ny * nx < 20_000 and _compact_cpml_drive(inputs, module))
+        if cells >= 8_000_000 and (ny * nx >= 20_000 or narrow):
+            band = min(128, 1 << (int(nz) - 1).bit_length())
+            # With a wide XY plane, a single layer of tiles fills the
+            # device. Retaining more planes mostly grows the guard buffers.
+            if not speed and nz <= 128 and ny * nx >= 512 * 1024:
+                band = 32
+                # On wide CPML guides of this depth, five balanced cuts
+                # reduce guard storage and shorten partially active tiles.
+                if (layout is _CPML and 96 <= nz <= 112 and steps <= 1024
+                        and _compact_cpml_drive(inputs, module)):
+                    band = 24
+            elif not speed and nz >= 128 and ny * nx >= 384 * 1024:
+                band = 64
+            elif not speed and layout is _YEE and min(shape) >= 256:
+                # The previous reflecting-wall wavefront used less storage
+                # than a 128-plane guard at these sizes.
+                band = 64
+            elif speed and min(shape) >= 384:
+                band = 256
+            # Earlier in propagation a shorter Z window reduces work on
+            # untouched planes and uses a smaller guard on wide grids.
+            large = min(shape) >= 768
+            wide = nz >= 256 and ny * nx >= 1024**2
+            if (band == 64 and not speed and steps <= 512
+                    and ((layout is _YEE and (large or wide) and _short_pec_point(inputs, module, attributes))
+                         or (layout is _CPML and large and _compact_cpml_drive(inputs, module)))):
+                band = 32
+    else:
+        band = _single_rolling_band(shape, device, steps, module, layout, attributes, effects, direct)
+        if (speed and hardware == ("H100 80GB HBM3", (9, 0)) and band in (32, 64)
+                and nz >= 4 * band and steps >= 512 and not (recorders or scatters)):
+            band *= 2
     if direct:
         if not band:
             return base
@@ -349,9 +612,21 @@ def _schedule(
     # Once the preferred depth exhausts its overlap choices, a shorter
     # block can keep the field updates tiled inside the same device budget.
     compiled = getattr(module, "compiled_depths", (16,))
+    deep_rolling = (
+        hardware == ("H100 80GB HBM3", (9, 0)) and requested == "auto" and band >= 128
+        and min(shape) >= 1024 and 8 in compiled and getattr(module, "compiled_deep_rolling", False)
+        and all(value.dtype == np.int32 and len(value.shape) == 2
+                for value in (inputs[layout.inputs[f"e_source_{axis}"]] for axis in "xyz"))
+    )
+    if deep_rolling:
+        # Eight steps keep the ordinary tail short. A 128-plane guard
+        # keeps automatic storage at the previous large-domain footprint.
+        preferred_depth = 8
+        band = 256 if speed else 128
     depths = (4,) if tensor else (depth for depth in (32, 16, 12, 8, 4) if depth <= preferred_depth and depth in compiled)
     fit_depth = partial(_fit_overlap, base, inputs, module, steps=steps, measured=profile is not None,
-                        cells=cells, boundary=boundary_gather_bytes, limit=rolling_payload_limit)
+                        cells=cells, boundary=boundary_gather_bytes, limit=rolling_payload_limit,
+                        rolling_nz=nz if wide_wavefront else 0, deep_rolling=deep_rolling)
     for depth in depths:
         if band and depth % 8 == 0:
             effects.update(rolling_band=band, boundary_code=attributes["boundary_code"])
@@ -365,16 +640,29 @@ def _schedule(
             fit = _short_slab(fit_depth, fit, steps, cells, effects, compiled)
         resource, plan = fit
         depth = plan.depth
-        temporal = _wavefront_seconds(resource, depth, steps, cells, sms, hardware, startup)
+        if wide_wavefront and plan.rolling_band:
+            # Price the admitted band, including fallback widths. Partial
+            # macros still run as ordinary steps.
+            rate = _rolling_rate(shape, layout, plan.rolling_band)
+            tail = steps % depth
+            temporal = (startup + 1e-7 * resource.get("observation_keys", 0)
+                        + cells * ((steps - tail) / rate + tail / 6e9))
+        else:
+            temporal = _wavefront_seconds(resource, depth, steps, cells, sms, hardware, startup)
         prefer_ordinary = not explicit and temporal >= ordinary * (1.0 if speed else .9)
-        if plan.rolling_band and not (scatters and prefer_ordinary):
-            rolling_rate = {(8, 0): 23e9, (9, 0): 38e9}.get(capability, 49e9)
-            estimated = 2.0 + cells * steps / rolling_rate
-            if scatters or recorders:
+        if plan.rolling_band and not ((scatters or wide_wavefront) and prefer_ordinary):
+            if wide_wavefront:
+                estimated = temporal
+            elif scatters or recorders:
                 # Large Ampere windows pay the band rate plus transfer time for
                 # each full FP32 frame. A narrow current adds no frame transfer.
                 per_cell = 0.075e-9 if plan.rolling_band == 32 else 0.0625e-9
                 estimated = startup + cells * steps * (per_cell + 0.75e-9 * _volume_frame_density(recorders))
+            else:
+                rolling_rate = {(8, 0): 23e9, (9, 0): 38e9}.get(capability, 49e9)
+                if deep_rolling:
+                    rolling_rate = 88e9 if plan.rolling_band >= 128 else 65e9
+                estimated = 2.0 + cells * steps / rolling_rate
             return replace(plan, direct_volume_recording=direct_volume_recording, boundary_gather_bytes=boundary_gather_bytes,
                 macro_slab_count=int(resource["macro_slab_count"]), observation_slots=int(bool(resource.get("observation_keys"))),
                 estimated_first_solve_s=estimated,

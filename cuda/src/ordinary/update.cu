@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cuda_pipeline.h>
+#include <iterator>
 #include <limits>
 #include <type_traits>
 #include <utility>
@@ -247,6 +248,14 @@ __device__ __forceinline__ float MaterialUpdate(const Launch& launch, int compon
   } else {
     auto coefficient = [&](const BeamzBuffer& field) {
       if (Layout == -1 || field.rank == 0) return *static_cast<const float*>(field.data);
+      if constexpr (Layout == -2) {
+        if (field.compact_slots) {
+          const int offset = __ldg(field.compact_slots + z);
+          const int index = offset < 0 ? ~offset : offset +
+              (field.dims[1] == 1 ? 0 : y*field.row_stride) + (field.dims[2] == 1 ? 0 : x);
+          return __ldg(static_cast<const float*>(field.data) + index);
+        }
+      }
       return Read3D<Compact>(field, field.dims[0] == 1 ? 0 : z,
                             field.dims[1] == 1 ? 0 : y, field.dims[2] == 1 ? 0 : x);
     };
@@ -394,12 +403,13 @@ __device__ __forceinline__ void ForComponents(Function apply) {
   apply(std::integral_constant<int, 2>{});
 }
 
-template <int Phase, int Layout>
+template <int Phase, int Layout, bool AcrossPlanes = false>
 __global__ void UpdateUniformCpml(const __grid_constant__ StreamedYeePhase launch,
                                   int high_z, int high_y, int high_x) {
   const int cell_x = blockIdx.x * blockDim.x + threadIdx.x;
-  const int cell_y = blockIdx.y * blockDim.y + threadIdx.y;
-  const int cell_z = blockIdx.z * blockDim.z + threadIdx.z;
+  const int row = AcrossPlanes ? blockIdx.z * 4 + (blockIdx.y & 3) : blockIdx.y;
+  const int cell_y = row * blockDim.y + threadIdx.y;
+  const int cell_z = AcrossPlanes ? blockIdx.y / 4 : blockIdx.z;
   const int low = launch.uniform_cpml_thickness;
   if (cell_x >= low && cell_x < high_x && cell_y >= low && cell_y < high_y &&
       cell_z >= low && cell_z < high_z) {
@@ -408,12 +418,12 @@ __global__ void UpdateUniformCpml(const __grid_constant__ StreamedYeePhase launc
       constexpr int component = decltype(tag)::value;
       const float curl = yee::InteriorCurl<Phase>(component, read, launch.inv_resolution);
       const float old = Read3D(launch.inputs[component], cell_z, cell_y, cell_x);
-      const float next = MaterialUpdate<Phase, Phase == 1, Layout>(
+      const float next = MaterialUpdate<Phase, Layout == 2, Layout>(
           launch, component, cell_z, cell_y, cell_x, old, curl);
       Store3D(launch.outputs[component], cell_z, cell_y, cell_x, next);
     });
   } else {
-    YeeUpdate<Phase, true, 0, Phase == 1, false, true, false, -1, Layout>::Apply(
+    YeeUpdate<Phase, true, 0, Layout == 2, false, true, false, -1, Layout>::Apply(
         launch, cell_z, cell_y, cell_x);
   }
 }
@@ -438,7 +448,7 @@ __device__ __forceinline__ float FullPecValue(const Launch& launch, int componen
   const float old = Read3D(launch.inputs[component], z, y, x);
   if constexpr (SingleEntry) return yee::AdvanceYeeField<true>(Phase, old, 1.f, material(6), curl);
   const float decay = material(6), source = material(9);
-  return Phase == 0 ? decay * old - source * curl : decay * old + source * curl;
+  return yee::AdvanceYeeField(Phase, old, decay, source, curl);
 }
 
 template <int Phase, bool SingleEntry = false>
@@ -470,18 +480,28 @@ CpmlGeometry MakeCpmlGeometry(const BeamzLaunch& launch) {
   return {Geometry(launch.outputs), low, high(0), high(1), high(2)};
 }
 
-template <int Phase>
+template <int Phase, bool Packed = (Phase == 1), bool Layered = false>
 void LaunchUniformCpml(cudaStream_t stream, const BeamzLaunch& launch) {
-  constexpr int layout = Phase == 0 ? -1 : 2;
+  constexpr int layout = Phase == 0 ? -1 : (Packed ? 2 : (Layered ? -2 : 0));
   const auto geometry = MakeCpmlGeometry(launch);
   auto volume = [](PhaseGeometry shape) { return int64_t(shape.max_z) * shape.max_y * shape.max_x; };
   if (2 * volume(geometry.Interior()) > volume(geometry.field)) {
     const dim3 threads(kTileX, kTileY, 1);
     const auto blocks = geometry.field.Blocks(kTileX, kTileY, 1);
+    // Visit a narrow strip through Z while the neighboring fields and
+    // repeated material planes are still resident in L2.
+    if constexpr (Layered || Phase == 0) {
+      if (blocks.z <= 129 && blocks.x >= 8 && blocks.y >= 64) {
+        const dim3 grid(blocks.x, blocks.z * 4, (blocks.y + 3) / 4);
+        UpdateUniformCpml<Phase, layout, true><<<grid, threads, 0, stream>>>(
+            StreamedYeePhase(launch), geometry.high_z, geometry.high_y, geometry.high_x);
+        return;
+      }
+    }
     UpdateUniformCpml<Phase, layout><<<blocks, threads, 0, stream>>>(
         StreamedYeePhase(launch), geometry.high_z, geometry.high_y, geometry.high_x);
   } else {
-    using Update = YeeUpdate<Phase, true, 0, Phase == 1, false, true, false, -1, layout>;
+    using Update = YeeUpdate<Phase, true, 0, Packed, false, true, false, -1, layout>;
     const int depth = geometry.field.max_y > 65535 * (kTileY / kTileZ) ? 1 : kTileZ;
     const dim3 threads(kTileX, kTileY / depth, depth);
     const auto blocks = geometry.field.Blocks(threads.x, threads.y, threads.z);
@@ -740,6 +760,11 @@ int BeamzLaunchStreamed(void* raw_stream, const BeamzLaunch& launch) {
                launch.inputs[6].dims[0] == 1 && launch.inputs[7].dims[0] == 1 && launch.inputs[8].dims[0] == 1) {
         UpdateFusedFullPecScalarComponents<1, true><<<blocks, threads, 0, stream>>>(FusedYeePhase(launch));
       } else WithUpdate<1, true>(launch, submit);
+    } else if (uniform) {
+      bool layered = false;
+      for (int k = 6; k < 12; ++k) layered |= launch.inputs[k].compact_slots != nullptr;
+      if (layered) LaunchUniformCpml<1, false, true>(stream, launch);
+      else LaunchUniformCpml<1, false>(stream, launch);
     } else WithUpdate<1, false>(launch, submit);
   }
   return static_cast<int>(cudaPeekAtLastError());

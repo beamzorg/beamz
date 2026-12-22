@@ -998,3 +998,81 @@ def test_temporal_profile_respects_device_identity_and_memory(
     assert (
         _choose(inputs, runtime, dict(info, minor=1), steps=4096).schedule == "ordinary"
     )
+
+
+@pytest.mark.parametrize(
+    "name,major,minor",
+    [("NVIDIA GeForce RTX 3090", 8, 6), ("NVIDIA H100 80GB HBM3", 9, 0)],
+)
+@pytest.mark.parametrize("side", [1024, 1280])
+def test_layered_sweep_prices_compression_and_guard(name, major, minor, side):
+    native = module()
+    native.compiled_temporal_diagonal_materials = True
+    native.compiled_layered_material = native.compiled_layered_rolling = True
+    shape = (100, side, side)
+    cells = int(np.prod(shape))
+    inputs = list(packet())
+    for i in [*range(6), *range(37, 43)]:
+        inputs[i] = SimpleNamespace(nbytes=cells * 4, shape=shape, dtype=np.float32)
+    gpu = dict(device(name), major=major, minor=minor)
+    savings = cells * 20
+    native.layered_savings = lambda *a: savings
+    speed_cap = 64 if major == 8 else 128
+    preferred = 34 if major == 8 and side >= 1280 else speed_cap
+    widths = {
+        4: 1 << 27,
+        8: 1 << 28,
+        16: 1 << 29,
+        21: 3 << 28,
+        32: 1 << 30,
+        34: 3 << 29,
+        64: 2 << 30,
+        128: 3 << 30,
+    }
+    widths = {w: size * side**2 // 1024**2 for w, size in widths.items()}
+
+    def resources(*a, **kw):
+        choices = {w: size for w, size in widths.items() if w <= kw["rolling_band"]}
+        return dict(layered_band_bytes=choices, observation_keys=100)
+
+    native.moving_resource_plan = resources
+
+    def choose(steps=1024, monitors=1, **options):
+        return _choose(
+            tuple(inputs),
+            native,
+            gpu,
+            steps=steps,
+            attributes={"boundary_code": 12 << 8, "monitor_count": monitors},
+            **options,
+        )
+
+    assert choose(steps=128).schedule == "ordinary"
+    assert choose(memory_policy="capacity").schedule == "ordinary"
+    assert choose(requested="ordinary").schedule == "ordinary"
+    assert choose(memory_policy="speed").rolling_band == speed_cap
+    plan = choose()
+    assert (plan.schedule, plan.depth, plan.rolling_band, plan.observation_slots) == (
+        "temporal",
+        8,
+        preferred,
+        1,
+    )
+    assert plan.layered_savings_bytes == savings
+    resident = plan.payload_bytes - widths[preferred]
+    for width in widths:
+        if width > preferred:
+            assert choose(budget=resident + widths[width] + plan.reserve_bytes).rolling_band == preferred
+            continue
+        limit = resident + widths[width] + plan.reserve_bytes
+        constrained = choose(budget=limit)
+        assert constrained.rolling_band == width
+        assert constrained.payload_bytes + constrained.reserve_bytes == limit
+        assert choose(budget=limit - 1).rolling_band < width
+    native.compiled_layered_depth4 = True
+    short = choose()
+    assert short.depth == (4 if major == 8 else 8)
+    assert choose(monitors=0).depth == 8
+    assert choose(memory_policy="speed").depth == 8
+    native.layered_savings = lambda *a: 0
+    assert choose().schedule == "ordinary"

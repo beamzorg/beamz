@@ -182,6 +182,7 @@ struct HostBuffer {
   const void* data = nullptr;
   size_t bytes = 0;
   bool literal_zero = false;
+  size_t plane_pitch = 0;  // Optional distance in floats between mapped electric planes.
 
   bool Is(int type, int rank) const {
     return descriptor.element_type == type && descriptor.rank == rank;
@@ -194,6 +195,7 @@ struct HostBuffer {
   void Capture(const nb::module_& numpy) {
     array = numpy.attr("array")(array, "copy"_a=true, "order"_a="C");
     data = ArrayData(array);
+    plane_pitch = 0;
   }
   void Release() {
     array.reset();
@@ -324,17 +326,13 @@ BeamzProgramAttributes Attributes(const nb::dict& attributes) {
   return a;
 }
 
-HostBuffer Describe(nb::handle value, const nb::module_& numpy) {
+HostBuffer Describe(nb::handle value, const nb::module_& numpy, bool electric_planes = false) {
   HostBuffer host;
   host.literal_zero = nb::isinstance<CompiledZeroBuffer>(value);
   if (!host.literal_zero && !nb::isinstance(value, numpy.attr("ndarray")))
     throw std::invalid_argument("native inputs must be NumPy ndarrays");
   host.array = nb::borrow<nb::object>(value);
-  if (!host.literal_zero) {
-    host.data = ArrayData(value);
-    if (!nb::cast<bool>(host.array.attr("flags").attr("c_contiguous")))
-      throw std::invalid_argument("native inputs must be C-contiguous");
-  }
+  if (!host.literal_zero) host.data = ArrayData(value);
   host.dtype = host.array.attr("dtype");
   const nb::object shape = host.array.attr("shape");
   host.shape = nb::tuple(shape);
@@ -353,6 +351,16 @@ HostBuffer Describe(nb::handle value, const nb::module_& numpy) {
   if (BeamzCheckedElements(buffer) < 0)
     throw std::invalid_argument("native buffer offsets exceed int32");
   if (buffer.rank == 3) BeamzDenseStrides(buffer);
+  if (!host.literal_zero && !nb::cast<bool>(host.array.attr("flags").attr("c_contiguous"))) {
+    if (!electric_planes || !host.Is(kBeamzF32, 3))
+      throw std::invalid_argument("native inputs must be C-contiguous");
+    const auto strides = nb::cast<std::array<int64_t, 3>>(value.attr("strides"));
+    if (strides[2] != 4 || strides[1] != 4 * buffer.dims[2] ||
+        strides[0] < 4LL * buffer.plane_stride || strides[0] % 4 ||
+        strides[0] > INT64_MAX / std::max<int64_t>(1, buffer.dims[0]))
+      throw std::invalid_argument("electric material requires contiguous XY planes");
+    host.plane_pitch = size_t(strides[0]) / sizeof(float);
+  }
   return host;
 }
 
@@ -422,6 +430,7 @@ struct PreparedPacket {
     Role role = Immutable;
     Lifetime keep = Upload;
     bool deferred = false, zero = false, material = false;
+    size_t zero_prefix = 0;
     void* snapshot = nullptr;
   };
   BeamzProgramAttributes attributes;
@@ -489,7 +498,8 @@ struct PreparedPacket {
     host.reserve(count);
     inputs.reserve(count);
     for (size_t index = 0; index < count; ++index) {
-      host.push_back({Describe(values[index], numpy)});
+      const bool mapped = attributes.cpml_enabled && index >= electric && index < electric + 6;
+      host.push_back({Describe(values[index], numpy, mapped)});
       inputs.push_back(host.back().descriptor);
     }
     if (price) attributes.monitor_count = int(inputs[monitor + kMonitorCountsInput].dims[0]);
@@ -546,6 +556,15 @@ struct PreparedPacket {
   void ValidateRolling(int index) const {
     const auto& code = host[index];
     const auto& table = host[index - 3];
+    if (code.Is(kBeamzF32, 3) && table.Is(kBeamzF32, 3)) {
+      // The slab kernel indexes each coefficient with the field's own XY pitch.
+      const auto& target = inputs[index - electric];
+      for (const auto* value : {&code.descriptor, &table.descriptor})
+        for (int axis = 0; axis < 3; ++axis)
+          if (value->dims[axis] != target.dims[axis])
+            throw std::invalid_argument("slab coefficients must match the electric field");
+      return;
+    }
     if (!code.Is(kBeamzS32, 2) || code.descriptor.dims[0] != 1 || !table.Is(kBeamzF32, 1))
       throw std::invalid_argument("rolling requires block-coded electric coefficients");
     const auto& field = inputs[index - electric];
@@ -575,15 +594,95 @@ struct PreparedPacket {
   }
 };
 
+bool CanLayer(const PreparedPacket& packet) {
+  return !packet.attributes.metric_kind && packet.attributes.cpml_enabled &&
+      packet.attributes.boundary_code == (12 << 8) &&
+      !(packet.attributes.schedule_flags & kNativeScheduleCombinedCpmlCore) &&
+      packet.host[packet.electric].Is(kBeamzF32, 3) &&
+      packet.host[packet.electric + 3].Is(kBeamzF32, 3);
+}
+
+struct LayerMap {
+  std::vector<int> offsets;
+  size_t size = 0;
+
+  // A negative offset names a constant, a nonnegative offset a full plane.
+  // Compare bytes so signed zeros and NaNs retain their representations.
+  bool Build(const HostBuffer& host) {
+    const auto& field = host.descriptor;
+    if (!host.Is(kBeamzF32, 3) || !host.data || field.dims[0] < 4 ||
+        field.plane_stride < 4096 || field.plane_stride != field.dims[1]*field.dims[2])
+      return false;
+    const int nz = int(field.dims[0]), plane = field.plane_stride;
+    const auto* data = host.Values<float>();
+    const size_t pitch = host.plane_pitch ? host.plane_pitch : size_t(plane);
+    // A mapped raster aliases immutable physical planes. Reuse its IDs
+    // without touching every logical alias during planning and upload.
+    // Different IDs can still carry identical bytes after interpolation.
+    std::vector<int64_t> ids;
+    if (auto* module = PyDict_GetItemString(PyImport_GetModuleDict(), "beamz._plane_array")) {
+      auto dictionary = nb::borrow<nb::module_>(module).attr("plane_dictionary")(host.array);
+      if (!dictionary.is_none()) {
+        ids = nb::cast<std::vector<int64_t>>(dictionary[1].attr("tolist")());
+        if (ids.size() != size_t(nz))
+          throw std::invalid_argument("electric material plane count does not match the grid");
+      }
+    }
+    offsets.resize(nz);
+    size = 0;
+    const float* previous = nullptr;
+    for (int z = 0; z < nz; ++z) {
+      const auto* p = data + size_t(z)*pitch;
+      if (z && ((!ids.empty() && ids[z] == ids[z-1]) ||
+                !std::memcmp(p, previous, plane*sizeof(float)))) {
+        offsets[z] = offsets[z-1];
+        continue;
+      }
+      previous = p;
+      const bool uniform = !std::memcmp(p, p+1, (plane-1)*sizeof(float));
+      const int count = uniform ? 1 : plane;
+      if ((size + count + nz) * sizeof(float) > host.bytes / 2) return false;
+      offsets[z] = uniform ? ~int(size) : int(size);
+      size += count;
+    }
+    return true;
+  }
+
+  size_t Savings(const HostBuffer& host) const {
+    return host.bytes - (size + offsets.size()) * sizeof(float);
+  }
+};
+
+// Price compressed coefficients for the in-place solver and slab workspace
+// before allocating on the GPU. Count each immutable array once.
+size_t LayeredSavings(nb::sequence inputs, nb::dict attributes) {
+  PreparedPacket packet{Attributes(attributes)};
+  packet.Read(inputs, nb::module_::import_("numpy"), false);
+  if (!CanLayer(packet)) return 0;
+  size_t savings = 0;
+  std::set<PyObject*> seen;
+  for (int i = packet.electric; i < packet.electric + 6; ++i) {
+    const auto& host = packet.host[i];
+    LayerMap map;
+    if (seen.insert(host.array.ptr()).second && map.Build(host))
+      savings += map.Savings(host);
+  }
+  return savings;
+}
+
 // The sliding window shares the ordinary field addresses outside its kernel.
-size_t RollingGuardBytes(const BeamzBuffer& buffer,size_t index,int band){
+size_t RollingGuardBytes(const BeamzBuffer& buffer,size_t index,int band,int nz,bool slab){
   if(!band||buffer.rank!=3||buffer.element_type!=kBeamzF32||
      !buffer.dims[0]||!buffer.dims[1]||!buffer.dims[2])return 0;
-  int planes=band+4;
+  int planes=beamz::cuda::rolling::FieldGuard(int(buffer.dims[0]),band,slab);
   if(index>=6){
     const int term=index>=kCpmlEPsiInputOffset?int(index)-kCpmlEPsiInputOffset:int(index)-kCpmlHPsiInputOffset;
     if(term<0||term>=6)return 0;
-    if(beamz::cuda::moving::kCpmlAxes[term]==0)planes=int(buffer.dims[0]);
+    if(beamz::cuda::moving::kCpmlAxes[term]==0) {
+      // Z derivatives target Hx/Hy on nz planes and Ex/Ey on nz+1.
+      planes=beamz::cuda::rolling::ZHistoryGuard(
+          nz + int(index >= kCpmlEPsiInputOffset), band, int(buffer.dims[0]), slab);
+    }
   }
   return size_t(planes)*buffer.plane_stride*sizeof(float);
 }
@@ -640,7 +739,7 @@ void AppendMovingSourceCells(std::vector<beamz::cuda::moving::SourceCell>& point
 // Include regular currents whenever an irregular current uses this certificate.
 std::array<int,2> MovingSourceZSpan(const std::vector<beamz::cuda::moving::SourceCell>& points,
                                const BeamzSourceGroupLaunch* groups,const int32_t*const* starts) {
-  if(points.empty())return {};
+
   int64_t first=INT32_MAX,end=0;
   for(const auto& cell:points){
     first=std::min(first,int64_t(cell.point[0]));
@@ -650,6 +749,7 @@ std::array<int,2> MovingSourceZSpan(const std::vector<beamz::cuda::moving::Sourc
     const int64_t z=starts[g][3*i];
     first=std::min(first,z);end=std::max(end,z+groups[g].coefficients.dims[1]);
   }
+  if(first>=end)return {};
   return {int(std::max<int64_t>(0,first)),int(std::min<int64_t>(INT32_MAX,end))};
 }
 
@@ -781,14 +881,33 @@ struct MovingPreparation {
     return lossless;
   }
 
+  bool SlabCompatible() const {
+    if (!packet.attributes.cpml_enabled || cut[0] >= 0 || shape[0] > 128 ||
+        shape[1] < 64 || shape[2] < 64 || shape[1] > 8 * 65535) return false;
+    for (int component = 0; component < 3; ++component) {
+      if (packet.inputs[packet.source + component * kSourceGroupBufferCount].dims[0]) return false;
+      for (int i : {component, component + 3}) {
+        const auto& value = packet.host[packet.electric + i];
+        if (!value.Is(kBeamzF32, 3)) return false;
+        for (int axis = 0; axis < 3; ++axis)
+          if (value.descriptor.dims[axis] != packet.inputs[3 + component].dims[axis]) return false;
+      }
+    }
+    return true;
+  }
+
   bool CanRoll(int boundary_code) const {
-    if (!packet.attributes.cpml_enabled || boundary_code != (12 << 8) || tensor || depth % 8 ||
+    if (boundary_code != (packet.attributes.cpml_enabled ? 12 << 8 : 63) || tensor ||
+        depth % (packet.host[packet.electric + 3].Is(kBeamzF32, 3) ? 4 : 8) ||
         *std::min_element(shape.begin(), shape.end()) < 24 || !LosslessMagnetic()) return false;
+    if (packet.attributes.cpml_enabled) {
+      for (int term = 0; term < 6; ++term)
+        if (packet.inputs[kCpmlHPsiInputOffset + term].element_type != kBeamzF32 ||
+            packet.inputs[kCpmlEPsiInputOffset + term].element_type != kBeamzF32) return false;
+    }
+    if (packet.host[packet.electric + 3].Is(kBeamzF32, 3)) return SlabCompatible();
     for (int component = 0; component < 3; ++component)
       if (!packet.host[packet.electric + 3 + component].Is(kBeamzS32, 2)) return false;
-    for (int term = 0; term < 6; ++term)
-      if (packet.inputs[kCpmlHPsiInputOffset + term].element_type != kBeamzF32 ||
-          packet.inputs[kCpmlEPsiInputOffset + term].element_type != kBeamzF32) return false;
     return true;
   }
 
@@ -820,7 +939,8 @@ struct MovingPreparation {
       groups[group].coefficients = fields[offset];
       starts[group] = packet.host[offset + kSourceGroupStartsInput].Values<int32_t>();
     }
-    if (rolling) source_z = MovingSourceZSpan(cells, groups, starts);
+    if (rolling && (!cells.empty() || packet.host[packet.electric + 3].Is(kBeamzF32, 3)))
+      source_z = MovingSourceZSpan(cells, groups, starts);
     return BeamzBuildNativeMovingPlan(fields, depth, {}, groups, starts, widths,
         bool(BEAMZ_CUDA_NATIVE_MOVING_POLICIES), cells, RecordVolume(), tensor, keys,
         neutral_faces & SyntheticFaces(cut));
@@ -924,19 +1044,44 @@ nb::dict MovingResourcePlan(nb::sequence inputs,int depth,int raw_slots,nb::sequ
   if(scatter_sweep_planes)r["scatter_sweep_planes"]=scatter_sweep_planes;
   r["field_frontier_bytes"]=tensor?0:size_t(slab.max_frontier)*(6*depth-3)*p.surface_points*sizeof(float);
   if(rolling_band){
-    if(rolling_band<32||rolling_band>512||rolling_band%32)throw std::invalid_argument("invalid CUDA rolling band");
-    if (prepared.CanRoll(boundary_code)) {
+    const bool layered = host[packet.electric+3].Is(kBeamzF32,3);
+    if (!beamz::cuda::rolling::ValidBand(rolling_band, layered))
+      throw std::invalid_argument("invalid CUDA rolling band");
+    if (prepared.CanRoll(boundary_code) &&
+        (host[packet.electric+3].Is(kBeamzS32,2) || (!nb::len(scatters) && !nb::len(recorders)))) {
       const auto bytes = [&](int band) {
-        size_t size = storage.Rolling(p) + beamz::cuda::rolling::MakePlan(prepared.shape, band).mask_bytes;
-        for (size_t index = 0; index < fields.size(); ++index) size += RollingGuardBytes(fields[index], index, band);
+        size_t size = storage.Rolling(p);
+        if (!layered)
+          size += beamz::cuda::rolling::MakePlan(prepared.shape, band, cut, 0, {}, depth, !cpml).mask_bytes;
+        const int nz = prepared.shape[0];
+        const int span = layered ? beamz::cuda::rolling::SlabSpan(nz, band) : beamz::cuda::rolling::BandSpan(nz, band);
+        for (size_t index = 0; index < fields.size(); ++index)
+          size += RollingGuardBytes(fields[index], index, span, nz, layered);
         return size;
       };
       nb::dict alternatives;
-      for (int band = 32; band < rolling_band; band *= 2) alternatives[nb::int_(band)] = bytes(band);
+      if (layered) {
+        // Include each distinct balanced span between the usual power-of-two
+        // caps. The planner picks the widest affordable cap, including ties.
+        const int nz = prepared.shape[0];
+        for (int cap = 4; cap < std::min(nz, rolling_band); ++cap) {
+          if ((cap & (cap - 1)) && beamz::cuda::rolling::SlabSpan(nz, cap) == cap)
+            alternatives[nb::int_(cap)] = bytes(cap);
+        }
+      } else {
+        for (int cap : beamz::cuda::rolling::NarrowBands)
+          if (cap < rolling_band) alternatives[nb::int_(cap)] = bytes(cap);
+      }
+      for (int band = layered ? 4 : 32; band < rolling_band; band *= 2)
+        alternatives[nb::int_(band)] = bytes(band);
       const auto preferred = bytes(rolling_band);
       alternatives[nb::int_(rolling_band)] = preferred;
-      r["rolling_extra_bytes"] = preferred;
-      r["rolling_band_bytes"] = alternatives;
+      if (layered) {
+        r["layered_band_bytes"] = alternatives;
+      } else {
+        r["rolling_extra_bytes"] = preferred;
+        r["rolling_band_bytes"] = alternatives;
+      }
     }
   }
   r["depth"]=depth;r["counts_zyx"]=nb::make_tuple(p.counts[0],p.counts[1],p.counts[2]);r["tile_count"]=p.tile_ids.size();r["rank_count"]=p.bulk_counts.size();r["max_frontier"]=slab.max_frontier;r["rank_frontier"]=p.max_frontier;r["raw_slots"]=slab.overlap_slots;r["observation_slots"]=obs.keys.empty()?0:slab.observation_slots;r["observation_end"]=slab.observation_end;r["macro_level_stride"]=slab.macro_level_stride;r["macro_levels"]=slab.level_count;r["epochs"]=p.epochs;r["surface_points"]=p.surface_points;r["trail_bytes"]=p.trail_floats*4;r["metadata_bytes"]=p.metadata_bytes;r["observation_bytes"]=storage.Observations(slab.observation_slots);r["observation_keys"]=obs.keys.size();r["direct_lookup_bytes"]=storage.lookup;r["extra_gpu_bytes"]=extra_bytes;r["temporal_dft_phase_bytes"]=storage.phases;r["macro_slab_count"]=macros;
@@ -1081,8 +1226,8 @@ class NativeSession {
       throw std::invalid_argument("invalid temporal macro count");
     allow_peer_packets_=AttributeInt(attributes,"allow_peer_packets",1)!=0;
     rolling_band_=AttributeInt(attributes,"rolling_band",0);
-    if(rolling_band_&&(!BEAMZ_CUDA_NATIVE_MOVING||!mstep_||!packet_.attributes.cpml_enabled||packet_.attributes.metric_kind||
-       packet_.attributes.boundary_code!=(12<<8)||rolling_band_<32||rolling_band_>512||rolling_band_%32))
+    if(rolling_band_&&(!BEAMZ_CUDA_NATIVE_MOVING||!mstep_||packet_.attributes.metric_kind||
+       packet_.attributes.boundary_code!=(packet_.attributes.cpml_enabled ? 12<<8 : 63)))
       throw std::invalid_argument("invalid rolling CUDA storage contract");
     clamp_source_tails_ = AttributeInt(attributes, "clamp_source_tails", 0) != 0;
     (void)initialize_scratch; // Compatibility argument; unused workspace stays deferred.
@@ -1093,7 +1238,10 @@ class NativeSession {
         AttributeInt(attributes, "program_layout", 0) != 0))
       throw std::invalid_argument("mstep requires the Cartesian two-step layout");
     packet_.Read(inputs, numpy_, mstep_);
-    PrepareBuffers();
+    if (rolling_band_ && !beamz::cuda::rolling::ValidBand(
+        rolling_band_, packet_.host[packet_.electric+3].Is(kBeamzF32,3)))
+      throw std::invalid_argument("invalid CUDA rolling band");
+    PrepareBuffers(AttributeInt(attributes, "layered_material", 0) != 0);
     step_ = initial_step_;
     elapsed_ = initial_elapsed_;
     outputs_.reserve(packet_.aliases.size());
@@ -1401,6 +1549,15 @@ class NativeSession {
     step_ = step; elapsed_ = elapsed;
     UpdateClocks(0);
     stream_.Finish("finish continuation restore");
+#if BEAMZ_CUDA_NATIVE_MOVING
+    // An arbitrary checkpoint can contain energy outside the source box.
+    // Previously captured launches carry the old bounds by value.
+    restored_ = true;
+    if (rolling_plan_ && rolling_plan_->support.guard) {
+      rolling_plan_->support = {};
+      BeamzReleaseStreamGraphs(device_, stream_.value);
+    }
+#endif
   }
 
   nb::dict Run(int nsteps) {
@@ -1529,6 +1686,8 @@ class NativeSession {
   size_t ConfigureEffects(nb::sequence tensor, nb::sequence scatters,
                           nb::sequence recorders, int chunk_steps, bool gather_at_boundaries=false) {
     auto guard = LockOpen();
+    if (layered_savings_ && nb::len(tensor))
+      throw std::invalid_argument("layered electric materials require diagonal coefficients");
     if (runs_ || tensor_enabled_ || !effects_.allocations.empty())
       throw std::invalid_argument("effects are configured once on a supported unused session");
     if (gather_at_boundaries && (!mstep_ || !rolling_band_))
@@ -2223,6 +2382,7 @@ class NativeSession {
     result["algorithm"] = "asymmetric_moving";
     result["moving_depth"] = depth;
     result["moving_macro_count"] = macros;
+    result["rolling_source_support"] = bool(macros && rolling_plan_ && rolling_plan_->support.guard);
     result["ordinary_tail_steps"] = total - macros * depth;
     result["physics_timing_scope"] = "moving_rank_kernels_sources_raw_observations_DFT_tails_and_clock_advance";
     result["diagnostic_read_after_cuda_timer"] = true;
@@ -2263,6 +2423,7 @@ class NativeSession {
     result["resident_bytes"] = closed_ ? 0 : resident_bytes_ + preserve_bytes_;
     result["checkpoint_device_bytes"] = checkpoint_bytes_->load(std::memory_order_relaxed);
     result["allocated_payload_bytes"] = resident_bytes_ + preserve_bytes_;
+    result["layered_savings_bytes"] = layered_savings_;
     result["diagnostics_gpu_bytes"] = diagnostics_.bytes;
     result["monitor_diagnostic_gpu_bytes"] = monitor_.storage.bytes;
     result["effects_gpu_bytes"] = effects_.bytes;
@@ -2317,6 +2478,7 @@ class NativeSession {
     result["moving_uniform_noio_tiles"]=moving_uniform_noio_;result["moving_noio_uniform_isotropic_only"]=true;result["moving_uniform_bulk_tiles"]=moving_uniform_bulk_;result["moving_uniform_certificate_prefix_bytes"]=moving_uniform_prefix_bytes_;
     result["moving_uniform_certificate_host_scratch_bytes"]=moving_uniform_prefix_bytes_;
     result["rolling_band"]=rolling_band_;
+    result["rolling_source_support"] = bool(rolling_plan_ && rolling_plan_->support.guard);
     result["moving_depth"]=moving_workspace_.depth;result["moving_rank_count"]=moving_workspace_.rank_count;
     result["moving_epoch_policy"]="monotone_operational_epoch_not_restored_with_physics";
 #endif
@@ -2595,6 +2757,79 @@ class NativeSession {
     if(BEAMZ_CUDA_NATIVE_MOVING_POLICIES&&compact_enabled&&observer_count!=certified_observer)throw std::logic_error("compact observer certificate count differs");
   }
 
+  bool FiniteCpml() const {
+    // All coefficients are still resident on the host here. Avoid a scan
+    // of dense electric arrays when the rolling block palette is absent.
+    if (!rolling_band_ || !packet_.attributes.cpml_enabled ||
+        packet_.attributes.resolution < std::numeric_limits<float>::min()) return false;
+    cudaDeviceProp prop{};
+    Check(cudaGetDeviceProperties(&prop, device_), "query rolling CPML device");
+    if (std::string(prop.name) != "NVIDIA GeForce RTX 3090") return false;
+    for (int c = packet_.electric; c < packet_.electric + 3; ++c) {
+      const auto& table = packet_.host[c];
+      if (!table.Is(kBeamzF32, 1) || !table.data || table.bytes > (256 << 20)) return false;
+      const auto* values = table.Values<float>();
+      if (!std::all_of(values, values + table.bytes / sizeof(float),
+                       [](float x) { return std::isfinite(x); })) return false;
+    }
+    for (int phase = 0; phase < 2; ++phase) {
+      const int start = phase ? kCpmlEInputOffset + 7 : 13;
+      // a may be negative. Nonnegative b and inverse kappa keep a
+      // positive-zero history and zero curl at positive zero.
+      for (int i = 0; i < 3 * int(kCpmlTermCount); ++i) {
+        const auto& profile = packet_.host[start + i];
+        if (!profile.data || profile.descriptor.element_type != kBeamzF32 ||
+            profile.bytes != 24 * sizeof(float)) return false;
+        const auto* values = profile.Values<float>();
+        if (!std::all_of(values, values + 24, [i](float x) {
+              return std::isfinite(x) && (i % 3 == 0 || !std::signbit(x));
+            })) return false;
+      }
+    }
+    return true;
+  }
+
+  beamz::cuda::rolling::SourceSupport InitialSourceSupport(int span) const {
+    if (restored_ || (!finite_cpml_ && !finite_uniform_pec_) ||
+        !scatters_.empty() || !recordings_.empty() || tensor_enabled_ || moving_cut_[0] >= 0)
+      return {};
+    for (int f = 0; f < int(kFieldCount); ++f)
+      if (!packet_.host[f].zero) return {};
+
+    // Use the frozen starts of all E, H and pre-E groups, including the
+    // complete spatial extent of each coefficient array.
+    beamz::cuda::rolling::SourceSupport box;
+    box.pec_monitor = finite_uniform_pec_ && packet_.attributes.monitor_count;
+    if (finite_cpml_) {
+      for (int i = 0; i < int(kCpmlTermCount); ++i)
+        if (!packet_.host[kCpmlHPsiInputOffset + i].zero ||
+            !packet_.host[kCpmlEPsiInputOffset + i].zero) return {};
+      box.cpml = true;
+    }
+    for (int& low : box.low) low = INT32_MAX;
+    for (int group = 0; group < int(kSourceGroupCount); ++group) {
+      const int i = packet_.source + group * kSourceGroupBufferCount;
+      const auto& coeff = packet_.inputs[i];
+      if (!coeff.dims[0]) continue;
+      const auto& starts = packet_.host[i + kSourceGroupStartsInput];
+      if (!starts.data || !starts.Is(kBeamzS32, 2) || starts.descriptor.dims[1] != 3 ||
+          starts.descriptor.dims[0] != coeff.dims[0] || coeff.rank != 4) return {};
+      const auto* positions = starts.Values<int32_t>();
+      for (int64_t j = 0; j < coeff.dims[0]; ++j) {
+        for (int a = 0; a < 3; ++a) {
+          const int first = positions[3*j + a];
+          const int64_t last = first + coeff.dims[a + 1] - 1;
+          if (first < 0 || last < first || last > INT32_MAX / 4) return {};
+          box.low[a] = std::min(box.low[a], first);
+          box.high[a] = std::max(box.high[a], int(last));
+        }
+      }
+    }
+    if (box.low[0] == INT32_MAX) return {};
+    box.guard = span + beamz::cuda::rolling::Steps;
+    return box;
+  }
+
   void EnsureMovingResources(int depth,int raw_slots,int scheduling_sms,int macros=kSlabMacros,std::array<int,3> cut={-1,-1,-1}){
     // Acquired slices sample the completed staggered fields. They need no per-step temporal observation keys.
     std::vector<NativeRecording> empty;
@@ -2627,6 +2862,10 @@ class NativeSession {
     const bool lossless = prepared.LosslessMagnetic(&moving_workspace_);
     const int electric = packet_.electric;
     const bool packed_e=packet_.inputs[electric+3].element_type==kBeamzS32;
+    if (rolling_band_ && !packed_e &&
+        (!prepared.CanRoll(packet_.attributes.boundary_code) || !scatters_.empty() ||
+         !recordings_.empty() || shard_layout_ || preserve_))
+      throw std::invalid_argument("unsupported layered rolling configuration");
     if(packed_e&&lossless)moving_workspace_.data_flags|=beamz::cuda::moving::kLosslessIsotropicH;
     const int layout=packet_.inputs[electric+3].rank;
     if(packed_e)for(int c=0;c<3;++c){const auto&table=packet_.inputs[electric+c];const auto&codes=packet_.inputs[electric+3+c];
@@ -2700,9 +2939,18 @@ class NativeSession {
           first = end;
         }
       }
-      rolling_plan_=std::make_unique<beamz::cuda::rolling::Plan>(beamz::cuda::rolling::MakePlan(
-          prepared.shape, rolling_band_, retained, macros * depth, prepared.source_z));
-      moving_workspace_.rolling=rolling_plan_.get();moving_workspace_.rolling_band=rolling_band_;
+      namespace rolling = beamz::cuda::rolling;
+      const int nz = prepared.shape[0];
+      rolling_plan_=std::make_unique<rolling::Plan>(packed_e
+          ? rolling::MakePlan(prepared.shape, rolling_band_, retained, macros * depth,
+                              prepared.source_z, depth, !packet_.attributes.cpml_enabled)
+          : rolling::MakeSlabPlan(nz, rolling_band_, prepared.source_z));
+      moving_workspace_.rolling = rolling_plan_.get();
+      moving_workspace_.rolling_band = packed_e ? rolling::BandSpan(nz, rolling_band_)
+                                               : rolling::SlabSpan(nz, rolling_band_);
+      if (packed_e && lossless && std::string(prop.name) == "NVIDIA GeForce RTX 3090" &&
+          *std::max_element(prepared.shape.begin(), prepared.shape.end()) < INT32_MAX / 4)
+        rolling_plan_->support = InitialSourceSupport(moving_workspace_.rolling_band);
       moving_macro_slab_={};moving_macro_slab_.macro_count=macros;moving_macro_slab_.overlap_slots=raw_slots;
       moving_macro_slab_.observation_slots=1;moving_macro_slab_.observation_end=observation.keys.empty()?0:1;
       moving_macro_slab_.level_count=1;moving_macro_slab_.macro_level_stride=1;moving_macro_slab_.max_frontier=moving_plan_.max_frontier;
@@ -2729,7 +2977,8 @@ class NativeSession {
     if(moving_extra_bytes_+(256ULL<<20)>free)throw std::invalid_argument("moving workspace plus256MiB reserve exceeds actual free GPU memory");
     auto& upload = moving_uploads_;
     upload.stream = stream_.value;
-    if (rolling_band_) moving_workspace_.rolling_masks = upload.Allocate<uint8_t>(rolling_plan_->mask_bytes);
+    if (rolling_band_ && rolling_plan_->mask_bytes)
+      moving_workspace_.rolling_masks = upload.Allocate<uint8_t>(rolling_plan_->mask_bytes);
 
     if (!moving_scatters.empty()) moving_workspace_.scatters = upload.Copy(moving_scatters);
     if (!volumes.empty()) moving_workspace_.volumes = upload.Copy(volumes);
@@ -2809,7 +3058,18 @@ class NativeSession {
     static std::atomic<uint64_t> next_plan_id{1};
     moving_plan_id_=next_plan_id.fetch_add(1,std::memory_order_relaxed);
     if(rolling_band_)Check(static_cast<cudaError_t>(BeamzPrepareNativeRolling(stream_.value,program,outputs_.data(),moving_workspace_)),"compile rolling CUDA tile effects");
+    // Source and monitor locations are immutable. Reuse the existing
+    // preparation fence to find empty launch classes once, before capture.
+    std::vector<beamz::cuda::rolling::TileTrace> dispatch;
+    if (rolling_plan_ && (rolling_plan_->support.cpml || rolling_plan_->support.pec_monitor)
+        && rolling_plan_->mask_bytes) {
+      dispatch.resize(rolling_plan_->mask_bytes / sizeof(dispatch[0]));
+      Check(cudaMemcpyAsync(dispatch.data(), moving_workspace_.rolling_masks,
+                            rolling_plan_->mask_bytes, cudaMemcpyDeviceToHost, stream_.value),
+            "read rolling CUDA tile effects");
+    }
     stream_.Finish("finish moving workspace preparation");
+    if (!dispatch.empty()) rolling_plan_->Summarize(dispatch.data());
     if (upload.bytes != moving_extra_bytes_)
       throw std::logic_error("temporal allocation differs from planned storage");
     // Per-rank ranges stay live on the host. The device owns the tile maps.
@@ -2956,7 +3216,8 @@ class NativeSession {
     const auto& field = packet_.inputs[index];
     if (!input.bytes) return;
     if (checkpoint ? checkpoint->literal_zero : input.zero)
-      Check(cudaMemsetAsync(field.data, 0, input.bytes, stream_.value),
+      Check(cudaMemsetAsync(static_cast<char*>(field.data) - input.zero_prefix,
+                            0, input.bytes + input.zero_prefix, stream_.value),
             checkpoint ? "clear continuation state" : "restore captured zero state");
     else if (!checkpoint && input.snapshot)
       Check(cudaMemcpyAsync(field.data, input.snapshot, input.bytes, cudaMemcpyDeviceToDevice,
@@ -2978,16 +3239,76 @@ class NativeSession {
     return guard;
   }
 
-  void PrepareBuffers() {
+  bool UploadLayers(const HostBuffer& host, BeamzBuffer& field) {
+    LayerMap map;
+    if (!map.Build(host)) return false;
+    const auto* data = host.Values<float>();
+    const int plane = field.plane_stride;
+    std::vector<float> values;
+    values.reserve(map.size);
+    for (size_t z = 0; z < map.offsets.size(); ++z) {
+      if (z && map.offsets[z] == map.offsets[z-1]) continue;
+      const auto* p = data + z * (host.plane_pitch ? host.plane_pitch : size_t(plane));
+      values.insert(values.end(), p, p + (map.offsets[z] < 0 ? 1 : plane));
+    }
+    field.compact_slots = allocations_.Copy(map.offsets);
+    field.data = allocations_.Copy(values);
+    stream_.Finish("upload layered material");
+    layered_savings_ += map.Savings(host);
+    return true;
+  }
+
+  void PrepareBuffers(bool layered) {
+    layered = layered && ((generated_ && !mstep_) || rolling_band_) &&
+              !shard_layout_ && !preserve_ && CanLayer(packet_);
     auto& upload = allocations_;
     upload.stream = stream_.value;
     upload.allocations.reserve(packet_.host.size());
+    int span = 0, nz = INT32_MAX;
+    const bool slab = rolling_band_ && packet_.host[packet_.electric+3].Is(kBeamzF32,3);
+    if (rolling_band_) {
+      for (size_t i = 0; i < kFieldCount; ++i)
+        nz = std::min(nz, int(packet_.inputs[i].dims[0]));
+      span = slab ? beamz::cuda::rolling::SlabSpan(nz, rolling_band_)
+                  : beamz::cuda::rolling::BandSpan(nz, rolling_band_);
+    }
+    // Uniform electric block headers are contiguous prefixes of a single
+    // immutable array. Staggered supports may have different block counts.
+    const int codes = packet_.electric + 3;
+#if BEAMZ_CUDA_NATIVE_MOVING
+    // Read the palette before upload-only host buffers are retired.
+    finite_cpml_ = !slab && FiniteCpml();
+    finite_uniform_pec_ = rolling_band_ && !packet_.attributes.cpml_enabled &&
+                          packet_.attributes.boundary_code == 63;
+    for (int c = packet_.electric; c < codes && finite_uniform_pec_; ++c) {
+      const auto& table = packet_.host[c];
+      finite_uniform_pec_ = table.Is(kBeamzF32, 1) && table.bytes == sizeof(float) &&
+                            table.data && std::isfinite(*table.Values<float>());
+    }
+#endif
+    const auto* shared = packet_.host[codes].data;
+    size_t max_bytes = 0, total_bytes = 0;
+    for (int c = 0; c < 3; ++c) {
+      const auto& input = packet_.host[codes + c];
+      total_bytes += input.bytes;
+      if (!input.Is(kBeamzS32, 2) || input.data != shared) shared = nullptr;
+      max_bytes = std::max(max_bytes, input.bytes);
+    }
+    if (shared) {
+      immutable_aliases_ += 2;
+      immutable_gpu_alias_bytes_ += total_bytes - max_bytes;
+    }
     std::map<std::string, int> immutable;
     for (int index = 0; index < int(packet_.host.size()); ++index) {
       packet_.PlanInput(index, mstep_, rolling_band_ != 0, preserve_);
       auto& host = packet_.host[index];
       auto& descriptor = packet_.inputs[index];
       const bool capture = host.keep != PreparedPacket::Upload;
+      if (shared && index >= codes && index < codes + 3) {
+        descriptor.data = index == codes ? upload(shared, max_bytes) : packet_.inputs[codes].data;
+        if (capture) host.Capture(numpy_);
+        continue;
+      }
       if (host.role == PreparedPacket::Immutable && host.bytes) {
         auto identity = descriptor;
         identity.data = host.array.ptr();
@@ -3013,12 +3334,25 @@ class NativeSession {
           descriptor.plane_stride = descriptor.row_stride * int(descriptor.dims[1]);
         }
       }
+      if (layered && host.material && UploadLayers(host, descriptor)) {
+        ReleaseMappedPages(original, stream_.value);
+        continue;
+      }
+      // Non-layered paths always consume tightly packed material storage.
+      if (host.plane_pitch) host.Capture(numpy_);
       if (host.deferred) descriptor.data = upload(nullptr, 0);
       else if (host.role == PreparedPacket::Final) descriptor.data = packet_.inputs[index - packet_.graph].data;
       else {
-        const size_t guard = RollingGuardBytes(descriptor, index, rolling_band_);
+        const size_t guard = RollingGuardBytes(descriptor, index, span, nz, slab);
         auto* memory = static_cast<char*>(upload(nullptr, host.bytes + guard, host.literal_zero));
         descriptor.data = memory + guard;
+#if BEAMZ_CUDA_NATIVE_MOVING
+        if ((finite_uniform_pec_ || finite_cpml_) && host.zero && guard) {
+          host.zero_prefix = guard;
+          if (!host.literal_zero)
+            Check(cudaMemsetAsync(memory, 0, guard, stream_.value), "clear rolling field prefix");
+        }
+#endif
         if (!host.literal_zero && host.bytes)
           TransferField(descriptor, host.data, host.bytes, cudaMemcpyHostToDevice, stream_.value);
       }
@@ -3073,6 +3407,7 @@ class NativeSession {
   int neutral_faces_ = 0;
   std::unique_ptr<beamz::cuda::rolling::Plan> rolling_plan_;
   bool moving_direct_submission_=false;
+  bool finite_uniform_pec_ = false, finite_cpml_ = false, restored_ = false;
   BeamzNativeMovingWorkspace moving_workspace_{};
   std::vector<beamz::cuda::moving::SourceCell> moving_source_cells_;
   struct MovingDft {
@@ -3101,7 +3436,7 @@ class NativeSession {
   int initial_step_ = 0, initial_elapsed_ = 0, step_ = 0, elapsed_ = 0;
   int last_nsteps_ = 0;
   uint64_t runs_ = 0;
-  size_t resident_bytes_ = 0, preserve_bytes_ = 0;
+  size_t resident_bytes_ = 0, preserve_bytes_ = 0, layered_savings_ = 0;
   std::shared_ptr<std::atomic<size_t>> checkpoint_bytes_ = std::make_shared<std::atomic<size_t>>(0);
   size_t immutable_aliases_=0,immutable_gpu_alias_bytes_=0,immutable_host_alias_bytes_=0;
   nb::module_ numpy_;
@@ -3153,16 +3488,17 @@ nb::dict CompiledDeviceInfo(int device){
 }
 
 void RegisterNativeCuda(nb::module_& module) {
+  module.def("layered_savings", &LayeredSavings);
   module.attr("__version__") = kComponentVersion;
   module.attr("__abi_version__") = kAbiVersion;
   for (const char* capability : {
-      "compiled_tensor_diagnostics", "compiled_general_ordinary", "compiled_immutable_aliases",
+      "compiled_tensor_diagnostics", "compiled_general_ordinary", "compiled_immutable_aliases", "compiled_shared_material_headers",
       "compiled_compact_temporal_indices", "compiled_clamped_source_tails", "compiled_compact_dft_components",
       "compiled_rectilinear", "compiled_one_field_bank", "compiled_zero_descriptors", "compiled_shard_rows",
       "generated_ordinary", "temporal_dft", "unified_temporal", "moving_key_only_observations",
       "moving_observation_row_rank", "moving_terminal_e_pruning", "moving_unified_sources",
-      "compiled_rolling_tiles", "compiled_rolling_material_trace", "compiled_rolling_volume_windows",
-      "compiled_rolling_source_bounds", "compiled_boundary_acquisition", "moving_block_uniform_e",
+      "compiled_mapped_electric_planes", "compiled_layered_rolling", "compiled_layered_depth4", "compiled_rolling_tiles", "compiled_rolling_pec", "compiled_deep_rolling", "compiled_layered_material", "compiled_rolling_material_trace", "compiled_rolling_volume_windows",
+      "compiled_rolling_source_bounds", "compiled_rolling_cpml_bounds", "compiled_boundary_acquisition", "moving_block_uniform_e",
       "dynamic_macro_pipeline", "native_lazy_mstep_scratch", "moving_noio_uniform_e",
       "moving_observer_uniform_1024", "moving_compact_observer_dispatch", "moving_compact_noio_dispatch",
       "moving_noio_axis_bundle", "moving_noio_uniform_1024", "moving_noio_uniform_isotropic_only",

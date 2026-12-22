@@ -10,6 +10,7 @@ from typing import Any, cast
 import jax.numpy as jnp
 import numpy as np
 
+from beamz._region_array import RegionArray
 from beamz.const import EPS_0, LIGHT_SPEED, MU_0
 from beamz.constitutive import _fit_shape
 from beamz.design.grid import RectilinearGrid
@@ -379,7 +380,9 @@ def _validate_plane_wave_background(source, ctx, component, index, *, active=Non
         return
 
     def selected(value):
-        value = np.asarray(value)
+        # Slice lazy Yee material before converting the active sheet to NumPy.
+        if not isinstance(value, RegionArray):
+            value = np.asarray(value)
         return np.broadcast_to(
             value if value.ndim == 0 else value[index], active.shape
         )[active]
@@ -907,9 +910,15 @@ class GaussianBeamProfile:
             offsets = component_axis_offsets_3d(component)
             x, y, z = (samples[a, offsets[a]] for a in _AXES)
             indices[component] = (z[0], y[0], x[0])
-            values = envelope([x[1], y[1], z[1]])
-            values *= amplitude * float(factor)
-            components[component] = values
+            if self.angle_theta == 0.0 and self.waist_radius == np.inf:
+                # A normally incident plane wave is constant over the aperture.
+                shape = np.broadcast_shapes(x[1].shape, y[1].shape, z[1].shape)
+                value = np.ones((), dtype=np.complex128) * (amplitude * float(factor))
+                components[component] = np.broadcast_to(value, shape)
+            else:
+                values = envelope([x[1], y[1], z[1]])
+                values *= amplitude * float(factor)
+                components[component] = values
 
         return FieldProfile3D(
             components,

@@ -361,3 +361,46 @@ def test_gaussian_point_source_respects_staggered_grid(component, is_3d):
     np.testing.assert_allclose(
         profile, np.exp(-expected / (2 * source.width**2)), rtol=4e-6
     )
+
+
+@pytest.mark.parametrize("direction", ("+x", "-x", "+y", "-y", "+z", "-z"))
+def test_uniform_aperture_matches_full_stencil_and_rejects_changed_bit(direction):
+    from beamz.devices.sources import planar_tfsf
+    from tests.utils import compiled_grid
+
+    dx = 24.2e-9
+    shape = (43, 46, 49)
+    fields = compiled_grid(
+        permittivity=np.full(shape, 2.25, np.float32),
+        conductivity=np.zeros(shape, np.float32),
+        permeability=np.ones(shape, np.float32),
+        resolution=dx,
+    )
+    fields.boundaries = []
+    beam = GaussianBeamProfile(
+        center=(23 * dx, 22 * dx, 21 * dx),
+        size=(30 * dx, 32 * dx),
+        direction=direction,
+        angle_theta=0.0,
+        angle_phi=0.35,
+        pol_angle=0.53,
+        waist_radius=np.inf,
+        waist_distance=0,
+        wavelength=660e-9,
+    )
+    profile = beam.field_profile(resolution=dx, grid_shape=shape)
+    args = dict(resolution=dx, dt=2e-17, max_shift=3)
+    reference, _ = planar_tfsf._incident_residuals(
+        profile, fields, masked_state={}, **args
+    )
+    result, context = planar_tfsf._incident_residuals(profile, fields, **args)
+    assert result
+    for a, b in zip(reference, result, strict=True):
+        assert (a.component, a.timing, a.index) == (b.component, b.timing, b.index)
+        assert a.residual.tobytes() == b.residual.tobytes()
+    local, support, _ = context
+    _, compact, _ = planar_tfsf._constant_aperture(local, support)
+    assert compact.Ex.size < support.Ex.size / 2
+    support.sig_x = support.sig_x.copy()
+    support.sig_x.flat[-1] = -0.0
+    assert planar_tfsf._constant_aperture(local, support) is None

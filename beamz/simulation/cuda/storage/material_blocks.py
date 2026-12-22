@@ -219,6 +219,15 @@ def pack_material_blocks(
             words += BLOCK_SIZE * np.count_nonzero(~uniform)
             if words + constants.size > limit:
                 return None
+    if host and words == 0 and constants.size == 1:
+        # The pool contains a single bit pattern. Reuse an immutable prefix
+        # of its constant header stream on each staggered Yee support.
+        codes = np.full((1, max(counts)), -1, np.int32)
+        codes.setflags(write=False)
+        constants.setflags(write=False)
+        return (constants.view(np.float32),) * len(arrays), tuple(
+            codes[:, :count] for count in counts
+        )
     pool = np.empty(words + constants.size, np.uint32)
     pool[: constants.size] = constants
     offset = constants.size
