@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import cache
 from math import prod
 from typing import Any
 
@@ -79,6 +80,31 @@ def _layer_changes(grid, planes, average_z, cache):
     return changes
 
 
+def _layer_reader(grid, read, average_z):
+    """Sample laterally uniform layers on one column with the same Yee averages."""
+    dictionary = plane_dictionary(grid)
+    if dictionary is None:
+        return read
+    bank, ids = dictionary
+
+    # Only immutable mapped planes qualify, with at most 128 logical layers.
+    @cache
+    def uniform(index):
+        bits = bank[index].view(np.uint32)
+        return np.all(bits == bits[0, 0])
+
+    def sample(region):
+        z = region[0]
+        # Include the lower Yee neighbor and clamp the high edge to the last cell.
+        start = min(len(ids) - 1, max(0, z.start - int(average_z)))
+        if all(uniform(i) for i in ids[start : z.stop]):
+            column = read((z, slice(0, 1), slice(0, 1)))
+            return np.broadcast_to(column, lattice._YeeWindow(region).shape)
+        return read(region)
+
+    return sample
+
+
 def sample_material(grid, component, shape):
     """Match lattice.py's axis-ordered interpolation using only local input cells."""
     if grid.ndim == 0 or (isinstance(grid, np.ndarray) and not any(grid.strides)):
@@ -143,26 +169,37 @@ def sample_material(grid, component, shape):
         return _LayeredMaterial(
             shape,
             _DTYPE,
-            read,
+            _layer_reader(grid, read, average_z),
             lambda cache: _layer_changes(grid, shape[0], average_z, cache),
         )
     return RegionArray(shape, _DTYPE, read)
 
 
-def mapped_material(shape, function, *values):
-    if all(value.ndim == 0 for value in values):
-        return np.asarray(function(*values), dtype=np.float32)
+def _broadcast_bases(values):
     if all(
         value.ndim == 0 or isinstance(value, np.ndarray) and 0 in value.strides
         for value in values
     ):
-        bases = tuple(broadcast_base(np.asarray(value)) for value in values)
+        return tuple(broadcast_base(np.asarray(value)) for value in values)
+    return None
+
+
+def mapped_material(shape, function, *values):
+    if all(value.ndim == 0 for value in values):
+        return np.asarray(function(*values), dtype=np.float32)
+    bases = _broadcast_bases(values)
+    if bases is not None:
         physical = np.broadcast_shapes(*(base.shape for base in bases))
         if _fits_tile(physical):
             return np.broadcast_to(np.asarray(function(*bases), np.float32), shape)
 
     def read(region):
-        return function(*(value[region] if value.ndim else value for value in values))
+        local = [value[region] if value.ndim else value for value in values]
+        # Keep broadcast columns compact through the pointwise coefficient math.
+        columns = _broadcast_bases(local)
+        if columns is not None:
+            return np.broadcast_to(function(*columns), lattice._YeeWindow(region).shape)
+        return function(*local)
 
     layers = [value for value in values if value.ndim]
     if layers and all(

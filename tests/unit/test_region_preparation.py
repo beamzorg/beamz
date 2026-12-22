@@ -370,3 +370,35 @@ def test_layered_material_skips_unrepeated_or_mutable_input(monkeypatch):
     assert not hasattr(sample_material(grid, "Ez", shape), "mapped_planes")
     grid.setflags(write=False)
     assert sample_material(grid, "Ez", shape).mapped_planes({}) is None
+
+
+@pytest.mark.parametrize("component", ["Ex", "Ey", "Ez"])
+def test_mapped_uniform_columns_preserve_yee_halo_and_last_edge(monkeypatch, component):
+    from beamz._plane_array import mapped_planes, plane_dictionary
+    from beamz.simulation import region_materials
+
+    native = pytest.importorskip("beamz.design.raster._native")
+    if not hasattr(native, "map_planes"):
+        pytest.skip("Plane mapping unavailable")
+    monkeypatch.setattr(region_materials, "TILE_BYTES", 1024)
+    bank = np.zeros((3, 11, 13), np.float32)
+    bank[0] = 2.5
+    bank[1, 4, 5] = 1.0
+    bank[2, 5:8, 7:10] = -0.0
+    ids = np.array([[0, 0, 1, 0, 2, 2, 0, 0]], np.int32)
+    grid = mapped_planes(bank, ids)[0]
+    if plane_dictionary(grid) is None:
+        pytest.skip("Plane mapping unavailable")
+    shape = component_shapes(grid.shape)[component]
+    actual = sample_material(grid, component, shape)
+    dense = sample_material(grid.copy(), component, shape)
+
+    def supports(sigma):
+        return sigma, *electric_coefficients(shape, sigma, np.float32(2), 1e-16)
+
+    for compact, reference in zip(supports(actual), supports(dense), strict=True):
+        assert compact[:2].strides[1:] == (0, 0)
+        for z in range(shape[0]):
+            np.testing.assert_array_equal(
+                compact[z].view("u4"), reference[z].view("u4")
+            )
