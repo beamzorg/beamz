@@ -40,6 +40,9 @@ def main():
     parser.add_argument("--parameters-npz", type=Path)
     parser.add_argument("--profile", type=Path)
     parser.add_argument("--finite-difference", action="store_true")
+    parser.add_argument(
+        "--regional", action="store_true", help="Train only the bend voxels on CUDA"
+    )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.samples < 3 or args.dx_nm <= 0:
@@ -85,11 +88,15 @@ def main():
         )
         for backend in ("cuda", "jax")
     }
+    region = namespace["design_box"]
     functions, compiled, report = {}, {}, {}
     for backend, solver in solvers.items():
+        regional = args.regional and backend == "cuda"
+        run = solver.bind_permittivity_region(region) if regional else solver
 
-        def objective(p, beta, solver=solver):
-            state = solver(permittivity(p, beta))
+        def objective(p, beta, solver=solver, run=run, regional=regional):
+            eps = permittivity(p, beta)
+            state = run(eps[region] if regional else eps)
             amplitude = project(solver.monitor_fields(state, "output"))[0, 1, 0]
             return -(jnp.abs(amplitude) ** 2) / denominator
 
@@ -203,6 +210,7 @@ def main():
         run_time_s=namespace["run_time"],
         checkpoint_interval=args.checkpoint,
         checkpoint_group_size=args.checkpoint_group_size,
+        cuda_regional=args.regional,
         execution_plans={
             name: dict(solver.execution_plan) for name, solver in solvers.items()
         },

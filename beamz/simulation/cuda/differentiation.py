@@ -22,6 +22,7 @@ from beamz.simulation.cuda.runtime import (
     _materialize_cotangents,
     _uniform_cpml_thickness,
     pack_dft_monitors,
+    record_region_steps,
     replay_source_group_steps,
     reverse_material_step,
     run_program_steps,
@@ -177,7 +178,9 @@ def _supports_native_graph(program, context, batches):
     )
 
 
-def _native_vjp(advance, observe, linear_step, material_backward, decay_replay):
+def _native_vjp(
+    advance, observe, linear_step, material_backward, decay_replay, record_region
+):
     @partial(jax.custom_vjp, nondiff_argnums=(0,))
     def native(steps, inputs):
         return advance(inputs, 1 if steps is None else steps)
@@ -186,6 +189,14 @@ def _native_vjp(advance, observe, linear_step, material_backward, decay_replay):
         values, flags = _native_primals(primals)
         columns = _Columns(tuple(jax.tree.leaves(flags)))
         if steps is not None:
+            if (
+                record_region
+                and _active_coefficients(flags[1]) == set(_E_SOURCE)
+                and not any(jax.tree.leaves(flags[2:]))
+                and _dense(values[0], values[1], _E_SOURCE)
+            ):
+                out, curls = advance(values, steps, record=True)
+                return out, (values, curls, columns)
             return advance(values, steps), (values, None, columns)
         # Keep observation arithmetic outside the opaque FFI during tape replay.
         # It is linear in accumulated DFT state; XLA can remove its unused
@@ -203,7 +214,11 @@ def _native_vjp(advance, observe, linear_step, material_backward, decay_replay):
             flags = jax.tree.structure(inputs).unflatten(columns.flags)
             material = _material_columns(inputs, flags, decay_replay)
             if material:
-                return (material_backward(inputs, cotangents, flags, steps, material),)
+                return (
+                    material_backward(
+                        inputs, cotangents, flags, steps, material, known
+                    ),
+                )
 
             def replay(*values):
                 indices = jnp.arange(steps, dtype=jnp.int32)
@@ -215,7 +230,9 @@ def _native_vjp(advance, observe, linear_step, material_backward, decay_replay):
     return native
 
 
-def build_native_step(program, context, update_kernel, split_dft, pack_dft):
+def build_native_step(
+    program, context, update_kernel, split_dft, pack_dft, region=None
+):
     """Return a differentiable native step, or None for unsupported recorders."""
     batches = compiled_source_batches(program.sources)
     if not _supports_native_graph(program, context, batches):
@@ -271,11 +288,15 @@ def build_native_step(program, context, update_kernel, split_dft, pack_dft):
             batch_dft_phases=batch_dft_phases,
         )
 
-    def native_forward(inputs, nsteps=1, *, observe=True):
+    def native_forward(inputs, nsteps=1, *, observe=True, record=False):
         state, coeffs, sources, clock = inputs
         ctx, groups = restore_context(sources)
         packed = pack_dft(state) if observe else state
-        if observe and packed_monitors is not None:
+        if record:
+            out, curls = record_region_steps(
+                packed, ctx, coeffs, groups, packed_monitors, nsteps, clock, region
+            )
+        elif observe and packed_monitors is not None:
             out = run_program_steps(
                 packed, ctx, coeffs, groups, packed_monitors, nsteps, **timing(clock)
             )
@@ -285,6 +306,8 @@ def build_native_step(program, context, update_kernel, split_dft, pack_dft):
             t=timestamp(clock, nsteps),
             current_step=state.current_step + jnp.int32(nsteps),
         )
+        if record:
+            return split_dft(out), curls
         return split_dft(out) if observe else out
 
     def linear_step(known, state, coeffs, sources, clock):
@@ -298,7 +321,7 @@ def build_native_step(program, context, update_kernel, split_dft, pack_dft):
             observation_time=timestamp(clock, 1),
         )
 
-    def material_backward(inputs, cotangents, flags, nsteps, material_columns):
+    def material_backward(inputs, cotangents, flags, nsteps, material_columns, curls):
         state, coeffs, sources, clock = inputs
         ctx, groups = restore_context(sources)
         axes = tuple(getattr(flags[1], name) for name in _E_SOURCE)
@@ -306,7 +329,10 @@ def build_native_step(program, context, update_kernel, split_dft, pack_dft):
         indices = jnp.arange(nsteps, dtype=jnp.int32)
         record_curl, old_e, tape = False, (), None
         # A fixed-coefficient Jacobian is linear and needs no trajectory.
-        if any(axes) and native_replay:
+        if curls is not None:
+            record_curl = True
+            tape = curls, (_EMPTY,) * len(state.cpml_psi_e_terms)
+        elif any(axes) and native_replay:
             record_decay = material_columns == _LOSS_COLUMNS
             record_curl = record_decay or (
                 curl_replay and _save_curl(state, coeffs, nsteps, axes)
@@ -375,6 +401,9 @@ def build_native_step(program, context, update_kernel, split_dft, pack_dft):
                 indices,
                 packed_monitors=packed_monitors,
                 saved_curl=record_curl,
+                curl_origin=region[0]
+                if region is not None and curls is not None
+                else None,
                 old_e=old_e,
                 **timing(clock),
             )
@@ -397,7 +426,12 @@ def build_native_step(program, context, update_kernel, split_dft, pack_dft):
         return jax.tree.map(_active_leaf, flags, result)
 
     native = _native_vjp(
-        native_forward, observe, linear_step, material_backward, decay_replay
+        native_forward,
+        observe,
+        linear_step,
+        material_backward,
+        decay_replay,
+        region is not None and curl_replay and compiled("region"),
     )
 
     def run(

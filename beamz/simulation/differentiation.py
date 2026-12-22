@@ -213,7 +213,7 @@ def _checkpoint_group(advance, stride):
 
 
 def _build_differentiable_scan(
-    program: CompiledProgram, checkpoint_interval, checkpoint_group_size
+    program: CompiledProgram, checkpoint_interval, checkpoint_group_size, region=None
 ):
     sizes = checkpoint_group_size
     if not isinstance(sizes, tuple):
@@ -246,7 +246,9 @@ def _build_differentiable_scan(
     if native:
         from beamz.simulation.cuda.differentiation import build_native_step
 
-        native_step = build_native_step(program, context, kernel, split, assemble)
+        native_step = build_native_step(
+            program, context, kernel, split, assemble, region
+        )
 
     def run(state, coefficients, source_amplitudes=None):
         if native:
@@ -534,6 +536,57 @@ class DifferentiableSimulation:
     def _advance(self, permittivity, conductivity, state, source_amplitudes):
         coefficients = self.coefficients(permittivity, conductivity=conductivity)
         return self.run_coefficients(state, coefficients, source_amplitudes)
+
+    def bind_permittivity_region(self, region):
+        """Return a run function accepting only a trainable (z, y, x) voxel box.
+
+        Pass three unit-stride slices, then call the result with a permittivity
+        array of that shape. Other cells keep their original permittivity.
+        For lossless CUDA runs with fixed sources and clock, the forward pass
+        can save local curls including the Yee interpolation halo. Storage grows
+        with box volume and steps. Use checkpoint groups to limit this history.
+        """
+        program = self.program
+        if not program.config.is_3d or program.sharding.layout.enabled:
+            raise ValueError("A permittivity region requires a single 3D grid")
+        if program.grid.material_grid.uses_direct_yee_materials:
+            raise ValueError("A permittivity region requires cell-centered materials")
+        base = self._cells(program.grid.material_grid.permittivity)
+        if (
+            not isinstance(region, tuple)
+            or len(region) != 3
+            or not all(isinstance(s, slice) and s.step in (None, 1) for s in region)
+        ):
+            raise ValueError("Expected three unit-stride slices in (z, y, x) order")
+        bounds = tuple(s.indices(n) for s, n in zip(region, base.shape, strict=True))
+        origin = tuple(lo for lo, _, _ in bounds)
+        shape = tuple(hi - lo for lo, hi, _ in bounds)
+        if min(shape) <= 0:
+            raise ValueError("The permittivity region must be nonempty")
+        # Cell-to-E interpolation uses the upper node on each transverse axis.
+        shapes = tuple(
+            tuple(n + (i != axis) for i, n in enumerate(shape)) for axis in (2, 1, 0)
+        )
+        plan = self.execution_plan
+        run, _ = _build_differentiable_scan(
+            program,
+            plan["checkpoint_interval"],
+            plan["checkpoint_group_size"],
+            (origin, shapes),
+        )
+
+        def advance(values, *, state=None, source_amplitudes=None):
+            cells = _as_material(values)
+            if cells.shape != shape:
+                raise ValueError(f"Expected regional permittivity shape {shape}")
+            epsilon = base.at[region].set(cells)
+            return run(
+                self.initial_state if state is None else state,
+                self.coefficients(epsilon),
+                source_amplitudes,
+            )
+
+        return jax.jit(advance)
 
     def _monitor(self, monitor):
         key = "name" if isinstance(monitor, str) else "monitor_index"

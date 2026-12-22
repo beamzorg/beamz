@@ -220,7 +220,7 @@ inline bool BeamzHasPackedTables(const BeamzLaunch &launch) {
 
 cudaError_t BeamzEnqueueElectricCurl(cudaStream_t stream, const BeamzLaunch& launch,
                                    const BeamzBuffer* curls, const BeamzBuffer* old_e,
-                                   bool last_step);
+                                   bool last_step, const BeamzCurlRegion& region);
 
 cudaError_t BeamzEnqueueMstepCore(cudaStream_t stream, const BeamzLaunch &h,
                                   const BeamzLaunch &e,

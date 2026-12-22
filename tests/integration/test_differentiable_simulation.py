@@ -485,3 +485,23 @@ def test_differentiable_clock_uses_initial_origin_without_accumulated_drift():
     expected = initial_time + jnp.float32(solver.program.config.num_steps) * dt
     np.testing.assert_array_equal(value, expected)
     np.testing.assert_array_equal(gradient, jnp.float32(1.0))
+
+
+def test_bound_permittivity_region_preserves_fixed_cells_and_edge_gradients():
+    sim, epsilon = make_simulation(cpml=True)
+    solver = sim.differentiable(backend="jax", checkpoint_interval=3)
+    state = seeded_state(solver)
+    region = (slice(1, 5), slice(-4, None), slice(0, 3))
+    run = solver.bind_permittivity_region(region)
+    values = epsilon[region] * 1.1
+    actual = jax.value_and_grad(lambda v: field_loss(run(v, state=state)))(values)
+    expected = jax.value_and_grad(lambda v: field_loss(solver(v, state=state)))(
+        jnp.asarray(epsilon).at[region].set(values)
+    )
+    np.testing.assert_allclose(actual[0], expected[0])
+    np.testing.assert_allclose(actual[1], expected[1][region], rtol=2e-5, atol=1e-8)
+    with pytest.raises(ValueError, match="shape"):
+        run(epsilon)
+    for bad in ((slice(0, 0),) * 3, (slice(None, None, 2),) * 3, (slice(None),)):
+        with pytest.raises(ValueError):
+            solver.bind_permittivity_region(bad)

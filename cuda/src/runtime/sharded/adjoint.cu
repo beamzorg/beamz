@@ -56,6 +56,7 @@ struct MaterialAdjoint {
   int metallic_edges;
   int psi_bank_stride[6];
   const int *reverse_iteration;
+  BeamzCurlRegion region;
 };
 
 // This material-only path has no PEC masks or warp reductions, so a warp
@@ -108,6 +109,7 @@ Data PrepareAdjoint(const BeamzAdjointLaunch &launch, const BeamzBuffer *curls,
       result.profile_gradient[index] = gradient(13 + index, true);
   }
   result.metallic_edges = phase.metallic_edges;
+  result.region = launch.curl_region;
   result.metadata = static_cast<const int *>(phase.inputs[12].data);
   result.uniform_cpml_thickness = phase.uniform_cpml_thickness;
   result.reverse_iteration =
@@ -367,6 +369,13 @@ __device__ __forceinline__ void TransposeComponent(const Data &data, const int *
     Accumulate(gradient, point, sign * (first - second) * incoming + 0.0f,
                data.dense_material[Component], data.accumulate_material);
   } else if constexpr (Phase == 1) {
+    if constexpr (SavedCurl) {
+      if (data.region.origin) {
+        const int slot = data.region.Index(Component, point[0], point[1], point[2]);
+        if (slot >= 0) gradient.data[Index(gradient, point)] += data.curl[Component].data[slot] * incoming;
+        return;
+      }
+    }
     const float curl = SavedCurl ? Read(data.curl[Component], point) : first - second;
     gradient.data[Index(gradient, point)] += curl * incoming;
     if constexpr (SavedCurl) {
@@ -402,16 +411,20 @@ cudaError_t DispatchAdjoint(cudaStream_t stream, const BeamzLaunch& phase, dim3 
         !phase.metallic_edges) {
       const auto shape = Geometry(phase.inputs, 6);
       const int64_t cells = int64_t(shape.max_y) * shape.max_x;
-      // Pack rows when padding wastes at least 1/8 of the lanes. For wide,
-      // well-filled rows the original kernel performs better on dense media.
+      // Pack heavily padded rows. Use larger four-row blocks for wide grids
+      // without changing the y extent of the launch.
       const bool pack = cells <= INT32_MAX && shape.max_x <= 28 * int(blocks.x);
-      if (pack || shape.max_x <= 128) {
+      const bool wide = shape.max_x >= 256;
+      if (pack || shape.max_x <= 128 || wide) {
         OpenAdjoint open{data, {}, 0};
         if (pack) {
           open.nx = MakeMstepDivisor(shape.max_x);
           open.plane = static_cast<unsigned>(cells);
           threads = dim3(128);
           blocks = dim3((open.plane + 127) / 128, 1, shape.max_z);
+        } else if (wide) {
+          threads = dim3(128, 4);
+          blocks = shape.Blocks(128, 4, 1);
         }
         PhaseAdjoint<Phase, 0, true, true, SavedCurl>
             <<<blocks, threads, 0, stream>>>(open, phase.inv_resolution);

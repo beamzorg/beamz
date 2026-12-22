@@ -290,6 +290,7 @@ struct CurlTape {
   float* curl[3];
   float* old_e[3];
   bool last_step;
+  BeamzCurlRegion region;
 };
 
 // One policy applies to all three components. The destination itself selects
@@ -343,7 +344,9 @@ struct YeeUpdate {
     }
     if constexpr (RecordCurl) {
       const int linear = LogicalIndex(output, z, y, x);
-      capture.curl[Component][linear] = curl;
+      const int slot = capture.region.origin
+          ? capture.region.Index(Component, z, y, x) : linear;
+      if (slot >= 0) capture.curl[Component][slot] = curl;
       if (capture.old_e[Component])
         capture.old_e[Component][linear] =
             static_cast<const float*>(input.data)[linear];
@@ -747,14 +750,14 @@ int BeamzLaunchStreamed(void* raw_stream, const BeamzLaunch& launch) {
 
 cudaError_t BeamzEnqueueElectricCurl(cudaStream_t stream, const BeamzLaunch& launch,
                                      const BeamzBuffer* curls, const BeamzBuffer* old_e,
-                                     bool last_step) {
+                                     bool last_step, const BeamzCurlRegion& region) {
   const dim3 threads(kTileX, kTileY, 1);
   const dim3 blocks = Geometry(launch.outputs).Blocks(kTileX, kTileY, 1);
   auto pointer = [](const BeamzBuffer* fields, int component) {
     return fields ? static_cast<float*>(fields[component].data) : nullptr;
   };
   const CurlTape tape{{pointer(curls, 0), pointer(curls, 1), pointer(curls, 2)},
-                      {pointer(old_e, 0), pointer(old_e, 1), pointer(old_e, 2)}, last_step};
+                      {pointer(old_e, 0), pointer(old_e, 1), pointer(old_e, 2)}, last_step, region};
   WithUpdate<1, false>(launch, [&](auto update) {
     UpdateFusedComponents<decltype(update)><<<blocks, threads, 0, stream>>>(
         StreamedYeePhase(launch), tape);
