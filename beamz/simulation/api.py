@@ -665,13 +665,20 @@ class Simulation:
             if f.name not in derived
         }
 
+    def _comparison_key(self):
+        # MaterialGrid hashes metadata and checks the full snapshot on collision.
+        # Keep canonical_spec intact for content-based checkpoint fingerprints.
+        values = self._spec_values()
+        material = values.pop("material_grid")
+        return cache_token(tuple(values.values())), material
+
     def __eq__(self, other):
         if not isinstance(other, Simulation):
             return NotImplemented
-        return cache_token(self.canonical_spec()) == cache_token(other.canonical_spec())
+        return self is other or self._comparison_key() == other._comparison_key()
 
     def __hash__(self):
-        return hash(cache_token(self.canonical_spec()))
+        return hash(self._comparison_key())
 
     def updated_copy(self, **changes):
         """Return a validated simulation with selected fields replaced.

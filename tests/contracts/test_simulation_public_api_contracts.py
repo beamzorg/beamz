@@ -279,3 +279,22 @@ def test_matching_material_metadata_keeps_content_dedup_and_distinction(
     assert hash(grids[0]) == hash(grids[1]) == hash(grids[2])
     assert programs[0] is programs[2]
     assert programs[0] is not programs[1]
+
+
+def test_simulation_lookup_defers_material_fingerprint_until_collision():
+    from weakref import WeakKeyDictionary
+
+    def scene(value):
+        shape = (8, 9)
+        grid = design.MaterialGrid(np.full(shape, value), 0.0, 1.0, 1e-7, shape)
+        return simulation.Simulation(material_grid=grid, time=np.arange(3) * 1e-17)
+
+    first, equal, changed = (scene(value) for value in (1.0, 1.0, 2.0))
+    owners = WeakKeyDictionary({first: "original"})
+    assert owners[first] == "original"
+    assert first.material_grid._cache_spec is None
+    assert hash(first) == hash(equal) == hash(changed)
+    assert owners[equal] == "original"
+    assert changed not in owners
+    assert cache_token(first) == cache_token(equal)
+    assert cache_token(first) != cache_token(changed)
