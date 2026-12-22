@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <type_traits>
 #include "abi_layout.h"
 #include "kernels.h"
 #include "launch.h"
@@ -26,24 +27,26 @@ struct Parameters {
  static constexpr float h_source = 0.f;
  static constexpr int material_layout = 2;
 };
-template<int Layout, bool Bulk, bool Separate, bool Variable>
+constexpr int kRows = 32;
+enum Region { Interior, Absorber, Wall };
+template<int Layout, Region Part, bool Separate, bool Variable>
 struct Environment : trace_native::CompiledCell<Parameters, KernelFacts<Layout, false>,
-                                                 Bulk, !Bulk, 7, Variable> {
+                                                 Part != Wall, Part != Interior, 7, Variable> {
   __device__ float Finish(int field, int version, int z, int y, int x, float value) const {
     if constexpr (Separate) return value;
     return trace_native::CompiledCell<Parameters, KernelFacts<Layout, false>,
-        Bulk, !Bulk, 7, Variable>::Finish(field, version, z, y, x, value);
+        Part != Wall, Part != Interior, 7, Variable>::Finish(field, version, z, y, x, value);
   }
 };
 
-template <int Phase, int Layout, bool Bulk, int C, bool Separate, bool Variable>
+template <int Phase, int Layout, Region Part, int C, bool Separate, bool Variable>
 __device__ __forceinline__ float Compute(const Parameters& p, int z, int y, int x) {
-  Environment<Layout, Bulk, Separate, Variable> env{p};
+  Environment<Layout, Part, Separate, Variable> env{p};
   const auto read = [&] __device__(int field, int, int dz, int dy, int dx) {
     const auto& f = Phase == 1 && field < 3 ? FinalField(p, field) : InitialField(p, field);
     // PrepareGrid proves that H reads are in bounds. Backward E differences
     // can cross a wall only on the axis transverse to both curl components.
-    if constexpr (Phase == 1 && !Bulk) {
+    if constexpr (Phase == 1 && Part == Wall) {
       if (field < 3) {
         const int axis = C + field - 1;  // XYZ components, ZYX storage
         const int coord = axis == 0 ? z + dz : axis == 1 ? y + dy : x + dx;
@@ -63,27 +66,41 @@ template <int Phase, int Layout, bool Separate, bool Variable>
 __global__ __launch_bounds__(256) void OrdinaryPhase(const __grid_constant__ Parameters p) {
   const int nx = p.physical_n[2] + 1, ny = p.physical_n[1] + 1, nz = p.physical_n[0] + 1;
   const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= unsigned(nx * ny * nz)) return;
-  const int z = MstepQuotient(i, p.index_decode.plane), r = int(i) - z * nx * ny;
-  const int y = MstepQuotient(uint32_t(r), p.index_decode.x), x = r - y * nx;
+  // Wide planes are visited in strips through Z to reuse neighboring fields in L2.
+  const bool strip = Layout == 2 && gridDim.y > 1;
+  if (i >= unsigned(strip ? nx * kRows : nx * ny * nz)) return;
+  const int z = strip ? blockIdx.y : MstepQuotient(i, p.index_decode.plane);
+  const int r = strip ? int(i) : int(i) - z * nx * ny;
+  const int row = MstepQuotient(uint32_t(r), p.index_decode.x), x = r - row * nx;
+  const int y = strip ? blockIdx.z * kRows + row : row;
+  if (strip && y >= ny) return;
   const auto* psi = p.phase[Phase].psi;
   const int wx = Variable ? psi[3].low : 12, wy = Variable ? psi[0].low : 12, wz = Variable ? psi[1].low : 12;
-  if (x >= wx && x < nx - wx - 1 && y >= wy && y < ny - wy - 1 && z >= wz && z < nz - wz - 1) {
-    const float f0 = Compute<Phase, Layout, true, 0, Separate, Variable>(p, z, y, x);
-    const float f1 = Compute<Phase, Layout, true, 1, Separate, Variable>(p, z, y, x);
-    const float f2 = Compute<Phase, Layout, true, 2, Separate, Variable>(p, z, y, x);
+  bool bulk = x >= wx && x < nx - wx - 1 && y >= wy && y < ny - wy - 1 && z >= wz && z < nz - wz - 1;
+  // A warp that crosses into CPML can still skip all wall guards if
+  // every stencil is in bounds. Mixed warps use the more general path.
+  const auto update = [&] __device__(auto region) {
+    constexpr Region part = decltype(region)::value;
+    const float f0 = Compute<Phase, Layout, part, 0, Separate, Variable>(p, z, y, x);
+    const float f1 = Compute<Phase, Layout, part, 1, Separate, Variable>(p, z, y, x);
+    const float f2 = Compute<Phase, Layout, part, 2, Separate, Variable>(p, z, y, x);
     Store<Phase, 0>(p, z, y, x, f0);
     Store<Phase, 1>(p, z, y, x, f1);
     Store<Phase, 2>(p, z, y, x, f2);
-  } else {
-    Environment<Layout, false, Separate, Variable> env{p};
-    if (env.Valid(Phase * 3, z, y, x))
-      Store<Phase, 0>(p, z, y, x, Compute<Phase, Layout, false, 0, Separate, Variable>(p, z, y, x));
-    if (env.Valid(Phase * 3 + 1, z, y, x))
-      Store<Phase, 1>(p, z, y, x, Compute<Phase, Layout, false, 1, Separate, Variable>(p, z, y, x));
-    if (env.Valid(Phase * 3 + 2, z, y, x))
-      Store<Phase, 2>(p, z, y, x, Compute<Phase, Layout, false, 2, Separate, Variable>(p, z, y, x));
+  };
+  if constexpr (Separate) bulk = __all_sync(__activemask(), bulk);
+  if (bulk) return update(std::integral_constant<Region, Interior>{});
+  if constexpr (Separate) {
+    const bool safe = x > 0 && x < nx - 1 && y > 0 && y < ny - 1 && z > 0 && z < nz - 1;
+    if (__all_sync(__activemask(), safe)) return update(std::integral_constant<Region, Absorber>{});
   }
+  Environment<Layout, Wall, Separate, Variable> env{p};
+  if (env.Valid(Phase * 3, z, y, x))
+    Store<Phase, 0>(p, z, y, x, Compute<Phase, Layout, Wall, 0, Separate, Variable>(p, z, y, x));
+  if (env.Valid(Phase * 3 + 1, z, y, x))
+    Store<Phase, 1>(p, z, y, x, Compute<Phase, Layout, Wall, 1, Separate, Variable>(p, z, y, x));
+  if (env.Valid(Phase * 3 + 2, z, y, x))
+    Store<Phase, 2>(p, z, y, x, Compute<Phase, Layout, Wall, 2, Separate, Variable>(p, z, y, x));
 }
 inline bool PrepareOrdinary(const BeamzProgramLaunch&program,int step,Parameters*out,int*layout,
                             bool replay=false, const int32_t* h_terms=nullptr, const int32_t* e_terms=nullptr){
@@ -137,15 +154,20 @@ inline cudaError_t EnqueueOrdinary(cudaStream_t stream,const Parameters&p,
    return effects?effects->enqueue(stream,program,stage,step,effects->context):cudaSuccess;
  };
  auto status=effect(0);if(status!=cudaSuccess)return status;
- const int cells=(p.physical_n[0]+1)*(p.physical_n[1]+1)*(p.physical_n[2]+1),blocks=(cells+256-1)/256;
- OrdinaryPhase<0,Layout,Separate,Variable><<<blocks,256,0,stream>>>(p);
+ const int nx = p.physical_n[2] + 1, ny = p.physical_n[1] + 1, nz = p.physical_n[0] + 1;
+ const bool strips = Layout == 2 && p.phase[0].metric_kind == 2 && nx * ny >= 128 * 1024 &&
+                     ny >= kRows && nz <= 65535 && ny <= kRows * 65535;
+ constexpr int threads = 256;
+ const dim3 blocks = strips ? dim3((nx * kRows - 1) / threads + 1, nz, (ny - 1) / kRows + 1)
+                            : dim3((nx * ny * nz - 1) / threads + 1);
+ OrdinaryPhase<0,Layout,Separate,Variable><<<blocks,threads,0,stream>>>(p);
  status=cudaGetLastError();if(status!=cudaSuccess)return status;
  if constexpr (Separate) {
    status=BeamzEnqueueSourcePhase(stream,program.h_ab,program.e_ab,program.source_groups,9,1,step);
    if(status!=cudaSuccess)return status;
  }
  status=effect(1);if(status!=cudaSuccess||magnetic_only)return status;
- OrdinaryPhase<1,Layout,Separate,Variable><<<blocks,256,0,stream>>>(p);
+ OrdinaryPhase<1,Layout,Separate,Variable><<<blocks,threads,0,stream>>>(p);
  status=cudaGetLastError();if(status!=cudaSuccess)return status;
  if constexpr (Separate) {
    status=BeamzEnqueueSourcePhase(stream,program.h_ab,program.e_ab,program.source_groups,9,2,step);

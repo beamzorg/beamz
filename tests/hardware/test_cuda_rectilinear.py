@@ -23,7 +23,8 @@ def test_rectilinear_fields_history_and_dft(pml, lossy):
     if not getattr(module, "compiled_affine_dft", False):
         pytest.skip("requires native plane interpolation")
     dx = 40e-9
-    shape = (51, 65, 67)
+    # Exercise a partial final strip for both PEC and variable-width CPML.
+    shape = (51, 259, 505) if pml in (0, 9) else (51, 65, 67)
     z, y, x = [np.arange(n + 1) * dx for n in shape]
     z[20:30] += dx * 0.1
 
@@ -89,6 +90,7 @@ def test_rectilinear_fields_history_and_dft(pml, lossy):
         )
         for value in seed[:-3]:
             value.flat[0] = 0.125
+            value.flat[-1] = -0.25
             value.flat[value.size // 2] = -0.5
         session.native.restore_state(seed, 0.0, 0, 0)
         session.native.run_schedule([17, 31])
