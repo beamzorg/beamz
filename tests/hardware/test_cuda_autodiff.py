@@ -229,7 +229,8 @@ def test_cuda_material_gradient_matches_finite_difference():
     np.testing.assert_allclose(jnp.vdot(gradient, direction), fd, rtol=0.02, atol=2e-6)
 
 
-def test_cuda_trainable_cpml12_checkpoints_match_live_jax_objective():
+@pytest.mark.parametrize("stride,group_size", [(5, 1), (2, 2)])
+def test_cuda_trainable_cpml12_checkpoints_match_live_jax_objective(stride, group_size):
     """Exercise dense traced coefficients, disjoint replay banks and DFT windows."""
     import beamz as bz
     from beamz.design import MaterialGrid
@@ -269,7 +270,7 @@ def test_cuda_trainable_cpml12_checkpoints_match_live_jax_objective():
     )
 
     outcomes = []
-    for backend, interval in (("jax", 0), ("cuda", 5)):
+    for backend, interval in (("jax", 0), ("cuda", stride)):
         program = simulation.compile(num_steps=12, backend=backend)
         monitor = replace(
             program.monitors[0],
@@ -279,7 +280,11 @@ def test_cuda_trainable_cpml12_checkpoints_match_live_jax_objective():
             dft_record_interval=2,
         )
         program = replace(program, monitors=(monitor,))
-        solver = DifferentiableSimulation(program, checkpoint_interval=interval)
+        solver = DifferentiableSimulation(
+            program,
+            checkpoint_interval=interval,
+            checkpoint_group_size=group_size if interval else 1,
+        )
         state = seeded_state(solver)._replace(
             t=jnp.float32(dt), current_step=jnp.int32(1)
         )
@@ -396,8 +401,12 @@ def test_cuda_cpml_coefficient_and_metric_vjps_match_jax(phase, metric_kind):
 def test_cuda_checkpointing_reduces_compiled_gradient_workspace():
     sim, epsilon = make_simulation(timesteps=65)
     workspace = []
-    for interval in (0, 8):
-        solver = sim.differentiable(backend="cuda", checkpoint_interval=interval)
+    for interval, group_size in ((0, 1), (8, 1), (2, 1), (2, 6)):
+        solver = sim.differentiable(
+            backend="cuda",
+            checkpoint_interval=interval,
+            checkpoint_group_size=group_size,
+        )
         state = seeded_state(solver)
         objective = jax.jit(
             jax.value_and_grad(
@@ -409,6 +418,7 @@ def test_cuda_checkpointing_reduces_compiled_gradient_workspace():
         analysis = objective.lower(epsilon).compile().memory_analysis()
         workspace.append(analysis.temp_size_in_bytes)
     assert workspace[1] < 0.8 * workspace[0]
+    assert workspace[3] < 0.8 * workspace[2]
 
 
 @pytest.mark.parametrize("phase", ["h", "e"])

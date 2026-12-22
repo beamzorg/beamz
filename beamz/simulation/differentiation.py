@@ -70,13 +70,16 @@ def _step_index(value, minimum, error):
     return steps
 
 
-def _checkpoint_interval(value, program):
+def _checkpoint_interval(value, program, group_size=1):
     steps = program.config.num_steps
     if value is not None:
         error = "checkpoint_interval must be an integer >= 0 or None"
         return min(_step_index(value, 0, error), steps)
     if program.config.backend == "jax":
-        return max(1, math.isqrt(steps))
+        single = math.isqrt(steps)
+        return (
+            single if single * group_size >= steps else math.isqrt(steps // group_size)
+        )
     # The material VJP replays H and electric CPML history. A boundary
     # checkpoint keeps both field phases and both sets of CPML memories.
     cpml = program.boundary.cpml
@@ -91,7 +94,12 @@ def _checkpoint_interval(value, program):
     boundary = replay + size("E", cpml.h_terms)
 
     def storage(interval):
-        return ((steps + interval - 1) // interval) * boundary + interval * replay
+        # Only one group of inner checkpoints is live during the reverse
+        # sweep, in addition to the retained group boundaries.
+        chunks = (steps + interval - 1) // interval
+        if group_size > 1 and chunks > group_size:
+            chunks = (chunks + group_size - 1) // group_size + group_size
+        return chunks * boundary + interval * replay
 
     return min(range(1, min(steps, CUDA_GRAPH_MAX_STEPS) + 1), key=storage)
 
@@ -109,21 +117,27 @@ def _segmented_scan(steps, interval, build):
     return run
 
 
-def build_differentiable_scan(program: CompiledProgram, *, checkpoint_interval=None):
+def build_differentiable_scan(
+    program: CompiledProgram, *, checkpoint_interval=None, checkpoint_group_size=1
+):
     """Return ``run(state, coefficients, source_amplitudes=None)`` for ``jax.grad``.
 
     ``None`` balances the saved boundaries and replay tape for native CUDA,
-    or selects approximately sqrt(T) steps for JAX. Zero disables
+    or selects approximately sqrt(T / group size) steps for JAX. Zero disables
     rematerialization for small reference problems. Every chunk follows the same
     discrete transition as ordinary execution, including sources and monitors.
     CUDA uses float32 native timestep graphs where source/monitor plans permit,
     with out-of-place phase calls as the fallback and native first-order VJPs.
     Material-codebook compression is bypassed for trainable coefficients.
+    With checkpoint_group_size > 1, rematerialize groups of intervals on
+    device to reduce the number of simultaneously retained boundaries.
     """
-    return _build_differentiable_scan(program, checkpoint_interval)[0]
+    return _build_differentiable_scan(
+        program, checkpoint_interval, checkpoint_group_size
+    )[0]
 
 
-def _scan_config(program, checkpoint_interval):
+def _scan_config(program, checkpoint_interval, group_size):
     cfg = program.config
     cuda = cfg.backend != "jax"
     dispersion = program.dispersion
@@ -140,7 +154,7 @@ def _scan_config(program, checkpoint_interval):
         )
     if cfg.num_steps < 1:
         raise ValueError("Differentiable execution requires at least one timestep")
-    interval = _checkpoint_interval(checkpoint_interval, program)
+    interval = _checkpoint_interval(checkpoint_interval, program, group_size)
     if dispersion is not None and (dispersion.regions or dispersion.interfaces):
         raise ValueError(
             "Differentiable material binding requires nondispersive materials"
@@ -177,8 +191,17 @@ def _state_layout(program, state, *, assemble=False):
     )
 
 
-def _build_differentiable_scan(program: CompiledProgram, checkpoint_interval):
-    cfg, interval = _scan_config(program, checkpoint_interval)
+def _build_differentiable_scan(
+    program: CompiledProgram, checkpoint_interval, checkpoint_group_size
+):
+    group_size = _step_index(
+        checkpoint_group_size, 1, "checkpoint_group_size must be a positive integer"
+    )
+    cfg, interval = _scan_config(program, checkpoint_interval, group_size)
+    if interval * group_size >= cfg.num_steps:
+        group_size = 1
+    if group_size > 1 and not interval:
+        raise ValueError("checkpoint_group_size > 1 requires checkpointing")
     layout = program.sharding.layout
     distributed = layout.enabled
     native = cfg.backend != "jax" and not distributed
@@ -237,16 +260,43 @@ def _build_differentiable_scan(program: CompiledProgram, checkpoint_interval):
         if interval and native_step is None:
             advance = jax.checkpoint(advance, static_argnums=(1,), prevent_cse=False)
         stride = interval or (1 if native_step is not None else cfg.num_steps)
-        return assemble(execute._bounded_steps(state, cfg.num_steps, stride, advance))
+        if group_size == 1:
+            return assemble(
+                execute._bounded_steps(state, cfg.num_steps, stride, advance)
+            )
 
-    return jax.jit(run), _execution_plan(cfg, interval, distributed, native_step)
+        # Keep a single observation clock across both loops. Restarting it
+        # at a group boundary changes FP32 DFT phases and window selection.
+        def group(carry, count, start):
+            def chunk(state, length, offset):
+                return advance(state, length, start + offset)
+
+            # Expose the last chunk so JAX can drop its unused forward
+            # output when reconstructing the inner boundary states.
+            prefix = ((count - 1) // stride) * stride
+            if prefix:
+                carry = execute._bounded_steps(carry, prefix, stride, chunk)
+            return chunk(carry, count - prefix, jnp.int32(prefix))
+
+        replay = jax.checkpoint(group, static_argnums=(1,), prevent_cse=False)
+        # The final group is already live when the reverse sweep starts.
+        # Save its inner boundaries directly to avoid replaying it twice.
+        span = stride * group_size
+        start = ((cfg.num_steps - 1) // span) * span
+        state = execute._bounded_steps(state, start, span, replay)
+        return assemble(group(state, cfg.num_steps - start, jnp.int32(start)))
+
+    return jax.jit(run), _execution_plan(
+        cfg, interval, distributed, native_step, group_size
+    )
 
 
-def _execution_plan(cfg, interval, distributed, native_step):
+def _execution_plan(cfg, interval, distributed, native_step, group_size):
     plan = {
         "backend": cfg.backend,
         "metric": cfg.metric_kind,
         "checkpoint_interval": interval,
+        "checkpoint_group_size": group_size,
     }
     if distributed or cfg.backend == "jax":
         plan.update(
@@ -307,7 +357,14 @@ class DifferentiableSimulation:
     grid, source profiles, and monitor definitions remain fixed.
     """
 
-    def __init__(self, program: CompiledProgram, *, t0=0.0, checkpoint_interval=None):
+    def __init__(
+        self,
+        program: CompiledProgram,
+        *,
+        t0=0.0,
+        checkpoint_interval=None,
+        checkpoint_group_size=1,
+    ):
         self.program = program
         self._fixed_lossless_e = tuple(
             program.sharding.layout.enabled
@@ -315,7 +372,7 @@ class DifferentiableSimulation:
             for axis in "xyz"
         )
         self.run_coefficients, self._execution_plan = _build_differentiable_scan(
-            program, checkpoint_interval
+            program, checkpoint_interval, checkpoint_group_size
         )
         self.initial_state = _initial_state(program, t0)
         self._run = jax.jit(self._advance)
