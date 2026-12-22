@@ -229,7 +229,7 @@ def test_cuda_material_gradient_matches_finite_difference():
     np.testing.assert_allclose(jnp.vdot(gradient, direction), fd, rtol=0.02, atol=2e-6)
 
 
-@pytest.mark.parametrize("stride,group_size", [(5, 1), (2, 2)])
+@pytest.mark.parametrize("stride,group_size", [(5, 1), (2, 2), (2, (2, 2))])
 def test_cuda_trainable_cpml12_checkpoints_match_live_jax_objective(stride, group_size):
     """Exercise dense traced coefficients, disjoint replay banks and DFT windows."""
     import beamz as bz

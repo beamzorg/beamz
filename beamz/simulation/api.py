@@ -1112,11 +1112,12 @@ class Simulation:
             Steps per checkpoint. None balances boundary and replay storage
             for CUDA and selects about sqrt(T / group size) for JAX. Zero
             disables chunking and requires a group size of one.
-        checkpoint_group_size : int, default 1
+        checkpoint_group_size : int or tuple of int, default 1
             Intervals per group. Larger values trade extra forward work for
             fewer stored field and CPML states during backpropagation. With
             a fixed interval, try the square root of the interval count.
-            A single group spanning the run uses ordinary checkpointing.
+            For tighter budgets, (6, 6) groups six intervals together and
+            then six such groups. Levels spanning the whole run are skipped.
         sharding : ShardingConfig or compatible value, optional
             Single-host spatial partitioning for FP32, lossless scalar 3D grids.
             Place spatial inputs with ``solver.prepare_permittivity`` before AD.

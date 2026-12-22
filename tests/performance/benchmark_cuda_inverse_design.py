@@ -30,7 +30,12 @@ def main():
         default=32,
         help="Steps per checkpoint or 'auto' for backend-specific spacing",
     )
-    parser.add_argument("--checkpoint-group-size", type=int, default=1)
+    parser.add_argument(
+        "--checkpoint-group-size",
+        type=lambda s: tuple(map(int, s.split(","))) if "," in s else int(s),
+        default=1,
+        help="Intervals per group, innermost first (e.g. 10 or 6,6)",
+    )
     parser.add_argument("--beta", type=float, default=2.0)
     parser.add_argument("--parameters-npz", type=Path)
     parser.add_argument("--profile", type=Path)

@@ -279,7 +279,8 @@ def test_checkpointing_preserves_values_and_gradients(interval):
         np.testing.assert_allclose(a, e, rtol=2e-5, atol=2e-7)
 
 
-def test_grouped_checkpoint_replay_preserves_source_and_material_gradients():
+@pytest.mark.parametrize("sizes", [2, (2, 2)])
+def test_grouped_checkpoint_replay_preserves_source_and_material_gradients(sizes):
     sim, epsilon = make_simulation(cpml=True, sources=True, monitors=True, timesteps=17)
     amplitude = jnp.array([0.75], dtype=jnp.float32)
 
@@ -296,13 +297,15 @@ def test_grouped_checkpoint_replay_preserves_source_and_material_gradients():
         return jax.value_and_grad(loss, argnums=(0, 1))(epsilon, amplitude)
 
     expected = evaluate(1)
-    actual = evaluate(2)
+    actual = evaluate(sizes)
     for a, e in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
         assert jnp.linalg.norm(e) > 0
         np.testing.assert_allclose(a, e, rtol=2e-5, atol=2e-7)
 
 
-@pytest.mark.parametrize("interval,group_size", [(0, 2), (3, 0), (3, True), (3, 1.5)])
+@pytest.mark.parametrize(
+    "interval,group_size", [(0, 2), (3, 0), (3, True), (3, 1.5), (3, ()), (3, (2, 0))]
+)
 def test_invalid_checkpoint_group_is_rejected(interval, group_size):
     sim, _ = make_simulation()
     with pytest.raises(ValueError, match="checkpoint_group_size"):
@@ -323,6 +326,7 @@ def test_automatic_checkpoint_spacing_accounts_for_grouping():
 
     assert plan(1)["checkpoint_interval"] == 16
     assert plan(4)["checkpoint_interval"] == 8
+    assert plan((4, 4))["checkpoint_interval"] == 4
     assert plan(16)["checkpoint_group_size"] == 1
     assert plan(16)["checkpoint_interval"] == 16
 

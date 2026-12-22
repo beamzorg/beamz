@@ -70,16 +70,18 @@ def _step_index(value, minimum, error):
     return steps
 
 
-def _checkpoint_interval(value, program, group_size=1):
+def _checkpoint_interval(value, program, groups=()):
     steps = program.config.num_steps
     if value is not None:
         error = "checkpoint_interval must be an integer >= 0 or None"
         return min(_step_index(value, 0, error), steps)
     if program.config.backend == "jax":
-        single = math.isqrt(steps)
-        return (
-            single if single * group_size >= steps else math.isqrt(steps // group_size)
-        )
+        chunks = steps
+        for width in groups:
+            if math.isqrt(chunks) * width >= chunks:
+                break
+            chunks //= width
+        return math.isqrt(chunks)
     # The material VJP replays H and electric CPML history. A boundary
     # checkpoint keeps both field phases and both sets of CPML memories.
     cpml = program.boundary.cpml
@@ -94,12 +96,15 @@ def _checkpoint_interval(value, program, group_size=1):
     boundary = replay + size("E", cpml.h_terms)
 
     def storage(interval):
-        # Only one group of inner checkpoints is live during the reverse
-        # sweep, in addition to the retained group boundaries.
+        # Only one group per level is live alongside the outer boundaries.
         chunks = (steps + interval - 1) // interval
-        if group_size > 1 and chunks > group_size:
-            chunks = (chunks + group_size - 1) // group_size + group_size
-        return chunks * boundary + interval * replay
+        live = 0
+        for width in groups:
+            if chunks <= width:
+                break
+            live += width
+            chunks = (chunks + width - 1) // width
+        return (live + chunks) * boundary + interval * replay
 
     return min(range(1, min(steps, CUDA_GRAPH_MAX_STEPS) + 1), key=storage)
 
@@ -129,15 +134,15 @@ def build_differentiable_scan(
     CUDA uses float32 native timestep graphs where source/monitor plans permit,
     with out-of-place phase calls as the fallback and native first-order VJPs.
     Material-codebook compression is bypassed for trainable coefficients.
-    With checkpoint_group_size > 1, rematerialize groups of intervals on
-    device to reduce the number of simultaneously retained boundaries.
+    A group size or tuple of sizes (innermost first) trades additional
+    forward replay for fewer simultaneously retained boundaries.
     """
     return _build_differentiable_scan(
         program, checkpoint_interval, checkpoint_group_size
     )[0]
 
 
-def _scan_config(program, checkpoint_interval, group_size):
+def _scan_config(program, checkpoint_interval, groups):
     cfg = program.config
     cuda = cfg.backend != "jax"
     dispersion = program.dispersion
@@ -154,7 +159,7 @@ def _scan_config(program, checkpoint_interval, group_size):
         )
     if cfg.num_steps < 1:
         raise ValueError("Differentiable execution requires at least one timestep")
-    interval = _checkpoint_interval(checkpoint_interval, program, group_size)
+    interval = _checkpoint_interval(checkpoint_interval, program, groups)
     if dispersion is not None and (dispersion.regions or dispersion.interfaces):
         raise ValueError(
             "Differentiable material binding requires nondispersive materials"
@@ -191,17 +196,43 @@ def _state_layout(program, state, *, assemble=False):
     )
 
 
+def _checkpoint_group(advance, stride):
+    def group(carry, count, start):
+        # Keep one FP32 observation clock across all levels and DFT windows.
+        def chunk(state, length, offset):
+            return advance(state, length, start + offset)
+
+        # Expose the last chunk so JAX can drop its unused forward output
+        # when reconstructing the inner boundary states.
+        prefix = ((count - 1) // stride) * stride
+        if prefix:
+            carry = execute._bounded_steps(carry, prefix, stride, chunk)
+        return chunk(carry, count - prefix, jnp.int32(prefix))
+
+    return group
+
+
 def _build_differentiable_scan(
     program: CompiledProgram, checkpoint_interval, checkpoint_group_size
 ):
-    group_size = _step_index(
-        checkpoint_group_size, 1, "checkpoint_group_size must be a positive integer"
-    )
-    cfg, interval = _scan_config(program, checkpoint_interval, group_size)
-    if interval * group_size >= cfg.num_steps:
-        group_size = 1
-    if group_size > 1 and not interval:
+    sizes = checkpoint_group_size
+    if not isinstance(sizes, tuple):
+        sizes = (sizes,)
+    error = "checkpoint_group_size requires one or more positive integers"
+    if not sizes:
+        raise ValueError(error)
+    groups = tuple(_step_index(size, 1, error) for size in sizes)
+    groups = tuple(size for size in groups if size > 1)
+    cfg, interval = _scan_config(program, checkpoint_interval, groups)
+    if groups and not interval:
         raise ValueError("checkpoint_group_size > 1 requires checkpointing")
+    span = interval
+    for level, size in enumerate(groups):
+        if span * size >= cfg.num_steps:
+            groups = groups[:level]
+            break
+        span *= size
+    group_size = groups if len(groups) > 1 else math.prod(groups)
     layout = program.sharding.layout
     distributed = layout.enabled
     native = cfg.backend != "jax" and not distributed
@@ -260,30 +291,20 @@ def _build_differentiable_scan(
         if interval and native_step is None:
             advance = jax.checkpoint(advance, static_argnums=(1,), prevent_cse=False)
         stride = interval or (1 if native_step is not None else cfg.num_steps)
-        if group_size == 1:
+        if not groups:
             return assemble(
                 execute._bounded_steps(state, cfg.num_steps, stride, advance)
             )
 
-        # Keep a single observation clock across both loops. Restarting it
-        # at a group boundary changes FP32 DFT phases and window selection.
-        def group(carry, count, start):
-            def chunk(state, length, offset):
-                return advance(state, length, start + offset)
-
-            # Expose the last chunk so JAX can drop its unused forward
-            # output when reconstructing the inner boundary states.
-            prefix = ((count - 1) // stride) * stride
-            if prefix:
-                carry = execute._bounded_steps(carry, prefix, stride, chunk)
-            return chunk(carry, count - prefix, jnp.int32(prefix))
-
-        replay = jax.checkpoint(group, static_argnums=(1,), prevent_cse=False)
+        replay = advance
+        for width in groups:
+            group = _checkpoint_group(replay, stride)
+            replay = jax.checkpoint(group, static_argnums=(1,), prevent_cse=False)
+            stride *= width
         # The final group is already live when the reverse sweep starts.
         # Save its inner boundaries directly to avoid replaying it twice.
-        span = stride * group_size
-        start = ((cfg.num_steps - 1) // span) * span
-        state = execute._bounded_steps(state, start, span, replay)
+        start = ((cfg.num_steps - 1) // stride) * stride
+        state = execute._bounded_steps(state, start, stride, replay)
         return assemble(group(state, cfg.num_steps - start, jnp.int32(start)))
 
     return jax.jit(run), _execution_plan(
