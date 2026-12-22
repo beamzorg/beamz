@@ -1019,17 +1019,10 @@ def test_layered_sweep_prices_compression_and_guard(name, major, minor, side):
     native.layered_savings = lambda *a: savings
     speed_cap = 64 if major == 8 else 128
     preferred = 34 if major == 8 and side >= 1280 else speed_cap
-    widths = {
-        4: 1 << 27,
-        8: 1 << 28,
-        16: 1 << 29,
-        21: 3 << 28,
-        32: 1 << 30,
-        34: 3 << 29,
-        64: 2 << 30,
-        128: 3 << 30,
+    bytes_per_xy = {
+        4: 128, 8: 256, 16: 512, 21: 768, 32: 1024, 34: 1536, 64: 2048, 128: 3072
     }
-    widths = {w: size * side**2 // 1024**2 for w, size in widths.items()}
+    widths = {band: size * side**2 for band, size in bytes_per_xy.items()}
 
     def resources(*a, **kw):
         choices = {w: size for w, size in widths.items() if w <= kw["rolling_band"]}
@@ -1052,21 +1045,16 @@ def test_layered_sweep_prices_compression_and_guard(name, major, minor, side):
     assert choose(requested="ordinary").schedule == "ordinary"
     assert choose(memory_policy="speed").rolling_band == speed_cap
     plan = choose()
-    assert (plan.schedule, plan.depth, plan.rolling_band, plan.observation_slots) == (
-        "temporal",
-        8,
-        preferred,
-        1,
-    )
+    assert (plan.schedule, plan.depth) == ("temporal", 8)
+    assert (plan.rolling_band, plan.observation_slots) == (preferred, 1)
     assert plan.layered_savings_bytes == savings
     resident = plan.payload_bytes - widths[preferred]
-    for width in widths:
-        if width > preferred:
-            assert choose(budget=resident + widths[width] + plan.reserve_bytes).rolling_band == preferred
-            continue
-        limit = resident + widths[width] + plan.reserve_bytes
+    for width, size in widths.items():
+        limit = resident + size + plan.reserve_bytes
         constrained = choose(budget=limit)
-        assert constrained.rolling_band == width
+        assert constrained.rolling_band == min(width, preferred)
+        if width > preferred:
+            continue
         assert constrained.payload_bytes + constrained.reserve_bytes == limit
         assert choose(budget=limit - 1).rolling_band < width
     native.compiled_layered_depth4 = True
