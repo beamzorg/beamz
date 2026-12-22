@@ -72,6 +72,23 @@ Source compilation calibrates against source-plane Poynting quadrature.
 `modes.modal_flux` includes sampled-basis overlap cross terms;
 `modes.unresolved_flux` is `modes.flux - modes.modal_flux`.
 
+For transmission between different subcell positions in a locally uniform
+3D guide, compare `propagation_power` at both planes.
+
+```python
+incident = results.mode("mode_0").propagation_power.sel(direction="+", mode_index=0)
+outgoing = results.mode("mode_1").propagation_power.sel(direction="+", mode_index=0)
+transmission = outgoing / incident
+```
+
+For each frequency, direction and mode, `normal_power_response` is the ratio
+of the basis wave's Poynting flux after and before normal Yee interpolation.
+Both use the same transverse aperture and weights. `propagation_power` divides
+`power` by this response, even at integer planes where H is staggered.
+It assumes the solved wave number describes the field across the interpolation
+stencil. It cannot remove radiation, reflections or mode-solver error. Use
+`power` and `modal_flux` for sampled flux accounting and source calibration.
+
 For matched-reference transmission, use
 `output.normalized_to(incident, mode_index=0, direction="+")`, where both values
 are `ModeMonitorData` with matching frequencies and source normalization.

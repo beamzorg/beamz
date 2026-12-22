@@ -73,3 +73,11 @@ def test_reference_rejects_wrong_frequency_order_and_zero_incident_power():
         data.normalized_to(data, direction="-")
     with pytest.raises(TypeError, match="ModeMonitorData"):
         data.normalized_to(data.flux)
+
+
+@pytest.mark.parametrize("response", [None, 0, -0.5, np.inf, np.nan])
+def test_propagation_power_requires_valid_response_only_when_requested(response):
+    data = ModeMonitorData(None, np.array([2j]), normal_power_response=response)
+    np.testing.assert_array_equal(data.power, [4.0])
+    with pytest.raises(ValueError, match="response"):
+        _ = data.propagation_power
