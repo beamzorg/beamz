@@ -268,6 +268,13 @@ def test_tensor_guide_launch_projection_cpml_and_archive(axis, direction, tmp_pa
         rtol=1e-10,
     )
     assert np.max(abs(public.unresolved_flux)) < 5e-5
+    # The shifted plane has a different sampled flux but carries the same mode.
+    selection = dict(direction=direction, mode_index=0)
+    np.testing.assert_allclose(
+        result.mode("shifted").propagation_power.sel(**selection),
+        public.propagation_power.sel(**selection),
+        rtol=1e-3,
+    )
     transmission = waves["far"][forward][0] / waves["near"][forward][0]
     expected = np.exp(1j * 2 * np.pi / 1.55e-6 * near["neff"] * 0.8e-6)
     np.testing.assert_allclose(transmission, expected, rtol=0, atol=5e-5)
