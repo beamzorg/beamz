@@ -70,13 +70,18 @@ def _step_index(value, minimum, error):
     return steps
 
 
-def _checkpoint_interval(value, program):
+def _checkpoint_interval(value, program, groups=()):
     steps = program.config.num_steps
     if value is not None:
         error = "checkpoint_interval must be an integer >= 0 or None"
         return min(_step_index(value, 0, error), steps)
     if program.config.backend == "jax":
-        return max(1, math.isqrt(steps))
+        chunks = steps
+        for width in groups:
+            if math.isqrt(chunks) * width >= chunks:
+                break
+            chunks //= width
+        return math.isqrt(chunks)
     # The material VJP replays H and electric CPML history. A boundary
     # checkpoint keeps both field phases and both sets of CPML memories.
     cpml = program.boundary.cpml
@@ -91,7 +96,15 @@ def _checkpoint_interval(value, program):
     boundary = replay + size("E", cpml.h_terms)
 
     def storage(interval):
-        return ((steps + interval - 1) // interval) * boundary + interval * replay
+        # Only one group per level is live alongside the outer boundaries.
+        chunks = (steps + interval - 1) // interval
+        live = 0
+        for width in groups:
+            if chunks <= width:
+                break
+            live += width
+            chunks = (chunks + width - 1) // width
+        return (live + chunks) * boundary + interval * replay
 
     return min(range(1, min(steps, CUDA_GRAPH_MAX_STEPS) + 1), key=storage)
 
@@ -109,21 +122,27 @@ def _segmented_scan(steps, interval, build):
     return run
 
 
-def build_differentiable_scan(program: CompiledProgram, *, checkpoint_interval=None):
+def build_differentiable_scan(
+    program: CompiledProgram, *, checkpoint_interval=None, checkpoint_group_size=1
+):
     """Return ``run(state, coefficients, source_amplitudes=None)`` for ``jax.grad``.
 
     ``None`` balances the saved boundaries and replay tape for native CUDA,
-    or selects approximately sqrt(T) steps for JAX. Zero disables
+    or selects approximately sqrt(T / group size) steps for JAX. Zero disables
     rematerialization for small reference problems. Every chunk follows the same
     discrete transition as ordinary execution, including sources and monitors.
     CUDA uses float32 native timestep graphs where source/monitor plans permit,
     with out-of-place phase calls as the fallback and native first-order VJPs.
     Material-codebook compression is bypassed for trainable coefficients.
+    A group size or tuple of sizes (innermost first) trades additional
+    forward replay for fewer simultaneously retained boundaries.
     """
-    return _build_differentiable_scan(program, checkpoint_interval)[0]
+    return _build_differentiable_scan(
+        program, checkpoint_interval, checkpoint_group_size
+    )[0]
 
 
-def _scan_config(program, checkpoint_interval):
+def _scan_config(program, checkpoint_interval, groups):
     cfg = program.config
     cuda = cfg.backend != "jax"
     dispersion = program.dispersion
@@ -140,7 +159,7 @@ def _scan_config(program, checkpoint_interval):
         )
     if cfg.num_steps < 1:
         raise ValueError("Differentiable execution requires at least one timestep")
-    interval = _checkpoint_interval(checkpoint_interval, program)
+    interval = _checkpoint_interval(checkpoint_interval, program, groups)
     if dispersion is not None and (dispersion.regions or dispersion.interfaces):
         raise ValueError(
             "Differentiable material binding requires nondispersive materials"
@@ -177,8 +196,73 @@ def _state_layout(program, state, *, assemble=False):
     )
 
 
-def _build_differentiable_scan(program: CompiledProgram, checkpoint_interval):
-    cfg, interval = _scan_config(program, checkpoint_interval)
+def _checkpoint_group(advance, stride):
+    def group(carry, count, start):
+        # Keep one FP32 observation clock across all levels and DFT windows.
+        def chunk(state, length, offset):
+            return advance(state, length, start + offset)
+
+        # Expose the last chunk so JAX can drop its unused forward output
+        # when reconstructing the inner boundary states.
+        prefix = ((count - 1) // stride) * stride
+        if prefix:
+            carry = execute._bounded_steps(carry, prefix, stride, chunk)
+        return chunk(carry, count - prefix, jnp.int32(prefix))
+
+    return group
+
+
+def _regional_sources(coefficients, region):
+    # The primal always reads the full grid. Pass the only trainable slices
+    # into the loop separately so its transpose sums just the Yee halo boxes.
+    origin, shapes = region
+    names = ("e_source_x", "e_source_y", "e_source_z")
+    boxes = tuple(
+        tuple(slice(i, i + m) for i, m in zip(origin, shape, strict=True))
+        for shape in shapes
+    )
+    full = tuple(getattr(coefficients, name) for name in names)
+
+    def crop(values):
+        return tuple(v[box] for v, box in zip(values, boxes, strict=True))
+
+    @jax.custom_vjp
+    def read(grid, local):
+        return grid
+
+    read.defvjp(lambda grid, local: (grid, None), lambda _, g: (None, crop(g)))
+    local = crop(full)
+    fixed = jax.lax.stop_gradient(full)
+
+    def bind():
+        return coefficients._replace(
+            **dict(zip(names, read(fixed, local), strict=True))
+        )
+
+    return bind
+
+
+def _build_differentiable_scan(
+    program: CompiledProgram, checkpoint_interval, checkpoint_group_size, region=None
+):
+    sizes = checkpoint_group_size
+    if not isinstance(sizes, tuple):
+        sizes = (sizes,)
+    error = "checkpoint_group_size requires one or more positive integers"
+    if not sizes:
+        raise ValueError(error)
+    groups = tuple(_step_index(size, 1, error) for size in sizes)
+    groups = tuple(size for size in groups if size > 1)
+    cfg, interval = _scan_config(program, checkpoint_interval, groups)
+    if groups and not interval:
+        raise ValueError("checkpoint_group_size > 1 requires checkpointing")
+    span = interval
+    for level, size in enumerate(groups):
+        if span * size >= cfg.num_steps:
+            groups = groups[:level]
+            break
+        span *= size
+    group_size = groups if len(groups) > 1 else math.prod(groups)
     layout = program.sharding.layout
     distributed = layout.enabled
     native = cfg.backend != "jax" and not distributed
@@ -192,7 +276,9 @@ def _build_differentiable_scan(program: CompiledProgram, checkpoint_interval):
     if native:
         from beamz.simulation.cuda.differentiation import build_native_step
 
-        native_step = build_native_step(program, context, kernel, split, assemble)
+        native_step = build_native_step(
+            program, context, kernel, split, assemble, region
+        )
 
     def run(state, coefficients, source_amplitudes=None):
         if native:
@@ -228,25 +314,50 @@ def _build_differentiable_scan(program: CompiledProgram, checkpoint_interval):
                 observation_time=origin + elapsed * ctx.dt_scalar,
             ), None
 
+        regional = (
+            _regional_sources(coefficients, region)
+            if region is not None and interval and native_step is not None
+            else None
+        )
+
         def advance(carry, count, offset):
             if native_step is not None:
                 graph = native_step.for_steps(count) if interval else native_step
-                return graph(carry, coefficients, ctx, origin, offset)
+                return graph(
+                    carry, regional() if regional else coefficients, ctx, origin, offset
+                )
             return jax.lax.scan(step, carry, None, length=count)[0]
 
         if interval and native_step is None:
             advance = jax.checkpoint(advance, static_argnums=(1,), prevent_cse=False)
         stride = interval or (1 if native_step is not None else cfg.num_steps)
-        return assemble(execute._bounded_steps(state, cfg.num_steps, stride, advance))
+        if not groups:
+            return assemble(
+                execute._bounded_steps(state, cfg.num_steps, stride, advance)
+            )
 
-    return jax.jit(run), _execution_plan(cfg, interval, distributed, native_step)
+        replay = advance
+        for width in groups:
+            group = _checkpoint_group(replay, stride)
+            replay = jax.checkpoint(group, static_argnums=(1,), prevent_cse=False)
+            stride *= width
+        # The final group is already live when the reverse sweep starts.
+        # Save its inner boundaries directly to avoid replaying it twice.
+        start = ((cfg.num_steps - 1) // stride) * stride
+        state = execute._bounded_steps(state, start, stride, replay)
+        return assemble(group(state, cfg.num_steps - start, jnp.int32(start)))
+
+    return jax.jit(run), _execution_plan(
+        cfg, interval, distributed, native_step, group_size
+    )
 
 
-def _execution_plan(cfg, interval, distributed, native_step):
+def _execution_plan(cfg, interval, distributed, native_step, group_size):
     plan = {
         "backend": cfg.backend,
         "metric": cfg.metric_kind,
         "checkpoint_interval": interval,
+        "checkpoint_group_size": group_size,
     }
     if distributed or cfg.backend == "jax":
         plan.update(
@@ -307,7 +418,14 @@ class DifferentiableSimulation:
     grid, source profiles, and monitor definitions remain fixed.
     """
 
-    def __init__(self, program: CompiledProgram, *, t0=0.0, checkpoint_interval=None):
+    def __init__(
+        self,
+        program: CompiledProgram,
+        *,
+        t0=0.0,
+        checkpoint_interval=None,
+        checkpoint_group_size=1,
+    ):
         self.program = program
         self._fixed_lossless_e = tuple(
             program.sharding.layout.enabled
@@ -315,7 +433,7 @@ class DifferentiableSimulation:
             for axis in "xyz"
         )
         self.run_coefficients, self._execution_plan = _build_differentiable_scan(
-            program, checkpoint_interval
+            program, checkpoint_interval, checkpoint_group_size
         )
         self.initial_state = _initial_state(program, t0)
         self._run = jax.jit(self._advance)
@@ -456,6 +574,57 @@ class DifferentiableSimulation:
     def _advance(self, permittivity, conductivity, state, source_amplitudes):
         coefficients = self.coefficients(permittivity, conductivity=conductivity)
         return self.run_coefficients(state, coefficients, source_amplitudes)
+
+    def bind_permittivity_region(self, region):
+        """Return a run function accepting only a trainable (z, y, x) voxel box.
+
+        Pass three unit-stride slices, then call the result with a permittivity
+        array of that shape. Other cells keep their original permittivity.
+        For lossless CUDA runs with fixed sources and clock, the forward pass
+        can save local curls including the Yee interpolation halo. Storage grows
+        with box volume and steps. Use checkpoint groups to limit this history.
+        """
+        program = self.program
+        if not program.config.is_3d or program.sharding.layout.enabled:
+            raise ValueError("A permittivity region requires a single 3D grid")
+        if program.grid.material_grid.uses_direct_yee_materials:
+            raise ValueError("A permittivity region requires cell-centered materials")
+        base = self._cells(program.grid.material_grid.permittivity)
+        if (
+            not isinstance(region, tuple)
+            or len(region) != 3
+            or not all(isinstance(s, slice) and s.step in (None, 1) for s in region)
+        ):
+            raise ValueError("Expected three unit-stride slices in (z, y, x) order")
+        bounds = tuple(s.indices(n) for s, n in zip(region, base.shape, strict=True))
+        origin = tuple(lo for lo, _, _ in bounds)
+        shape = tuple(hi - lo for lo, hi, _ in bounds)
+        if min(shape) <= 0:
+            raise ValueError("The permittivity region must be nonempty")
+        # Cell-to-E interpolation uses the upper node on each transverse axis.
+        shapes = tuple(
+            tuple(n + (i != axis) for i, n in enumerate(shape)) for axis in (2, 1, 0)
+        )
+        plan = self.execution_plan
+        run, _ = _build_differentiable_scan(
+            program,
+            plan["checkpoint_interval"],
+            plan["checkpoint_group_size"],
+            (origin, shapes),
+        )
+
+        def advance(values, *, state=None, source_amplitudes=None):
+            cells = _as_material(values)
+            if cells.shape != shape:
+                raise ValueError(f"Expected regional permittivity shape {shape}")
+            epsilon = base.at[region].set(cells)
+            return run(
+                self.initial_state if state is None else state,
+                self.coefficients(epsilon),
+                source_amplitudes,
+            )
+
+        return jax.jit(advance)
 
     def _monitor(self, monitor):
         key = "name" if isinstance(monitor, str) else "monitor_index"

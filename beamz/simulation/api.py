@@ -1084,7 +1084,13 @@ class Simulation:
         )
 
     def differentiable(
-        self, *, num_steps=None, backend="auto", checkpoint_interval=None, sharding=None
+        self,
+        *,
+        num_steps=None,
+        backend="auto",
+        checkpoint_interval=None,
+        checkpoint_group_size=1,
+        sharding=None,
     ):
         """Build a reusable solver for ``jax.grad`` and inverse design.
 
@@ -1103,8 +1109,15 @@ class Simulation:
             Select native CUDA autodiff when supported, or use JAX. Set
             "jax" or "cuda" to select a backend explicitly.
         checkpoint_interval : int or None, optional
-            Steps per retained checkpoint. None balances boundary and replay
-            storage for CUDA and selects sqrt(T) for JAX. Zero disables chunking.
+            Steps per checkpoint. None balances boundary and replay storage
+            for CUDA and selects about sqrt(T / group size) for JAX. Zero
+            disables chunking and requires a group size of one.
+        checkpoint_group_size : int or tuple of int, default 1
+            Intervals per group. Larger values trade extra forward work for
+            fewer stored field and CPML states during backpropagation. With
+            a fixed interval, try the square root of the interval count.
+            For tighter budgets, (6, 6) groups six intervals together and
+            then six such groups. Levels spanning the whole run are skipped.
         sharding : ShardingConfig or compatible value, optional
             Single-host spatial partitioning for FP32, lossless scalar 3D grids.
             Place spatial inputs with ``solver.prepare_permittivity`` before AD.
@@ -1130,7 +1143,10 @@ class Simulation:
             compile_factory=compile_simulation,
         )
         return DifferentiableSimulation(
-            program, t0=float(self.time[0]), checkpoint_interval=checkpoint_interval
+            program,
+            t0=float(self.time[0]),
+            checkpoint_interval=checkpoint_interval,
+            checkpoint_group_size=checkpoint_group_size,
         )
 
     def clear_compiled_cache(self) -> None:

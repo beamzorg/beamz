@@ -235,6 +235,8 @@ def reverse_material_step(
     batch_dft_phases=False,
     saved_curl=False,
     old_e=(),
+    curl_origin=None,
+    inplace_h=False,
 ):
     """Transpose one step or an entire taped checkpoint through the same kernels.
 
@@ -265,9 +267,11 @@ def reverse_material_step(
     launch.inout(fields)
     psi = launch.inout(psi_banks)
     source = launch.inout(gradients[:3], active=axes)
-    launch.banks.extend(fields[3:])
+    launch.banks.extend((_EMPTY,) * 3 if inplace_h else fields[3:])
     launch.arguments.append(iteration)
     decay = slice(0, 0)
+    if curl_origin is not None:
+        launch.arguments.append(jnp.asarray(curl_origin, jnp.int32))
     if old_e:
         launch.arguments.extend(old_e)
         decay = launch.inout(gradients[3:])
@@ -290,7 +294,11 @@ def reverse_material_step(
         nterms=nterms,
         boundary_code_h=_boundary_code(edges, h_terms),
         boundary_code_e=_boundary_code(edges, e_terms),
-        e_gradient_mask=gradient_mask | (8 if saved_curl else 0) | (16 if old_e else 0),
+        e_gradient_mask=gradient_mask
+        | (8 if saved_curl else 0)
+        | (16 if old_e else 0)
+        | (32 if curl_origin is not None else 0)
+        | (64 if inplace_h else 0),
     )
     outputs = launch.call(abi.CUDA_MATERIAL_ADJOINT_TARGET, attributes)
     state = cotangent._replace(**dict(zip(_FIELD_ORDER, outputs[:6], strict=True)))
@@ -793,6 +801,31 @@ def _program_io(state, ctx, coeffs, steps, kind, groups, count=0):
         if kind in {"steps", "source"}:
             launch.arguments.append(state.current_step)
     return plan, launch
+
+
+def record_region_steps(state, ctx, coeffs, groups, monitors, nsteps, clock, region):
+    """Advance the full state and retain corrected curls only on the active Yee sites."""
+    count = (
+        0 if monitors is None else int(monitors[abi.MONITOR_FREQUENCIES_INPUT].shape[0])
+    )
+    kind = "monitor" if count else "source"
+    # Each tape frame uses one in-place Yee step, even for long chunks.
+    plan, launch = _program_io(state, ctx, coeffs, 1, kind, groups, count)
+    monitor_start = len(launch.banks)
+    if count:
+        _add_monitors(launch, state, monitors, *clock)
+    origin, shapes = region
+    launch.arguments.append(jnp.asarray(origin, jnp.int32))
+    tape = tuple(
+        jax.ShapeDtypeStruct((nsteps, *shape), jnp.float32) for shape in shapes
+    )
+    outputs = launch.call(
+        _program_target(ctx), _program_attributes(ctx, nsteps, plan), extra=tape
+    )
+    result = _finish_graph(
+        state, outputs, ctx.boundary.cpml.enabled, monitor_start if count else None
+    )
+    return result, tuple(outputs[-3:])
 
 
 def replay_source_group_steps(

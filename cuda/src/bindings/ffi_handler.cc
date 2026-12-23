@@ -176,15 +176,20 @@ ffi::Error MaterialAdjointHandler(void* stream, ffi::RemainingArgs args,
   if (nterms != 0 && nterms != 6)
     return ffi::Error::InvalidArgument("invalid material-adjoint CPML term count");
   constexpr size_t observation_inputs = kMonitorInputCount - 3;
+  const bool unit_h = e_gradient_mask == 111;
+  const bool regional = unit_h || e_gradient_mask == 47;
+  if (unit_h && (nterms != 6 || metric_kind != 0 || boundary_code_h <= 0 ||
+                 boundary_code_h != boundary_code_e || (boundary_code_h & 255)))
+    return ffi::Error::InvalidArgument("in-place H requires open uniform CPML");
   const bool saved_decay = e_gradient_mask == 31;
-  const bool saved_curl = e_gradient_mask == 15 || saved_decay;
+  const bool saved_curl = e_gradient_mask == 15 || saved_decay || regional;
   const int metadata_h = 12, metadata_e = metadata_h + 1 + 3 * nterms;
   const int metrics = metadata_e + 1 + 3 * nterms, known_h = metrics + 6;
   const int old_psi_e = known_h + 3, cot_fields = old_psi_e + nterms;
   const int cot_psi_h = cot_fields + 6, cot_psi_e = cot_psi_h + nterms;
   const int accumulated = cot_psi_e + nterms, old_e = accumulated + 4;
   const int material_out = 6 + 2 * nterms, workspace = material_out + 3, decay_out = workspace + 3;
-  const size_t base_args = old_e + (saved_decay ? 6 : 0);
+  const size_t base_args = old_e + (saved_decay ? 6 : regional ? 1 : 0);
   const size_t base_rets = decay_out + (saved_decay ? 3 : 0);
   const bool observe = args.size() == base_args + observation_inputs;
   if (saved_curl) e_gradient_mask = 7;
@@ -252,7 +257,13 @@ ffi::Error MaterialAdjointHandler(void* stream, ffi::RemainingArgs args,
     magnetic.phase.inputs[3 + component] = electric.phase.inputs[component] = target;
     electric.phase.inputs[3 + component] = replay_fields ? in[known_h + component] : source;
     electric.phase.outputs[component] = target;
-    magnetic.phase.outputs[component] = electric.gradients[3 + component] = out[workspace + component];
+    if (unit_h && (in[component].rank != 0 || out[workspace + component].rank != 1 ||
+                   out[workspace + component].dims[0] != 0))
+      return ffi::Error::InvalidArgument("expected scalar H decay and no workspace");
+    // E gathers its neighbors from E only and reads the old H at this point.
+    // The following H transpose reads H and skips the identity diagonal.
+    magnetic.phase.outputs[component] = electric.gradients[3 + component] =
+        unit_h ? out[3 + component] : out[workspace + component];
     magnetic.gradients[component] = out[3 + component];
     magnetic.gradients[3 + component] = out[component];
     electric.gradients[9 + component] = out[material_out + component];
@@ -299,7 +310,10 @@ ffi::Error MaterialAdjointHandler(void* stream, ffi::RemainingArgs args,
               "decay adjoint requires dense Yee coefficients");
     }
   }
-  if (chunk && e_gradient_mask) {
+  if (regional) {
+    if (!electric.curl_region.Bind(in[old_e], in + known_h, in + cot_fields, steps))
+      return ffi::Error::InvalidArgument("invalid regional electric curl tape");
+  } else if (chunk && e_gradient_mask) {
     for (int c = 0; c < 3; ++c)
       if (!valid_tape(in[known_h + c],
                       in[cot_fields + c + (saved_curl ? 0 : 3)]))
@@ -308,8 +322,8 @@ ffi::Error MaterialAdjointHandler(void* stream, ffi::RemainingArgs args,
       if (!valid_tape(in[old_psi_e + term], frame(in[cot_psi_e + term])))
         return ffi::Error::InvalidArgument("invalid electric CPML adjoint tape");
   }
-  // E writes a separate intermediate H cotangent bank. H then consumes it,
-  // updates aliased E cotangents, and writes H's diagonal into the old H bank.
+  // E produces the H cotangents for the H transpose. Only non-identity
+  // diagonals need a distinct H bank for the result of that transpose.
   const auto cuda_stream = static_cast<cudaStream_t>(stream);
   const bool batched_phases =
       observe && steps <= 65535 &&
@@ -464,9 +478,11 @@ ffi::Error ProgramHandler(
   if (!Mstep && attributes.monitor_packet && !tensor && !monitor_count)
     return ffi::Error::InvalidArgument("empty monitor program requires tensor payload");
   const bool source_only = layout == kProgramLayoutSourceInPlace;
-  const bool decay = source_only && rets.size() == state_count + 6;
-  const bool curl = source_only && (decay || rets.size() == state_count + 3);
-  const size_t expected_inputs = input_count + publication +
+  const bool regional = (source_only || layout == kProgramLayoutMonitorInPlace) &&
+                        args.size() == input_count + 1;
+  const bool decay = source_only && !regional && rets.size() == state_count + 6;
+  const bool curl = regional || (source_only && (decay || rets.size() == state_count + 3));
+  const size_t expected_inputs = input_count + publication + regional +
       (Mstep ? kMstepPlanBufferCount : tensor ? kTensorInputCount : 0);
   const size_t expected_outputs = state_count + publication +
       (attributes.monitor_packet ? 6 : 0) + (tensor || curl ? 3 : 0) + (decay ? 3 : 0);
@@ -511,6 +527,9 @@ ffi::Error ProgramHandler(
   if constexpr (Mstep)
     return LaunchStatus(LaunchMstep(stream, program, outputs + attributes.StateCount(),
                                     inputs + input_count));
+  if (regional)
+    return LaunchStatus(BeamzLaunchCurlTape(stream, program, outputs + expected_outputs - 3,
+                                           nullptr, inputs + input_count));
   if (curl)
     return LaunchStatus(BeamzLaunchCurlTape(stream, program, outputs + state_count,
                                              decay ? outputs + state_count + 3 : nullptr));

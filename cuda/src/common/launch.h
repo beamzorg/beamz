@@ -122,6 +122,45 @@ inline void BeamzBindFields(BeamzLaunch& magnetic, BeamzLaunch& electric,
   }
 }
 
+// A compact electric-curl frame includes the upper Yee node along each
+// transverse axis. A null origin selects the original dense frame.
+struct BeamzCurlRegion {
+  const int32_t* origin = nullptr;
+  int shape[3][3]{};
+
+  bool Bind(const BeamzBuffer& start, const BeamzBuffer* tapes,
+            const BeamzBuffer* fields, int steps) {
+    if (start.rank != 1 || start.dims[0] != 3 || start.element_type != kBeamzS32 ||
+        !start.data) return false;
+    origin = static_cast<const int32_t*>(start.data);
+    for (int c = 0; c < 3; ++c) {
+      const auto& tape = tapes[c];
+      if (tape.rank != 4 || tape.element_type != kBeamzF32 || !tape.data ||
+          tape.dims[0] != steps || fields[c].rank != 3) return false;
+      int64_t count = 1;
+      for (int axis = 0; axis < 3; ++axis) {
+        const auto n = tape.dims[axis + 1];
+        if (n <= 0 || n > fields[c].dims[axis] || n > INT32_MAX) return false;
+        count *= n;
+        if (count > INT32_MAX) return false;
+        shape[c][axis] = int(n);
+      }
+    }
+    return true;
+  }
+
+#ifdef __CUDACC__
+  __device__ __forceinline__ int Index(int component, int z, int y, int x) const {
+    const auto* n = shape[component];
+    const unsigned i = unsigned(z) - unsigned(origin[0]);
+    const unsigned j = unsigned(y) - unsigned(origin[1]);
+    const unsigned k = unsigned(x) - unsigned(origin[2]);
+    if (i >= unsigned(n[0]) || j >= unsigned(n[1]) || k >= unsigned(n[2])) return -1;
+    return (i * n[1] + j) * n[2] + k;
+  }
+#endif
+};
+
 // The phase outputs hold incoming cotangents. Metadata is nondifferentiable;
 // all other inputs have independently owned, float32 gradient buffers.
 struct BeamzAdjointLaunch {
@@ -135,6 +174,7 @@ struct BeamzAdjointLaunch {
   BeamzBuffer source_decays[3]{};
   BeamzBuffer reverse_iteration{};
   int32_t psi_bank_stride[6]{};
+  BeamzCurlRegion curl_region{};
 };
 
 struct BeamzSourceGroupLaunch {
@@ -294,7 +334,8 @@ int BeamzLaunchReplayTape(void* stream, const BeamzProgramLaunch& program,
 // The compact replay packet records corrected electric curls on their Yee
 // supports and optionally saves pre-update electric fields for loss gradients.
 int BeamzLaunchCurlTape(void* stream, const BeamzProgramLaunch& program,
-                       const BeamzBuffer* curls, const BeamzBuffer* old_e);
+                       const BeamzBuffer* curls, const BeamzBuffer* old_e,
+                       const BeamzBuffer* origin = nullptr);
 int BeamzLaunchAdjointFromCurl(void* stream, const BeamzAdjointLaunch& launch,
                              const BeamzBuffer* curls, const BeamzBuffer* old_e,
                              const BeamzBuffer* decay_gradients);

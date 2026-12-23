@@ -220,7 +220,7 @@ inline bool BeamzHasPackedTables(const BeamzLaunch &launch) {
 
 cudaError_t BeamzEnqueueElectricCurl(cudaStream_t stream, const BeamzLaunch& launch,
                                    const BeamzBuffer* curls, const BeamzBuffer* old_e,
-                                   bool last_step);
+                                   bool last_step, const BeamzCurlRegion& region);
 
 cudaError_t BeamzEnqueueMstepCore(cudaStream_t stream, const BeamzLaunch &h,
                                   const BeamzLaunch &e,
@@ -254,8 +254,8 @@ cudaError_t BeamzEnqueueSpatialCpml(cudaStream_t stream, const BeamzLaunch &h,
 // Leaf launchers enqueue one operation and own no graph or timestep policy.
 cudaError_t BeamzValidatePhase(const BeamzLaunch &launch);
 cudaError_t BeamzEnqueuePhase(void *stream, const BeamzLaunch &launch);
-cudaError_t BeamzEnqueueCpmlPhase(cudaStream_t stream,
-                                  const BeamzLaunch &launch);
+cudaError_t BeamzEnqueueCpmlPhase(cudaStream_t stream, const BeamzLaunch &launch,
+                                  bool recording = false);
 cudaError_t BeamzEnqueueCpmlShell(cudaStream_t stream,
                                   const BeamzLaunch &launch);
 cudaError_t BeamzEnqueueCpmlCore(cudaStream_t stream, const BeamzLaunch &h,

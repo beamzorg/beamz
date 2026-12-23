@@ -587,8 +587,10 @@ int BeamzLaunchReplayTape(void* raw_stream, const BeamzProgramLaunch& program,
 }
 
 int BeamzLaunchCurlTape(void *raw_stream, const BeamzProgramLaunch &program,
-                        const BeamzBuffer *curls, const BeamzBuffer *old_e) {
-  if (program.field_bank_count != 1 || program.monitors || program.e_ab.tensor)
+                        const BeamzBuffer *curls, const BeamzBuffer *old_e,
+                        const BeamzBuffer *origin) {
+  if (program.field_bank_count != 1 || (program.monitors && !origin) ||
+      (origin && old_e) || program.e_ab.tensor)
     return cudaErrorInvalidValue;
   if (auto error = ValidateProgram(program); error != cudaSuccess)
     return error;
@@ -596,8 +598,20 @@ int BeamzLaunchCurlTape(void *raw_stream, const BeamzProgramLaunch &program,
   const auto &h = program.h_ab;
   const auto &e = program.e_ab;
   auto key = BeamzGraphKey("adjoint-electric-curl-tape", raw_stream, program);
+  BeamzCurlRegion region;
+  BeamzBuffer fields[3];
+  if (origin) {
+    if (!region.Bind(*origin, curls, e.outputs, program.nsteps)) return cudaErrorInvalidValue;
+    BeamzAppendBufferKey(&key, *origin);
+  }
   for (int component = 0; component < 3; ++component) {
-    const auto& field = e.outputs[component];
+    auto& field = fields[component];
+    field = e.outputs[component];
+    if (origin) {
+      std::copy_n(region.shape[component], 3, field.dims);
+      field.row_stride = int(field.dims[2]);
+      field.plane_stride = int(field.dims[1]) * field.row_stride;
+    }
     if (e.inputs[9 + component].element_type != kBeamzF32 ||
         !AppendTape(key, curls[component], field, program.nsteps) ||
         (old_e && !AppendTape(key, old_e[component], field, program.nsteps))) return cudaErrorInvalidValue;
@@ -606,17 +620,19 @@ int BeamzLaunchCurlTape(void *raw_stream, const BeamzProgramLaunch &program,
       ScheduleFlagEnabled(program, kNativeScheduleCombinedCpmlCore);
   const auto enqueue = [&]() {
     for (int step = 0; step < program.nsteps; ++step) {
-      const bool last = step == program.nsteps - 1;
+      // A forward recording must publish the final E update, source and DFT.
+      const bool last = !origin && step == program.nsteps - 1;
       const auto advance = [&](const BeamzLaunch& phase) {
         if (phase.phase == 0)
-          return split_cpml ? BeamzEnqueueCpmlPhase(stream, phase) : BeamzEnqueuePhase(stream, phase);
+          return split_cpml ? BeamzEnqueueCpmlPhase(stream, phase, origin != nullptr)
+                            : BeamzEnqueuePhase(stream, phase);
         BeamzBuffer frames[3], previous[3];
         for (int component = 0; component < 3; ++component) {
-          frames[component] = ReplayFrame(curls[component], phase.outputs[component], step);
+          frames[component] = ReplayFrame(curls[component], fields[component], step);
           if (old_e)
             previous[component] = ReplayFrame(old_e[component], phase.outputs[component], step);
         }
-        return BeamzEnqueueElectricCurl(stream, phase, frames, old_e ? previous : nullptr, last);
+        return BeamzEnqueueElectricCurl(stream, phase, frames, old_e ? previous : nullptr, last, region);
       };
       const auto error = YeeStep{stream, program}.Enqueue(
           step, h, e, advance, last ? StepEnd::Curl : StepEnd::Complete);

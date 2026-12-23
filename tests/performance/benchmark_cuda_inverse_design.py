@@ -2,7 +2,7 @@
 
 Run from the repository root with the same Python environment as the notebook.
 Each backend uses float32, identical source/CPML/DFT physics, the same density
-map and fixed mode projector, and the same checkpoint interval. Setup and mode
+map and fixed mode projector, and the same checkpoint settings. Setup and mode
 solving are excluded. Timed device-resident calls are explicitly synchronized.
 """
 
@@ -24,11 +24,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dx-nm", type=int, default=100)
     parser.add_argument("--samples", type=int, default=7)
-    parser.add_argument("--checkpoint", type=int, default=32)
+    parser.add_argument(
+        "--checkpoint",
+        type=lambda s: None if s == "auto" else int(s),
+        default=32,
+        help="Steps per checkpoint or 'auto' for backend-specific spacing",
+    )
+    parser.add_argument(
+        "--checkpoint-group-size",
+        type=lambda s: tuple(map(int, s.split(","))) if "," in s else int(s),
+        default=1,
+        help="Intervals per group, innermost first (e.g. 10 or 6,6)",
+    )
     parser.add_argument("--beta", type=float, default=2.0)
     parser.add_argument("--parameters-npz", type=Path)
     parser.add_argument("--profile", type=Path)
     parser.add_argument("--finite-difference", action="store_true")
+    parser.add_argument(
+        "--regional", action="store_true", help="Train only the bend voxels on CUDA"
+    )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.samples < 3 or args.dx_nm <= 0:
@@ -47,14 +61,15 @@ def main():
     namespace["dx"] = args.dx_nm * 1e-9
     namespace["dt"] = 0.8 * namespace["dx"] / (namespace["bz"].LIGHT_SPEED * np.sqrt(3))
     namespace["times"] = np.arange(0, namespace["run_time"], namespace["dt"])
-    namespace["checkpoint_interval"] = args.checkpoint
     exec(cell(4), namespace)
-    exec(cell(6), namespace)
+    # Construct both solvers below with the requested checkpoint policy.
+    exec(cell(6).split("solver = simulation.differentiable(", 1)[0], namespace)
     # Ordinary reference/mode setup ends before any differentiable forward call.
     exec(cell(8).split("initial_state = solver()", 1)[0], namespace)
     print(
         f"Benchmark mesh: {args.dx_nm}nm, {namespace['shape']}, "
-        f"{len(namespace['times'])} steps, checkpoint={args.checkpoint}",
+        f"{len(namespace['times'])} steps, checkpoint={args.checkpoint}, "
+        f"group size={args.checkpoint_group_size}",
         flush=True,
     )
     parameters = namespace["initial_parameters"]
@@ -66,16 +81,22 @@ def main():
     project = namespace["project_output"]
     denominator = namespace["reference_power"]
     solvers = {
-        "cuda": namespace["solver"],
-        "jax": namespace["simulation"].differentiable(
-            backend="jax", checkpoint_interval=args.checkpoint
-        ),
+        backend: namespace["simulation"].differentiable(
+            backend=backend,
+            checkpoint_interval=args.checkpoint,
+            checkpoint_group_size=args.checkpoint_group_size,
+        )
+        for backend in ("cuda", "jax")
     }
+    region = namespace["design_box"]
     functions, compiled, report = {}, {}, {}
     for backend, solver in solvers.items():
+        regional = args.regional and backend == "cuda"
+        run = solver.bind_permittivity_region(region) if regional else solver
 
-        def objective(p, beta, solver=solver):
-            state = solver(permittivity(p, beta))
+        def objective(p, beta, solver=solver, run=run, regional=regional):
+            eps = permittivity(p, beta)
+            state = run(eps[region] if regional else eps)
             amplitude = project(solver.monitor_fields(state, "output"))[0, 1, 0]
             return -(jnp.abs(amplitude) ** 2) / denominator
 
@@ -102,6 +123,11 @@ def main():
             # Warm up separately. This also forces initial device allocations.
             for _ in range(3):
                 jax.block_until_ready(executable(parameters, beta))
+            # Process-wide high water mark includes setup and earlier calls.
+            stats = jax.devices()[0].memory_stats() or {}
+            report[backend][kind]["allocator_peak_bytes_so_far"] = stats.get(
+                "peak_bytes_in_use"
+            )
             print(f"Compiled/warmed {backend} {kind}: {compilation:.3f} s", flush=True)
     # Confirm correctness outside the timed intervals.
     native = compiled["cuda"]["value_and_grad"](parameters, beta)
@@ -183,6 +209,11 @@ def main():
         timesteps=len(namespace["times"]),
         run_time_s=namespace["run_time"],
         checkpoint_interval=args.checkpoint,
+        checkpoint_group_size=args.checkpoint_group_size,
+        cuda_regional=args.regional,
+        execution_plans={
+            name: dict(solver.execution_plan) for name, solver in solvers.items()
+        },
         warmup_calls=3,
         samples=args.samples,
         notebook_sha256=hashlib.sha256(notebook_path.read_bytes()).hexdigest(),

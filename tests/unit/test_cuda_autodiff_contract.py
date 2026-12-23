@@ -670,6 +670,42 @@ def test_replay_tape_and_chunk_transpose_ffi_layout(
     )
 
 
+def test_regional_checkpoint_uses_yee_halo_and_no_h_workspace(monkeypatch):
+    from beamz.simulation.differentiation import DifferentiableSimulation
+    from tests.cuda_cases import program_and_state
+
+    program, _, ctx = program_and_state(cpml=True, monitor=True)
+    features = ("replay", "chunk", "curl_replay", "region", "local_region")
+    extension = SimpleNamespace(**{f"compiled_adjoint_{k}": True for k in features})
+    monkeypatch.setattr(diff, "_load_extension", lambda: extension)
+    monkeypatch.setenv("BEAMZ_CUDA_ADJOINT_CURL_REPLAY", "1")
+    shapes = [(2, 4, 4), (2, 3, 5), (1, 4, 5)]
+    recorded = set()
+
+    def ffi(target, results, aliases):
+        def call(*args, **attrs):
+            if target == runtime.abi.CUDA_MATERIAL_ADJOINT_TARGET:
+                assert attrs["e_gradient_mask"] == 111
+                assert [v.shape for v in results[18:21]] == shapes
+                assert all(v.shape == (0,) for v in results[21:24])
+            elif results[-1].ndim == 4:
+                steps = attrs["nsteps"]
+                assert [v.shape for v in results[-3:]] == [(steps, *s) for s in shapes]
+                recorded.add(steps)
+            return tuple(jnp.ones(v.shape, v.dtype) for v in results)
+
+        return call
+
+    monkeypatch.setattr(runtime, "_ffi_call", ffi)
+    solver = DifferentiableSimulation(
+        replace(program, config=ctx.config), checkpoint_interval=2
+    )
+    run = solver.bind_permittivity_region((slice(2, 3), slice(3, 6), slice(4, 8)))
+    gradient = jax.grad(lambda v: run(v).ex.sum())(jnp.ones((1, 3, 4), jnp.float32))
+    assert recorded == {1, 2}
+    assert np.all(gradient < 0)
+
+
 def test_source_only_primal_advances_relative_clock(native_model):
     program, state, ctx, coeffs, _forward = native_model
     program = SimpleNamespace(sources=program.sources, monitors=())

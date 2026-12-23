@@ -229,7 +229,8 @@ def test_cuda_material_gradient_matches_finite_difference():
     np.testing.assert_allclose(jnp.vdot(gradient, direction), fd, rtol=0.02, atol=2e-6)
 
 
-def test_cuda_trainable_cpml12_checkpoints_match_live_jax_objective():
+@pytest.mark.parametrize("stride,group_size", [(5, 1), (2, 2), (2, (2, 2))])
+def test_cuda_trainable_cpml12_checkpoints_match_live_jax_objective(stride, group_size):
     """Exercise dense traced coefficients, disjoint replay banks and DFT windows."""
     import beamz as bz
     from beamz.design import MaterialGrid
@@ -269,7 +270,7 @@ def test_cuda_trainable_cpml12_checkpoints_match_live_jax_objective():
     )
 
     outcomes = []
-    for backend, interval in (("jax", 0), ("cuda", 5)):
+    for backend, interval in (("jax", 0), ("cuda", stride)):
         program = simulation.compile(num_steps=12, backend=backend)
         monitor = replace(
             program.monitors[0],
@@ -279,7 +280,11 @@ def test_cuda_trainable_cpml12_checkpoints_match_live_jax_objective():
             dft_record_interval=2,
         )
         program = replace(program, monitors=(monitor,))
-        solver = DifferentiableSimulation(program, checkpoint_interval=interval)
+        solver = DifferentiableSimulation(
+            program,
+            checkpoint_interval=interval,
+            checkpoint_group_size=group_size if interval else 1,
+        )
         state = seeded_state(solver)._replace(
             t=jnp.float32(dt), current_step=jnp.int32(1)
         )
@@ -396,8 +401,12 @@ def test_cuda_cpml_coefficient_and_metric_vjps_match_jax(phase, metric_kind):
 def test_cuda_checkpointing_reduces_compiled_gradient_workspace():
     sim, epsilon = make_simulation(timesteps=65)
     workspace = []
-    for interval in (0, 8):
-        solver = sim.differentiable(backend="cuda", checkpoint_interval=interval)
+    for interval, group_size in ((0, 1), (8, 1), (2, 1), (2, 6)):
+        solver = sim.differentiable(
+            backend="cuda",
+            checkpoint_interval=interval,
+            checkpoint_group_size=group_size,
+        )
         state = seeded_state(solver)
         objective = jax.jit(
             jax.value_and_grad(
@@ -409,6 +418,7 @@ def test_cuda_checkpointing_reduces_compiled_gradient_workspace():
         analysis = objective.lower(epsilon).compile().memory_analysis()
         workspace.append(analysis.temp_size_in_bytes)
     assert workspace[1] < 0.8 * workspace[0]
+    assert workspace[3] < 0.8 * workspace[2]
 
 
 @pytest.mark.parametrize("phase", ["h", "e"])
@@ -734,3 +744,63 @@ def test_cuda_lossless_checkpoint_replay_matches_exact_vjp(metric_kind, cpml, mi
         2 * delta
     )
     np.testing.assert_allclose(grad_norm, fd, rtol=0.012, atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "cpml, monitors, group, magnetic_loss",
+    [(False, False, 1, False), (True, True, 2, False), (True, True, (2, 2), True)],
+)
+def test_cuda_regional_tape_matches_dense_gradient(
+    cpml, monitors, group, magnetic_loss, monkeypatch
+):
+    from beamz.simulation.cuda import differentiation as native
+
+    monkeypatch.setenv("BEAMZ_CUDA_ADJOINT_CURL_REPLAY", "1")
+    sim, epsilon = make_simulation(
+        cpml=cpml, sources=True, monitors=monitors, timesteps=13
+    )
+    sim = sim.updated_copy(
+        material_grid=replace(sim.material_grid, conductivity=np.float32(0))
+    )
+    solver = sim.differentiable(
+        backend="cuda", checkpoint_interval=3, checkpoint_group_size=group
+    )
+    if magnetic_loss:
+        # Non-unit H decay requires a separate intermediate cotangent bank.
+        program = solver.program
+        grid = replace(program.grid, sigma_m_hx=jnp.float32(1e9))
+        solver = type(solver)(
+            replace(program, grid=grid),
+            checkpoint_interval=3,
+            checkpoint_group_size=group,
+        )
+        assert 0 < float(solver.coefficients().h_decay_x) < 0.95
+    region = (slice(2, 5), slice(0, 7), slice(3, None))
+    run = solver.bind_permittivity_region(region)
+    state = seeded_state(solver)
+    values = jnp.asarray(epsilon)[region] * 1.1
+
+    def objective(v, ex, hx, cropped):
+        initial = state._replace(ex=ex, hx=hx)
+        if cropped:
+            out = run(v, state=initial)
+        else:
+            out = solver(jnp.asarray(epsilon).at[region].set(v), state=initial)
+        loss = field_loss(out)
+        if monitors:
+            loss += jnp.sum(jnp.abs(solver.monitor_fields(out, "output")) ** 2)
+        return loss
+
+    evaluate = jax.jit(
+        jax.value_and_grad(objective, argnums=(0, 1, 2)), static_argnums=3
+    )
+    reference = evaluate(values, state.ex, state.hx, False)
+
+    def unexpected_replay(*args, **kwargs):
+        pytest.fail("The regional tape should replace source replay")
+
+    monkeypatch.setattr(native, "replay_source_group_steps", unexpected_replay)
+    actual = evaluate(values, state.ex, state.hx, True)
+    assert float(jnp.linalg.norm(actual[1][0])) > 0
+    for a, e in zip(jax.tree.leaves(actual), jax.tree.leaves(reference), strict=True):
+        assert_close(a, e)

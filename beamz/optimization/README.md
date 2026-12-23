@@ -67,6 +67,12 @@ plots, open [`cuda_autodiff_waveguide_bend.ipynb`](../../examples/notebooks/cuda
   helpers preserve the monitor's configured native/physical units; source
   normalization belongs in the objective.
 
+For a trainable box on one 3D grid, bind `run = solver.bind_permittivity_region(box)`
+once with three unit-stride slices in (z, y, x) order. Call `run(epsilon[box])`
+to keep other cells fixed. Eligible lossless CUDA runs save local curls during
+the forward pass. For long runs, set `checkpoint_group_size` on
+`simulation.differentiable()` to trade extra forward work for less history.
+
 For eligible slab-source/vector-DFT plans, checkpoint chunks use native forward
 graphs. Permittivity and initial-state gradients with fixed source amplitudes and
 decay coefficients use a fused native reverse step with aliased field cotangents,

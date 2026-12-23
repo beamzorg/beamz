@@ -154,6 +154,7 @@ _.make_objective_fn
 _.eps_values
 TopologyDesignRegion.penalty_value
 DifferentiableSimulation.prepare_permittivity
+DifferentiableSimulation.bind_permittivity_region
 OptimizationStep.max_update
 _.gradient_norm
 _.elapsed_seconds
