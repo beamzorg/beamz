@@ -254,8 +254,8 @@ cudaError_t BeamzEnqueueSpatialCpml(cudaStream_t stream, const BeamzLaunch &h,
 // Leaf launchers enqueue one operation and own no graph or timestep policy.
 cudaError_t BeamzValidatePhase(const BeamzLaunch &launch);
 cudaError_t BeamzEnqueuePhase(void *stream, const BeamzLaunch &launch);
-cudaError_t BeamzEnqueueCpmlPhase(cudaStream_t stream,
-                                  const BeamzLaunch &launch);
+cudaError_t BeamzEnqueueCpmlPhase(cudaStream_t stream, const BeamzLaunch &launch,
+                                  bool recording = false);
 cudaError_t BeamzEnqueueCpmlShell(cudaStream_t stream,
                                   const BeamzLaunch &launch);
 cudaError_t BeamzEnqueueCpmlCore(cudaStream_t stream, const BeamzLaunch &h,

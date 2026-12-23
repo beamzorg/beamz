@@ -204,7 +204,7 @@ __device__ __forceinline__ float CpmlSum(float scale, float field, float couplin
   return scale * field + coupling * memory;
 }
 
-template <int Phase, int Term, int Metric, bool Cpml, bool UniformSlabs, class Data>
+template <int Phase, int Term, int Metric, bool Cpml, bool UniformSlabs, bool SavePsi, class Data>
 __device__ __forceinline__ float WeightedCotangent(const Data &data,
                                                    const int *p, float inv_dx,
                                                    int bank) {
@@ -228,6 +228,14 @@ __device__ __forceinline__ float WeightedCotangent(const Data &data,
           psi.data[Index(psi, q) + bank * data.psi_bank_stride[Term]] +
           weighted;
       if constexpr (StreamAdjoint<Data>) {
+        // In the H transpose, the unshifted gather visits each target once.
+        // Save its recurrence in the other bank while gp is still live.
+        if constexpr (SavePsi) {
+          const auto &gradient = data.psi_gradient[Term];
+          const auto &b = data.cpml_b[Term];
+          __stcs(gradient.data + Index(gradient, q) + (bank ^ 1) * data.psi_bank_stride[Term],
+                 b.data[packed * b.stride[axis]] * gp);
+        }
         // Each profile varies only along its derivative axis. Retain its pitch.
         const auto &k = data.cpml_k[Term];
         const auto &a = data.cpml_a[Term];
@@ -258,10 +266,10 @@ __device__ __forceinline__ float Gather(const Data &data,
   neighbor[axis] += Phase == 0 ? -1 : 1;
   const int edges = Phase == 0 ? 0 : data.metallic_edges;
   if (coord > 0 || (edges & (1 << (2 * axis))))
-    g += WeightedCotangent<Phase, Term, Metric, Cpml, UniformSlabs>(
+    g += WeightedCotangent<Phase, Term, Metric, Cpml, UniformSlabs, false>(
         data, Phase == 0 ? neighbor : p, inv_dx, bank);
   if (coord + 1 < source.size[axis] || (edges & (2 << (2 * axis))))
-    g -= WeightedCotangent<Phase, Term, Metric, Cpml, UniformSlabs>(
+    g -= WeightedCotangent<Phase, Term, Metric, Cpml, UniformSlabs, Phase == 0>(
         data, Phase == 0 ? p : neighbor, inv_dx, bank);
   return g;
 }
@@ -300,6 +308,8 @@ __device__ __forceinline__ float
 TransposeRecurrence(const Data &data, const AdjointField &target,
                     const int *point, float inv_dx, int bank, float gcurl) {
   constexpr int axis = yee::CpmlAxis(Term);
+  // The E transpose still needs the two endpoints omitted by its gather.
+  if constexpr (StreamAdjoint<Data> && Phase == 0) return 0.f;
   bool material = Phase == 1 && !SavedCurl;
   bool need_difference = material;
   if constexpr (Data::general) {

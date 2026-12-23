@@ -624,7 +624,8 @@ int BeamzLaunchCurlTape(void *raw_stream, const BeamzProgramLaunch &program,
       const bool last = !origin && step == program.nsteps - 1;
       const auto advance = [&](const BeamzLaunch& phase) {
         if (phase.phase == 0)
-          return split_cpml ? BeamzEnqueueCpmlPhase(stream, phase) : BeamzEnqueuePhase(stream, phase);
+          return split_cpml ? BeamzEnqueueCpmlPhase(stream, phase, origin != nullptr)
+                            : BeamzEnqueuePhase(stream, phase);
         BeamzBuffer frames[3], previous[3];
         for (int component = 0; component < 3; ++component) {
           frames[component] = ReplayFrame(curls[component], fields[component], step);

@@ -748,6 +748,32 @@ int BeamzLaunchStreamed(void* raw_stream, const BeamzLaunch& launch) {
   return static_cast<int>(cudaPeekAtLastError());
 }
 
+// Pack short, partially occupied rows across a plane during regional recording.
+// Both phases keep the ordinary Yee update and its exact CPML and tape indexing.
+template <int Phase, class Capture>
+__global__ void RecordPlane(const __grid_constant__ StreamedYeePhase launch,
+                            const __grid_constant__ Capture tape, MstepDivisor nx, unsigned plane) {
+  const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= plane) return;
+  const unsigned y = MstepQuotient(i, nx);
+  using Update = YeeUpdate<Phase, true, 0, false, false, true, false, -1, Phase == 0 ? -1 : 0>;
+  Update::Apply(launch, blockIdx.z, y, i - y * nx.divisor, tape);
+}
+
+template <int Phase, class Capture>
+bool PackRecordPlane(cudaStream_t stream, const BeamzLaunch& launch, Capture tape) {
+  if (!launch.uniform_cpml_thickness || launch.metallic_edges || launch.metric_kind) return false;
+  const auto shape = Geometry(launch.outputs);
+  const int width = shape.max_x;
+  if (width > 128 || width > 28 * ((width + 31) / 32)) return false;
+  const int64_t plane = int64_t(shape.max_y) * width;
+  if (plane > INT32_MAX) return false;
+  const dim3 blocks((plane + 127) / 128, 1, shape.max_z);
+  RecordPlane<Phase><<<blocks, 128, 0, stream>>>(StreamedYeePhase(launch), tape,
+                                                MakeMstepDivisor(width), plane);
+  return true;
+}
+
 cudaError_t BeamzEnqueueElectricCurl(cudaStream_t stream, const BeamzLaunch& launch,
                                      const BeamzBuffer* curls, const BeamzBuffer* old_e,
                                      bool last_step, const BeamzCurlRegion& region) {
@@ -758,6 +784,7 @@ cudaError_t BeamzEnqueueElectricCurl(cudaStream_t stream, const BeamzLaunch& lau
   };
   const CurlTape tape{{pointer(curls, 0), pointer(curls, 1), pointer(curls, 2)},
                       {pointer(old_e, 0), pointer(old_e, 1), pointer(old_e, 2)}, last_step, region};
+  if (region.origin && PackRecordPlane<1>(stream, launch, tape)) return cudaPeekAtLastError();
   WithUpdate<1, false>(launch, [&](auto update) {
     UpdateFusedComponents<decltype(update)><<<blocks, threads, 0, stream>>>(
         StreamedYeePhase(launch), tape);
@@ -819,8 +846,10 @@ cudaError_t LaunchCombinedCpmlQueuePhase(cudaStream_t stream,
   return cudaPeekAtLastError();
 }
 
-cudaError_t BeamzEnqueueCpmlPhase(cudaStream_t stream,
-                                  const BeamzLaunch& launch) {
+cudaError_t BeamzEnqueueCpmlPhase(cudaStream_t stream, const BeamzLaunch& launch, bool recording) {
+  // Combined CPML scheduling validates scalar magnetic coefficients.
+  if (recording && launch.phase == 0 && PackRecordPlane<0>(stream, launch, nullptr))
+    return cudaPeekAtLastError();
   return LaunchCombinedCpmlQueuePhase(stream, launch);
 }
 
