@@ -236,6 +236,7 @@ def reverse_material_step(
     saved_curl=False,
     old_e=(),
     curl_origin=None,
+    inplace_h=False,
 ):
     """Transpose one step or an entire taped checkpoint through the same kernels.
 
@@ -266,7 +267,7 @@ def reverse_material_step(
     launch.inout(fields)
     psi = launch.inout(psi_banks)
     source = launch.inout(gradients[:3], active=axes)
-    launch.banks.extend(fields[3:])
+    launch.banks.extend((_EMPTY,) * 3 if inplace_h else fields[3:])
     launch.arguments.append(iteration)
     decay = slice(0, 0)
     if curl_origin is not None:
@@ -296,7 +297,8 @@ def reverse_material_step(
         e_gradient_mask=gradient_mask
         | (8 if saved_curl else 0)
         | (16 if old_e else 0)
-        | (32 if curl_origin is not None else 0),
+        | (32 if curl_origin is not None else 0)
+        | (64 if inplace_h else 0),
     )
     outputs = launch.call(abi.CUDA_MATERIAL_ADJOINT_TARGET, attributes)
     state = cotangent._replace(**dict(zip(_FIELD_ORDER, outputs[:6], strict=True)))

@@ -746,8 +746,13 @@ def test_cuda_lossless_checkpoint_replay_matches_exact_vjp(metric_kind, cpml, mi
     np.testing.assert_allclose(grad_norm, fd, rtol=0.012, atol=1e-6)
 
 
-@pytest.mark.parametrize("cpml, monitors, group", [(False, False, 1), (True, True, 2)])
-def test_cuda_regional_tape_matches_dense_gradient(cpml, monitors, group, monkeypatch):
+@pytest.mark.parametrize(
+    "cpml, monitors, group, magnetic_loss",
+    [(False, False, 1, False), (True, True, 2, False), (True, True, (2, 2), True)],
+)
+def test_cuda_regional_tape_matches_dense_gradient(
+    cpml, monitors, group, magnetic_loss, monkeypatch
+):
     from beamz.simulation.cuda import differentiation as native
 
     monkeypatch.setenv("BEAMZ_CUDA_ADJOINT_CURL_REPLAY", "1")
@@ -760,13 +765,23 @@ def test_cuda_regional_tape_matches_dense_gradient(cpml, monitors, group, monkey
     solver = sim.differentiable(
         backend="cuda", checkpoint_interval=3, checkpoint_group_size=group
     )
+    if magnetic_loss:
+        # Non-unit H decay requires a separate intermediate cotangent bank.
+        program = solver.program
+        grid = replace(program.grid, sigma_m_hx=jnp.float32(1e9))
+        solver = type(solver)(
+            replace(program, grid=grid),
+            checkpoint_interval=3,
+            checkpoint_group_size=group,
+        )
+        assert 0 < float(solver.coefficients().h_decay_x) < 0.95
     region = (slice(2, 5), slice(0, 7), slice(3, None))
     run = solver.bind_permittivity_region(region)
     state = seeded_state(solver)
     values = jnp.asarray(epsilon)[region] * 1.1
 
-    def objective(v, ex, cropped):
-        initial = state._replace(ex=ex)
+    def objective(v, ex, hx, cropped):
+        initial = state._replace(ex=ex, hx=hx)
         if cropped:
             out = run(v, state=initial)
         else:
@@ -776,14 +791,16 @@ def test_cuda_regional_tape_matches_dense_gradient(cpml, monitors, group, monkey
             loss += jnp.sum(jnp.abs(solver.monitor_fields(out, "output")) ** 2)
         return loss
 
-    evaluate = jax.jit(jax.value_and_grad(objective, argnums=(0, 1)), static_argnums=2)
-    reference = evaluate(values, state.ex, False)
+    evaluate = jax.jit(
+        jax.value_and_grad(objective, argnums=(0, 1, 2)), static_argnums=3
+    )
+    reference = evaluate(values, state.ex, state.hx, False)
 
     def unexpected_replay(*args, **kwargs):
         pytest.fail("The regional tape should replace source replay")
 
     monkeypatch.setattr(native, "replay_source_group_steps", unexpected_replay)
-    actual = evaluate(values, state.ex, True)
+    actual = evaluate(values, state.ex, state.hx, True)
     assert float(jnp.linalg.norm(actual[1][0])) > 0
     for a, e in zip(jax.tree.leaves(actual), jax.tree.leaves(reference), strict=True):
         assert_close(a, e)

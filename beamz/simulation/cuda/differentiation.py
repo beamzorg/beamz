@@ -11,6 +11,7 @@ from typing import Any, Callable
 
 import jax
 import jax.numpy as jnp
+from jax.core import Tracer
 
 from beamz.devices.monitors.compiler import vector_dft_only
 from beamz.devices.sources.compiler import BatchedSlabGroup
@@ -252,6 +253,21 @@ def build_native_step(
         or not context.boundary.cpml.enabled
         or _uniform_cpml_thickness(context) > 0
     )
+    local_region = region is not None and compiled("local_region")
+    inplace_h = (
+        local_region
+        and context.config.metric_kind == "isotropic_uniform"
+        and not context.boundary.cpml.metallic_edges
+        and _uniform_cpml_thickness(context) > 0
+        # The region binding fixes magnetic loss and permeability.
+        and not program.grid.material_grid.uses_magnetic_tensors
+        and all(
+            not isinstance(sigma, Tracer)
+            and jnp.shape(sigma) == ()
+            and float(sigma) == 0
+            for sigma in (getattr(program.grid, f"sigma_m_h{a}") for a in "xyz")
+        )
+    )
     batch_dft_phases = compiled("batched_dft")
     native_transpose = compiled("chunk")
     curl_replay = (
@@ -350,10 +366,16 @@ def build_native_step(
         elif any(axes):
             advance = partial(native_forward, observe=False)
             _, tape = _replay_steps(advance, inputs, indices, save_fields=True)
-        gradients = tuple(
-            jnp.zeros_like(getattr(coeffs, name)) if getattr(flags[1], name) else _EMPTY
-            for name in material_columns
-        )
+        origin = region[0] if region is not None and curls is not None else None
+        if local_region and curls is not None:
+            gradients = tuple(jnp.zeros(v.shape[1:], v.dtype) for v in curls)
+        else:
+            gradients = tuple(
+                jnp.zeros_like(getattr(coeffs, name))
+                if getattr(flags[1], name)
+                else _EMPTY
+                for name in material_columns
+            )
         dy = _materialize_cotangents(cotangents)
         # Native ping-pong banks carry CPML adjoints outside the observation VJP.
         psi = (*dy.cpml_psi_h_terms, *dy.cpml_psi_e_terms)
@@ -401,9 +423,8 @@ def build_native_step(
                 indices,
                 packed_monitors=packed_monitors,
                 saved_curl=record_curl,
-                curl_origin=region[0]
-                if region is not None and curls is not None
-                else None,
+                inplace_h=inplace_h and origin is not None,
+                curl_origin=origin,
                 old_e=old_e,
                 **timing(clock),
             )
@@ -421,6 +442,14 @@ def build_native_step(
             cpml_psi_h_terms=final_psi[:nterms],
             cpml_psi_e_terms=final_psi[nterms:],
         )
+        if local_region and origin is not None:
+
+            def expand(name, g):
+                shape = getattr(coeffs, name).shape
+                axes = zip(origin, shape, g.shape, strict=True)
+                return jnp.pad(g, tuple((lo, n - lo - m) for lo, n, m in axes))
+
+            material_gradient = tuple(map(expand, material_columns, material_gradient))
         columns = dict(zip(material_columns, material_gradient, strict=True))
         result = state_gradient, coeffs._replace(**columns), sources, clock
         return jax.tree.map(_active_leaf, flags, result)

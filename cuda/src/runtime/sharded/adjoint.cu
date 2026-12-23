@@ -57,6 +57,7 @@ struct MaterialAdjoint {
   int psi_bank_stride[6];
   const int *reverse_iteration;
   BeamzCurlRegion region;
+  bool compact[3];
 };
 
 // This material-only path has no PEC masks or warp reductions, so a warp
@@ -66,6 +67,16 @@ struct OpenAdjoint : MaterialAdjoint {
   MstepDivisor nx;
   unsigned plane;
 };
+
+struct StripAdjoint : MaterialAdjoint {
+  static constexpr int metallic_edges = 0;
+  unsigned row_shift;
+};
+
+// Streaming hints are limited to the uniform, no-PEC material kernels.
+template <class Data>
+constexpr bool StreamAdjoint = std::is_same_v<Data, StripAdjoint> ||
+                               std::is_same_v<Data, OpenAdjoint>;
 
 struct GeneralAdjoint : MaterialAdjoint {
   static constexpr bool general = true;
@@ -125,6 +136,8 @@ Data PrepareAdjoint(const BeamzAdjointLaunch &launch, const BeamzBuffer *curls,
     result.decay[c] = View(phase.inputs[6 + c], true);
     result.coefficient[c] = View(phase.inputs[9 + c], true);
     result.material_gradient[c] = gradient(9 + c, Data::general);
+    result.compact[c] = launch.curl_region.origin &&
+                         !SameShape(launch.gradients[9 + c], phase.inputs[c]);
     if constexpr (Data::general) {
       result.decay_gradient[c] = gradient(6 + c, true);
       result.dense_decay[c] = SameShape(phase.inputs[c], launch.gradients[6 + c]);
@@ -214,8 +227,16 @@ __device__ __forceinline__ float WeightedCotangent(const Data &data,
       const float gp =
           psi.data[Index(psi, q) + bank * data.psi_bank_stride[Term]] +
           weighted;
-      weighted = CpmlSum<Data>(Read(data.cpml_k[Term], q), weighted,
-                               Read(data.cpml_a[Term], q), gp);
+      if constexpr (StreamAdjoint<Data>) {
+        // Each profile varies only along its derivative axis. Retain its pitch.
+        const auto &k = data.cpml_k[Term];
+        const auto &a = data.cpml_a[Term];
+        weighted = CpmlSum<Data>(k.data[packed * k.stride[axis]], weighted,
+                                 a.data[packed * a.stride[axis]], gp);
+      } else {
+        weighted = CpmlSum<Data>(Read(data.cpml_k[Term], q), weighted,
+                                 Read(data.cpml_a[Term], q), gp);
+      }
     }
   }
   const float scale = yee::MetricScale<Metric>(data.metric, inv_dx, axis, p[axis]);
@@ -301,7 +322,9 @@ TransposeRecurrence(const Data &data, const AdjointField &target,
       const auto &gradient = data.psi_gradient[Term];
       const int stride = data.psi_bank_stride[Term];
       const float memory = psi.data[Index(psi, slab) + bank * stride] + adjoint;
-      if (!Data::general || gradient.data)
+      if constexpr (StreamAdjoint<Data>)
+        __stcs(gradient.data + Index(gradient, slab) + (bank ^ 1) * stride, decay * memory);
+      else if (!Data::general || gradient.data)
         gradient.data[Index(gradient, slab) + (bank ^ 1) * stride] = decay * memory;
       if (material)
         corrected = Read(data.cpml_k[Term], slab) * derivative +
@@ -340,14 +363,23 @@ __device__ __forceinline__ void TransposeComponent(const Data &data, const int *
     bool accumulate = true;
     if constexpr (Data::general) accumulate = data.accumulate_sources;
     if (accumulate) {
-      float base = Read(data.source_cotangent[Component], point);
+      float base;
+      if constexpr (StreamAdjoint<Data>) {
+        const auto &v = data.source_cotangent[Component];
+        base = __ldcs(v.data + Index(v, point));
+      } else {
+        base = Read(data.source_cotangent[Component], point);
+      }
       if constexpr (Phase == 0) {
         if (Wall<1, Component>(data.metallic_edges, source, point)) base = 0.0f;
         base *= Read(data.source_decay[Component], point);
       }
       gathered += base;
     }
-    source_gradient.data[Index(source_gradient, point)] = gathered;
+    if constexpr (StreamAdjoint<Data> && Phase == 1)
+      __stcs(source_gradient.data + Index(source_gradient, point), gathered);
+    else
+      source_gradient.data[Index(source_gradient, point)] = gathered;
   }
   const auto &target = data.target[Component];
   if (!Contains(target, point)) return;
@@ -360,7 +392,10 @@ __device__ __forceinline__ void TransposeComponent(const Data &data, const int *
   const float second = TransposeRecurrence<Phase, 2 * Component + 1, Metric, Cpml, UniformSlabs,
                                             SavedCurl>(data, target, point, inv_dx, bank, gcurl);
   const auto &diagonal = data.target_gradient[Component];
-  if (Data::general ? diagonal.data != nullptr : Phase == 0)
+  if constexpr (StreamAdjoint<Data> && Phase == 0) {
+    if (diagonal.data != data.target_cotangent[Component].data)
+      __stcs(diagonal.data + Index(diagonal, point), Read(data.decay[Component], point) * incoming);
+  } else if (Data::general ? diagonal.data != nullptr : Phase == 0)
     diagonal.data[Index(diagonal, point)] = Read(data.decay[Component], point) * incoming;
   const auto &gradient = data.material_gradient[Component];
   const auto &decay = data.decay_gradient[Component];
@@ -372,7 +407,10 @@ __device__ __forceinline__ void TransposeComponent(const Data &data, const int *
     if constexpr (SavedCurl) {
       if (data.region.origin) {
         const int slot = data.region.Index(Component, point[0], point[1], point[2]);
-        if (slot >= 0) gradient.data[Index(gradient, point)] += data.curl[Component].data[slot] * incoming;
+        if (slot >= 0) {
+          const int offset = data.compact[Component] ? slot : Index(gradient, point);
+          gradient.data[offset] += data.curl[Component].data[slot] * incoming;
+        }
         return;
       }
     }
@@ -389,7 +427,17 @@ __global__ void PhaseAdjoint(const __grid_constant__ Data data, float inv_dx) {
   int point[3] = {static_cast<int>(blockIdx.z),
                   static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y),
                   static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x)};
-  if constexpr (std::is_same_v<Data, OpenAdjoint>) {
+  if constexpr (std::is_same_v<Data, StripAdjoint>) {
+    // Visit one strip across consecutive z planes to reuse neighbor reads.
+    const unsigned shift = data.row_shift;
+    point[0] = blockIdx.y >> shift;
+    point[1] = ((blockIdx.z << shift) + (blockIdx.y & ((1u << shift) - 1))) * blockDim.y +
+               threadIdx.y;
+  } else if constexpr (std::is_same_v<Data, OpenAdjoint>) {
+    // On compact launches start H near the planes E just wrote.
+    if constexpr (Phase == 0) {
+      if (blockDim.x * blockDim.y <= 256) point[0] = gridDim.z - 1 - blockIdx.z;
+    }
     if (data.plane) {
       const unsigned index = point[2];
       if (index >= data.plane) return;
@@ -411,25 +459,38 @@ cudaError_t DispatchAdjoint(cudaStream_t stream, const BeamzLaunch& phase, dim3 
         !phase.metallic_edges) {
       const auto shape = Geometry(phase.inputs, 6);
       const int64_t cells = int64_t(shape.max_y) * shape.max_x;
-      // Pack heavily padded rows. Use larger four-row blocks for wide grids
-      // without changing the y extent of the launch.
-      const bool pack = cells <= INT32_MAX && shape.max_x <= 28 * int(blocks.x);
-      const bool wide = shape.max_x >= 256;
-      if (pack || shape.max_x <= 128 || wide) {
-        OpenAdjoint open{data, {}, 0};
-        if (pack) {
-          open.nx = MakeMstepDivisor(shape.max_x);
-          open.plane = static_cast<unsigned>(cells);
-          threads = dim3(128);
-          blocks = dim3((open.plane + 127) / 128, 1, shape.max_z);
-        } else if (wide) {
-          threads = dim3(128, 4);
-          blocks = shape.Blocks(128, 4, 1);
+      // Pack heavily padded rows and small planes between the 128- and
+      // 256-wide cases. Larger blocks amortize coordinate decoding.
+      const bool pack = cells <= INT32_MAX &&
+          (shape.max_x <= 28 * int(blocks.x) ||
+           (shape.max_x > 128 && shape.max_x < 256 && cells <= 24 * 1024));
+      OpenAdjoint open{data, {}, 0};
+      if (pack) {
+        open.nx = MakeMstepDivisor(shape.max_x);
+        open.plane = static_cast<unsigned>(cells);
+        const unsigned tile = blocks.x >= 4 ? 256 : 128;
+        threads = dim3(tile);
+        blocks = dim3((open.plane + tile - 1) / tile, 1, shape.max_z);
+      } else if (blocks.x == 4 && shape.max_y <= 2 * 65535) {
+        threads = dim3(128, 2);
+        blocks = shape.Blocks(128, 2, 1);
+      } else if (shape.max_x > 128) {
+        threads = dim3(128, 4);
+        blocks = shape.Blocks(128, 4, 1);
+        // Bound the strip's working set as rows get wider.
+        unsigned shift = 3;
+        while (shift && (blocks.x << shift) > 64) --shift;
+        const unsigned rows = 1u << shift;
+        if (cells >= 96 * 1024 && blocks.x <= 64 && blocks.z <= 65535 / rows) {
+          blocks = dim3(blocks.x, blocks.z * rows, (blocks.y + rows - 1) / rows);
+          PhaseAdjoint<Phase, 0, true, true, SavedCurl>
+              <<<blocks, threads, 0, stream>>>(StripAdjoint{data, shift}, phase.inv_resolution);
+          return cudaPeekAtLastError();
         }
-        PhaseAdjoint<Phase, 0, true, true, SavedCurl>
-            <<<blocks, threads, 0, stream>>>(open, phase.inv_resolution);
-        return cudaPeekAtLastError();
       }
+      PhaseAdjoint<Phase, 0, true, true, SavedCurl>
+          <<<blocks, threads, 0, stream>>>(open, phase.inv_resolution);
+      return cudaPeekAtLastError();
     }
   }
   WithBoundary(phase, [&](auto metric, auto treatment) {
@@ -455,9 +516,9 @@ cudaError_t LaunchPhase(cudaStream_t stream, const BeamzAdjointLaunch &launch,
            ? launch.gradient_mask == (psi_mask | 63)
            : launch.accumulate_material &&
                  launch.gradient_mask == (psi_mask | 56 | (uint64_t{7} << 9)) &&
-                 SameShape(launch.gradients[9], launch.phase.inputs[0]) &&
-                 SameShape(launch.gradients[10], launch.phase.inputs[1]) &&
-                 SameShape(launch.gradients[11], launch.phase.inputs[2]));
+                 SameShape(launch.phase.inputs[9], launch.phase.inputs[0]) &&
+                 SameShape(launch.phase.inputs[10], launch.phase.inputs[1]) &&
+                 SameShape(launch.phase.inputs[11], launch.phase.inputs[2]));
   if (material) {
     const auto data = PrepareAdjoint<MaterialAdjoint>(launch, curls, old_e, decay_gradients);
     if constexpr (Phase == 1) {
@@ -491,8 +552,14 @@ static int LaunchAdjoint(void *stream, const BeamzAdjointLaunch &launch,
     if (index == 12) continue;
     const auto& input = index < payload ? phase.inputs[index] : phase.metrics[index - payload];
     const auto& gradient = index < payload ? launch.gradients[index] : launch.metric_gradients[index - payload];
+    // A compact accumulator uses the tape frame's dense local layout.
+    const bool local = curls && launch.curl_region.origin && phase.phase == 1 &&
+                       launch.accumulate_material && index >= 9 && index < 12 &&
+                       gradient.data && SameShape(gradient, curls[index - 9]) &&
+                       gradient.plane_stride == curls[index - 9].plane_stride &&
+                       gradient.row_stride == curls[index - 9].row_stride;
     if (input.element_type != kBeamzF32 || gradient.element_type != kBeamzF32 ||
-        (Active(launch, index) && !SameShape(input, gradient)))
+        (Active(launch, index) && !SameShape(input, gradient) && !local))
       return cudaErrorInvalidValue;
   }
   auto cuda_stream = static_cast<cudaStream_t>(stream);

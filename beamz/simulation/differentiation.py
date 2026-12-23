@@ -212,6 +212,36 @@ def _checkpoint_group(advance, stride):
     return group
 
 
+def _regional_sources(coefficients, region):
+    # The primal always reads the full grid. Pass the only trainable slices
+    # into the loop separately so its transpose sums just the Yee halo boxes.
+    origin, shapes = region
+    names = ("e_source_x", "e_source_y", "e_source_z")
+    boxes = tuple(
+        tuple(slice(i, i + m) for i, m in zip(origin, shape, strict=True))
+        for shape in shapes
+    )
+    full = tuple(getattr(coefficients, name) for name in names)
+
+    def crop(values):
+        return tuple(v[box] for v, box in zip(values, boxes, strict=True))
+
+    @jax.custom_vjp
+    def read(grid, local):
+        return grid
+
+    read.defvjp(lambda grid, local: (grid, None), lambda _, g: (None, crop(g)))
+    local = crop(full)
+    fixed = jax.lax.stop_gradient(full)
+
+    def bind():
+        return coefficients._replace(
+            **dict(zip(names, read(fixed, local), strict=True))
+        )
+
+    return bind
+
+
 def _build_differentiable_scan(
     program: CompiledProgram, checkpoint_interval, checkpoint_group_size, region=None
 ):
@@ -284,10 +314,18 @@ def _build_differentiable_scan(
                 observation_time=origin + elapsed * ctx.dt_scalar,
             ), None
 
+        regional = (
+            _regional_sources(coefficients, region)
+            if region is not None and interval and native_step is not None
+            else None
+        )
+
         def advance(carry, count, offset):
             if native_step is not None:
                 graph = native_step.for_steps(count) if interval else native_step
-                return graph(carry, coefficients, ctx, origin, offset)
+                return graph(
+                    carry, regional() if regional else coefficients, ctx, origin, offset
+                )
             return jax.lax.scan(step, carry, None, length=count)[0]
 
         if interval and native_step is None:

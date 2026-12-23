@@ -487,6 +487,20 @@ def test_differentiable_clock_uses_initial_origin_without_accumulated_drift():
     np.testing.assert_array_equal(gradient, jnp.float32(1.0))
 
 
+def test_lossless_permittivity_gradient_with_large_finite_cotangent():
+    sim, epsilon = make_simulation(cpml=True)
+    solver = _with_conductivity(sim, 0).differentiable(backend="jax")
+
+    def drive(cells):
+        return solver.coefficients(cells).e_source_x
+
+    value, pullback = jax.vjp(drive, jnp.asarray(epsilon))
+    seed = jnp.ones_like(value)
+    gradient = pullback(seed * 1e20)[0]
+    assert jnp.all(jnp.isfinite(gradient))
+    np.testing.assert_allclose(gradient, pullback(seed)[0] * 1e20, rtol=2e-6)
+
+
 def test_bound_permittivity_region_preserves_fixed_cells_and_edge_gradients():
     sim, epsilon = make_simulation(cpml=True)
     solver = sim.differentiable(backend="jax", checkpoint_interval=3)

@@ -176,7 +176,11 @@ ffi::Error MaterialAdjointHandler(void* stream, ffi::RemainingArgs args,
   if (nterms != 0 && nterms != 6)
     return ffi::Error::InvalidArgument("invalid material-adjoint CPML term count");
   constexpr size_t observation_inputs = kMonitorInputCount - 3;
-  const bool regional = e_gradient_mask == 47;
+  const bool unit_h = e_gradient_mask == 111;
+  const bool regional = unit_h || e_gradient_mask == 47;
+  if (unit_h && (nterms != 6 || metric_kind != 0 || boundary_code_h <= 0 ||
+                 boundary_code_h != boundary_code_e || (boundary_code_h & 255)))
+    return ffi::Error::InvalidArgument("in-place H requires open uniform CPML");
   const bool saved_decay = e_gradient_mask == 31;
   const bool saved_curl = e_gradient_mask == 15 || saved_decay || regional;
   const int metadata_h = 12, metadata_e = metadata_h + 1 + 3 * nterms;
@@ -253,7 +257,13 @@ ffi::Error MaterialAdjointHandler(void* stream, ffi::RemainingArgs args,
     magnetic.phase.inputs[3 + component] = electric.phase.inputs[component] = target;
     electric.phase.inputs[3 + component] = replay_fields ? in[known_h + component] : source;
     electric.phase.outputs[component] = target;
-    magnetic.phase.outputs[component] = electric.gradients[3 + component] = out[workspace + component];
+    if (unit_h && (in[component].rank != 0 || out[workspace + component].rank != 1 ||
+                   out[workspace + component].dims[0] != 0))
+      return ffi::Error::InvalidArgument("expected scalar H decay and no workspace");
+    // E gathers its neighbors from E only and reads the old H at this point.
+    // The following H transpose reads H and skips the identity diagonal.
+    magnetic.phase.outputs[component] = electric.gradients[3 + component] =
+        unit_h ? out[3 + component] : out[workspace + component];
     magnetic.gradients[component] = out[3 + component];
     magnetic.gradients[3 + component] = out[component];
     electric.gradients[9 + component] = out[material_out + component];
@@ -312,8 +322,8 @@ ffi::Error MaterialAdjointHandler(void* stream, ffi::RemainingArgs args,
       if (!valid_tape(in[old_psi_e + term], frame(in[cot_psi_e + term])))
         return ffi::Error::InvalidArgument("invalid electric CPML adjoint tape");
   }
-  // E writes a separate intermediate H cotangent bank. H then consumes it,
-  // updates aliased E cotangents, and writes H's diagonal into the old H bank.
+  // E produces the H cotangents for the H transpose. Only non-identity
+  // diagonals need a distinct H bank for the result of that transpose.
   const auto cuda_stream = static_cast<cudaStream_t>(stream);
   const bool batched_phases =
       observe && steps <= 65535 &&
