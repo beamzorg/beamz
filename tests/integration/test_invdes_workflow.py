@@ -396,3 +396,70 @@ def test_objective_transforms_once_on_design_grid(design, monkeypatch, penalty_i
     expected = (0.0, 0.0) if penalty_input == "density" else (-0.1875, -0.5)
     np.testing.assert_allclose(value, expected[0], atol=1e-7)
     np.testing.assert_allclose(gradient, expected[1] / params.size, atol=1e-9)
+
+
+@pytest.mark.parametrize("backend", ["autodiff", "adjoint"])
+def test_lbfgsb_refines_and_resumes_an_optical_design(design, tmp_path, backend):
+    design = design.updated_copy(gradient_backend=backend)
+    optimizer = bi.LBFGSBOptimizer(design, store_full_results=True)
+    path = tmp_path / "lbfgsb.npz"
+    seen = []
+    result = optimizer.run(transmission, steps=3, checkpoint=path, callback=seen.append)
+    assert result.termination == "steps" and len(seen) == 3
+    assert all(h.evaluations >= 1 for h in result.history)
+    scores = [result.initial_objective, *(h.objective for h in result.history)]
+    assert (np.diff(scores) > 0).all()
+    assert scores[-1] > 1.5 * scores[0]
+    # The reported score is the one of the final design, solved on its own.
+    np.testing.assert_allclose(
+        transmission(result.simulation_data()), result.objective, rtol=1e-4
+    )
+
+    restored = optimizer.load_result(path, transmission)
+    np.testing.assert_array_equal(restored.params, result.params)
+    np.testing.assert_array_equal(restored.grad, result.grad)
+    assert restored.history == result.history
+    assert restored.termination == "steps"
+    resumed = [
+        optimizer.run(transmission, steps=5, resume=source, max_evaluations=4)
+        for source in (path, result)
+    ]
+    np.testing.assert_array_equal(resumed[0].params, resumed[1].params)
+    assert resumed[0].objective > result.objective
+
+    # A checkpoint belongs to its optimizer, settings and objective.
+    for other, objective in (
+        (bi.AdamOptimizer(design, learning_rate=0.02), transmission),
+        (optimizer.updated_copy(history_size=5), transmission),
+        (optimizer, phase_objective),
+    ):
+        with pytest.raises(ValueError, match="different design"):
+            other.load_result(path, objective)
+        with pytest.raises(ValueError, match="different design"):
+            other.run(objective, steps=5, resume=result)
+
+
+def test_lbfgsb_minimizes_and_validates(design, tmp_path):
+    optimizer = bi.LBFGSBOptimizer(design, maximize=False)
+    path = tmp_path / "start.npz"
+    unsolved = optimizer.run(transmission, steps=0, checkpoint=path)
+    assert not optimizer.load_result(path, transmission).history
+    result = optimizer.run(transmission, steps=1, resume=path)
+    assert unsolved.objective is None
+    assert result.objective < result.initial_objective
+    assert len(result.params) == 1
+    for change in (
+        {"history_size": 0},
+        {"ftol": -1.0},
+        {"gtol": np.nan},
+        {"objective_id": ""},
+    ):
+        with pytest.raises(ValueError):
+            optimizer.updated_copy(**change)
+    unprojected = design.updated_copy(
+        design_region=design.design_region.updated_copy(transformations=())
+    )
+    with pytest.raises(ValueError, match="FilterProject"):
+        bi.LBFGSBOptimizer(
+            unprojected, schedule=bi.OptimizationSchedule(beta=bi.StepSchedule(1, 5, 2))
+        )

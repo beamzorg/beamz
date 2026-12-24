@@ -134,6 +134,56 @@ def _function_token(function, seen=None, *, legacy_defaults=False):
     )
 
 
+def _check_specification(optimizer):
+    """Validate the fields that every optimizer shares."""
+    schedule = optimizer.schedule
+    if schedule is not None:
+        if not isinstance(schedule, OptimizationSchedule):
+            raise TypeError("schedule must be an OptimizationSchedule.")
+        if (
+            schedule.beta is not None
+            and not optimizer.design.design_region._has_transform(FilterProject)
+        ):
+            raise ValueError("A beta schedule requires a FilterProject transformation.")
+    if optimizer.objective_id is not None and (
+        not isinstance(optimizer.objective_id, str) or not optimizer.objective_id
+    ):
+        raise ValueError("objective_id must be a nonempty string.")
+
+
+def _optimizer_fingerprint(
+    optimizer, hyperparameters, post_process_fn, *, legacy_defaults=False
+):
+    """Identify the design, objective and update rule that a checkpoint belongs to."""
+    if not callable(post_process_fn):
+        raise TypeError("Supply a callable post_process_fn.")
+    token = partial(cache_token, legacy_defaults=legacy_defaults)
+    function_token = partial(_function_token, legacy_defaults=legacy_defaults)
+    identify = token if isinstance(post_process_fn, ModalObjective) else function_token
+    # Also track captured configuration in user-defined transformations and
+    # penalties; a function's qualified name alone does not identify it.
+    region = optimizer.design.design_region
+    pipeline = tuple(
+        function_token(fn) if inspect.isfunction(fn) else token(fn)
+        for fn in region.transformations + region.penalties
+    )
+    return _checkpoint_fingerprint(
+        (
+            TOPOLOGY_NUMERICS_VERSION,
+            optimizer.design,
+            *hyperparameters,
+            optimizer.maximize,
+            optimizer.objective_id or identify(post_process_fn),
+            pipeline,
+            optimizer.schedule,
+            region.penalty_input,
+            optimizer.design.adjoint_source_grouping,
+        ),
+        optimizer.design.simulation,
+        legacy_defaults=legacy_defaults,
+    )
+
+
 @dataclass(frozen=True)
 class AdamOptimizer(Specification):
     """Run or resume a differentiable objective to a target total step count.
@@ -150,52 +200,15 @@ class AdamOptimizer(Specification):
     schedule: OptimizationSchedule | None = None
 
     def __post_init__(self):
-        schedule = self.schedule
-        if schedule is not None:
-            if not isinstance(schedule, OptimizationSchedule):
-                raise TypeError("schedule must be an OptimizationSchedule.")
-            if (
-                schedule.beta is not None
-                and not self.design.design_region._has_transform(FilterProject)
-            ):
-                raise ValueError(
-                    "A beta schedule requires a FilterProject transformation."
-                )
+        _check_specification(self)
         if not np.isfinite(self.learning_rate) or self.learning_rate <= 0:
             raise ValueError("learning_rate must be finite and positive.")
-        if self.objective_id is not None and (
-            not isinstance(self.objective_id, str) or not self.objective_id
-        ):
-            raise ValueError("objective_id must be a nonempty string.")
 
     def _fingerprint(self, post_process_fn, *, legacy_defaults=False):
-        if not callable(post_process_fn):
-            raise TypeError("Supply a callable post_process_fn.")
-        token = partial(cache_token, legacy_defaults=legacy_defaults)
-        function_token = partial(_function_token, legacy_defaults=legacy_defaults)
-        identify = (
-            token if isinstance(post_process_fn, ModalObjective) else function_token
-        )
-        # Also track captured configuration in user-defined transformations and
-        # penalties; a function's qualified name alone does not identify it.
-        region = self.design.design_region
-        pipeline = tuple(
-            function_token(fn) if inspect.isfunction(fn) else token(fn)
-            for fn in region.transformations + region.penalties
-        )
-        return _checkpoint_fingerprint(
-            (
-                TOPOLOGY_NUMERICS_VERSION,
-                self.design,
-                self.learning_rate,
-                self.maximize,
-                self.objective_id or identify(post_process_fn),
-                pipeline,
-                self.schedule,
-                region.penalty_input,
-                self.design.adjoint_source_grouping,
-            ),
-            self.design.simulation,
+        return _optimizer_fingerprint(
+            self,
+            (self.learning_rate,),
+            post_process_fn,
             legacy_defaults=legacy_defaults,
         )
 

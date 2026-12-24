@@ -22,14 +22,17 @@ def step_count(value, name="step", *, minimum=0):
     return int(value)
 
 
-def check_density(values, shape, name="Density"):
+def check_density(values, shape, name="Density", *, bounds=(0.0, 1.0)):
     values = np.asarray(values)
+    low, high = bounds
     if (
         values.shape != shape
         or not np.isfinite(values).all()
-        or np.any((values < 0) | (values > 1))
+        or np.any((values < low) | (values > high))
     ):
-        raise ValueError(f"{name} must match shape {shape} and be finite in [0, 1].")
+        raise ValueError(
+            f"{name} must match shape {shape} and be finite in [{low:g}, {high:g}]."
+        )
 
 
 def fixed_density_masks(solid, void, shape):

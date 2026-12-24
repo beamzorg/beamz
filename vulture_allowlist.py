@@ -156,6 +156,7 @@ TopologyDesignRegion.penalty_value
 DifferentiableSimulation.prepare_permittivity
 DifferentiableSimulation.bind_permittivity_region
 OptimizationStep.max_update
+OptimizationStep.evaluations
 _.gradient_norm
 _.elapsed_seconds
 _.post_process_val
