@@ -1,0 +1,232 @@
+"""Parity for the native macOS forward solver."""
+
+import sys
+
+import numpy as np
+import pytest
+
+from beamz.simulation.execute import runtime_inputs
+from beamz.simulation.metal import MetalStepper
+from tests.performance.cuda_workload import build_simulation
+
+pytestmark = [
+    pytest.mark.hardware,
+    pytest.mark.skipif(sys.platform != "darwin", reason="Metal requires macOS"),
+]
+
+
+def compare(ref, actual, tolerance=1e-5):
+    for a, b in zip(ref, actual, strict=True):
+        np.testing.assert_equal(a.shape, b.shape)
+        norm = np.linalg.norm(np.asarray(a))
+        assert np.linalg.norm(np.asarray(a) - np.asarray(b)) <= tolerance * norm
+
+
+@pytest.mark.parametrize(
+    ("boundary", "material", "monitor"),
+    [
+        ("all", "binary", "mode"),
+        ("ports", "smooth", "field"),
+        ("pec", "binary", "mode"),
+        ("right", "binary", "mode"),
+    ],
+)
+def test_forward_and_resume(monkeypatch, boundary, material, monitor):
+    monkeypatch.setenv("BEAMZ_METAL_SCHEDULE", "fused")
+    sim = build_simulation(
+        (37, 49, 71),
+        193,
+        pml=8,
+        monitor_type=monitor,
+        boundary=boundary,
+        material=material,
+    )
+    ref = sim.advance(backend="jax", performance=False).state
+    events = []
+    first = sim.step(backend="metal")
+    mid = sim.advance(
+        backend="metal",
+        state=first,
+        num_steps=70,
+        progress_callback=events.append,
+        performance=False,
+    ).state
+    assert int(first.current_step) == 1
+    assert events[-1].step == 71
+    end = sim.advance(backend="metal", state=mid, performance=False).state
+    assert int(end.current_step) == 193
+    compare(ref[:6], end[:6])
+    compare(ref.cpml_psi_h_terms, end.cpml_psi_h_terms, 1e-4)
+    compare(ref.cpml_psi_e_terms, end.cpml_psi_e_terms, 1e-4)
+    assert np.any(ref.dft_vec_re)
+    compare(
+        (ref.dft_vec_re, ref.dft_vec_im, ref.dft_weight_sum),
+        (end.dft_vec_re, end.dft_vec_im, end.dft_weight_sum),
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "shape", "depth", "offset"),
+    [
+        ("split", (79, 47, 95), 16, None),
+        ("split", (95, 63, 127), 8, 0),
+        ("fused", (79, 47, 95), 8, None),
+        ("fused", (95, 63, 127), 8, 0),
+        ("auto", (103, 95, 127), 16, None),
+    ],
+)
+def test_wavefront_matches_streamed_with_partial_tail(
+    monkeypatch, mode, shape, depth, offset
+):
+    monkeypatch.setenv("BEAMZ_METAL_SCHEDULE", mode)
+    sim = build_simulation(
+        shape, 211, pml=8, monitor_type="mode", monitor_offset_cells=offset
+    )
+    p = sim.compile(backend="metal")
+    state = runtime_inputs(p, None, monitor_steps=211)
+    tiled = MetalStepper(p, state)
+    assert tiled.session.depth == depth
+    assert np.any(tiled.session.commands[:, 0] == 4) == (mode != "split")
+    flat = MetalStepper(p, state)
+    flat.session.prepare([], pre_e=True)
+    assert flat.session.depth == 1
+    a = tiled._advance(211)[0]
+    b = flat._advance(211)[0]
+    compare(a[:6], b[:6], 0)
+    compare(a.cpml_psi_h_terms, b.cpml_psi_h_terms, 0)
+    compare(a.cpml_psi_e_terms, b.cpml_psi_e_terms, 0)
+    np.testing.assert_array_equal(a.dft_vec_re, b.dft_vec_re)
+    np.testing.assert_array_equal(a.dft_vec_im, b.dft_vec_im)
+    np.testing.assert_array_equal(a.dft_weight_sum, b.dft_weight_sum)
+    result = sim.run(backend="metal", performance=False)
+    assert np.any(np.asarray(result.mode("mode_1").amps))
+
+
+@pytest.mark.parametrize("seed", ["fields", "cpml"])
+def test_fused_resume_with_nonzero_state_on_uneven_grid(monkeypatch, seed):
+    sim = build_simulation((50, 59, 82), 37, monitors=0, pml=8, material="smooth")
+    p = sim.compile(backend="metal")
+    initial = runtime_inputs(p, None, monitor_steps=37)
+    rng = np.random.default_rng(42)
+    if seed == "fields":
+        state = initial._replace(
+            **{
+                name: rng.standard_normal(v.shape, dtype=np.float32)
+                for name, v in zip(initial._fields[:6], initial[:6], strict=True)
+            }
+        )
+    else:
+        state = initial._replace(
+            cpml_psi_h_terms=tuple(
+                rng.standard_normal(v.shape, dtype=np.float32)
+                for v in initial.cpml_psi_h_terms
+            )
+        )
+    monkeypatch.setenv("BEAMZ_METAL_SCHEDULE", "split")
+    ref = sim.advance(backend="metal", state=state).state
+    monkeypatch.setenv("BEAMZ_METAL_SCHEDULE", "fused")
+    partial = sim.advance(backend="metal", state=state, num_steps=19).state
+    actual = sim.advance(backend="metal", state=partial).state
+    for a, b in zip(
+        ref[:6] + ref.cpml_psi_h_terms + ref.cpml_psi_e_terms,
+        actual[:6] + actual.cpml_psi_h_terms + actual.cpml_psi_e_terms,
+        strict=True,
+    ):
+        np.testing.assert_array_equal(a, b)
+
+
+def test_active_metal_session_survives_pipeline_cache_clear():
+    from beamz.simulation.metal.driver import compile_pipeline
+
+    sim = build_simulation((37, 49, 71), 67, pml=8, monitor_type="mode")
+    events = []
+
+    def clear_after_first_chunk(event):
+        if not events:
+            compile_pipeline.cache_clear()
+        events.append(event.step)
+
+    state = sim.advance(
+        backend="metal", progress_callback=clear_after_first_chunk, performance=False
+    ).state
+    assert events[0] < events[-1] == 67
+    assert compile_pipeline.cache_info().currsize == 0
+    np.testing.assert_array_equal(state.dft_weight_sum, np.full(6, 67))
+
+
+def test_explicit_metal_rejects_loss():
+    sim = build_simulation((37, 49, 71), 32, pml=8, material="lossy", source="gaussian")
+    with pytest.raises(ValueError, match="lossless"):
+        sim.run(backend="metal")
+
+
+def test_unmonitored_continuation_across_backends():
+    sim = build_simulation((39, 49, 79), 33, monitors=0, pml=8)
+    expected = sim.advance(backend="jax", performance=False).state
+    partial = sim.advance(backend="jax", num_steps=9, performance=False).state
+    end = sim.advance(backend="metal", state=partial, performance=False).state
+    compare(expected[:6], end[:6])
+    assert end.dft_vec_re.size == 0
+
+
+def test_cpml_curl_cancels_equal_scaled_differences():
+    # An exactly curl-free interior must stay curl-free, including on grids
+    # where XLA used to contract only one of the two derivative scales.
+    sim = build_simulation((159, 47, 95), 32, monitor_type="mode")
+    p = sim.compile(backend="jax")
+    initial = runtime_inputs(p, None, monitor_steps=1)
+
+    def stripes(field, axis):
+        pattern = (np.arange(field.shape[axis]) % 2).astype(np.float32) * np.float32(
+            0.3
+        )
+        dims = [1, 1, 1]
+        dims[axis] = -1
+        return np.broadcast_to(pattern.reshape(dims), field.shape).copy()
+
+    ex = stripes(initial.ex, 0)
+    ez = stripes(initial.ez, 2)
+    rng = np.random.default_rng(42)
+    psi = tuple(
+        rng.standard_normal(v.shape, dtype=np.float32) * 1e7
+        for v in initial.cpml_psi_h_terms
+    )
+    initial = initial._replace(ex=ex, ez=ez, cpml_psi_h_terms=psi)
+
+    # Compute the two Hy derivatives and both slabs independently in NumPy.
+    for backend in ("jax", "metal"):
+        out = sim.advance(
+            backend=backend, state=initial, num_steps=1, performance=False
+        ).state
+        # The source patch is near 0.3 * nx. Sample downstream, away from CPML.
+        assert not np.any(np.asarray(out.hy)[16:-16:2, :, 48:76:2])
+        for i, field, axis in ((2, ex, 0), (3, ez, 2)):
+            term = p.boundary.cpml.h_terms[i]
+            raw = np.diff(field, axis=axis) * (
+                np.float32(1) / np.float32(p.config.resolution)
+            )
+            lo, hi = term.slab.low, term.slab.high
+            end = raw.shape[axis]
+            edges = np.take(raw, np.r_[0:lo, end - hi : end], axis=axis)
+            expected = np.asarray(term.a) * edges + np.asarray(term.b) * psi[i]
+            compare([expected], [out.cpml_psi_h_terms[i]], 1e-7)
+
+
+def test_pulsed_waveguide_cpml_after_source_decays():
+    sim = build_simulation((159, 47, 95), 1024, monitor_type="mode")
+    ref = sim.advance(backend="jax", performance=False).state
+    actual = sim.advance(backend="metal", performance=False).state
+    compare(ref[:6], actual[:6])
+    compare(ref.cpml_psi_h_terms, actual.cpml_psi_h_terms, 1e-4)
+    compare(ref.cpml_psi_e_terms, actual.cpml_psi_e_terms, 1e-4)
+    compare((ref.dft_vec_re, ref.dft_vec_im), (actual.dft_vec_re, actual.dft_vec_im))
+
+
+@pytest.mark.parametrize("direction", ["+", "-"])
+@pytest.mark.parametrize("aperture_um", [1.8, 2.2])
+def test_metal_guided_cpml_projection(direction, aperture_um):
+    from tests.validation.analytical.test_guided_cpml_projection import (
+        check_guided_cpml_projection,
+    )
+
+    check_guided_cpml_projection(direction, aperture_um, backend="metal")

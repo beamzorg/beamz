@@ -27,11 +27,12 @@ from beamz.simulation._cuda_abi import (
 ExecutionBackend = Literal[
     "auto",
     "jax",
+    "metal",
     "cuda",
     "cuda_streamed",
     "cuda_mstep",
 ]
-ResolvedBackend = Literal["jax", "cuda_streamed", "cuda_mstep"]
+ResolvedBackend = Literal["jax", "metal", "cuda_streamed", "cuda_mstep"]
 
 _EXTENSION_MODULE = "beamz._cuda"
 _REGISTERED_MODULE: ModuleType | None = None
@@ -339,6 +340,11 @@ def resolve_backend(backend: str | None) -> ResolvedBackend:
     requested = normalize_backend(backend)
     if requested == "jax":
         return "jax"
+    if requested == "metal":
+        from .metal.driver import driver
+
+        driver()
+        return "metal"
     status = _ffi_status()
     if not status.available:
         if requested == "auto":
@@ -404,6 +410,23 @@ def _resolve_run(request, resolver, native):
     multi = run.sharding[0] and run.sharding[2] != 1
     full = materials.uses_full_permittivity
     tensor = materials.tensor_dispersion or materials.requires_magnetic_tensor_update
+    if name == "metal":
+        from beamz.devices.boundaries import Periodic
+
+        if (
+            not request.domain.is_3d
+            or run.sharding[0]
+            or full
+            or tensor
+            or materials.dispersion
+            or materials.metric_kind != "isotropic_uniform"
+            or any(isinstance(b, Periodic) for b in request.boundaries)
+        ):
+            raise ValueError(
+                "Metal requires single-device nondispersive 3D uniform grids without periodic or tensor updates"
+            )
+        (resolver or resolve_backend)(name)
+        return replace(run, cuda_graph_cache_capacity=0), ()
     rejection = _cuda_rejection(request, full, tensor, multi)
 
     if rejection and name != "jax" and (name != "auto" or mstep):

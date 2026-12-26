@@ -24,6 +24,10 @@ COPY --from=uv /uv /uvx /bin/
 
 WORKDIR /opt/beamz-build
 
+# The locked Pillow security fix currently builds from upstream source.
+RUN apt-get update && apt-get install -y --no-install-recommends libjpeg-dev zlib1g-dev && \
+    rm -rf /var/lib/apt/lists/*
+
 # Install the locked BeamZ dependencies without baking a source checkout into the
 # image. The live checkout is kept on RunPod's persistent /workspace volume.
 COPY pyproject.toml uv.lock README.md ./

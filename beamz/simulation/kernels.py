@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import operator
+import sys
 from dataclasses import dataclass
 from functools import reduce
 from typing import Any, Callable, Literal
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 
@@ -162,8 +164,27 @@ def _pack_cpml_slab(arr, slab):
     return _slab_parts(arr, slab)
 
 
+@jax.custom_jvp
+def _rounded_derivative(value):
+    """Make XLA consume the FP32 bits before forming the curl on Apple CPUs."""
+    # With a plain concatenate, XLA can contract one interior scale into
+    # the subtraction, leaving a nonzero curl for equal differences. Reading
+    # the sign bit forces a rounded product without another full slab copy.
+    return jnp.copysign(value, value)
+
+
+@_rounded_derivative.defjvp
+def _rounded_derivative_jvp(primals, tangents):
+    # This is the identity even at -0, where copysign's default JVP is -1.
+    return _rounded_derivative(primals[0]), tangents[0]
+
+
 def _unpack_cpml_slab(base, packed, slab):
     """Rebuild a derivative with its packed low/high CPML corrections."""
+    if sys.platform == "darwin" and base.ndim == 3 and base.dtype == jnp.float32:
+        base = jax.lax.platform_dependent(
+            base, cpu=_rounded_derivative, default=lambda x: x
+        )
     return _slab_parts(base, slab, packed)
 
 

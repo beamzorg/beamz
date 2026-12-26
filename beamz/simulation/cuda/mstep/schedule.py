@@ -20,7 +20,7 @@ def normalize_schedule_request(backend, schedule, expected_runs):
         raise ValueError(
             f"backend={backend!r} requires schedule={aliases[backend]!r}; use backend='cuda' to choose another schedule"
         )
-    if backend == "jax" and requested != "auto":
+    if backend in {"jax", "metal"} and requested != "auto":
         raise ValueError("CUDA schedules require backend='cuda' or 'auto'")
     return requested, normalize_expected_runs(expected_runs)
 
