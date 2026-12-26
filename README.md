@@ -18,7 +18,9 @@
   [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.23085101.svg)](https://doi.org/10.5281/zenodo.23085101)
 </div>
 
-
+<p align="center">
+  <a href="https://www.beamz.tech/featured/hero/"><img src="https://www.beamz.tech/assets/readme/hero.gif" width="800" alt="Simulated fields in an inverse-designed demultiplexer at 1300 nm and 1550 nm"></a>
+</p>
 
 ## Core Features
 - **Python-first** with an intuitive and **familiar API**.
@@ -41,20 +43,24 @@
 
 ## Examples
 
-Try out notebooks from our growing **[example library](https://beamz.tech/simulation-examples/)**. It includes:
+<p align="center">
+  <a href="https://www.beamz.tech/featured/01/"><img src="https://www.beamz.tech/assets/readme/01.png" width="390" alt="Microring resonator"></a>
+  <a href="https://www.beamz.tech/featured/02/"><img src="https://www.beamz.tech/assets/readme/02.png" width="390" alt="Grating coupler"></a>
+</p>
 
-- [1) Mode Sources and Monitors (3D)](https://beamz.tech/examples/modal_sources_monitors)
-- [2) Waveguide Crossing with Cosine Tapers (3D)](https://beamz.tech/examples/cosine_waveguide_crossing)
-- [3) Grating Coupler (3D)](https://www.beamz.tech/examples/grating_coupler)
-- [4) Microring Resonator (3D)](https://www.beamz.tech/examples/ring_resonator_add_drop)
-- [5) 1x4 MMI Power Splitter (3D)](https://www.beamz.tech/examples/mmi1x4_power_splitter)
-- [6) GDSFactory PDK 1x2 MMI (3D)](https://www.beamz.tech/examples/gdsfactory_component_sparameters)
-- [7) Inverse-designed Mode Converter (2D)](examples/notebooks/topology_mode_converter.ipynb)
-- [8) Broadband Inverse-designed Wavelength Demultiplexer](examples/notebooks/topology_broadband_demultiplexer.ipynb)
-- [9) Inverse Design: 1-to-3 Splitter](examples/notebooks/topology_inverse_design_splitter.ipynb)
-- [10) 3D Topology Waveguide Bend](examples/notebooks/topology_bend_3d.ipynb)
-- [11) Scheduled Four-channel WDM](examples/notebooks/topology_wdm_4channel.ipynb)
-- [12) Choosing Interface Smoothing: Volume, Diagonal or Full Tensor (3D)](examples/notebooks/interface_smoothing_choice.ipynb)
+<p align="center">
+  <a href="https://www.beamz.tech/featured/03/"><img src="https://www.beamz.tech/assets/readme/03.png" width="390" alt="1×4 MMI power splitter"></a>
+  <a href="https://www.beamz.tech/featured/04/"><img src="https://www.beamz.tech/assets/readme/04.png" width="390" alt="Wavelength demultiplexer"></a>
+</p>
+
+<p align="center">
+  <a href="https://www.beamz.tech/featured/05/"><img src="https://www.beamz.tech/assets/readme/05.png" width="390" alt="Four-channel WDM"></a>
+  <a href="https://www.beamz.tech/featured/06/"><img src="https://www.beamz.tech/assets/readme/06.png" width="390" alt="CMOS RGB sensor"></a>
+</p>
+
+<p align="center">
+  <a href="https://www.beamz.tech/examples/"><strong>Browse all examples →</strong></a>
+</p>
 
 ## Integration 
 
