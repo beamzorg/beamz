@@ -79,6 +79,9 @@ def _checkpoint_interval(value, program):
         # Each retained boundary includes E, H and CPML. A replay step only
         # records the electric curl. Align to GPU command batches when possible.
         stride = 64 * math.ceil(math.sqrt(4 * steps) / 64)
+        # Balance partial final batches without adding more checkpoints.
+        chunks = math.ceil(steps / stride)
+        stride = 8 * math.ceil(steps / (8 * chunks))
         bytes_per_step = 12 * math.prod(n + 1 for n in program.grid.permittivity.shape)
         return min(steps, stride, max(1, (2**32 - 1) // bytes_per_step))
     if program.config.backend == "jax":

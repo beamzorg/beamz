@@ -27,6 +27,10 @@ def metal_library(monkeypatch):
         bz_compile=lambda source, error: 1,
         bz_release=lambda handle: buffers.pop(handle, None),
         bz_alloc=allocate,
+        bz_replay=lambda pipeline, size: allocate(
+            pipeline, size, ct.byref(ct.c_void_p())
+        ),
+        bz_recycle=lambda handle: buffers.pop(handle),
     )
     monkeypatch.setattr(driver, "driver", lambda: library)
     driver.compile_pipeline.cache_clear()
@@ -129,6 +133,13 @@ def test_metal_material_vjp_uses_absolute_steps_and_shared_curls(
         solver(conductivity=0.1)
     with pytest.raises(ValueError, match="amplitudes"):
         solver(source_amplitudes=jnp.ones(1))
+
+
+def test_balanced_replay_preserves_explicit_spacing(metal_library):
+    sim = build_simulation((23, 27, 35), 129, pml=4, monitor_type="mode")
+    for requested, stride in [(None, 48), (64, 64), (0, 0)]:
+        solver = sim.differentiable(backend="metal", checkpoint_interval=requested)
+        assert solver.execution_plan["checkpoint_interval"] == stride
 
 
 def test_metal_topology_records_only_the_design_and_yee_halo(metal_library):

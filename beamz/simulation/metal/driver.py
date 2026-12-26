@@ -55,6 +55,10 @@ def driver() -> ct.CDLL:
     lib.bz_release.restype = None
     lib.bz_alloc.argtypes = [P, ct.c_size_t, ct.POINTER(P)]
     lib.bz_alloc.restype = P
+    lib.bz_replay.argtypes = [P, ct.c_size_t]
+    lib.bz_replay.restype = P
+    lib.bz_recycle.argtypes = [P]
+    lib.bz_recycle.restype = None
     lib.bz_run.argtypes = [P, ct.POINTER(P), U, P, U, U, U, U, ct.c_char_p]
     lib.bz_run.restype = ct.c_int
     return lib
@@ -100,6 +104,15 @@ class Session:
         self.storage.append(storage)
         weakref.finalize(storage, driver().bz_release, handle)
         return np.ndarray(shape, dtype, buffer=memoryview(storage))
+
+    def allocate_replay(self, shape: Shape) -> None:
+        """Lease GPU-only scratch until all synchronous replay and reverse calls finish."""
+        size = int(np.prod(shape)) * 4
+        handle = driver().bz_replay(self.pipeline, size)
+        if not handle:
+            raise MemoryError(f"Cannot allocate {size} bytes for the Metal replay tape")
+        self.buffers.append(handle)
+        weakref.finalize(self, driver().bz_recycle, handle)
 
     def upload(
         self, data: npt.ArrayLike, dtype: npt.DTypeLike | None = None

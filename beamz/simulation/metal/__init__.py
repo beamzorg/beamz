@@ -393,7 +393,8 @@ class MetalStepper:
                 session.ops.insert(0, observe)
                 sites.append(tuple(max(0, int(i) - 1) for i in np.min(sites, axis=0)))
                 launch = tuple(sites)
-        session.prepare(sites, pre_e, launch if self.empty else ())
+        self.launch = launch if self.empty else ()
+        session.prepare(sites, pre_e, self.launch)
 
     def _clock_state(self) -> SimulationState:
         cfg = self.program.config
