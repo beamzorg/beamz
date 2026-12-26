@@ -63,8 +63,8 @@ class TopologyProblem:
     checkpoint_interval : int, default=32
         Timestep chunk length for reverse-mode rematerialization. With ``None``,
         JAX retains ordinary history and CUDA balances saved boundary and replay storage.
-    backend : {"jax", "cuda"}, default="jax"
-        Execution backend. CUDA supports exact checkpointed autodiff on 3D grids.
+    backend : {"jax", "cuda", "metal"}, default="jax"
+        Execution backend. CUDA and Metal support checkpointed autodiff on 3D grids.
     gradient_backend : {"autodiff", "adjoint"}, default="autodiff"
         Exact checkpointed differentiation through FDTD, or a spectral Maxwell
         adjoint after a pulsed FDTD forward run. The latter runs adjoint FDTD
@@ -92,9 +92,9 @@ class TopologyProblem:
     ):
         if gradient_backend not in ("autodiff", "adjoint"):
             raise ValueError("gradient_backend must be 'autodiff' or 'adjoint'.")
-        if backend not in ("jax", "cuda"):
-            raise ValueError("backend must be 'jax' or 'cuda'.")
-        if backend == "cuda" and gradient_backend == "adjoint":
+        if backend not in ("jax", "cuda", "metal"):
+            raise ValueError("backend must be 'jax', 'cuda' or 'metal'.")
+        if backend != "jax" and gradient_backend == "adjoint":
             raise ValueError("The spectral Maxwell adjoint requires backend='jax'.")
         tolerance = adjoint_decay_tolerance
         if not isinstance(tolerance, (int, float)) or not 0 < tolerance < 1:
@@ -144,7 +144,7 @@ class TopologyProblem:
         )
         self.checkpoint_interval = (
             _checkpoint_interval(checkpoint_interval, program)
-            if backend == "cuda"
+            if backend != "jax"
             else checkpoint_interval
         )
         self._distributed = program.sharding.layout.enabled
@@ -204,9 +204,16 @@ class TopologyProblem:
 
     def _prepare_scan(self, t0):
         program, options = self.program, self._transform_options
-        needs_ad = self._distributed or self.backend == "cuda"
-        build = build_differentiable_scan if needs_ad else build_scan
-        scan = build(program, checkpoint_interval=self.checkpoint_interval)
+        if self.backend == "metal":
+            from beamz.simulation.metal.adjoint import build_metal_scan
+
+            scan, _ = build_metal_scan(
+                program, self.checkpoint_interval, self.topology.region_mask
+            )
+        else:
+            needs_ad = self._distributed or self.backend == "cuda"
+            build = build_differentiable_scan if needs_ad else build_scan
+            scan = build(program, checkpoint_interval=self.checkpoint_interval)
         self._initial = _initial_state(program, t0)
         if self._distributed:
             # Place the immutable masks once. Sharded runs never stage the whole

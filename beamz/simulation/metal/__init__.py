@@ -1,5 +1,7 @@
 """Single-device Metal execution of fixed-length 3D Yee programs."""
 
+import os
+from dataclasses import replace
 from math import prod
 from time import perf_counter
 from typing import Any
@@ -93,7 +95,9 @@ def _slabs(
     return layouts, offset, np.asarray(profiles, np.float32)
 
 
-def _materials(program: CompiledProgram, shape: Shape, defs: _Defines) -> np.ndarray:
+def _materials(
+    program: CompiledProgram, shape: Shape, defs: _Defines, scales: tuple | None = None
+) -> np.ndarray:
     cfg, coeff = program.config, program.coefficients
     if any(
         getattr(coeff, "h_source_" + axis).size
@@ -104,9 +108,21 @@ def _materials(program: CompiledProgram, shape: Shape, defs: _Defines) -> np.nda
         raise ValueError(
             "Metal supports lossless dielectrics with unit relative permeability and CPML or PEC walls"
         )
-    eps = [np.asarray(getattr(coeff, "e_permittivity_" + a)) for a in "xyz"]
+    eps = (
+        scales
+        if scales is not None
+        else [np.asarray(getattr(coeff, "e_permittivity_" + a)) for a in "xyz"]
+    )
+    if "MAT_ORIGIN" in defs:
+        # Topology inputs are already cropped to the same material box in JAX.
+        dims = tuple(max(s) for s in zip(*(v.shape for v in eps), strict=True))
+        defs["MAT_SIZE"] = ",".join(map(str, dims[::-1]))
+        material = np.zeros((*dims, 3), np.float32)
+        for i, v in enumerate(eps):
+            material[_region(v.shape) + (i,)] = v
+        return material
     # Straight guides only need one cross section. Check all three Yee supports.
-    uniform_x = all(np.all(v == v[..., :1]) for v in eps)
+    uniform_x = all(np.all(v == v[..., :1]) for v in map(np.asarray, eps))
     dims = (*shape[:2], 1) if uniform_x else shape
     defs.update(
         MATERIAL_INDEX="p.y + (NY+1)*p.z" if uniform_x else "i",
@@ -116,7 +132,7 @@ def _materials(program: CompiledProgram, shape: Shape, defs: _Defines) -> np.nda
     scale = np.float32(cfg.dt) / np.float32(EPS_0)
     for dest, values in zip(material, eps, strict=True):
         v = values[..., :1] if uniform_x else values
-        dest[_region(v.shape)] = scale * np.reciprocal(v)
+        dest[_region(v.shape)] = v if scales is not None else scale * np.reciprocal(v)
     return material
 
 
@@ -131,17 +147,18 @@ def _addresses(
     return 3 * (phase * prod(shape) + np.ravel_multi_index(coords, shape)) + lane
 
 
-def _sources(
-    session: Session, program: CompiledProgram, stop: int, sites: list[Shape]
-) -> bool:
+def _sources(program: CompiledProgram, shape: Shape, stop: int):
+    """Prepare fixed source data once per scan horizon."""
     groups, terms, waves = [], [], []
-    nz, ny, nx = session.shape
+    sites: list[Shape] = []
+    ops = []
+    nz, ny, nx = shape
     ty = 2 if nx % 32 == 0 else 1
     # Append each injection immediately after its field update. Pre-E
     # sources precede both updates and require a global step.
     for index, phase in enumerate(("pre_e", "h", "e")):
         if index:
-            session.ops.append(Dispatch(index - 1, nx, ny, nz, 32, ty, 1))
+            ops.append(Dispatch(index - 1, nx, ny, nz, 32, ty, 1))
         contributions = {}
         for spec in program.sources:
             if spec.timing != phase:
@@ -153,7 +170,7 @@ def _sources(
             component = _FIELD_COMPONENTS.index(spec.component)
             coords = np.indices(spec.coeff.shape).reshape(3, -1)
             coords += np.asarray(spec.slab_starts)[:, None]
-            addresses = _addresses(component, tuple(coords), session.shape, sites)
+            addresses = _addresses(component, tuple(coords), shape, sites)
             mask = getattr(program.boundary.metallic, spec.component.lower() + "_mask")
             active = np.ones(addresses.size, bool)
             if mask is not None and phase != "pre_e":
@@ -166,24 +183,25 @@ def _sources(
             for i, value in zip(addresses[active], bits[active], strict=True):
                 contributions.setdefault(i, []).append((value, offset))
         if contributions:
-            session.ops.append(
-                Dispatch(2, len(contributions), 1, 1, 128, 1, 1, len(groups))
-            )
+            ops.append(Dispatch(2, len(contributions), 1, 1, 128, 1, 1, len(groups)))
         for address, entries in contributions.items():
             groups.append((address, len(terms), len(terms) + len(entries), 0))
             terms.extend(entries)
-    session.upload(groups, np.uint32)
-    session.upload(terms, np.uint32)
-    session.upload(waves, np.float32)
-    return session.ops[0].pipeline == 2  # Injection before the first field update.
+    return (
+        ops,
+        sites,
+        np.asarray(groups, np.uint32),
+        np.asarray(terms, np.uint32),
+        np.asarray(waves, np.float32),
+    )
 
 
 def _monitors(
-    session: Session,
     program: CompiledProgram,
     state: SimulationState,
+    padded: Shape,
     sites: list[Shape],
-) -> tuple[np.ndarray, np.ndarray]:
+):
     points, samples, bands = [], [], []
     sample_count = 0
     omega = np.zeros(state.dft_weight_sum.size, np.float32)
@@ -214,7 +232,7 @@ def _monitors(
             take = w != 0
             shape = program.grid.component_shapes[_FIELD_COMPONENTS[c]]
             coords = np.unravel_index(np.asarray(indices)[take], shape)
-            addresses = _addresses(c, coords, session.shape, sites)
+            addresses = _addresses(c, coords, padded, sites)
             samples.append(
                 np.column_stack((addresses.astype(np.uint32), w[take].view(np.uint32)))
             )
@@ -232,21 +250,17 @@ def _monitors(
                 np.broadcast_to((m.freq_count, m.dft_point_count), (len(w), 2))
             )
 
-    # Match the order of the observe kernel's buffers, even without monitors.
-    def upload_rows(parts: list[np.ndarray]) -> np.ndarray:
-        return session.upload(np.concatenate(parts) if parts else (), np.uint32)
+    def rows_of(parts):
+        return np.asarray(np.concatenate(parts) if parts else (), np.uint32)
 
-    count = len(upload_rows(points))
-    upload_rows(samples)
-    session.upload(omega)
-    dft = session.upload(
-        np.stack((state.dft_vec_re, state.dft_vec_im), axis=-1), np.float32
+    return rows_of(points), rows_of(samples), omega, rows_of(bands)
+
+
+def _zero_fields(state: SimulationState) -> bool:
+    return not any(
+        np.asarray(v).view(np.uint32).any()
+        for v in (*state[:6], *state.cpml_psi_h_terms, *state.cpml_psi_e_terms)
     )
-    weights = session.upload(state.dft_weight_sum, np.float32)
-    upload_rows(bands)
-    if count:
-        session.ops.append(Dispatch(3, count, 1, 1, 128, 1, 1, omega.size))
-    return dft, weights
 
 
 def _validate_state(program: CompiledProgram, state: SimulationState) -> None:
@@ -283,7 +297,18 @@ def _validate_state(program: CompiledProgram, state: SimulationState) -> None:
 class MetalStepper:
     """Own Metal buffers across progress chunks and detach requested snapshots."""
 
-    def __init__(self, program: CompiledProgram, state: SimulationState) -> None:
+    def __init__(
+        self,
+        program: CompiledProgram,
+        state: SimulationState,
+        *,
+        scales: tuple | None = None,
+        defines: _Defines | None = None,
+        sweep: str = "forward",
+        zero_seed: bool = False,
+        source_plan=None,
+        reverse: "MetalStepper | None" = None,
+    ) -> None:
         _validate_state(program, state)
         self.program = program
         self.initial = state
@@ -296,18 +321,62 @@ class MetalStepper:
             raise ValueError("Metal field addresses exceed 32 bits")
         defs = _geometry(program, shape)
         layouts, size, profiles = _slabs(program, shape, defs)
-        material = _materials(program, shape, defs)
+        if defines:
+            defs.update(defines, TAPE_STOP=self._stop)
+        self.empty = zero_seed or _zero_fields(state)
+        sites: list[Shape] = []
+        if sweep == "replay":
+            program = replace(program, monitors=())
+        elif sweep == "reverse":
+            # Ignore unseeded outputs, including their spatial scheduling bounds.
+            re, im = np.asarray(state.dft_vec_re), np.asarray(state.dft_vec_im)
+            program = replace(
+                program,
+                monitors=tuple(
+                    m
+                    for m in program.monitors
+                    if re[m.dft_value_slice].any() or im[m.dft_value_slice].any()
+                ),
+            )
+        self.points, self.samples, omega, bands = _monitors(
+            program, state, shape, sites
+        )
+        if sweep == "reverse" and sites:
+            # Inject before H. Its +axis read needs a one-site low halo.
+            sites.append(tuple(max(0, int(i) - 1) for i in np.min(sites, axis=0)))
+            if self.empty and os.getenv("BEAMZ_METAL_SCHEDULE") != "dense":
+                defs.update(
+                    MONITOR_MIN=",".join(map(str, np.min(sites, axis=0)[::-1])),
+                    MONITOR_MAX=",".join(map(str, np.max(sites, axis=0)[::-1])),
+                )
+                # Once most of a long run spans the grid, per-site checks
+                # cost more than they save. Keep the coarser tile bounds.
+                steps = program.config.num_steps
+                if "SOURCE_MIN" in defs and int(defs["TAPE_STEPS"]) < steps < sum(
+                    shape
+                ):
+                    defs["PRUNE_SITES"] = 1
+        if reverse is None:
+            material = _materials(program, shape, defs, scales)
+        else:
+            # Replay reads the same coefficients and uses the same causal bounds.
+            defs = reverse.defines
+        self.defines = defs
         self.session = session = Session(
             "".join(f"#define {k} {v}\n" for k, v in defs.items()), shape
         )
-        packed = session.allocate((2, *shape, 3))
+        self.packed = packed = session.allocate((2, *shape, 3))
         # Bind the physical (unpadded) views once for upload and checkpoints.
         self.fields = tuple(
             packed[(i // 3, *_region(v.shape), i % 3)] for i, v in enumerate(state[:6])
         )
-        for field, value in zip(self.fields, state[:6], strict=True):
-            field[...] = value
-        memory = session.allocate((size, 2))
+        # Fresh buffers are zeroed. Replay restores a checkpoint before
+        # its first step and only needs the initial fields in the last chunk.
+        upload = not self.empty and reverse is None
+        if upload:
+            for field, value in zip(self.fields, state[:6], strict=True):
+                field[...] = value
+        self.memory = memory = session.allocate((size, 2))
         self.memories = []
         for phase, values in enumerate(
             (state.cpml_psi_h_terms, state.cpml_psi_e_terms)
@@ -318,25 +387,52 @@ class MetalStepper:
                 slab = memory[start : start + prod(dims)].reshape(*dims, 2)
                 for lane, index in enumerate(pair):
                     view = slab[_region(values[index].shape) + (lane,)]
-                    view[...] = values[index]
+                    if upload:
+                        view[...] = values[index]
                     views[index] = view
             self.memories.append(views)
-        session.upload(profiles)
-        session.upload(material)
-        sites: list[Shape] = []
-        pre_e = _sources(session, program, self._stop, sites)
-        # Only an empty domain permits skipping. Freeze source bounds
-        # before the monitor taps expand the I/O box.
+        if reverse is None:
+            session.upload(profiles)
+            session.upload(material)
+        else:
+            session.buffers.extend(reverse.session.buffers[2:4])
+        ops, sources, groups, terms, waves = (
+            _sources(program, shape, self._stop)
+            if source_plan is None
+            else source_plan(self._stop)
+        )
+        session.ops.extend(ops)
+        session.upload(groups)
+        session.upload(terms)
+        session.upload(waves)
+        session.upload(self.points)
+        session.upload(self.samples)
+        session.upload(omega)
+        self.dft = session.upload(
+            np.stack((state.dft_vec_re, state.dft_vec_im), axis=-1), np.float32
+        )
+        self.weights = session.upload(state.dft_weight_sum, np.float32)
+        session.upload(bands)
+        if len(self.points):
+            observe = Dispatch(3, len(self.points), 1, 1, 128, 1, 1, omega.size)
+            if sweep != "reverse":
+                session.ops.append(observe)
+            elif sites:
+                session.ops.insert(0, observe)
+        # Reused tape slots require the same source guard in the transpose.
         launch = ()
-        if (
-            sites
-            and not self._completed
-            and not packed.view(np.uint32).any()
-            and not memory.view(np.uint32).any()
-        ):
-            launch = tuple(sites)
-        self.dft, self.weights = _monitors(session, program, state, sites)
-        session.prepare(sites, pre_e, launch)
+        if self.empty:
+            if sweep == "reverse":
+                launch = tuple(sites)
+            elif not self._completed and (reverse is None or "SOURCE_MIN" in defs):
+                launch = tuple(sources)
+        session.prepare(
+            sources + sites,
+            ops[0].pipeline == 2,
+            launch,
+            bounded="PRUNE_SITES" in defs
+            or (sweep == "reverse" and "MAT_ORIGIN" in defs),
+        )
 
     def _clock_state(self) -> SimulationState:
         cfg = self.program.config

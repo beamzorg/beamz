@@ -32,7 +32,10 @@ void *bz_compile(const char *source, char *error) {
             return NULL;
         }
         NSMutableArray *pipelines = [NSMutableArray array];
-        for (NSString *name in @[@"magnetic", @"electric", @"inject", @"observe", @"fused"]) {
+        NSArray *names = @[@"magnetic", @"electric", @"inject", @"observe", @"fused"];
+        if ([library.functionNames containsObject:@"reverse_h"])
+            names = [names arrayByAddingObjectsFromArray:@[@"reverse_h", @"reverse_e", @"reverse_dft", @"reverse_fused"]];
+        for (NSString *name in names) {
             id<MTLFunction> fn = [library newFunctionWithName:name];
             id<MTLComputePipelineState> pipeline =
                 [solver.device newComputePipelineStateWithFunction:fn error:&err];
@@ -59,6 +62,33 @@ void *bz_alloc(void *handle, size_t size, void **contents) {
             options:MTLResourceStorageModeShared];
         *contents = buffer.contents;
         return (__bridge_retained void *)buffer;
+    }
+}
+
+// Keep at most one idle tape. All needed curls are overwritten before use.
+// macOS can reclaim its contents while the tape is idle.
+static id<MTLBuffer> idleTape;
+
+void *bz_replay(void *handle, size_t size) {
+    @autoreleasepool {
+        BZMetalSolver *solver = (__bridge BZMetalSolver *)handle;
+        id<MTLBuffer> tape = nil;
+        @synchronized (BZMetalSolver.class) {
+            if (idleTape.device == solver.device && idleTape.length == size) tape = idleTape;
+            idleTape = nil;
+        }
+        if (tape) [tape setPurgeableState:MTLPurgeableStateNonVolatile];
+        else if (size <= solver.device.maxBufferLength)
+            tape = [solver.device newBufferWithLength:size options:MTLResourceStorageModePrivate];
+        return (__bridge_retained void *)tape;
+    }
+}
+
+void bz_recycle(void *handle) {
+    @autoreleasepool {
+        id<MTLBuffer> tape = CFBridgingRelease(handle);
+        [tape setPurgeableState:MTLPurgeableStateVolatile];
+        @synchronized (BZMetalSolver.class) { idleTape = tape; }
     }
 }
 

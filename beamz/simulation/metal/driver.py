@@ -14,6 +14,8 @@ import numpy.typing as npt
 
 from .schedule import Dispatch, fused_schedule, schedule
 
+_fused_plan = lru_cache(maxsize=8)(fused_schedule)
+
 HERE = Path(__file__).parent
 P = ct.c_void_p
 U = ct.c_uint32
@@ -55,6 +57,10 @@ def driver() -> ct.CDLL:
     lib.bz_release.restype = None
     lib.bz_alloc.argtypes = [P, ct.c_size_t, ct.POINTER(P)]
     lib.bz_alloc.restype = P
+    lib.bz_replay.argtypes = [P, ct.c_size_t]
+    lib.bz_replay.restype = P
+    lib.bz_recycle.argtypes = [P]
+    lib.bz_recycle.restype = None
     lib.bz_run.argtypes = [P, ct.POINTER(P), U, P, U, U, U, U, ct.c_char_p]
     lib.bz_run.restype = ct.c_int
     return lib
@@ -101,6 +107,15 @@ class Session:
         weakref.finalize(storage, driver().bz_release, handle)
         return np.ndarray(shape, dtype, buffer=memoryview(storage))
 
+    def allocate_replay(self, shape: Shape) -> None:
+        """Lease GPU-only scratch until all synchronous replay and reverse calls finish."""
+        size = int(np.prod(shape)) * 4
+        handle = driver().bz_replay(self.pipeline, size)
+        if not handle:
+            raise MemoryError(f"Cannot allocate {size} bytes for the Metal replay tape")
+        self.buffers.append(handle)
+        weakref.finalize(self, driver().bz_recycle, handle)
+
     def upload(
         self, data: npt.ArrayLike, dtype: npt.DTypeLike | None = None
     ) -> np.ndarray:
@@ -111,7 +126,12 @@ class Session:
         return array
 
     def prepare(
-        self, sites: list[Shape], pre_e: bool, launch: tuple[Shape, ...] = ()
+        self,
+        sites: list[Shape],
+        pre_e: bool,
+        launch: tuple[Shape, ...] = (),
+        *,
+        bounded=False,
     ) -> None:
         """Expand one Yee step into a reusable sequence of dispatches."""
         shape = self.shape
@@ -125,15 +145,20 @@ class Session:
         )
         if use_fused and not pre_e:
             tile = (8, 12, 8) if self.sites_x == 2 else (16, 8, 4)
-            self.depth, self.commands, tiles = fused_schedule(
-                self.ops,
+            # Smaller tiles cover fewer inactive lanes along a moving wavefront.
+            if bounded:
+                tile = (8, 8, 8) if self.sites_x == 2 else (8, 12, 4)
+            self.depth, self.commands, tiles = _fused_plan(
+                tuple(self.ops),
                 shape,
-                sites,
+                tuple(sites),
                 depth=8 * self.sites_x,
                 group=tile,
                 sites_x=self.sites_x,
                 launch=() if mode == "dense" else launch,
             )
+            # The reverse pass remaps pipeline IDs in place.
+            self.commands = self.commands.copy()
             self.tiles = self.upload(tiles)
         else:
             self.tiles = None
@@ -141,11 +166,11 @@ class Session:
             self.depth, self.commands = schedule(self.ops, shape, planes, pre_e)
             # Convert plane offsets to the same linear addresses as the I/O box.
             self.commands[self.commands[:, 0] < 2, 7] *= area
-        self.handles = (P * len(self.buffers))(*self.buffers)
 
     def run(self, first: int, steps: int) -> None:
         """Submit complete or partial blocks and wait for device completion."""
-        buffers, ops = self.handles, self.commands
+        buffers = (P * len(self.buffers))(*self.buffers)
+        ops = self.commands
         if driver().bz_run(
             self.pipeline,
             buffers,

@@ -55,10 +55,12 @@ def test_metal_is_explicit_and_never_uses_cuda_schedules():
 
 
 def test_reject_unsupported_request_before_loading_metal():
+    from beamz import Periodic
     from tests.performance.cuda_workload import build_simulation
 
     sim = build_simulation((39, 49, 79), 33, pml=8)
-    with pytest.raises(ValueError, match="forward execution"):
+    sim = sim.updated_copy(boundaries=(Periodic(),))
+    with pytest.raises(ValueError, match="without periodic"):
         sim.differentiable(backend="metal")
 
 

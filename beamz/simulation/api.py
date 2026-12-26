@@ -1100,11 +1100,13 @@ class Simulation:
         num_steps : int, optional
             Number of fixed timesteps to execute; defaults to this time grid.
         backend : str, default "auto"
-            Select native CUDA autodiff when supported, or use JAX. Set
-            "jax" or "cuda" to select a backend explicitly.
+            Select native CUDA autodiff when supported, or use JAX. Explicit
+            "metal" provides first-order reverse mode for lossless 3D
+            permittivity design with fixed sources and clock on Apple Silicon.
         checkpoint_interval : int or None, optional
             Steps per retained checkpoint. None balances boundary and replay
-            storage for CUDA and selects sqrt(T) for JAX. Zero disables chunking.
+            storage for CUDA, aligns replay to command batches on Metal and
+            selects sqrt(T) for JAX. Zero disables chunking.
         sharding : ShardingConfig or compatible value, optional
             Single-host spatial partitioning for FP32, lossless scalar 3D grids.
             Place spatial inputs with ``solver.prepare_permittivity`` before AD.

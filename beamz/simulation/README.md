@@ -228,14 +228,16 @@ methods resolve analysis functions only when called.
 Build `solver = simulation.differentiable()` once, then
 call `solver(permittivity, conductivity=..., state=..., source_amplitudes=...)`
 inside `jax.grad` or `jax.value_and_grad`. The solver selects native CUDA autodiff
-when supported. Use `backend="jax"` or `backend="cuda"` for explicit selection.
+when supported. On Apple Silicon, select `backend="metal"` explicitly for
+first-order permittivity gradients on lossless 3D grids. Keep the sources and
+clock fixed. See the [Metal inverse design example](../../docs/metal-backend-plan.md#inverse-design).
 It returns a JAX-native `SimulationState` with differentiable monitor accumulators. Use
 `solver.monitor_fields(state, name)` and `solver.monitor_flux(state, name)` for
 frequency-domain objectives. The [optimization guide](../optimization/README.md)
 covers checkpointing, native CUDA reverse mode, and parameter restrictions.
 
 `solver.execution_plan` reports the metric kind, checkpoint interval, forward
-route, and available reverse routes. With fixed source profiles and clock,
+route, and available reverse routes. On CUDA, with fixed source profiles and clock,
 gradients of the electric source coefficients can use native checkpoint
 replay and transpose for uniform and rectilinear metrics. When a tape of
 corrected electric curls uses less storage than magnetic fields and electric
