@@ -1847,22 +1847,11 @@ def _run_schedule(
             contract=contract,
         )
         object.__setattr__(results, "_cuda_plan", plan)
-    elif program.config.backend == "metal":
-        from .metal.hybrid import HybridStepper
-
-        hybrid = isinstance(stepper, HybridStepper)
-        plan = MappingProxyType(
-            dict(
-                backend="metal",
-                binding="hybrid" if hybrid else "native",
-                schedule="jax_scan"
-                if hybrid
-                else "fused"
-                if stepper.session.tiles is not None
-                else "split",
-            )
+    elif hasattr(stepper, "_execution_report"):
+        # Native CUDA attaches its own report after the schedule returns.
+        object.__setattr__(
+            results, "_cuda_plan", MappingProxyType(stepper._execution_report())
         )
-        object.__setattr__(results, "_cuda_plan", plan)
     if not checkpoint:
         return results
     assert state is not None

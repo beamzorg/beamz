@@ -604,6 +604,10 @@ class MetalStepper:
     def _final_observations(self):
         return self.collect(fields=False)
 
+    def _execution_report(self):
+        schedule = "fused" if self.session.tiles is not None else "split"
+        return dict(backend="metal", binding="native", schedule=schedule)
+
     def _recording_result_options(self, *, checkpoint: bool) -> dict[str, Any]:
         return {}
 

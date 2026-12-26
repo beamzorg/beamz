@@ -97,5 +97,8 @@ class HybridStepper:
 
     _final_observations = collect
 
+    def _execution_report(self):
+        return dict(backend="metal", binding="hybrid", schedule="jax_scan")
+
     def _recording_result_options(self, *, checkpoint):
         return {}

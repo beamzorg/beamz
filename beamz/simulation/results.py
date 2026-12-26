@@ -1045,7 +1045,13 @@ class SimulationResults:
 
     @property
     def execution_plan(self) -> Mapping[str, Any]:
-        """Resolved execution backend, binding and schedule, when available."""
+        """Describe how BeamZ executed the simulation.
+
+        Returns
+        -------
+        Mapping[str, Any]
+            Read-only backend, binding and schedule details when available.
+        """
         return self._cuda_plan
 
     @property
@@ -1055,7 +1061,7 @@ class SimulationResults:
         Returns
         -------
         Mapping[str, Any]
-            Read-only plan diagnostics; empty for non-CUDA runs.
+            Read-only plan diagnostics. Prefer ``execution_plan`` for new code.
         """
         return self._cuda_plan
 
