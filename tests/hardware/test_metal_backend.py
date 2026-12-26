@@ -280,6 +280,38 @@ def test_reverse_wavefront_with_partial_checkpoint(monkeypatch):
         compare((reference,), (gradient("metal"),), 3e-5)
 
 
+def test_reverse_far_from_source_preserves_initial_state_dependence(monkeypatch):
+    import jax
+    import jax.numpy as jnp
+
+    monkeypatch.setenv("BEAMZ_METAL_SCHEDULE", "fused")
+    sim = build_simulation((23, 27, 71), 9, pml=4, monitor_type="mode")
+    site = (11, 13, 61)
+
+    def gradients(backend):
+        solver = sim.differentiable(backend=backend, checkpoint_interval=4)
+        seed = solver.initial_state
+
+        def field(eps, ey):
+            return solver(eps, state=seed._replace(ey=ey)).ey[site]
+
+        def monitor(ey):
+            return solver(2.1, state=seed._replace(ey=ey)).dft_vec_re.sum()
+
+        # A zero initial field can have a nonzero derivative. A nonzero
+        # initial field can also drive material gradients before launch arrives.
+        ey = jnp.zeros_like(seed.ey)
+        return (
+            jax.grad(field, 1)(2.1, ey),
+            jax.grad(field)(2.1, ey.at[site].set(1)),
+            jax.grad(monitor)(ey.at[site].set(1)),
+        )
+
+    reference = gradients("jax")
+    assert all(np.linalg.norm(v) > 0 for v in reference)
+    compare(reference, gradients("metal"), 3e-5)
+
+
 @pytest.mark.parametrize("boundary,interval", [("all", 4), ("ports", 3), ("pec", 0)])
 def test_metal_discrete_transpose(boundary, interval):
     import jax

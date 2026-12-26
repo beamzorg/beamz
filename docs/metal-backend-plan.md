@@ -33,6 +33,10 @@ For direct material optimization, use `solver = sim.differentiable(backend="meta
 
 JAX differentiates the design mapping and objective. Metal transposes the discrete field updates, CPML recurrences and DFT interpolation. A small design region can retain just the corrected electric curls on its staggered supports. Larger regions use field and CPML checkpoints and replay one chunk at a time. Set `checkpoint_interval` to control replay length, or use zero to retain every curl on small problems. The direct tape costs 12 bytes per padded site per timestep in its bounding box.
 
+For material gradients starting from zero fields and CPML memory, the fused reverse sweep can skip tiles that the source could not yet have reached. Nonzero initial fields, nonzero CPML memory and requested initial-state derivatives disable this source bound. Only monitors that contribute to the objective inject reverse signals. Use `BEAMZ_METAL_SCHEDULE=dense` to run every tile as a control.
+
+Effective reverse GCUPS counts all physical cells, including skipped tiles, once per timestep. To time a complete pullback, synchronize the forward `jax.vjp` result before starting the timer and call `jax.block_until_ready` on the returned gradients. This includes transfers, checkpoint replay and JAX work in addition to the native reverse sweep.
+
 ## Fused measurements
 
 Apple M4 with 10 GPU cores and 24 GB unified memory, macOS 15.6, Python 3.11.14 and JAX 0.10.2 on CPU. The Mac ran on battery alongside other work. Each comparison used one simulation of a binary silicon guide in silica on an 80 nm grid. All cases used FP32, 12-cell CPML on six faces, one TE mode source at 1.55 µm and two downstream mode monitors with three frequencies sampled every step. CW denotes continuous drive with a four-period turn-on.

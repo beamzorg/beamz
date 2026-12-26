@@ -112,8 +112,16 @@ def _materials(
         if scales is not None
         else [np.asarray(getattr(coeff, "e_permittivity_" + a)) for a in "xyz"]
     )
+    if "MAT_ORIGIN" in defs:
+        # Topology inputs are already cropped to the same material box in JAX.
+        dims = tuple(max(s) for s in zip(*(v.shape for v in eps), strict=True))
+        defs["MAT_SIZE"] = ",".join(map(str, dims[::-1]))
+        material = np.zeros((*dims, 3), np.float32)
+        for i, v in enumerate(eps):
+            material[_region(v.shape) + (i,)] = v
+        return material
     # Straight guides only need one cross section. Check all three Yee supports.
-    uniform_x = scales is None and all(np.all(v == v[..., :1]) for v in eps)
+    uniform_x = all(np.all(v == v[..., :1]) for v in map(np.asarray, eps))
     dims = (*shape[:2], 1) if uniform_x else shape
     defs.update(
         MATERIAL_INDEX="p.y + (NY+1)*p.z" if uniform_x else "i",
@@ -257,6 +265,13 @@ def _monitors(
     return dft, weights, point_data, sample_data
 
 
+def _zero_fields(state: SimulationState) -> bool:
+    return not any(
+        np.asarray(v).view(np.uint32).any()
+        for v in (*state[:6], *state.cpml_psi_h_terms, *state.cpml_psi_e_terms)
+    )
+
+
 def _validate_state(program: CompiledProgram, state: SimulationState) -> None:
     # All buffer addresses are baked into the schedule before dispatch.
     shapes = program.grid.component_shapes
@@ -297,8 +312,9 @@ class MetalStepper:
         state: SimulationState,
         *,
         scales: tuple | None = None,
-        tape: _Defines | None = None,
+        defines: _Defines | None = None,
         sweep: str = "forward",
+        zero_seed: bool = False,
     ) -> None:
         _validate_state(program, state)
         self.program = program
@@ -312,9 +328,9 @@ class MetalStepper:
             raise ValueError("Metal field addresses exceed 32 bits")
         defs = _geometry(program, shape)
         layouts, size, profiles = _slabs(program, shape, defs)
+        if defines:
+            defs.update(defines, TAPE_STOP=self._stop)
         material = _materials(program, shape, defs, scales)
-        if tape:
-            defs.update(tape, TAPE_STOP=self._stop)
         self.session = session = Session(
             "".join(f"#define {k} {v}\n" for k, v in defs.items()), shape
         )
@@ -323,8 +339,12 @@ class MetalStepper:
         self.fields = tuple(
             packed[(i // 3, *_region(v.shape), i % 3)] for i, v in enumerate(state[:6])
         )
-        for field, value in zip(self.fields, state[:6], strict=True):
-            field[...] = value
+        # Fresh Metal buffers are zeroed. Avoid copying six zero fields and
+        # both banks of CPML memory for a cold start or a monitor-only seed.
+        self.empty = zero_seed or _zero_fields(state)
+        if not self.empty:
+            for field, value in zip(self.fields, state[:6], strict=True):
+                field[...] = value
         self.memory = memory = session.allocate((size, 2))
         self.memories = []
         for phase, values in enumerate(
@@ -336,7 +356,8 @@ class MetalStepper:
                 slab = memory[start : start + prod(dims)].reshape(*dims, 2)
                 for lane, index in enumerate(pair):
                     view = slab[_region(values[index].shape) + (lane,)]
-                    view[...] = values[index]
+                    if not self.empty:
+                        view[...] = values[index]
                     views[index] = view
             self.memories.append(views)
         session.upload(profiles)
@@ -346,8 +367,21 @@ class MetalStepper:
         # Replay needs only field curls. DFT updates never feed the fields.
         if sweep == "replay":
             program = replace(program, monitors=())
-        # Replayed chunks reuse curl slots and must overwrite every slot.
-        launch = tuple(sites) if tape is None and not self._completed else ()
+        elif sweep == "reverse":
+            # Ignore unseeded outputs, including their spatial scheduling bounds.
+            re, im = np.asarray(state.dft_vec_re), np.asarray(state.dft_vec_im)
+            program = replace(
+                program,
+                monitors=tuple(
+                    m
+                    for m in program.monitors
+                    if re[m.dft_value_slice].any() or im[m.dft_value_slice].any()
+                ),
+            )
+        # A replay can reuse stale tape slots only when the transpose checks
+        # the same source bounds before reading those slots.
+        skip = sweep != "replay" or "SOURCE_MIN" in defs
+        launch = tuple(sites) if skip and not self._completed else ()
         self.dft, self.weights, self.points, self.samples = _monitors(
             session, program, state, sites
         )
@@ -359,9 +393,7 @@ class MetalStepper:
                 session.ops.insert(0, observe)
                 sites.append(tuple(max(0, int(i) - 1) for i in np.min(sites, axis=0)))
                 launch = tuple(sites)
-        if launch and (packed.view(np.uint32).any() or memory.view(np.uint32).any()):
-            launch = ()
-        session.prepare(sites, pre_e, launch)
+        session.prepare(sites, pre_e, launch if self.empty else ())
 
     def _clock_state(self) -> SimulationState:
         cfg = self.program.config
