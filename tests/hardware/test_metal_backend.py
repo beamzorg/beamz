@@ -280,6 +280,38 @@ def test_reverse_wavefront_with_partial_checkpoint(monkeypatch):
         compare((reference,), (gradient("metal"),), 3e-5)
 
 
+def test_repeated_replay_matches_dense_tape_with_changing_seeds(monkeypatch):
+    import jax
+    import jax.numpy as jnp
+
+    sim = build_simulation(
+        (35, 43, 73), 41, pml=6, monitor_type="mode", transverse_offset_cells=2
+    )
+    eps = jnp.asarray(sim._material_grid().permittivity)
+
+    def gradients(schedule, interval):
+        monkeypatch.setenv("BEAMZ_METAL_SCHEDULE", schedule)
+        solver = sim.differentiable(backend="metal", checkpoint_interval=interval)
+        initial = solver.initial_state
+        initial = initial._replace(ey=jnp.ones_like(initial.ey))
+
+        def outputs(x):
+            out = solver(x, state=initial)
+            return jnp.stack((out.dft_vec_re.sum(), out.ey[4, 5, 4]))
+
+        _, pullback = jax.vjp(jax.jit(outputs), eps)
+        # Alternate a monitor-only seed and a distant terminal field. The
+        # latter requires replay even at sites that cannot reach a monitor.
+        monitor, field = jnp.eye(2, dtype=jnp.float32)
+        return [np.asarray(pullback(v)[0]) for v in (monitor, field, monitor)]
+
+    dense = gradients("dense", 0)
+    replay = gradients("fused", 13)
+    for expected, actual in zip(dense, replay, strict=True):
+        assert np.linalg.norm(expected) > 0
+        np.testing.assert_array_equal(expected, actual)
+
+
 def test_reverse_far_from_source_preserves_initial_state_dependence(monkeypatch):
     import jax
     import jax.numpy as jnp

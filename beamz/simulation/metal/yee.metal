@@ -162,9 +162,35 @@ inline void wavefront(uint4 args, uint4 tile, uint3 local, H advance_h, E advanc
     }
 }
 
+// A Yee step can move by one positive and one negative unit vector.
+// CPML is local. Bound these two signed distances separately.
+inline uint positive_sum(int3 gap) {
+    int3 d = max(gap,0);
+    return d.x+d.y+d.z;
+}
+
+// The tile shifts down one cell per axis at each substep, while the
+// remaining propagation radius shrinks by one. Keep a one-step halo.
+inline uint active_steps(uint4 args, uint4 tile, uint3 threads, int3 first, int3 last, uint stop) {
+    uint radius = stop-args.x+1;
+    int3 hi = int3(tile.xyz)+int3(threads)*int3(SITES_X,1,1)-1;
+    uint below = positive_sum(first-hi);
+    if (below > radius) return 0;
+    // Once below a low face, the gap grows by at least one per step.
+    uint depth = below ? min(args.z, 1+(radius-below)/2) : args.z;
+    // Above a high face, the last substep is the easiest to reach.
+    uint t = depth-1;
+    return positive_sum(int3(tile.xyz)-int(t)-last) > radius-t ? 0 : depth;
+}
+
 kernel void fused(STATE TAPE_BUFFER, device const uint4 *tiles [[buffer(13)]],
+    uint3 threads [[threads_per_threadgroup]],
     uint3 local [[thread_position_in_threadgroup]], uint3 group [[threadgroup_position_in_grid]]) {
-    wavefront(args, tiles[args.y+group.x], local,
+    uint4 tile = tiles[args.y+group.x], active = args;
+#ifdef MONITOR_MIN
+    active.z = active_steps(args,tile,threads,int3(MONITOR_MIN),int3(MONITOR_MAX),TAPE_STOP);
+#endif
+    wavefront(active, tile, local,
         [=](uint3 p, uint step) { update_magnetic(p, fields, psi, profiles); },
         [=](uint3 p, uint step) { update_electric(p, fields, psi, profiles, material TAPE_ARGS(step)); });
 }
@@ -263,16 +289,6 @@ inline float2 difference(uint3 p, uint i, float3 center, device const packed_flo
     device const float4 *profiles, device const float *material, device float2 *scratch
 #define BAR_ARGS fields, psi, profiles, material, scratch
 
-#ifdef SOURCE_MIN
-// A Yee step can move by one positive and one negative unit vector.
-// CPML is local, so each signed distance bounds the earliest nonzero curl.
-inline uint distance_from_source(int3 lo, int3 hi) {
-    int3 plus = max(lo-int3(SOURCE_MAX),0);
-    int3 minus = max(int3(SOURCE_MIN)-hi,0);
-    return max(plus.x+plus.y+plus.z, minus.x+minus.y+minus.z);
-}
-#endif
-
 inline void backward_h(BAR_PARAMS, device const packed_float3 *tape, device packed_float3 *gradient) {
     uint i = p.x + row*p.y + plane*p.z;
     device packed_float3 *e = (device packed_float3 *)fields;
@@ -280,14 +296,18 @@ inline void backward_h(BAR_PARAMS, device const packed_float3 *tape, device pack
     uint slot = tape_slot(p,TAPE_STOP-1-step);
 #if defined(SOURCE_MIN) && TAPE_STEPS < REVERSE_STEPS
     // A skipped replay tile can leave a later chunk's curl in this slot.
-    if (distance_from_source(int3(p),int3(p)) > REVERSE_STEPS-step) slot = UINT_MAX;
+    uint arrival = max(positive_sum(int3(p)-int3(SOURCE_MAX)), positive_sum(int3(SOURCE_MIN)-int3(p)));
+    if (arrival > REVERSE_STEPS-step) slot = UINT_MAX;
 #endif
 #ifdef MAT_ORIGIN
     uint k = material_index(p); // The entire tape fits in the material box.
 #else
     uint k = i;
 #endif
-    if (slot != UINT_MAX) gradient[k] = packed_float3(gradient[k].xyz + bar*tape[slot].xyz);
+    // Replay can omit curls beyond the monitor's reach. Never read a
+    // stale or discarded tape slot for a zero cotangent.
+    if (slot != UINT_MAX && any(bar != 0.f))
+        gradient[k] = packed_float3(gradient[k].xyz + bar*tape[slot].xyz);
     float3 v = bar*scales(p,material);
     float2 x = difference<true,EX>(p,i,v,e,material,HISTORY);
     float2 y = difference<true,EY>(p,i,v,e,material,HISTORY);
@@ -317,14 +337,11 @@ kernel void reverse_e(REVERSE, uint3 tid [[thread_position_in_grid]]) {
 kernel void reverse_fused(REVERSE, GRAD, device const uint4 *tiles [[buffer(13)]],
     uint3 threads [[threads_per_threadgroup]],
     uint3 local [[thread_position_in_threadgroup]], uint3 group [[threadgroup_position_in_grid]]) {
-    uint4 tile = tiles[args.y+group.x];
+    uint4 tile = tiles[args.y+group.x], active = args;
 #ifdef SOURCE_MIN
-    // Bound the entire moving tile, plus the neighboring half-step read.
-    int3 lo = int3(tile.xyz)-int(args.z-1);
-    int3 hi = int3(tile.xyz)+int3(threads)*int3(SITES_X,1,1)-1;
-    if (distance_from_source(lo,hi) > REVERSE_STEPS-args.x+1) return;
+    active.z = active_steps(args,tile,threads,int3(SOURCE_MIN),int3(SOURCE_MAX),REVERSE_STEPS);
 #endif
-    wavefront(args, tile, local,
+    wavefront(active, tile, local,
         [=](uint3 p, uint step) { backward_h(p,step,BAR_ARGS,tape,gradient); },
         [=](uint3 p, uint step) { backward_e(p,step,BAR_ARGS); });
 }

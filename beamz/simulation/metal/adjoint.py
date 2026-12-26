@@ -141,10 +141,26 @@ def build_metal_scan(program, interval, mask=None):
     # needs their waveforms. The reverse pass injects monitor cotangents.
     transpose = replace(program, sources=())
 
-    def prepare(plan, state, scales, sweep="forward", *, prune=False, zero_seed=False):
+    def prepare(
+        plan,
+        state,
+        scales,
+        sweep="forward",
+        *,
+        prune=False,
+        zero_seed=False,
+        monitors=(),
+    ):
         defines = material | tape
         if prune:
             defines.update(reach)
+        # For a monitor-only seed, no later observation can need a curl
+        # outside the backward reach of the active interpolation taps.
+        if monitors:
+            defines.update(
+                MONITOR_MIN=",".join(map(str, np.min(monitors, axis=0)[::-1])),
+                MONITOR_MAX=",".join(map(str, np.max(monitors, axis=0)[::-1])),
+            )
         stepper = MetalStepper(
             plan,
             state,
@@ -196,22 +212,21 @@ def build_metal_scan(program, interval, mask=None):
             seed = seed._replace(**dict(zip(state._fields[:8], fields, strict=True)))
         # Outside the causal cone of the sources all primal curls vanish.
         # State derivatives can still be nonzero there, so they need a full sweep.
-        prune = (
-            not want_state
-            and bool(reach)
-            and os.getenv("BEAMZ_METAL_SCHEDULE") != "dense"
-            and _zero_fields(state)
-        )
+        dense = os.getenv("BEAMZ_METAL_SCHEDULE") == "dense"
+        prune = not want_state and bool(reach) and not dense and _zero_fields(state)
         stepper = prepare(
             transpose, seed, scales, "reverse", prune=prune, zero_seed=not fields
         )
         session = stepper.session
         history = np.asarray(history)
         if replay:
-            primal = prepare(program, state, scales, "replay", prune=prune)
+            monitors = stepper.launch if session.tiles is not None and not dense else ()
+            primal = prepare(
+                program, state, scales, "replay", prune=prune, monitors=monitors
+            )
             # Replay writes one chunk of curls directly into reverse buffer 14.
-            primal.session.allocate(tape_shape)
-            session.buffers.append(primal.session.buffers[14])
+            session.allocate_replay(tape_shape)
+            primal.session.buffers.append(session.buffers[14])
         else:
             session.upload(history)
         gradient = session.allocate((*gradient_shape, 3))
