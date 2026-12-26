@@ -15,7 +15,31 @@ segment = sim.advance(backend="metal", num_steps=100)
 continued = sim.advance(backend="metal", state=segment.state)
 ```
 
-The solver accepts uniform 3D grids, real FP32 fields, lossless nondispersive dielectrics with unit relative permeability, and CPML or PEC boundaries. It supports slab sources including the mode launch, and unwindowed mode and field DFT monitors that sample every step. Progress callbacks and fixed-length continuation are supported. Use JAX for gradients, adaptive termination, 2D, sharding, periodic boundaries, nonuniform spacing, time-domain recorders and unsupported materials. Automatic backend selection is unchanged.
+The solver accepts uniform 3D grids, real FP32 fields, lossless nondispersive dielectrics with unit relative permeability, and CPML or PEC boundaries. It supports slab sources including the mode launch, and unwindowed mode and field DFT monitors that sample every step. Progress callbacks and fixed-length continuation are supported. Use JAX for adaptive termination, 2D, sharding, periodic boundaries, nonuniform spacing, time-domain recorders and unsupported materials. Automatic backend selection is unchanged.
+
+## Inverse design
+
+For an existing `InverseDesign` and a scalar objective over modal data, build the function once and reuse it across density updates.
+
+```python
+import jax
+
+design = design.updated_copy(backend="metal", gradient_backend="autodiff")
+evaluate = jax.jit(jax.value_and_grad(design.make_objective_fn(objective)))
+value, gradient = evaluate(design.design_region.initial_parameters)
+```
+
+For direct material optimization, use `solver = sim.differentiable(backend="metal")` and differentiate a scalar function of `solver(epsilon)`. Supply cell permittivities or a tuple on the three electric Yee supports. Keep sources, conductivity and the simulation clock fixed. Use JAX for higher derivatives, trainable source amplitudes or the spectral Maxwell adjoint.
+
+JAX differentiates the design mapping and objective. Metal transposes the discrete field updates, CPML recurrences and DFT interpolation. A small design region can retain just the corrected electric curls on its staggered supports. Larger regions use field and CPML checkpoints and replay one chunk at a time. Set `checkpoint_interval` to control replay length, or use zero to retain every curl on small problems. The direct tape costs 12 bytes per padded site per timestep in its bounding box.
+
+With `checkpoint_interval=None`, Metal balances the chunks to avoid allocating a large replay buffer for a run with a short final chunk. The replay buffer holds one chunk of curls. For example, 129 steps on a 79 × 95 × 127 grid use chunks of 48, 48 and 33 steps. This needs 540 MiB for curls and two saved checkpoints. An explicit interval of 64 uses 720 MiB for curls and the same number of checkpoints. Concurrent pullbacks use separate buffers. Metal keeps at most one idle replay buffer for reuse, and macOS can reclaim its contents.
+
+On CPU, JAX's `buffer_callback` lets Metal write packed checkpoints directly into JAX output buffers. Other JAX backends and releases without buffer callbacks use `pure_callback`. A pullback leaves the checkpoints unchanged. While Metal reads the current chunk of curls, a CPU worker restores the next checkpoint into separate replay fields and CPML memory. The next replay waits for both operations before overwriting the curls. Replay and reverse share read-only material coefficients and CPML profiles.
+
+For material gradients starting from zero fields and CPML memory, the fused reverse sweep can skip tiles that the source could not yet have reached. Nonzero initial fields, nonzero CPML memory and requested initial-state derivatives disable this source bound. Only monitors that contribute to the objective inject reverse signals. When all terminal field and CPML derivatives are zero, fused replay also skips work that cannot reach an active monitor in the remaining time. On short checkpointed runs with both bounds, the kernels also skip individual sites within a tile. Longer runs use tile bounds alone. Use `BEAMZ_METAL_SCHEDULE=dense` to run every tile as a control.
+
+Effective reverse GCUPS counts all physical cells, including skipped tiles, once per timestep. To time a complete pullback, synchronize the forward `jax.vjp` result before starting the timer and call `jax.block_until_ready` on the returned gradients. This includes transfers, checkpoint replay and JAX work in addition to the native reverse sweep.
 
 ## Fused measurements
 

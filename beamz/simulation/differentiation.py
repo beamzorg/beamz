@@ -1,8 +1,8 @@
 """Pure, checkpointed FDTD execution with dynamic inverse-design parameters.
 
 Build the solver outside ``jit``/``grad``. Compilation, rasterization, mode
-solving, and analysis-result decoding remain setup operations; fields and raw
-monitor accumulators stay in JAX throughout the differentiable execution.
+solving, and analysis-result decoding remain setup operations. All backends
+expose fields and raw monitor accumulators as JAX arrays.
 """
 
 from __future__ import annotations
@@ -46,8 +46,6 @@ _as_material = partial(jnp.asarray, dtype=jnp.float32)
 
 
 def _resolve_differentiable_backend(backend):
-    if backend == "metal":
-        raise ValueError("Metal supports forward execution only")
     if backend != "auto":
         return resolve_backend(backend)
     if (
@@ -77,6 +75,15 @@ def _checkpoint_interval(value, program):
     if value is not None:
         error = "checkpoint_interval must be an integer >= 0 or None"
         return min(_step_index(value, 0, error), steps)
+    if program.config.backend == "metal":
+        # Each retained boundary includes E, H and CPML. A replay step only
+        # records the electric curl. Align to GPU command batches when possible.
+        stride = 64 * math.ceil(math.sqrt(4 * steps) / 64)
+        # Balance partial final batches without adding more checkpoints.
+        chunks = math.ceil(steps / stride)
+        stride = 8 * math.ceil(steps / (8 * chunks))
+        bytes_per_step = 12 * math.prod(n + 1 for n in program.grid.permittivity.shape)
+        return min(steps, stride, max(1, (2**32 - 1) // bytes_per_step))
     if program.config.backend == "jax":
         return max(1, math.isqrt(steps))
     # The material VJP replays H and electric CPML history. A boundary
@@ -120,6 +127,7 @@ def build_differentiable_scan(program: CompiledProgram, *, checkpoint_interval=N
     discrete transition as ordinary execution, including sources and monitors.
     CUDA uses float32 native timestep graphs where source/monitor plans permit,
     with out-of-place phase calls as the fallback and native first-order VJPs.
+    Metal uses a native discrete transpose for lossless permittivity gradients.
     Material-codebook compression is bypassed for trainable coefficients.
     """
     return _build_differentiable_scan(program, checkpoint_interval)[0]
@@ -127,7 +135,7 @@ def build_differentiable_scan(program: CompiledProgram, *, checkpoint_interval=N
 
 def _scan_config(program, checkpoint_interval):
     cfg = program.config
-    cuda = cfg.backend != "jax"
+    cuda = cfg.backend.startswith("cuda")
     dispersion = program.dispersion
     if cuda and program.coefficients.e_inverse_offdiagonal.size:
         raise ValueError("Full-tensor CUDA autodiff requires backend='jax'.")
@@ -181,6 +189,10 @@ def _state_layout(program, state, *, assemble=False):
 
 def _build_differentiable_scan(program: CompiledProgram, checkpoint_interval):
     cfg, interval = _scan_config(program, checkpoint_interval)
+    if cfg.backend == "metal":
+        from .metal.adjoint import build_metal_scan
+
+        return build_metal_scan(program, interval)
     layout = program.sharding.layout
     distributed = layout.enabled
     native = cfg.backend != "jax" and not distributed
@@ -351,6 +363,8 @@ class DifferentiableSimulation:
         program = self.program
         if program.sharding.layout.enabled:
             sample = partial(placement.sample_material, program)
+        elif program.config.backend == "metal":
+            from .metal.adjoint import sample_permittivity as sample
         elif program.config.is_3d:
             sample = sample_voxel_grid_at_component_3d
         else:
@@ -408,6 +422,13 @@ class DifferentiableSimulation:
         program, grid = self.program, self.program.grid
         base, dt = program.coefficients, program.config.dt
         layout = program.sharding.layout
+        if program.config.backend == "metal":
+            if conductivity is not None:
+                raise ValueError("Metal autodiff requires fixed zero conductivity")
+            x, y, z = self._electric_material(permittivity, "eps")
+            return base._replace(
+                e_permittivity_x=x, e_permittivity_y=y, e_permittivity_z=z
+            )
         if layout.enabled and conductivity is not None:
             raise ValueError("Sharded autodiff supports fixed zero conductivity only")
         if (

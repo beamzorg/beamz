@@ -1,4 +1,4 @@
-"""Parity for the native macOS forward solver."""
+"""Parity for native macOS forward and reverse execution."""
 
 import sys
 
@@ -230,3 +230,171 @@ def test_metal_guided_cpml_projection(direction, aperture_um):
     )
 
     check_guided_cpml_projection(direction, aperture_um, backend="metal")
+
+
+def test_metal_inverse_design_gradient(monkeypatch):
+    import jax
+
+    from tests.topology_3d_case import make_3d_design, mode_power
+
+    monkeypatch.setenv("BEAMZ_METAL_SCHEDULE", "fused")
+    design = make_3d_design(run_time=75e-15, axis="y")
+    rho = design.design_region.initial_parameters
+    reference = design.make_objective_fn(mode_power)
+    objective = design.updated_copy(backend="metal").make_objective_fn(mode_power)
+    expected, ref_grad = jax.jit(jax.value_and_grad(reference))(rho)
+    value, grad = jax.jit(jax.value_and_grad(objective))(rho)
+    assert value > 0 and np.linalg.norm(grad) > 1e-7
+    np.testing.assert_allclose(value, expected, rtol=3e-5)
+    compare((ref_grad,), (grad,), 3e-4)
+    direction = grad / np.linalg.norm(grad)
+    h = 0.005
+    up, down = (objective(rho + sign * h * direction) for sign in (1, -1))
+    assert up > value > down
+    np.testing.assert_allclose((up - down) / (2 * h), np.linalg.norm(grad), rtol=0.01)
+
+
+def test_reverse_wavefront_with_partial_checkpoint(monkeypatch):
+    import jax
+    import jax.numpy as jnp
+
+    sim = build_simulation(
+        (79, 47, 95), 37, pml=8, monitor_type="mode", monitor_offset_cells=2
+    )
+    eps = sim._material_grid().permittivity
+
+    def gradient(backend):
+        solver = sim.differentiable(backend=backend, checkpoint_interval=17)
+
+        def power(x):
+            # Keep the JAX reference's intermediate FP32 cotangents in range.
+            fields = solver.monitor_fields(solver(x), "mode_1") * 1e-8
+            return jnp.sum(jnp.abs(fields) ** 2)
+
+        return jax.jit(jax.grad(power))(eps)
+
+    reference = gradient("jax")
+    assert np.linalg.norm(reference) > 0
+    for mode in ("dense", "split", "auto"):
+        monkeypatch.setenv("BEAMZ_METAL_SCHEDULE", mode)
+        compare((reference,), (gradient("metal"),), 3e-5)
+
+
+@pytest.mark.parametrize("cold_start", [False, True])
+def test_repeated_replay_matches_dense_tape_with_changing_seeds(
+    monkeypatch, cold_start
+):
+    import jax
+    import jax.numpy as jnp
+
+    # Exercise both blocked and linear replay tapes against the direct tape.
+    shape = (35, 47, 79) if cold_start else (35, 43, 73)
+    sim = build_simulation(
+        shape, 41, pml=6, monitor_type="mode", transverse_offset_cells=2
+    )
+    eps = jnp.asarray(sim._material_grid().permittivity)
+
+    def gradients(schedule, interval):
+        monkeypatch.setenv("BEAMZ_METAL_SCHEDULE", schedule)
+        solver = sim.differentiable(backend="metal", checkpoint_interval=interval)
+        initial = solver.initial_state
+        if not cold_start:
+            initial = initial._replace(ey=jnp.ones_like(initial.ey))
+
+        def outputs(x):
+            out = solver(x, state=initial)
+            if cold_start:
+                # Both source and monitor bounds apply. Rebuild the bounds
+                # for each active monitor while reusing the same checkpoints.
+                return jnp.stack(
+                    [solver.monitor_fields(out, m).real.sum() for m in (0, 1)]
+                )
+            # A distant terminal field needs replay beyond monitor reach.
+            return jnp.stack((out.dft_vec_re.sum(), out.ey[4, 5, 4]))
+
+        _, pullback = jax.vjp(jax.jit(outputs), eps)
+        first, second = jnp.eye(2, dtype=jnp.float32)
+        return [np.asarray(pullback(v)[0]) for v in (first, second, first)]
+
+    dense = gradients("dense", 0)
+    replay = gradients("fused", 13)
+    for expected, actual in zip(dense, replay, strict=True):
+        assert np.linalg.norm(expected) > 0
+        np.testing.assert_array_equal(expected, actual)
+
+
+def test_reverse_far_from_source_preserves_initial_state_dependence(monkeypatch):
+    import jax
+    import jax.numpy as jnp
+
+    monkeypatch.setenv("BEAMZ_METAL_SCHEDULE", "fused")
+    sim = build_simulation((23, 27, 71), 9, pml=4, monitor_type="mode")
+    site = (11, 13, 61)
+
+    def gradients(backend):
+        solver = sim.differentiable(backend=backend, checkpoint_interval=4)
+        seed = solver.initial_state
+
+        def field(eps, ey):
+            return solver(eps, state=seed._replace(ey=ey)).ey[site]
+
+        def monitor(ey):
+            return solver(2.1, state=seed._replace(ey=ey)).dft_vec_re.sum()
+
+        # A zero initial field can have a nonzero derivative. A nonzero
+        # initial field can also drive material gradients before launch arrives.
+        ey = jnp.zeros_like(seed.ey)
+        return (
+            jax.grad(field, 1)(2.1, ey),
+            jax.grad(field)(2.1, ey.at[site].set(1)),
+            jax.grad(monitor)(ey.at[site].set(1)),
+        )
+
+    reference = gradients("jax")
+    assert all(np.linalg.norm(v) > 0 for v in reference)
+    compare(reference, gradients("metal"), 3e-5)
+
+
+@pytest.mark.parametrize("boundary,interval", [("all", 4), ("ports", 3), ("pec", 0)])
+def test_metal_discrete_transpose(boundary, interval):
+    import jax
+
+    sim = build_simulation(
+        (23, 27, 35),
+        9,
+        pml=4,
+        monitor_type="mode",
+        monitor_offset_cells=0,
+        boundary=boundary,
+    )
+    rng = np.random.default_rng(42)
+
+    def random_like(v):
+        return rng.standard_normal(v.shape, dtype=np.float32)
+
+    def evaluate(backend):
+        solver = sim.differentiable(backend=backend, checkpoint_interval=interval)
+        seed = solver.initial_state
+
+        def step(fields, epsilon):
+            state = seed._replace(**dict(zip(seed._fields[:8], fields, strict=True)))
+            out = solver(epsilon, state=state)
+            return out[:8] + (out.dft_vec_re, out.dft_vec_im)
+
+        @jax.jit
+        def vjp(fields, epsilon, cotangent):
+            y, backward = jax.vjp(step, fields, epsilon)
+            return y, backward(cotangent)
+
+        return vjp
+
+    seed = sim.differentiable(backend="jax").initial_state
+    fields = jax.tree.map(random_like, seed[:8])
+    eps = 2.3 + 0.1 * random_like(sim._material_grid().permittivity)
+    cotangent = jax.tree.map(random_like, seed[:8] + (seed.dft_vec_re, seed.dft_vec_im))
+    args = fields, eps, cotangent
+    compare(
+        jax.tree.leaves(evaluate("jax")(*args)),
+        jax.tree.leaves(evaluate("metal")(*args)),
+        3e-5,
+    )
