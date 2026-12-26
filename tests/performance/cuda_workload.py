@@ -22,6 +22,7 @@ def build_simulation(
     transverse_offset_cells=0,
     transverse_anchor="center",
     monitor_offset_cells=None,
+    continuous_wave=False,
 ):
     """Build the same CUDA workload for CLI measurements and hardware contracts."""
     nz, ny, nx = shape
@@ -78,6 +79,10 @@ def build_simulation(
     signal = np.exp(-(((indices - 24 * refinement) / (8 * refinement)) ** 2)) * np.sin(
         2 * np.pi * freq * times
     )
+    if continuous_wave:
+        # Smoothly excite a sustained optical carrier over four periods.
+        ramp = np.sin(0.5 * np.pi * np.minimum(times * freq / 4, 1.0)) ** 2
+        signal = ramp * np.sin(2 * np.pi * freq * times)
     sources = [
         bz.ModeSource(
             center=(0.3 * size[0], physical_y, physical_z),
@@ -138,6 +143,11 @@ def build_simulation(
                 thickness=pml * dx,
                 formulation="sponge" if boundary == "sponge" else "cpml",
             )
+        ]
+    elif boundary == "ports":
+        boundaries = [
+            bz.PML(edges=["left", "right"], thickness=pml * dx, formulation="cpml"),
+            bz.PEC(edges=["top", "bottom", "front", "back"]),
         ]
     elif boundary == "right":
         boundaries = [

@@ -9,6 +9,11 @@ These results describe specific historical builds. Grid shape, precision,
 boundaries, monitor count, device topology and the native extension all affect
 performance. Follow the links for the original code revisions and measurements.
 
+## Apple Silicon
+
+The [Metal backend report](metal-backend-plan.md) compares native GPU execution
+with JAX CPU on the same M4, including CPML and mode-monitor accuracy checks.
+
 ## Large 3D grids on eight H100 GPUs
 
 The [scaling study](https://github.com/beamzorg/beamz/blob/4ce904f163da62551f1c2345993c9beff6aa3779/benchmarks/reports/H100_SCALING.md)

@@ -46,6 +46,8 @@ _as_material = partial(jnp.asarray, dtype=jnp.float32)
 
 
 def _resolve_differentiable_backend(backend):
+    if backend == "metal":
+        raise ValueError("Metal supports forward execution only")
     if backend != "auto":
         return resolve_backend(backend)
     if (
