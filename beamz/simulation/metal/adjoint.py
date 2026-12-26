@@ -16,7 +16,6 @@ import numpy as np
 from beamz.const import EPS_0
 
 from . import MetalStepper, _Defines, _region, _slabs
-from .schedule import Dispatch
 
 
 def _bounds(shape, mask):
@@ -29,10 +28,12 @@ def _bounds(shape, mask):
     return start, size
 
 
-def _reverse_ops(stepper):
+def _prepare_reverse(stepper):
     session = stepper.session
-    stop = stepper._stop
-    ops = []
+    ops = session.commands
+    # The transpose has the same spatial dependencies as the forward sweep.
+    # Reuse its strips and fused tiles, replacing the forward pipeline IDs.
+    kernels = ops[:, 0]
     if len(stepper.samples):
         points, samples = stepper.points, stepper.samples
         rows = np.repeat(
@@ -44,11 +45,9 @@ def _reverse_ops(stepper):
         ends = np.flatnonzero(np.r_[addresses[:-1] != addresses[1:], True])
         session.upload(np.column_stack((addresses[ends], ends + 1)), np.uint32)
         session.upload(np.column_stack((rows[order], samples[order, 1])))
-        ops.append(Dispatch(7, len(ends), 1, 1, 128, 1, 1, stop))
-    nz, ny, nx = session.shape
-    for kernel in (5, 6):
-        ops.append(Dispatch(kernel, nx, ny, nz, 32, 2, 1, stop))
-    return np.asarray(ops, np.uint32)
+        ops[kernels == 3, 1] = len(ends)
+    # Forward pipeline order is H, E, source (absent), DFT, fused.
+    kernels[:] = np.array([5, 6, 0, 7, 8], np.uint32)[kernels]
 
 
 def _values(stepper):
@@ -94,8 +93,8 @@ def build_metal_scan(program, interval, mask=None):
     # needs their waveforms. The reverse pass injects monitor cotangents.
     transpose = replace(program, sources=())
 
-    def prepare(plan, state, scales):
-        stepper = MetalStepper(plan, state, scales=scales, tape=tape)
+    def prepare(plan, state, scales, sweep="forward"):
+        stepper = MetalStepper(plan, state, scales=scales, tape=tape, sweep=sweep)
         session = stepper.session
         if session.tiles is None:
             # Slot 13 is reserved for the fused tile origins.
@@ -137,11 +136,11 @@ def build_metal_scan(program, interval, mask=None):
             dft_vec_re=re,
             dft_vec_im=im,
         )
-        stepper = prepare(transpose, seed, scales)
+        stepper = prepare(transpose, seed, scales, "reverse")
         session = stepper.session
         history = np.asarray(history)
         if replay:
-            primal = prepare(program, state, scales)
+            primal = prepare(program, state, scales, "replay")
             # Replay writes one chunk of curls directly into reverse buffer 14.
             primal.session.allocate(tape_shape)
             session.buffers.append(primal.session.buffers[14])
@@ -149,7 +148,7 @@ def build_metal_scan(program, interval, mask=None):
             session.upload(history)
         gradient = session.allocate((*session.shape, 3))
         scratch = session.allocate(stepper.memory.shape)
-        ops = _reverse_ops(stepper)
+        _prepare_reverse(stepper)
         for start in reversed(range(0, steps, stride)):
             n = min(stride, steps - start)
             if replay:
@@ -168,7 +167,7 @@ def build_metal_scan(program, interval, mask=None):
                     ):
                         dst[...] = src
                 primal.session.run(primal._completed + start, n)
-            session.run(steps - start - n, n, reverse=ops)
+            session.run(steps - start - n, n)
         # CPML adjoints alternate buffers to keep neighbor reads race-free.
         if steps % 2:
             stepper.memory[...] = scratch

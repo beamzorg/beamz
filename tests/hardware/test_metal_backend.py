@@ -1,4 +1,4 @@
-"""Parity for the native macOS forward solver."""
+"""Parity for native macOS forward and reverse execution."""
 
 import sys
 
@@ -252,6 +252,32 @@ def test_metal_inverse_design_gradient(monkeypatch):
     up, down = (objective(rho + sign * h * direction) for sign in (1, -1))
     assert up > value > down
     np.testing.assert_allclose((up - down) / (2 * h), np.linalg.norm(grad), rtol=0.01)
+
+
+def test_reverse_wavefront_with_partial_checkpoint(monkeypatch):
+    import jax
+    import jax.numpy as jnp
+
+    sim = build_simulation(
+        (79, 47, 95), 37, pml=8, monitor_type="mode", monitor_offset_cells=2
+    )
+    eps = sim._material_grid().permittivity
+
+    def gradient(backend):
+        solver = sim.differentiable(backend=backend, checkpoint_interval=17)
+
+        def power(x):
+            # Keep the JAX reference's intermediate FP32 cotangents in range.
+            fields = solver.monitor_fields(solver(x), "mode_1") * 1e-8
+            return jnp.sum(jnp.abs(fields) ** 2)
+
+        return jax.jit(jax.grad(power))(eps)
+
+    reference = gradient("jax")
+    assert np.linalg.norm(reference) > 0
+    for mode in ("dense", "split", "auto"):
+        monkeypatch.setenv("BEAMZ_METAL_SCHEDULE", mode)
+        compare((reference,), (gradient("metal"),), 3e-5)
 
 
 @pytest.mark.parametrize("boundary,interval", [("all", 4), ("ports", 3), ("pec", 0)])
