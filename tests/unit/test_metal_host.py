@@ -80,10 +80,15 @@ def test_metal_buffer_layout_and_checkpoint(
     np.testing.assert_array_equal(end.dft_weight_sum, np.full(6, 37))
 
 
-@pytest.mark.parametrize("interval", [0, 4])
+@pytest.mark.parametrize("interval,fallback", [(0, False), (4, False), (4, True)])
 def test_metal_material_vjp_uses_absolute_steps_and_shared_curls(
-    metal_library, interval, monkeypatch
+    metal_library, interval, fallback, monkeypatch
 ):
+    from beamz.simulation.metal import adjoint
+
+    if fallback:
+        monkeypatch.setattr(adjoint, "buffer_callback", None)
+
     # A scalar update isolates the JAX/Metal boundary from the Maxwell stencil.
     # Ex += (step + 1) * dt / (eps0 * epsilon). Reverse must use the exact
     # saved curl at each step, including the one-step tail after two blocks.
@@ -133,6 +138,22 @@ def test_metal_material_vjp_uses_absolute_steps_and_shared_curls(
         solver(conductivity=0.1)
     with pytest.raises(ValueError, match="amplitudes"):
         solver(source_amplitudes=jnp.ones(1))
+
+
+@pytest.mark.parametrize("component", ["Ex", "Ey", "Ez"])
+def test_metal_plane_sampling_matches_yee_values_and_transpose(component):
+    from beamz.lattice import sample_voxel_grid_at_component_3d
+    from beamz.simulation.metal.adjoint import sample_permittivity
+
+    rng = np.random.default_rng(42)
+    cells = jnp.asarray(rng.uniform(1, 12, (7, 9, 13)), dtype=jnp.float32)
+    expected, reference = jax.vjp(
+        lambda x: sample_voxel_grid_at_component_3d(x, component), cells
+    )
+    actual, backward = jax.vjp(lambda x: sample_permittivity(x, component), cells)
+    seed = rng.standard_normal(expected.shape, dtype=np.float32)
+    np.testing.assert_array_equal(actual, expected)
+    np.testing.assert_allclose(backward(seed), reference(seed), atol=5e-7)
 
 
 def test_balanced_replay_preserves_explicit_spacing(metal_library):

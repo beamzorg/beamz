@@ -280,7 +280,10 @@ def test_reverse_wavefront_with_partial_checkpoint(monkeypatch):
         compare((reference,), (gradient("metal"),), 3e-5)
 
 
-def test_repeated_replay_matches_dense_tape_with_changing_seeds(monkeypatch):
+@pytest.mark.parametrize("cold_start", [False, True])
+def test_repeated_replay_matches_dense_tape_with_changing_seeds(
+    monkeypatch, cold_start
+):
     import jax
     import jax.numpy as jnp
 
@@ -293,17 +296,23 @@ def test_repeated_replay_matches_dense_tape_with_changing_seeds(monkeypatch):
         monkeypatch.setenv("BEAMZ_METAL_SCHEDULE", schedule)
         solver = sim.differentiable(backend="metal", checkpoint_interval=interval)
         initial = solver.initial_state
-        initial = initial._replace(ey=jnp.ones_like(initial.ey))
+        if not cold_start:
+            initial = initial._replace(ey=jnp.ones_like(initial.ey))
 
         def outputs(x):
             out = solver(x, state=initial)
+            if cold_start:
+                # Both source and monitor bounds apply. Rebuild the bounds
+                # for each active monitor while reusing the same checkpoints.
+                return jnp.stack(
+                    [solver.monitor_fields(out, m).real.sum() for m in (0, 1)]
+                )
+            # A distant terminal field needs replay beyond monitor reach.
             return jnp.stack((out.dft_vec_re.sum(), out.ey[4, 5, 4]))
 
         _, pullback = jax.vjp(jax.jit(outputs), eps)
-        # Alternate a monitor-only seed and a distant terminal field. The
-        # latter requires replay even at sites that cannot reach a monitor.
-        monitor, field = jnp.eye(2, dtype=jnp.float32)
-        return [np.asarray(pullback(v)[0]) for v in (monitor, field, monitor)]
+        first, second = jnp.eye(2, dtype=jnp.float32)
+        return [np.asarray(pullback(v)[0]) for v in (first, second, first)]
 
     dense = gradients("dense", 0)
     replay = gradients("fused", 13)

@@ -7,7 +7,7 @@ evaluations and repeated pullbacks never depend on a previous GPU session.
 
 import os
 from dataclasses import replace
-from functools import partial
+from functools import lru_cache, partial
 from math import prod
 from types import MappingProxyType
 from typing import cast
@@ -18,8 +18,48 @@ import numpy as np
 from jax.core import ShapedArray
 
 from beamz.const import EPS_0
+from beamz.lattice import _sample_yee_axes, component_shape_3d
 
-from . import MetalStepper, _Defines, _literal, _region, _slabs, _zero_fields
+from . import MetalStepper, _Defines, _literal, _region, _slabs, _sources, _zero_fields
+
+try:
+    from jax.experimental.buffer_callback import buffer_callback
+except ImportError:  # Older JAX releases
+    buffer_callback = None
+
+
+def _callback(func, spec, *args, checkpoints=False):
+    """Borrow JAX CPU inputs for one synchronous call. Never mutate residuals."""
+    if buffer_callback is None or jax.default_backend() != "cpu":
+        return jax.pure_callback(func, spec, *args, vmap_method="sequential")
+
+    def write(ctx, out, *xs):
+        inputs = jax.tree.map(np.asarray, xs)
+        if checkpoints:
+            # Write packed checkpoints straight into the JAX result allocation.
+            out, history = out
+            result = func(*inputs, saved=np.asarray(history))
+        else:
+            result = func(*inputs)
+        jax.tree.map(lambda dst, src: np.copyto(np.asarray(dst), src), out, result)
+
+    return buffer_callback(write, spec, vmap_method="sequential")(*args)
+
+
+def sample_permittivity(cells, component):
+    """Keep contiguous plane gathers, avoid strided scatter-adds in their VJP."""
+    nz, ny, nx = component_shape_3d(component, cells.shape)
+    values = _sample_yee_axes(cells, component, [np.arange(nz, dtype=np.int32)], jnp)
+    # Duplicate endpoints before averaging to match clipped Yee neighbors.
+    for axis, length in ((1, ny), (2, nx)):
+        if length == values.shape[axis]:
+            continue
+        take = partial(jax.lax.slice_in_dim, axis=axis)
+        padded = jnp.concatenate(
+            (take(values, 0, 1), values, take(values, -1, None)), axis=axis
+        )
+        values = 0.5 * (take(padded, 0, -1) + take(padded, 1, None))
+    return values
 
 
 def _bounds(shape, mask):
@@ -60,7 +100,6 @@ def _source_bounds(program):
     return dict(
         SOURCE_MIN=",".join(map(str, starts.min(axis=0)[::-1])),
         SOURCE_MAX=",".join(map(str, ends.max(axis=0)[::-1])),
-        REVERSE_STEPS=program.config.num_steps,
     )
 
 
@@ -127,6 +166,7 @@ def build_metal_scan(program, interval, mask=None):
     tape_shape = (stride, *size, 3)
     tape: _Defines = dict(
         TAPE_STEPS=stride,
+        REVERSE_STEPS=steps,
         TAPE_ORIGIN=",".join(map(str, origin[::-1])),
         TAPE_SHAPE=",".join(map(str, size[::-1])),
     )
@@ -140,6 +180,7 @@ def build_metal_scan(program, interval, mask=None):
     # Fixed additive sources have an identity state Jacobian. Only replay
     # needs their waveforms. The reverse pass injects monitor cotangents.
     transpose = replace(program, sources=())
+    sources = lru_cache(maxsize=1)(partial(_sources, program, shape))
 
     def prepare(
         plan,
@@ -149,18 +190,11 @@ def build_metal_scan(program, interval, mask=None):
         *,
         prune=False,
         zero_seed=False,
-        monitors=(),
+        reverse=None,
     ):
         defines = material | tape
         if prune:
             defines.update(reach)
-        # For a monitor-only seed, no later observation can need a curl
-        # outside the backward reach of the active interpolation taps.
-        if monitors:
-            defines.update(
-                MONITOR_MIN=",".join(map(str, np.min(monitors, axis=0)[::-1])),
-                MONITOR_MAX=",".join(map(str, np.max(monitors, axis=0)[::-1])),
-            )
         stepper = MetalStepper(
             plan,
             state,
@@ -168,6 +202,8 @@ def build_metal_scan(program, interval, mask=None):
             defines=defines,
             sweep=sweep,
             zero_seed=zero_seed,
+            source_plan=sources if plan is program else None,
+            reverse=reverse,
         )
         session = stepper.session
         if session.tiles is None:
@@ -175,17 +211,19 @@ def build_metal_scan(program, interval, mask=None):
             session.allocate((0,))
         return stepper
 
-    def forward(state, scales, *, record):
+    def forward(state, scales, *, record, saved=None):
         if record and not replay:
             stepper = prepare(program, state, scales)
             history = stepper.session.allocate(tape_shape)
         else:
-            stepper = MetalStepper(program, state, scales=scales, defines=material)
+            stepper = MetalStepper(
+                program, state, scales=scales, defines=material, source_plan=sources
+            )
             history = ()
         session = stepper.session
         first = stepper._completed
         if record and replay:
-            history = np.empty(history_shape, np.float32)
+            history = np.empty(history_shape, np.float32) if saved is None else saved
             fields = stepper.packed.ravel()
             for row in history:
                 session.run(first, stride)
@@ -202,7 +240,7 @@ def build_metal_scan(program, interval, mask=None):
             current_step=np.int32(stepper._stop),
             t=np.float32(state.t) + np.float32(steps) * np.float32(cfg.dt),
         )
-        return out, history
+        return out if saved is not None else (out, history)
 
     def reverse(state, scales, history, fields, re, im, *, want_state):
         # Monitor-only pullbacks reuse state for shapes. The fresh Metal
@@ -220,9 +258,8 @@ def build_metal_scan(program, interval, mask=None):
         session = stepper.session
         history = np.asarray(history)
         if replay:
-            monitors = stepper.launch if session.tiles is not None and not dense else ()
             primal = prepare(
-                program, state, scales, "replay", prune=prune, monitors=monitors
+                program, state, scales, "replay", zero_seed=prune, reverse=stepper
             )
             # Replay writes one chunk of curls directly into reverse buffer 14.
             session.allocate_replay(tape_shape)
@@ -261,12 +298,12 @@ def build_metal_scan(program, interval, mask=None):
 
     def apply(state, scales, record):
         desc = jax.ShapeDtypeStruct(history_shape, np.float32) if record else ()
-        return jax.pure_callback(
-            lambda s, c: forward(s, c, record=record),
+        return _callback(
+            partial(forward, record=record),
             (_spec(state), desc),
             state,
             scales,
-            vmap_method="sequential",
+            checkpoints=record and replay,
         )
 
     @jax.custom_vjp
@@ -290,7 +327,7 @@ def build_metal_scan(program, interval, mask=None):
             for g in jax.tree.leaves(bar[:8])
         )
         bar = jax.tree.map(_concrete, bar)
-        fields, ds = jax.pure_callback(
+        fields, ds = _callback(
             partial(reverse, want_state=want_state),
             _spec((state[:8] if want_state else (), scales)),
             state,
@@ -299,7 +336,6 @@ def build_metal_scan(program, interval, mask=None):
             () if monitor_only else bar[:8],
             bar.dft_vec_re,
             bar.dft_vec_im,
-            vmap_method="sequential",
         )
         if not want_state:
             return None, ds

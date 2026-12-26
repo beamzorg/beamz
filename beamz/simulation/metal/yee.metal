@@ -139,29 +139,6 @@ kernel void electric(STATE TAPE_BUFFER, uint3 tid [[thread_position_in_grid]]) {
     update_electric(origin(args.y)+tid, fields, psi, profiles, material TAPE_ARGS(args.x));
 }
 
-// A tile owns fixed coordinates q = p + t in the moving grid. Every
-// cross-tile dependency belongs to a strictly earlier diagonal. Inactive
-// lanes at the physical walls still participate in both barriers.
-template<typename H, typename E>
-inline void wavefront(uint4 args, uint4 tile, uint3 local, H advance_h, E advance_e) {
-    if (args.x < tile.w) return; // Uniform for all lanes in the group.
-    uint3 q = tile.xyz + local*uint3(SITES_X,1,1);
-    for (uint t=0; t<args.z; ++t) {
-        #pragma clang loop unroll(full)
-        for (uint j=0; j<SITES_X; ++j) {
-            uint3 p = q - t + uint3(j,0,0);
-            if (all(p <= uint3(NX,NY,NZ))) advance_h(p, args.x+t);
-        }
-        threadgroup_barrier(mem_flags::mem_device);
-        #pragma clang loop unroll(full)
-        for (uint j=0; j<SITES_X; ++j) {
-            uint3 p = q - t + uint3(j,0,0);
-            if (all(p <= uint3(NX,NY,NZ))) advance_e(p, args.x+t);
-        }
-        threadgroup_barrier(mem_flags::mem_device);
-    }
-}
-
 // A Yee step can move by one positive and one negative unit vector.
 // CPML is local. Bound these two signed distances separately.
 inline uint positive_sum(int3 gap) {
@@ -169,28 +146,71 @@ inline uint positive_sum(int3 gap) {
     return d.x+d.y+d.z;
 }
 
-// The tile shifts down one cell per axis at each substep, while the
-// remaining propagation radius shrinks by one. Keep a one-step halo.
-inline uint active_steps(uint4 args, uint4 tile, uint3 threads, int3 first, int3 last, uint stop) {
-    uint radius = stop-args.x+1;
-    int3 hi = int3(tile.xyz)+int3(threads)*int3(SITES_X,1,1)-1;
-    uint below = positive_sum(first-hi);
-    if (below > radius) return 0;
-    // Once below a low face, the gap grows by at least one per step.
-    uint depth = below ? min(args.z, 1+(radius-below)/2) : args.z;
-    // Above a high face, the last substep is the easiest to reach.
-    uint t = depth-1;
-    return positive_sum(int3(tile.xyz)-int(t)-last) > radius-t ? 0 : depth;
+inline uint distance_to_box(uint3 p, int3 first, int3 last) {
+    return max(positive_sum(first-int3(p)), positive_sum(int3(p)-last));
+}
+
+// A tile owns fixed coordinates q = p + t in the moving grid. Every
+// cross-tile dependency belongs to a strictly earlier diagonal. Inactive
+// lanes at the physical walls still participate in both barriers.
+template<bool reverse, typename H, typename E>
+inline void wavefront(uint4 args, uint4 tile, uint3 threads, uint3 local, H advance_h, E advance_e) {
+    if (args.x < tile.w) return; // Uniform for all lanes in the group.
+    int start = 0, end = int(args.z)-1;
+#if defined(SOURCE_MIN) || defined(MONITOR_MIN)
+    // Intersect the expanding launch cone with the shrinking target cone.
+    // Forward replay starts at the source. Reverse starts at the monitor.
+#ifdef SOURCE_MIN
+    const int3 s0(SOURCE_MIN), s1(SOURCE_MAX);
+#else
+    const int3 s0(0), s1(NX,NY,NZ);
+#endif
+#ifdef MONITOR_MIN
+    const int3 m0(MONITOR_MIN), m1(MONITOR_MAX);
+#else
+    const int3 m0(0), m1(NX,NY,NZ);
+#endif
+    const int3 a0 = reverse ? m0 : s0, a1 = reverse ? m1 : s1;
+    const int3 b0 = reverse ? s0 : m0, b1 = reverse ? s1 : m1;
+    const uint stop = reverse ? REVERSE_STEPS : TAPE_STOP;
+    int3 lo = int3(tile.xyz), hi = lo+int3(threads)*int3(SITES_X,1,1)-1;
+    // At local step t the whole tile has shifted down by t. Trim only
+    // substeps that miss a box even with the half-step neighbor halo.
+    while (start <= end && (positive_sum(lo-start-a1) > args.x+start+1 ||
+        positive_sum(lo-start-b1) > stop-args.x-start+1)) ++start;
+    while (start <= end && (positive_sum(a0-hi+end) > args.x+end+1 ||
+        positive_sum(b0-hi+end) > stop-args.x-end+1)) --end;
+#endif
+    uint3 q = tile.xyz + local*uint3(SITES_X,1,1);
+    for (int t=start; t<=end; ++t) {
+        uint step = args.x+t;
+        auto live = [=](uint3 p) {
+            if (any(p > uint3(NX,NY,NZ))) return false;
+#ifdef PRUNE_SITES
+            return distance_to_box(p,a0,a1) <= step+1 && distance_to_box(p,b0,b1) <= stop-step+1;
+#else
+            return true;
+#endif
+        };
+        #pragma clang loop unroll(full)
+        for (uint j=0; j<SITES_X; ++j) {
+            uint3 p = q - uint(t) + uint3(j,0,0);
+            if (live(p)) advance_h(p, step);
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+        #pragma clang loop unroll(full)
+        for (uint j=0; j<SITES_X; ++j) {
+            uint3 p = q - uint(t) + uint3(j,0,0);
+            if (live(p)) advance_e(p, step);
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+    }
 }
 
 kernel void fused(STATE TAPE_BUFFER, device const uint4 *tiles [[buffer(13)]],
     uint3 threads [[threads_per_threadgroup]],
     uint3 local [[thread_position_in_threadgroup]], uint3 group [[threadgroup_position_in_grid]]) {
-    uint4 tile = tiles[args.y+group.x], active = args;
-#ifdef MONITOR_MIN
-    active.z = active_steps(args,tile,threads,int3(MONITOR_MIN),int3(MONITOR_MAX),TAPE_STOP);
-#endif
-    wavefront(active, tile, local,
+    wavefront<false>(args, tiles[args.y+group.x], threads, local,
         [=](uint3 p, uint step) { update_magnetic(p, fields, psi, profiles); },
         [=](uint3 p, uint step) { update_electric(p, fields, psi, profiles, material TAPE_ARGS(step)); });
 }
@@ -296,7 +316,7 @@ inline void backward_h(BAR_PARAMS, device const packed_float3 *tape, device pack
     uint slot = tape_slot(p,TAPE_STOP-1-step);
 #if defined(SOURCE_MIN) && TAPE_STEPS < REVERSE_STEPS
     // A skipped replay tile can leave a later chunk's curl in this slot.
-    uint arrival = max(positive_sum(int3(p)-int3(SOURCE_MAX)), positive_sum(int3(SOURCE_MIN)-int3(p)));
+    uint arrival = distance_to_box(p,int3(SOURCE_MIN),int3(SOURCE_MAX));
     if (arrival > REVERSE_STEPS-step) slot = UINT_MAX;
 #endif
 #ifdef MAT_ORIGIN
@@ -337,11 +357,7 @@ kernel void reverse_e(REVERSE, uint3 tid [[thread_position_in_grid]]) {
 kernel void reverse_fused(REVERSE, GRAD, device const uint4 *tiles [[buffer(13)]],
     uint3 threads [[threads_per_threadgroup]],
     uint3 local [[thread_position_in_threadgroup]], uint3 group [[threadgroup_position_in_grid]]) {
-    uint4 tile = tiles[args.y+group.x], active = args;
-#ifdef SOURCE_MIN
-    active.z = active_steps(args,tile,threads,int3(SOURCE_MIN),int3(SOURCE_MAX),REVERSE_STEPS);
-#endif
-    wavefront(active, tile, local,
+    wavefront<true>(args, tiles[args.y+group.x], threads, local,
         [=](uint3 p, uint step) { backward_h(p,step,BAR_ARGS,tape,gradient); },
         [=](uint3 p, uint step) { backward_e(p,step,BAR_ARGS); });
 }
