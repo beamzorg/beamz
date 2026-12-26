@@ -430,7 +430,8 @@ class MetalStepper:
             sources + sites,
             ops[0].pipeline == 2,
             launch,
-            bounded="PRUNE_SITES" in defs,
+            bounded="PRUNE_SITES" in defs
+            or (sweep == "reverse" and "MAT_ORIGIN" in defs),
         )
 
     def _clock_state(self) -> SimulationState:

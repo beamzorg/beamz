@@ -287,8 +287,10 @@ def test_repeated_replay_matches_dense_tape_with_changing_seeds(
     import jax
     import jax.numpy as jnp
 
+    # Exercise both blocked and linear replay tapes against the direct tape.
+    shape = (35, 47, 79) if cold_start else (35, 43, 73)
     sim = build_simulation(
-        (35, 43, 73), 41, pml=6, monitor_type="mode", transverse_offset_cells=2
+        shape, 41, pml=6, monitor_type="mode", transverse_offset_cells=2
     )
     eps = jnp.asarray(sim._material_grid().permittivity)
 

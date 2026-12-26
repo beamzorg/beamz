@@ -74,7 +74,16 @@ inline int previous(uint u) {
 inline uint tape_slot(uint3 p, uint step) {
     uint3 q = p - uint3(TAPE_ORIGIN);
     uint3 n = uint3(TAPE_SHAPE);
-    return all(q < n) ? q.x + n.x*(q.y + n.y*(q.z + n.z*(step % TAPE_STEPS))) : UINT_MAX;
+    if (any(q >= n)) return UINT_MAX;
+    uint t = step % TAPE_STEPS;
+    // Pack whole 16x8x4 blocks together. Rotate x so consecutive reverse
+    // substeps read aligned rows. Both sweeps use the same permutation.
+    if (TAPE_STEPS < REVERSE_STEPS && n.x%16 == 0 && n.y%8 == 0 && n.z%4 == 0) {
+        uint x = (q.x + (TAPE_STEPS-1-t) % (8*SITES_X)) % n.x;
+        uint block = x/16 + (n.x/16)*(q.y/8 + (n.y/8)*(q.z/4 + (n.z/4)*t));
+        return x%16 + 16*(q.y%8 + 8*(q.z%4 + 4*block));
+    }
+    return q.x + n.x*(q.y + n.y*(q.z + n.z*t));
 }
 #define TAPE_BUFFER , device packed_float3 *tape [[buffer(14)]]
 #define TAPE_PARAM , device packed_float3 *tape, uint step
