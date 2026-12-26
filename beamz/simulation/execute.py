@@ -875,6 +875,10 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
     Checkpointed JAX execution uses the ordinary timestep, source, boundary,
     dispersion, and absolute observation-clock transition.
     """
+    if program.config.backend == "metal":
+        raise ValueError(
+            "Metal programs use native execution and cannot build a JAX scan"
+        )
     if checkpoint_interval is not None:
         if (
             isinstance(checkpoint_interval, bool)
@@ -999,8 +1003,11 @@ def execution_cache(program: CompiledProgram) -> _ExecutionCache:
 def clear_execution_cache() -> None:
     from beamz.simulation.cuda.engine._runtime import _clear
 
+    from .metal.driver import compile_pipeline
+
     _clear()
     execution_cache.cache_clear()
+    compile_pipeline.cache_clear()
 
 
 def _promoted(value, dtype):
@@ -1120,6 +1127,12 @@ def run_program(
     program: CompiledProgram, state: SimulationState, *, donate_state: bool = False
 ) -> SimulationState:
     """Place state and coefficients, then execute the program's cached scan."""
+    if program.config.backend == "metal":
+        from .metal import MetalStepper
+
+        stepper = MetalStepper(program, state)
+        stepper._advance(program.config.num_steps, snapshot=False)
+        return stepper.collect()
     scan, arguments = _prepare_execution(program, state, donate_state=donate_state)
     return scan(*arguments)
 
@@ -1435,34 +1448,34 @@ def _run_chunks(
 
 @overload
 def execute_simulation(
-    simulation, mode: Literal["step"], **kwargs
+    simulation: Any, mode: Literal["step"], **kwargs: Any
 ) -> SimulationState: ...
 
 
 @overload
 def execute_simulation(
-    simulation, mode: Literal["advance"], **kwargs
+    simulation: Any, mode: Literal["advance"], **kwargs: Any
 ) -> SimulationRun: ...
 
 
 @overload
 def execute_simulation(
-    simulation, mode: Literal["run"], **kwargs
+    simulation: Any, mode: Literal["run"], **kwargs: Any
 ) -> SimulationResults: ...
 
 
 def execute_simulation(
-    simulation,
+    simulation: Any,
     mode: Literal["step", "advance", "run"],
     *,
-    state=None,
-    num_steps=None,
-    donate_state=False,
-    sharding=None,
-    termination=None,
-    expected_runs=1,
+    state: SimulationState | None = None,
+    num_steps: int | None = None,
+    donate_state: bool = False,
+    sharding: Any = None,
+    termination: AutoTermination | None = None,
+    expected_runs: int = 1,
     **options: Any,
-):
+) -> SimulationState | SimulationRun | SimulationResults | None:
     """Dispatch once, keeping full runs distinct from checkpoint-producing segments."""
     from beamz.simulation.backend import normalize_execution_request
     from beamz.simulation.cuda.engine._runtime import _clear, _dispatch
@@ -1486,25 +1499,27 @@ def execute_simulation(
             options["backend"], options["schedule"], expected_runs
         )
     )
-    result, plan = _dispatch(
-        simulation,
-        **options,
-        sharding=sharding,
-        segment=None if mode == "run" else contract,
-        state=state,
-        termination=termination,
-        state_only=mode == "step",
-        wall_start=wall_start,
-    )
-    if result is not None:
-        return result
-    assert plan is not None
+    if options["backend"] != "metal":
+        result, plan = _dispatch(
+            simulation,
+            **options,
+            sharding=sharding,
+            segment=None if mode == "run" else contract,
+            state=state,
+            termination=termination,
+            state_only=mode == "step",
+            wall_start=wall_start,
+        )
+        if result is not None:
+            return result
+        assert plan is not None
+        if plan.binding == "jax" and options["schedule"] == "auto":
+            options["backend"] = "jax"
+        options["dispatch_reason"] = plan.reason
+    elif termination is not None:
+        raise ValueError("Metal currently requires a fixed step count")
     _clear(simulation)
-    if plan.binding == "jax" and options["schedule"] == "auto":
-        options["backend"] = "jax"
-    options.update(
-        sharding=sharding, expected_runs=expected_runs, dispatch_reason=plan.reason
-    )
+    options.update(sharding=sharding, expected_runs=expected_runs)
     if termination is not None:
         return run_until_terminated(
             simulation, termination, _wall_start=wall_start, **options
@@ -1521,26 +1536,30 @@ def execute_simulation(
 
 
 def _advance_interop(
-    simulation,
+    simulation: Any,
     *,
-    contract,
-    state=None,
-    progress=False,
-    store_full_materials=False,
-    sharding=None,
-    donate_state=False,
-    backend="auto",
-    schedule=None,
-    expected_runs=1,
-    performance=True,
-    dispatch_reason="",
-    progress_callback=None,
-    wall_start=None,
-    mode="advance",
-):
-    """Run a fixed JAX or CUDA FFI segment, with one scan per distinct length."""
+    contract: _StateContract,
+    state: SimulationState | None = None,
+    progress: bool = False,
+    store_full_materials: bool = False,
+    sharding: Any = None,
+    donate_state: bool = False,
+    backend: str = "auto",
+    schedule: str | None = None,
+    expected_runs: int = 1,
+    performance: bool = True,
+    dispatch_reason: str = "",
+    progress_callback: Callable[[RunProgress], None] | None = None,
+    wall_start: float | None = None,
+    mode: Literal["step", "advance", "run"] = "advance",
+) -> SimulationState | SimulationRun | SimulationResults | None:
+    """Run one fixed segment, with progress and collection shared by all steppers."""
     lengths = _chunk_lengths(contract.steps, progress, progress_callback)
-    with _compiling(progress):
+    metal = backend == "metal"
+    # Metal retains one session across progress boundaries. JAX and CUDA
+    # FFI compile one scan for each distinct chunk length.
+    horizons = (contract.steps,) if metal else lengths
+    with _compiling(progress and not metal):
         programs = {
             length: simulation.compile(
                 num_steps=length,
@@ -1550,7 +1569,7 @@ def _advance_interop(
                 expected_runs=expected_runs * uses,
                 progress=False,
             )
-            for length, uses in Counter(lengths).items()
+            for length, uses in Counter(horizons).items()
         }
         remaining = contract.total_steps - contract.initial_step
         if mode == "step":
@@ -1559,20 +1578,30 @@ def _advance_interop(
             return sharding_runtime.crop_state(
                 program, step_program(program, state, donate_state=donate_state)
             )
-        stepper = _ProgramStepper(
-            programs,
-            state,
-            monitor_steps=remaining,
-            donate_state=donate_state,
-            timed=performance,
-            precompile=progress or progress_callback is not None,
-        )
+        collect = None
+        if metal:
+            from .metal import MetalStepper
+
+            program = programs[contract.steps]
+            inputs = runtime_inputs(program, state, monitor_steps=remaining)
+            stepper = MetalStepper(program, inputs)
+            collect = partial(stepper.collect, fields=mode != "run")
+        else:
+            stepper = _ProgramStepper(
+                programs,
+                state,
+                monitor_steps=remaining,
+                donate_state=donate_state,
+                timed=performance,
+                precompile=progress or progress_callback is not None,
+            )
     return _run_schedule(
         simulation,
         stepper,
         lengths,
         contract=contract,
         checkpoint=mode == "advance",
+        collect=collect,
         dispatch_reason=dispatch_reason,
         progress=progress,
         progress_callback=progress_callback,

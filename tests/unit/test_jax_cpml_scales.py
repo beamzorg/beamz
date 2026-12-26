@@ -84,3 +84,16 @@ def test_cpml_runtime_scales_match_direct_update_and_material_gradient(conductiv
     ref_grad = jax.grad(lambda eps: loss(direct, eps))(epsilon)
     actual_grad = jax.grad(lambda eps: loss(optimized, eps))(epsilon)
     np.testing.assert_allclose(actual_grad, ref_grad, rtol=1e-4, atol=1e-10)
+
+
+def test_cpml_rounding_preserves_signed_zero_and_tangents():
+    from beamz.simulation.kernels import _rounded_derivative
+
+    values = jnp.array([-0.5, -0.0, 0.0, 0.5], dtype=jnp.float32)
+    weights = jnp.array([3.0, 4.0, -2.0, 1.0], dtype=jnp.float32)
+    actual, tangent = jax.jvp(_rounded_derivative, (values,), (weights,))
+    np.testing.assert_array_equal(actual.view(jnp.uint32), values.view(jnp.uint32))
+    np.testing.assert_array_equal(tangent, weights)
+    np.testing.assert_array_equal(
+        jax.grad(lambda x: jnp.dot(_rounded_derivative(x), weights))(values), weights
+    )

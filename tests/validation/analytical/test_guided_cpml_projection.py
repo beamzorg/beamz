@@ -24,6 +24,10 @@ from beamz.analysis.sparameters import _extract_port_waves_dft
 def test_straight_guide_reflection_is_independent_of_monitor_stagger(
     direction, aperture_um
 ):
+    check_guided_cpml_projection(direction, aperture_um, backend="jax")
+
+
+def check_guided_cpml_projection(direction, aperture_um, *, backend):
     wavelength = 1.5e-6
     frequency = LIGHT_SPEED / wavelength
     sign = 1 if direction == "+" else -1
@@ -73,7 +77,7 @@ def test_straight_guide_reflection_is_independent_of_monitor_stagger(
         ],
         run_time=160e-15,
     )
-    result = sim.run(backend="jax", progress=False)
+    result = sim.run(backend=backend, progress=False)
     waves = _extract_port_waves_dft(
         result, ports=ports, frequencies=[frequency], return_power=True
     )

@@ -95,7 +95,7 @@ def _preparation_key(key: CompiledProgramKey):
         key.boundaries,
         key.dt,
         key.sharding,
-        key.backend != "jax",
+        key.backend if key.backend in {"jax", "metal"} else "cuda",
         key.cuda_flags & _FIELD_PADDING,
     )
 
@@ -986,7 +986,7 @@ def compile_program(
             return compile_factory(request)
 
     tuning = None
-    if run.backend != "jax" and native_options is None:
+    if run.backend not in {"jax", "metal"} and native_options is None:
         from .cuda.mstep.tuning import tuning_policy_from_env
 
         policy = tuning_policy_from_env()

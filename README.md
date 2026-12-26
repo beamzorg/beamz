@@ -27,6 +27,7 @@
 - **Multi-GPU** runs, handling **large-scale simulations** with _billions of cells_.
 - CPU-capable for **fast prototyping**, even on your laptop.
 - Dedicated CUDA backend for acceleration beyond default JAX.
+- Experimental [Metal backend](docs/metal-backend-plan.md) for forward 3D simulations on Apple Silicon.
 - **CPML**, absorbing layers and PEC boundaries.
 - **Unidirectional mode sources** (single freq. and broadband, Huygens fields + TFSF, TE/TM).
 - **3D Gaussian sources**, e.g. for grating coupler simulations.

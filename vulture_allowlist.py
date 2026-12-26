@@ -203,6 +203,11 @@ MonitorResults.objective_value
 tree_flatten
 tree_unflatten
 
+# JAX registers the CPML derivative by decorator. ctypes reads the native ABI.
+_rounded_derivative_jvp
+_.argtypes
+_.restype
+
 # Region rasterization is opt-in from examples and external benchmark scripts.
 rasterize_regions
 

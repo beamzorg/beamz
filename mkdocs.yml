@@ -10,6 +10,7 @@ theme:
 nav:
   - Getting Started: getting-started.md
   - Performance: performance.md
+  - Metal on Apple Silicon: metal-backend-plan.md
   - Material Library: material-library.md
   - Anisotropic, Hyperbolic, and Gyrotropic Media: anisotropic-media.md
   - Bloch Boundaries and Meta-atoms: bloch-boundaries.md
