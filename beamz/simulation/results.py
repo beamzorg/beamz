@@ -1044,6 +1044,11 @@ class SimulationResults:
     )
 
     @property
+    def execution_plan(self) -> Mapping[str, Any]:
+        """Resolved execution backend, binding and schedule, when available."""
+        return self._cuda_plan
+
+    @property
     def cuda_plan(self) -> Mapping[str, Any]:
         """Describe the frozen CUDA schedule, memory budget and selection reason.
 

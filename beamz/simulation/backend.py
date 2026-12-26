@@ -416,14 +416,19 @@ def _resolve_run(request, resolver, native):
         if (
             not request.domain.is_3d
             or run.sharding[0]
-            or full
-            or tensor
-            or materials.dispersion
-            or materials.metric_kind != "isotropic_uniform"
-            or any(isinstance(b, Periodic) for b in request.boundaries)
+            or (
+                resolver is not None
+                and (
+                    full
+                    or tensor
+                    or materials.dispersion
+                    or materials.metric_kind != "isotropic_uniform"
+                    or any(isinstance(b, Periodic) for b in request.boundaries)
+                )
+            )
         ):
             raise ValueError(
-                "Metal requires single-device nondispersive 3D uniform grids without periodic or tensor updates"
+                "Metal requires a single-device 3D grid. Differentiation requires uniform grids without periodic, dispersive or tensor updates"
             )
         (resolver or resolve_backend)(name)
         return replace(run, cuda_graph_cache_capacity=0), ()

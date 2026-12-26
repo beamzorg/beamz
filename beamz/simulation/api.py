@@ -889,8 +889,8 @@ class Simulation:
             the input state must not be read or reused.
             CUDA selects its execution schedule separately from buffer ownership.
         backend : {"auto", "jax", "metal", "cuda", "cuda_streamed", "cuda_mstep"}, default="auto"
-            Execution policy. ``auto`` uses the optional CUDA extension when it is
-            compatible and otherwise retains the JAX implementation. ``cuda_mstep``
+            Execution policy. ``auto`` can use native Metal on Apple Silicon,
+            the optional CUDA extension, or JAX. ``cuda_mstep``
             explicitly selects the experimental two-step CUDA scheduler.
         schedule, expected_runs
             CUDA schedule and reuse hint follow :meth:`compile`. Explicit backend
@@ -1270,8 +1270,8 @@ class Simulation:
             it selects in-place execution. Set BEAMZ_CUDA_MEMORY_POLICY to
             ``speed`` or ``capacity`` to override the default ``auto`` policy.
         backend : {"auto", "jax", "metal", "cuda", "cuda_streamed", "cuda_mstep"}, default="auto"
-            Execution policy. ``auto`` preserves JAX as the fallback when the
-            optional CUDA runtime is not installed.
+            Execution policy. ``auto`` can use native Metal on Apple Silicon,
+            the optional CUDA runtime, or JAX.
         performance : bool, default=True
             Print JIT- and setup-free runtime and GCUPS after this segment finishes.
         schedule, expected_runs
@@ -1370,9 +1370,9 @@ class Simulation:
             Runtime device-sharding policy.
         backend : {"auto", "jax", "metal", "cuda", "cuda_streamed", "cuda_mstep"}, default="auto"
             Execution policy. ``cuda`` chooses the best compatible CUDA target.
-            ``metal`` runs fixed-length, real FP32, uniform 3D lossless dielectric
-            simulations with CPML or PEC boundaries on macOS. It supports slab
-            sources and unwindowed field and mode DFT monitors. Xcode Command
+            ``metal`` supports native 3D FP32 propagation, CPML, electric loss,
+            graded spacing and field recordings on macOS. Periodic, dispersive
+            and tensor simulations use a hybrid Metal/JAX path. Xcode Command
             Line Tools are required to compile the native bridge on first use.
         termination : AutoTermination, optional
             Bounded convergence policy. When supplied, BeamZ executes reusable

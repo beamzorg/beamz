@@ -154,10 +154,15 @@ def test_active_metal_session_survives_pipeline_cache_clear():
     np.testing.assert_array_equal(state.dft_weight_sum, np.full(6, 67))
 
 
-def test_explicit_metal_rejects_loss():
+def test_lossy_forward():
     sim = build_simulation((37, 49, 71), 32, pml=8, material="lossy", source="gaussian")
+    compare(
+        sim.advance(backend="jax").state[:6],
+        sim.advance(backend="metal").state[:6],
+        3e-5,
+    )
     with pytest.raises(ValueError, match="lossless"):
-        sim.run(backend="metal")
+        sim.differentiable(backend="metal")
 
 
 def test_unmonitored_continuation_across_backends():
@@ -254,13 +259,21 @@ def test_metal_inverse_design_gradient(monkeypatch):
     np.testing.assert_allclose((up - down) / (2 * h), np.linalg.norm(grad), rtol=0.01)
 
 
-def test_reverse_wavefront_with_partial_checkpoint(monkeypatch):
+@pytest.mark.parametrize("windowed", [False, True])
+def test_reverse_wavefront_with_partial_checkpoint(monkeypatch, windowed):
     import jax
     import jax.numpy as jnp
 
     sim = build_simulation(
         (79, 47, 95), 37, pml=8, monitor_type="mode", monitor_offset_cells=2
     )
+    if windowed:
+        sim = sim.updated_copy(
+            monitors=tuple(
+                m.updated_copy(interval=2, window="hann", t_end=float(sim.time[-1]))
+                for m in sim.monitors
+            )
+        )
     eps = sim._material_grid().permittivity
 
     def gradient(backend):
@@ -398,3 +411,111 @@ def test_metal_discrete_transpose(boundary, interval):
         jax.tree.leaves(evaluate("metal")(*args)),
         3e-5,
     )
+
+
+def test_metal_spectral_adjoint():
+    import jax
+
+    from tests.topology_3d_case import make_3d_design, mode_power
+
+    design = make_3d_design(backend="adjoint")
+    params = design.design_region.initial_parameters
+    metal = design.updated_copy(backend="metal")
+
+    def gradient(d):
+        return jax.value_and_grad(d.make_objective_fn(mode_power))(params)
+
+    compare(gradient(design), gradient(metal), 5e-5)
+    assert metal.execution_plan["tape_bytes"] == 0
+    assert metal.gradient_diagnostics["adjoint_solves"] == 1
+    short = make_3d_design(backend="adjoint", run_time=40e-15).updated_copy(
+        backend="metal"
+    )
+    with pytest.raises(ValueError, match="not decayed"):
+        gradient(short)
+
+
+def test_metal_recorders_windows_resume_and_termination():
+    import beamz as bz
+    from tests.hardware.test_cuda_native_effects import _assert_same, _scene
+
+    sim = _scene(67)
+    window = sim.monitors[-1].updated_copy(
+        window="hann", interval=2, t_start=2.2e-15, t_end=4.0e-15
+    )
+    sim = sim.updated_copy(monitors=(*sim.monitors[:-1], window))
+    half = sim.advance(backend="metal", num_steps=28, performance=False).state
+    resumed = sim.advance(backend="metal", state=half, performance=False).results
+    _assert_same(resumed, sim.advance(backend="jax", performance=False).results)
+    policy = bz.AutoTermination(chunk_steps=49, max_wall_time=1e-12)
+    stopped = sim.run(backend="metal", termination=policy, performance=False)
+    assert stopped.termination.steps == 49
+    _assert_same(
+        stopped, sim.advance(backend="jax", num_steps=49, performance=False).results
+    )
+
+
+@pytest.mark.parametrize(
+    "kind", ["periodic", "bloch", "dispersion", "tensor", "graded"]
+)
+def test_metal_extended_physics(kind):
+    import jax
+    import jax.numpy as jnp
+
+    import beamz as bz
+    from beamz.design.raster import RasterOptions
+
+    options = dict(
+        size=(0.5e-6,) * 3, resolution=25e-9, time=np.arange(12) * 1e-17, boundaries=[]
+    )
+    if kind == "graded":
+        override = bz.MeshOverride(
+            center=(0, 0, 0), size=(0.2e-6,) * 3, dl=(17e-9, 22e-9, 24e-9)
+        )
+        options = dict(
+            size=options["size"],
+            grid_spec=bz.GridSpec.auto(
+                wavelength=500e-9, dl_max=30e-9, overrides=(override,)
+            ),
+            run_time=1e-15,
+            boundaries=[],
+        )
+    elif kind in ("periodic", "bloch"):
+        options["boundaries"] = [
+            bz.Periodic() if kind == "periodic" else bz.Bloch(wavevector=(1e6, 0, 0))
+        ]
+    else:
+        if kind == "dispersion":
+            medium = bz.PoleResidue.lorentz(
+                1.0,
+                strength=2.0,
+                resonance=6e15,
+                damping=8e14,
+                frequency_range=(4e14, 8e14),
+            )
+        else:
+            medium = bz.Material(
+                permittivity=np.array([[3.0, 0.1, 0], [0.1, 3.0, 0], [0, 0, 2.0]])
+            )
+            options["raster_options"] = RasterOptions(smoothing="farjadpour_full")
+        options.pop("size")
+        options["design"] = bz.Design(
+            width=0.5e-6, height=0.5e-6, depth=0.5e-6, background=medium
+        )
+    sim = bz.Simulation(**options)
+    initial = sim.initial_state()
+    # Excite all curl components. A lone Ez seed leaves Hz at roundoff
+    # level in uniform periodic media, making its relative error undefined.
+    rng = np.random.default_rng(42)
+    seed = initial._replace(
+        **{
+            name: jnp.asarray(rng.standard_normal(v.shape), dtype=v.dtype)
+            for name, v in zip(initial._fields[:3], initial[:3], strict=True)
+        }
+    )
+
+    def solve(backend):
+        result = sim.advance(state=seed, backend=backend, performance=False)
+        return jax.tree.leaves((result.state[:8], result.state.polarization))
+
+    compare(solve("jax"), solve("metal"), 1e-5)

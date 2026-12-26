@@ -60,9 +60,10 @@ class TopologyProblem:
         Modal power averaged across selected frequencies, or a weighted combination
         rewarding transmission and penalizing reflection/unwanted-port power.
         SoftMinModePower targets the weakest selected frequencies instead.
-    checkpoint_interval : int, default=32
+    checkpoint_interval : int or None, default=32
         Timestep chunk length for reverse-mode rematerialization. With ``None``,
-        JAX retains ordinary history and CUDA balances saved boundary and replay storage.
+        JAX retains ordinary history, CUDA balances checkpoint and replay storage,
+        and Metal plans a direct or replay tape within its memory budget.
     backend : {"jax", "cuda", "metal"}, default="jax"
         Execution backend. CUDA and Metal support checkpointed autodiff on 3D grids.
     gradient_backend : {"autodiff", "adjoint"}, default="autodiff"
@@ -94,8 +95,10 @@ class TopologyProblem:
             raise ValueError("gradient_backend must be 'autodiff' or 'adjoint'.")
         if backend not in ("jax", "cuda", "metal"):
             raise ValueError("backend must be 'jax', 'cuda' or 'metal'.")
-        if backend != "jax" and gradient_backend == "adjoint":
-            raise ValueError("The spectral Maxwell adjoint requires backend='jax'.")
+        if backend == "cuda" and gradient_backend == "adjoint":
+            raise ValueError(
+                "The spectral Maxwell adjoint requires backend='jax' or 'metal'."
+            )
         tolerance = adjoint_decay_tolerance
         if not isinstance(tolerance, (int, float)) or not 0 < tolerance < 1:
             raise ValueError(
@@ -150,7 +153,10 @@ class TopologyProblem:
         self._distributed = program.sharding.layout.enabled
         self._validate()
         self._transform_options = topology._transform_options
-        scan = self._prepare_scan(float(simulation.time[0]))
+        self.execution_plan = None
+        scan = self._prepare_scan(
+            float(simulation.time[0]), checkpoint_interval is None
+        )
         self._mask = cast(jax.Array, self._transform_options["mask"])
         self._binding_results = empty_results = _run_results(
             simulation,
@@ -202,13 +208,17 @@ class TopologyProblem:
             self._value_and_grad = jax.jit(jax.value_and_grad(evaluate))
         self.fingerprint = self._fingerprint()
 
-    def _prepare_scan(self, t0):
+    def _prepare_scan(self, t0, automatic):
         program, options = self.program, self._transform_options
         if self.backend == "metal":
             from beamz.simulation.metal.adjoint import build_metal_scan
 
-            scan, _ = build_metal_scan(
-                program, self.checkpoint_interval, self.topology.region_mask
+            scan, self.execution_plan = build_metal_scan(
+                program,
+                self.checkpoint_interval,
+                self.topology.region_mask,
+                automatic=automatic,
+                spectral=self.gradient_backend == "adjoint",
             )
         else:
             needs_ad = self._distributed or self.backend == "cuda"

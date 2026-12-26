@@ -234,5 +234,10 @@ class InverseDesign(Specification):
         )[0]
 
     @property
+    def execution_plan(self):
+        """Metal differentiation strategy and estimated workspace, when available."""
+        return self._problem.execution_plan
+
+    @property
     def gradient_diagnostics(self):
         return self._problem.gradient_diagnostics

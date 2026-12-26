@@ -1,4 +1,4 @@
-"""Single-device Metal execution of fixed-length 3D Yee programs."""
+"""Single-device Metal execution of 3D Yee programs."""
 
 import os
 from dataclasses import replace
@@ -9,9 +9,10 @@ from typing import Any
 import jax.numpy as jnp
 import numpy as np
 
-from beamz.const import EPS_0, MU_0
+from beamz.const import EPS_0, LIGHT_SPEED, MU_0
 from beamz.devices.monitors.compiler import dft_sizes, vector_dft_only
 from beamz.lattice import _FIELD_COMPONENTS
+from beamz.simulation.gpu import dft_gathers, recorder_channels, source_indices
 from beamz.simulation.model import CompiledProgram, SimulationState
 
 from .driver import Session, Shape
@@ -92,6 +93,15 @@ def _slabs(
             )
             layouts.append((offset, tuple(dims)))
             offset += prod(dims)
+    if program.config.metric_kind != "isotropic_uniform":
+        for phase, name in (("H", "e_to_h_"), ("E", "h_to_e_")):
+            for axis, n in zip("zyx", shape, strict=True):
+                values = np.ravel(getattr(program.metrics, name + axis))
+                defs["INV" + phase + axis.upper()] = len(profiles)
+                values = np.broadcast_to(values, (n - int(phase == "H"),))
+                profiles.extend((v, 0, 0, 0) for v in values)
+                if phase == "H":
+                    profiles.append((0, 0, 0, 0))
     return layouts, offset, np.asarray(profiles, np.float32)
 
 
@@ -101,7 +111,7 @@ def _materials(
     cfg, coeff = program.config, program.coefficients
     if any(
         getattr(coeff, "h_source_" + axis).size
-        or np.any(getattr(coeff, "e_conductivity_" + axis))
+        or (scales is not None and np.any(getattr(coeff, "e_conductivity_" + axis)))
         or np.any(getattr(coeff, "h_sigma_m_" + axis))
         for axis in "xyz"
     ):
@@ -122,7 +132,9 @@ def _materials(
             material[_region(v.shape) + (i,)] = v
         return material
     # Straight guides only need one cross section. Check all three Yee supports.
-    uniform_x = all(np.all(v == v[..., :1]) for v in map(np.asarray, eps))
+    sigma = [np.asarray(getattr(coeff, "e_conductivity_" + a)) for a in "xyz"]
+    lossy = any(v.any() for v in sigma)
+    uniform_x = not lossy and all(np.all(v == v[..., :1]) for v in map(np.asarray, eps))
     dims = (*shape[:2], 1) if uniform_x else shape
     defs.update(
         MATERIAL_INDEX="p.y + (NY+1)*p.z" if uniform_x else "i",
@@ -133,6 +145,12 @@ def _materials(
     for dest, values in zip(material, eps, strict=True):
         v = values[..., :1] if uniform_x else values
         dest[_region(v.shape)] = v if scales is not None else scale * np.reciprocal(v)
+    if lossy:
+        defs["LOSSY"] = 1
+        loss = np.zeros_like(material)
+        for dest, scale_field, s in zip(loss, material, sigma, strict=True):
+            dest[_region(s.shape)] = 0.5 * scale_field[_region(s.shape)] * s
+        material = np.concatenate((material, loss))
     return material
 
 
@@ -163,13 +181,17 @@ def _sources(program: CompiledProgram, shape: Shape, stop: int):
         for spec in program.sources:
             if spec.timing != phase:
                 continue
-            if not spec.is_slab or spec.slab_starts is None:
-                raise ValueError("Metal requires slab sources")
             if np.iscomplexobj(spec.waveform) or np.iscomplexobj(spec.coeff):
                 raise ValueError("Metal requires real source profiles and waveforms")
             component = _FIELD_COMPONENTS.index(spec.component)
-            coords = np.indices(spec.coeff.shape).reshape(3, -1)
-            coords += np.asarray(spec.slab_starts)[:, None]
+            if spec.is_slab and spec.slab_starts is not None:
+                coords = np.indices(spec.coeff.shape).reshape(3, -1)
+                coords += np.asarray(spec.slab_starts)[:, None]
+                coeff = spec.coeff
+            else:
+                support = program.grid.component_shapes[spec.component]
+                indices, coeff = source_indices(spec, support, np.int64)
+                coords = np.unravel_index(indices, support)
             addresses = _addresses(component, tuple(coords), shape, sites)
             mask = getattr(program.boundary.metallic, spec.component.lower() + "_mask")
             active = np.ones(addresses.size, bool)
@@ -179,7 +201,7 @@ def _sources(program: CompiledProgram, shape: Shape, stop: int):
             offset = len(waves) * stop
             waveform = np.asarray(spec.waveform)
             waves.append(waveform.take(np.arange(stop), axis=0, mode="clip"))
-            bits = np.asarray(spec.coeff, np.float32).ravel().view(np.uint32)
+            bits = np.asarray(coeff, np.float32).ravel().view(np.uint32)
             for i, value in zip(addresses[active], bits[active], strict=True):
                 contributions.setdefault(i, []).append((value, offset))
         if contributions:
@@ -206,26 +228,14 @@ def _monitors(
     sample_count = 0
     omega = np.zeros(state.dft_weight_sum.size, np.float32)
     for m in program.monitors:
-        if (
-            not vector_dft_only(m)
-            or m.dft_packed_components is not None
-            or m.dft_record_interval != 1
-            or m.dft_t_start != 0
-            or not np.isposinf(m.dft_t_end)
-            or m.dft_normalization_code
-            or m.dft_window_code
-        ):
-            raise ValueError(
-                "Metal requires full-time, unwindowed DFT mode or field monitors"
-            )
+        if m.recorder_index >= 0:
+            continue
+        if not vector_dft_only(m) or m.dft_packed_components is not None:
+            raise ValueError("Metal requires vector DFT monitors or field recorders")
         omega[m.dft_weight_slice] = np.float32(2 * np.pi) * np.asarray(
             m.freq_hz, np.float32
         )
-        for c, (indices, weights, enabled) in enumerate(
-            zip(m.dft_flat_idx, m.dft_weights, m.dft_component_mask, strict=True)
-        ):
-            if not enabled:
-                continue
+        for c, indices, weights in dft_gathers(m):
             # Keep interpolation order within each point, including empty rows.
             # Only nonzero taps constrain the moving strip or read a field.
             w = np.asarray(weights, np.float32)
@@ -254,6 +264,37 @@ def _monitors(
         return np.asarray(np.concatenate(parts) if parts else (), np.uint32)
 
     return rows_of(points), rows_of(samples), omega, rows_of(bands)
+
+
+def _windows(monitors, omega, dt, defs):
+    if not any(
+        m.dft_record_interval != 1
+        or m.dft_t_start != 0
+        or not np.isposinf(m.dft_t_end)
+        or m.dft_normalization_code
+        or m.dft_window_code
+        for m in monitors
+        if m.recorder_index < 0
+    ):
+        return omega
+    defs["WINDOWS"] = len(omega)
+    data = np.zeros((len(omega), 5), np.float32)
+    for m in monitors:
+        if m.recorder_index < 0:
+            interval = m.dft_record_interval
+            scale = (
+                dt * interval * LIGHT_SPEED / m.dft_length_unit / np.sqrt(2 * np.pi)
+                if m.dft_normalization_code
+                else 1.0
+            )
+            data[m.dft_weight_slice] = (
+                m.dft_t_start,
+                m.dft_t_end,
+                interval,
+                m.dft_window_code,
+                scale,
+            )
+    return np.concatenate((omega, data.ravel()))
 
 
 def _zero_fields(state: SimulationState) -> bool:
@@ -294,6 +335,12 @@ def _validate_state(program: CompiledProgram, state: SimulationState) -> None:
         raise ValueError("Metal does not support dispersive media")
 
 
+def make_stepper(program, state):
+    from .hybrid import HybridStepper, requires_hybrid
+
+    return (HybridStepper if requires_hybrid(program) else MetalStepper)(program, state)
+
+
 class MetalStepper:
     """Own Metal buffers across progress chunks and detach requested snapshots."""
 
@@ -307,6 +354,7 @@ class MetalStepper:
         sweep: str = "forward",
         zero_seed: bool = False,
         source_plan=None,
+        spectra=None,
         reverse: "MetalStepper | None" = None,
     ) -> None:
         _validate_state(program, state)
@@ -321,6 +369,7 @@ class MetalStepper:
             raise ValueError("Metal field addresses exceed 32 bits")
         defs = _geometry(program, shape)
         layouts, size, profiles = _slabs(program, shape, defs)
+        self.memory_split = layouts[3][0]
         if defines:
             defs.update(defines, TAPE_STOP=self._stop)
         self.empty = zero_seed or _zero_fields(state)
@@ -341,6 +390,59 @@ class MetalStepper:
         self.points, self.samples, omega, bands = _monitors(
             program, state, shape, sites
         )
+        if state.recorded_counts and (sweep != "forward" or scales is not None):
+            raise ValueError("Metal field recording is forward-only")
+        self.records = (
+            {
+                k: list(map(np.array, getattr(state, k)))
+                for k in (
+                    "recorded_fields",
+                    "recorded_steps",
+                    "recorded_times",
+                    "recorded_counts",
+                )
+            }
+            if state.recorded_counts
+            else {}
+        )
+        omega = _windows(program.monitors, omega, program.config.dt, defs)
+        if spectra is not None:
+            indices, frequencies = spectra
+            addresses = np.concatenate(
+                [
+                    _addresses(
+                        c,
+                        np.unravel_index(
+                            idx, program.grid.component_shapes[_FIELD_COMPONENTS[c]]
+                        ),
+                        shape,
+                        sites,
+                    )
+                    for c, idx in enumerate(indices)
+                ]
+            )
+            n = len(addresses)
+            rows = np.arange(n)
+            start = rows + len(self.samples)
+            points = np.column_stack(
+                (start, start + 1, rows + state.dft_vec_re.size, np.full(n, omega.size))
+            )
+            samples = np.column_stack(
+                (addresses, np.ones(n, np.float32).view(np.uint32))
+            )
+            self.points, self.samples, bands = (
+                np.concatenate(
+                    (old.reshape(-1, extra.shape[1]), extra.astype(np.uint32))
+                )
+                for old, extra in (
+                    (self.points, points),
+                    (self.samples, samples),
+                    (bands, np.broadcast_to((len(frequencies), n), (n, 2))),
+                )
+            )
+            omega = np.append(
+                omega, np.float32(2 * np.pi) * np.asarray(frequencies, np.float32)
+            )
         if sweep == "reverse" and sites:
             # Inject before H. Its +axis read needs a one-site low halo.
             sites.append(tuple(max(0, int(i) - 1) for i in np.min(sites, axis=0)))
@@ -408,13 +510,17 @@ class MetalStepper:
         session.upload(self.points)
         session.upload(self.samples)
         session.upload(omega)
-        self.dft = session.upload(
-            np.stack((state.dft_vec_re, state.dft_vec_im), axis=-1), np.float32
+        count = state.dft_vec_re.size
+        extra = (
+            0 if spectra is None else sum(len(v) for v in spectra[0]) * len(spectra[1])
         )
+        values = session.allocate((count + extra, 2))
+        self.dft, self.spectra = values[:count], values[count:]
+        self.dft[:, 0], self.dft[:, 1] = state.dft_vec_re, state.dft_vec_im
         self.weights = session.upload(state.dft_weight_sum, np.float32)
         session.upload(bands)
         if len(self.points):
-            observe = Dispatch(3, len(self.points), 1, 1, 128, 1, 1, omega.size)
+            observe = Dispatch(3, len(self.points), 1, 1, 128, 1, 1, self.weights.size)
             if sweep != "reverse":
                 session.ops.append(observe)
             elif sites:
@@ -447,10 +553,56 @@ class MetalStepper:
         if steps <= 0 or self._completed + steps > self._stop:
             raise ValueError("Step range exceeds compiled Metal source schedule")
         start = perf_counter()
-        self.session.run(self._completed, steps)
+        stop = self._completed + steps
+        if self.records:
+            self._record(stop)
+        else:
+            self.session.run(self._completed, steps)
         elapsed = perf_counter() - start
-        self._completed += steps
+        self._completed = stop
         return self.collect() if snapshot else None, elapsed
+
+    def _record(self, stop):
+        # Shared Metal buffers are readable after each completed sample.
+        records = self.records
+        fields = dict(
+            zip((c.lower() for c in _FIELD_COMPONENTS), self.fields, strict=True)
+        )
+        specs = [m for m in self.program.monitors if m.recorder_index >= 0]
+        step = self._completed
+        while step < stop:
+            end = min(
+                stop,
+                min((step // m.record_interval + 1) * m.record_interval for m in specs),
+            )
+            self.session.run(step, end - step)
+            step = end
+            for m in specs:
+                i = m.recorder_index
+                slot = int(records["recorded_counts"][i])
+                if (
+                    step % m.record_interval
+                    or slot >= records["recorded_steps"][i].size
+                ):
+                    continue
+                for name, _, sign, j, idx, weight in recorder_channels((m,)):
+                    dest = records["recorded_fields"][j][slot]
+                    field = fields[name]
+                    if idx.size:
+                        values = field[np.unravel_index(idx, field.shape)]
+                        dest[...] = sign * np.sum(values * weight, axis=-1).reshape(
+                            dest.shape
+                        )
+                    else:
+                        dest[...] = sign * field[_region(dest.shape)]
+                records["recorded_steps"][i][slot] = step
+                records["recorded_times"][i][slot] = (
+                    self.program.config.t0 + step * self.program.config.dt
+                )
+                records["recorded_counts"][i] += 1
+
+    def _final_observations(self):
+        return self.collect(fields=False)
 
     def _recording_result_options(self, *, checkpoint: bool) -> dict[str, Any]:
         return {}
@@ -461,7 +613,9 @@ class MetalStepper:
         def detach(v: np.ndarray) -> jnp.ndarray:
             return jnp.asarray(v.copy())
 
-        values = {}
+        values: dict[str, Any] = {
+            k: tuple(map(detach, v)) for k, v in self.records.items()
+        }
         if fields:
             values.update(
                 zip(self.initial._fields[:6], map(detach, self.fields), strict=True)
