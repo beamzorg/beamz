@@ -363,6 +363,8 @@ class DifferentiableSimulation:
         program = self.program
         if program.sharding.layout.enabled:
             sample = partial(placement.sample_material, program)
+        elif program.config.backend == "metal":
+            from .metal.adjoint import sample_permittivity as sample
         elif program.config.is_3d:
             sample = sample_voxel_grid_at_component_3d
         else:

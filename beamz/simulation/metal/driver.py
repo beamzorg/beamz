@@ -14,6 +14,8 @@ import numpy.typing as npt
 
 from .schedule import Dispatch, fused_schedule, schedule
 
+_fused_plan = lru_cache(maxsize=8)(fused_schedule)
+
 HERE = Path(__file__).parent
 P = ct.c_void_p
 U = ct.c_uint32
@@ -124,7 +126,12 @@ class Session:
         return array
 
     def prepare(
-        self, sites: list[Shape], pre_e: bool, launch: tuple[Shape, ...] = ()
+        self,
+        sites: list[Shape],
+        pre_e: bool,
+        launch: tuple[Shape, ...] = (),
+        *,
+        bounded=False,
     ) -> None:
         """Expand one Yee step into a reusable sequence of dispatches."""
         shape = self.shape
@@ -138,15 +145,20 @@ class Session:
         )
         if use_fused and not pre_e:
             tile = (8, 12, 8) if self.sites_x == 2 else (16, 8, 4)
-            self.depth, self.commands, tiles = fused_schedule(
-                self.ops,
+            # Smaller tiles cover fewer inactive lanes along a moving wavefront.
+            if bounded and self.sites_x == 1:
+                tile = (8, 12, 4)
+            self.depth, self.commands, tiles = _fused_plan(
+                tuple(self.ops),
                 shape,
-                sites,
+                tuple(sites),
                 depth=8 * self.sites_x,
                 group=tile,
                 sites_x=self.sites_x,
                 launch=() if mode == "dense" else launch,
             )
+            # The reverse pass remaps pipeline IDs in place.
+            self.commands = self.commands.copy()
             self.tiles = self.upload(tiles)
         else:
             self.tiles = None
