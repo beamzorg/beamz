@@ -103,6 +103,11 @@ gds-json = ["meteorjson[orjson]>=3.13,<4"]
 default-groups = ["gds-json"]
 exclude-dependencies = ["orjson"]
 
+[tool.uv.sources]
+# Upstream ImageMath fix, pending a patched PyPI release. The security workflow
+# verifies the archive digest and audits this build separately through OSV.
+pillow = { url = "https://github.com/python-pillow/Pillow/archive/f1d7ae17507a9131ee5f7599dd045a6ef4d40e08.tar.gz" }
+
 [tool.coverage.run]
 # CPU sharding contracts initialize JAX devices in fresh Python processes.
 patch = ["subprocess"]
