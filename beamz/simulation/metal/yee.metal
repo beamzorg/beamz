@@ -85,6 +85,28 @@ inline uint tape_slot(uint3 p, uint step) {
 #define TAPE_ARGS(t)
 #endif
 
+#ifdef MAT_ORIGIN
+inline uint material_index(uint3 p) {
+    uint3 q = p - uint3(MAT_ORIGIN), n = uint3(MAT_SIZE);
+    return all(q < n) ? q.x + n.x*(q.y+n.y*q.z) : UINT_MAX;
+}
+#endif
+
+inline float3 scales(uint3 p, device const float *material) {
+#ifdef MAT_ORIGIN
+    // The topology box holds every varying Yee site. Also mask the
+    // missing high face of each component outside that box.
+    uint i = material_index(p);
+    if (i != UINT_MAX) return ((device const packed_float3 *)material)[i].xyz;
+    return select(float3(BACKGROUND), float3(0), p == uint3(NX,NY,NZ));
+#else
+    uint i = p.x + row*p.y + plane*p.z;
+    uint k = MATERIAL_INDEX;
+    return float3(p.x == NX ? 0.f : material[k], material[k+MATERIAL_SIZE],
+                  material[k+2*MATERIAL_SIZE]);
+#endif
+}
+
 inline void update_electric(uint3 p, device float *fields, device float2 *psi,
     device const float4 *profiles, device const float *material TAPE_PARAM) {
     uint i = p.x + row*p.y + plane*p.z;
@@ -99,8 +121,7 @@ inline void update_electric(uint3 p, device float *fields, device float2 *psi,
     x = correct<EX>(x,p,psi,profiles);
     y = correct<EY>(y,p,psi,profiles);
     z = correct<EZ>(z,p,psi,profiles);
-    uint k = MATERIAL_INDEX;
-    float3 scale = float3(material[k],material[k+MATERIAL_SIZE],material[k+2*MATERIAL_SIZE]);
+    float3 scale = scales(p,material);
     float3 curl = float3(y.x,z.x,x.x)-float3(z.y,x.y,y.y);
 #ifdef TAPE_STEPS
     uint slot = tape_slot(p, step);
@@ -213,19 +234,24 @@ inline float2 difference(uint3 p, uint i, float3 center, device const packed_flo
     constexpr uint a = (axis+1)%3, b = (axis+2)%3;
     uint u = p[axis];
     float2 g = float2(center[b],-center[a]);
+    uint j = electric ? i+stride : i-stride;
+    uint3 q = p;
+    q[axis] = electric ? u+1 : u-1;
+    auto adjacent = [=]() {
+        float3 v = electric ? electric_bar(q,field+j)*scales(q,material) : -HM*field[j].xyz;
+        return float2(v[b],-v[a]);
+    };
+    // In the interior neither derivative has a CPML recurrence or a wall.
+    if (u > low && u+high+2 < length) {
+        float2 n = adjacent();
+        return electric ? g*INV - n*INV : n*INV - g*INV;
+    }
     float2 here = pull<axis,low,high,length,base,profile>(g,p,profiles,old,next);
     // Outer backward differences are zero or masked by the PEC projection.
     if (electric ? u == 0 || u+1 == length : u == length) here = 0;
     float2 neighbor = 0;
-    if (electric ? u+2 < length : u > 0) {
-        uint j = electric ? i+stride : i-stride;
-        p[axis] = electric ? u+1 : u-1;
-        float3 v = electric ? electric_bar(p,field+j) : field[j].xyz;
-        float2 other = float2(v[b],-v[a]);
-        if (electric) other *= float2(material[j+b*volume],material[j+a*volume]);
-        else other *= -HM;
-        neighbor = pull<axis,low,high,length,base,profile>(other,p,profiles,old,nullptr);
-    }
+    if (electric ? u+2 < length : u > 0)
+        neighbor = pull<axis,low,high,length,base,profile>(adjacent(),q,profiles,old,nullptr);
     return electric ? here-neighbor : neighbor-here;
 }
 
@@ -237,13 +263,32 @@ inline float2 difference(uint3 p, uint i, float3 center, device const packed_flo
     device const float4 *profiles, device const float *material, device float2 *scratch
 #define BAR_ARGS fields, psi, profiles, material, scratch
 
+#ifdef SOURCE_MIN
+// A Yee step can move by one positive and one negative unit vector.
+// CPML is local, so each signed distance bounds the earliest nonzero curl.
+inline uint distance_from_source(int3 lo, int3 hi) {
+    int3 plus = max(lo-int3(SOURCE_MAX),0);
+    int3 minus = max(int3(SOURCE_MIN)-hi,0);
+    return max(plus.x+plus.y+plus.z, minus.x+minus.y+minus.z);
+}
+#endif
+
 inline void backward_h(BAR_PARAMS, device const packed_float3 *tape, device packed_float3 *gradient) {
     uint i = p.x + row*p.y + plane*p.z;
     device packed_float3 *e = (device packed_float3 *)fields;
     float3 bar = electric_bar(p,e+i);
     uint slot = tape_slot(p,TAPE_STOP-1-step);
-    if (slot != UINT_MAX) gradient[i] = packed_float3(gradient[i].xyz + bar*tape[slot].xyz);
-    float3 v = bar*float3(material[i],material[i+volume],material[i+2*volume]);
+#if defined(SOURCE_MIN) && TAPE_STEPS < REVERSE_STEPS
+    // A skipped replay tile can leave a later chunk's curl in this slot.
+    if (distance_from_source(int3(p),int3(p)) > REVERSE_STEPS-step) slot = UINT_MAX;
+#endif
+#ifdef MAT_ORIGIN
+    uint k = material_index(p); // The entire tape fits in the material box.
+#else
+    uint k = i;
+#endif
+    if (slot != UINT_MAX) gradient[k] = packed_float3(gradient[k].xyz + bar*tape[slot].xyz);
+    float3 v = bar*scales(p,material);
     float2 x = difference<true,EX>(p,i,v,e,material,HISTORY);
     float2 y = difference<true,EY>(p,i,v,e,material,HISTORY);
     float2 z = difference<true,EZ>(p,i,v,e,material,HISTORY);
@@ -270,8 +315,16 @@ kernel void reverse_e(REVERSE, uint3 tid [[thread_position_in_grid]]) {
 }
 
 kernel void reverse_fused(REVERSE, GRAD, device const uint4 *tiles [[buffer(13)]],
+    uint3 threads [[threads_per_threadgroup]],
     uint3 local [[thread_position_in_threadgroup]], uint3 group [[threadgroup_position_in_grid]]) {
-    wavefront(args, tiles[args.y+group.x], local,
+    uint4 tile = tiles[args.y+group.x];
+#ifdef SOURCE_MIN
+    // Bound the entire moving tile, plus the neighboring half-step read.
+    int3 lo = int3(tile.xyz)-int(args.z-1);
+    int3 hi = int3(tile.xyz)+int3(threads)*int3(SITES_X,1,1)-1;
+    if (distance_from_source(lo,hi) > REVERSE_STEPS-args.x+1) return;
+#endif
+    wavefront(args, tile, local,
         [=](uint3 p, uint step) { backward_h(p,step,BAR_ARGS,tape,gradient); },
         [=](uint3 p, uint step) { backward_e(p,step,BAR_ARGS); });
 }

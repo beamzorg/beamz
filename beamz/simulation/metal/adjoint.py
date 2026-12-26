@@ -5,17 +5,21 @@ owns its Metal buffers. Only arrays cross the JAX boundary, so overlapping
 evaluations and repeated pullbacks never depend on a previous GPU session.
 """
 
+import os
 from dataclasses import replace
+from functools import partial
 from math import prod
 from types import MappingProxyType
+from typing import cast
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.core import ShapedArray
 
 from beamz.const import EPS_0
 
-from . import MetalStepper, _Defines, _region, _slabs
+from . import MetalStepper, _Defines, _literal, _region, _slabs, _zero_fields
 
 
 def _bounds(shape, mask):
@@ -26,6 +30,45 @@ def _bounds(shape, mask):
     start = tuple(int(i.min()) for i in indices)
     size = tuple(int(i.max() - i.min()) + 2 for i in indices)
     return start, size
+
+
+def _material_box(program, origin, size) -> tuple[tuple[slice, ...], _Defines]:
+    """Include the trainable Yee sites and all fixed contrasts to the background."""
+    background = np.float32(program.grid.eps_x[0, 0, 0])
+    low = np.array(origin)
+    high = low + size
+    for axis in "xyz":
+        contrast = np.asarray(getattr(program.grid, "eps_" + axis)) != background
+        for i, axes in enumerate(((1, 2), (0, 2), (0, 1))):
+            used = np.flatnonzero(contrast.any(axis=axes))
+            if used.size:
+                low[i] = min(low[i], used[0])
+                high[i] = max(high[i], used[-1] + 1)
+    region = tuple(slice(int(lo), int(hi)) for lo, hi in zip(low, high, strict=True))
+    scale = np.float32(program.config.dt) / np.float32(EPS_0)
+    return region, dict(
+        MAT_ORIGIN=",".join(map(str, low[::-1])),
+        BACKGROUND=_literal(scale * np.reciprocal(background)),
+    )
+
+
+def _source_bounds(program):
+    if not program.sources or any(s.slab_starts is None for s in program.sources):
+        return {}
+    starts = np.asarray([s.slab_starts for s in program.sources])
+    ends = starts + np.asarray([s.coeff.shape for s in program.sources]) - 1
+    return dict(
+        SOURCE_MIN=",".join(map(str, starts.min(axis=0)[::-1])),
+        SOURCE_MAX=",".join(map(str, ends.max(axis=0)[::-1])),
+        REVERSE_STEPS=program.config.num_steps,
+    )
+
+
+def _concrete(g):
+    if isinstance(g, jax.custom_derivatives.SymbolicZero):
+        array = cast(ShapedArray, g.aval)
+        return jnp.zeros(array.shape, array.dtype)
+    return g
 
 
 def _prepare_reverse(stepper):
@@ -64,6 +107,11 @@ def build_metal_scan(program, interval, mask=None):
     cfg = program.config
     shape = tuple(n + 1 for n in program.grid.permittivity.shape)
     origin, size = _bounds(shape, mask)
+    region, material = (
+        ((), {}) if mask is None else _material_box(program, origin, size)
+    )
+    gradient_shape = tuple(s.stop - s.start for s in region) or shape
+    reach = _source_bounds(program)
     steps = cfg.num_steps
     # Use a direct tape if smaller than the full field checkpoints alone.
     direct = (
@@ -93,8 +141,18 @@ def build_metal_scan(program, interval, mask=None):
     # needs their waveforms. The reverse pass injects monitor cotangents.
     transpose = replace(program, sources=())
 
-    def prepare(plan, state, scales, sweep="forward"):
-        stepper = MetalStepper(plan, state, scales=scales, tape=tape, sweep=sweep)
+    def prepare(plan, state, scales, sweep="forward", *, prune=False, zero_seed=False):
+        defines = material | tape
+        if prune:
+            defines.update(reach)
+        stepper = MetalStepper(
+            plan,
+            state,
+            scales=scales,
+            defines=defines,
+            sweep=sweep,
+            zero_seed=zero_seed,
+        )
         session = stepper.session
         if session.tiles is None:
             # Slot 13 is reserved for the fused tile origins.
@@ -106,7 +164,7 @@ def build_metal_scan(program, interval, mask=None):
             stepper = prepare(program, state, scales)
             history = stepper.session.allocate(tape_shape)
         else:
-            stepper = MetalStepper(program, state, scales=scales)
+            stepper = MetalStepper(program, state, scales=scales, defines=material)
             history = ()
         session = stepper.session
         first = stepper._completed
@@ -130,23 +188,33 @@ def build_metal_scan(program, interval, mask=None):
         )
         return out, history
 
-    def reverse(state, scales, history, fields, re, im):
-        seed = state._replace(
-            **dict(zip(state._fields[:8], fields, strict=True)),
-            dft_vec_re=re,
-            dft_vec_im=im,
+    def reverse(state, scales, history, fields, re, im, *, want_state):
+        # Monitor-only pullbacks reuse state for shapes. The fresh Metal
+        # fields and CPML buffers stay zero even for a nonzero primal state.
+        seed = state._replace(dft_vec_re=re, dft_vec_im=im)
+        if fields:
+            seed = seed._replace(**dict(zip(state._fields[:8], fields, strict=True)))
+        # Outside the causal cone of the sources all primal curls vanish.
+        # State derivatives can still be nonzero there, so they need a full sweep.
+        prune = (
+            not want_state
+            and bool(reach)
+            and os.getenv("BEAMZ_METAL_SCHEDULE") != "dense"
+            and _zero_fields(state)
         )
-        stepper = prepare(transpose, seed, scales, "reverse")
+        stepper = prepare(
+            transpose, seed, scales, "reverse", prune=prune, zero_seed=not fields
+        )
         session = stepper.session
         history = np.asarray(history)
         if replay:
-            primal = prepare(program, state, scales, "replay")
+            primal = prepare(program, state, scales, "replay", prune=prune)
             # Replay writes one chunk of curls directly into reverse buffer 14.
             primal.session.allocate(tape_shape)
             session.buffers.append(primal.session.buffers[14])
         else:
             session.upload(history)
-        gradient = session.allocate((*session.shape, 3))
+        gradient = session.allocate((*gradient_shape, 3))
         scratch = session.allocate(stepper.memory.shape)
         _prepare_reverse(stepper)
         for start in reversed(range(0, steps, stride)):
@@ -160,18 +228,19 @@ def build_metal_scan(program, interval, mask=None):
                 else:
                     primal.packed.fill(0)
                     primal.memory.fill(0)
-                    for dst, src in zip(
-                        jax.tree.leaves(_values(primal)),
-                        jax.tree.leaves(state[:8]),
-                        strict=True,
-                    ):
-                        dst[...] = src
+                    if not primal.empty:
+                        for dst, src in zip(
+                            jax.tree.leaves(_values(primal)),
+                            jax.tree.leaves(state[:8]),
+                            strict=True,
+                        ):
+                            dst[...] = src
                 primal.session.run(primal._completed + start, n)
             session.run(steps - start - n, n)
         # CPML adjoints alternate buffers to keep neighbor reads race-free.
-        if steps % 2:
+        if want_state and steps % 2:
             stepper.memory[...] = scratch
-        return _values(stepper), tuple(
+        return (_values(stepper) if want_state else ()), tuple(
             gradient[_region(v.shape) + (i,)] for i, v in enumerate(scales)
         )
 
@@ -190,33 +259,46 @@ def build_metal_scan(program, interval, mask=None):
         return apply(state, scales, False)[0]
 
     def fwd(state, scales):
+        # Keep the residual tree identical when a cached solver switches
+        # differentiation targets. The marker's size stays static under jit.
+        want_state = any(x.perturbed for x in jax.tree.leaves(state))
+        active = jnp.empty(int(want_state), dtype=bool)
+        state, scales = jax.tree.map(lambda x: x.value, (state, scales))
         out, history = apply(state, scales, True)
-        return out, (state, scales, history)
+        return out, (state, scales, history, active)
 
     def bwd(saved, bar):
-        state, scales, history = saved
+        state, scales, history, active = saved
+        want_state = bool(active.size)
+        monitor_only = all(
+            isinstance(g, jax.custom_derivatives.SymbolicZero)
+            for g in jax.tree.leaves(bar[:8])
+        )
+        bar = jax.tree.map(_concrete, bar)
         fields, ds = jax.pure_callback(
-            reverse,
-            _spec((state[:8], scales)),
+            partial(reverse, want_state=want_state),
+            _spec((state[:8] if want_state else (), scales)),
             state,
             scales,
             history,
-            bar[:8],
+            () if monitor_only else bar[:8],
             bar.dft_vec_re,
             bar.dft_vec_im,
             vmap_method="sequential",
         )
+        if not want_state:
+            return None, ds
         # Existing DFT sums and weights pass through their additive updates.
         return bar._replace(**dict(zip(state._fields[:8], fields, strict=True))), ds
 
-    solve.defvjp(fwd, bwd)
+    solve.defvjp(fwd, bwd, symbolic_zeros=True)
 
     def run(state, coefficients, source_amplitudes=None):
         if source_amplitudes is not None:
             raise ValueError("Metal autodiff requires fixed source amplitudes")
         scale = np.float32(cfg.dt) / np.float32(EPS_0)
         scales = tuple(
-            scale * jnp.reciprocal(getattr(coefficients, "e_permittivity_" + a))
+            scale * jnp.reciprocal(getattr(coefficients, "e_permittivity_" + a)[region])
             for a in "xyz"
         )
         return solve(state, scales)

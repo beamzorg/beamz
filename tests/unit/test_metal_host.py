@@ -96,8 +96,9 @@ def test_metal_material_vjp_uses_absolute_steps_and_shared_curls(
             commands = (ct.c_uint32 * (9 * nops)).from_address(ops)
             kernels = np.ctypeslib.as_array(commands).reshape(-1, 9)[:, 0]
             if count > 15:
-                # Inject the DFT pullback before either field update.
-                assert kernels[kernels != 8].tolist() == [7, 5, 6] * depth
+                # Only a seeded DFT needs injection before the H update.
+                sequence = [7, 5, 6] if interval else [5, 6]
+                assert kernels[kernels != 8].tolist() == sequence * depth
             elif interval:
                 assert 3 not in kernels  # Replay never samples monitors.
         if count > 15:
@@ -113,7 +114,12 @@ def test_metal_material_vjp_uses_absolute_steps_and_shared_curls(
     library.bz_run = submit
     sim = build_simulation((23, 27, 35), steps, pml=4, monitor_type="mode")
     solver = sim.differentiable(backend="metal", checkpoint_interval=interval)
-    evaluate = jax.jit(jax.value_and_grad(lambda eps: solver(eps).ex[0, 0, 0]))
+
+    def objective(eps):
+        out = solver(eps)
+        return out.ex[0, 0, 0] + (out.dft_vec_re[0] if interval else 0)
+
+    evaluate = jax.jit(jax.value_and_grad(objective))
     # Exercise eager checkpoint replay as well as a compiled direct tape.
     with jax.disable_jit(interval != 0):
         value, grad = evaluate(jnp.float32(2))
@@ -132,6 +138,9 @@ def test_metal_topology_records_only_the_design_and_yee_halo(metal_library):
     sizes = []
 
     def submit(pipeline, handles, count, ops, nops, depth, first, n, error):
+        assert len(buffers[handles[3]]) < len(buffers[handles[0]]) // 2
+        if count > 15:
+            assert len(buffers[handles[15]]) == len(buffers[handles[3]])
         sizes.append(len(buffers[handles[14]]))
         return 0
 
