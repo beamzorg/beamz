@@ -146,8 +146,8 @@ class Session:
         if use_fused and not pre_e:
             tile = (8, 12, 8) if self.sites_x == 2 else (16, 8, 4)
             # Smaller tiles cover fewer inactive lanes along a moving wavefront.
-            if bounded and self.sites_x == 1:
-                tile = (8, 12, 4)
+            if bounded:
+                tile = (8, 8, 8) if self.sites_x == 2 else (8, 12, 4)
             self.depth, self.commands, tiles = _fused_plan(
                 tuple(self.ops),
                 shape,

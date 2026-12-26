@@ -110,12 +110,18 @@ def test_metal_material_vjp_uses_absolute_steps_and_shared_curls(
                 assert kernels[kernels != 8].tolist() == sequence * depth
             elif interval:
                 assert 3 not in kernels  # Replay never samples monitors.
+                # Both the field and CPML restore must finish before replay.
+                np.testing.assert_allclose(
+                    data(0)[0], first * (first + 1) / 2 * data(3)[0], rtol=1e-6
+                )
+                assert data(1)[0] == first
         if count > 15:
             for t in range(steps - first - 1, steps - first - 1 - n, -1):
                 data(15)[0] += data(0)[0] * tape[t % len(tape), 0]
         else:
             for t in range(first, first + n):
                 data(0)[0] += (t + 1) * data(3)[0]
+                data(1)[0] = t + 1
                 if count > 14:
                     tape[t % len(tape), 0] = t + 1
         return 0

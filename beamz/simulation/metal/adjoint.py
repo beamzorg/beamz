@@ -6,6 +6,7 @@ evaluations and repeated pullbacks never depend on a previous GPU session.
 """
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from functools import lru_cache, partial
 from math import prod
@@ -135,6 +136,42 @@ def _prepare_reverse(stepper):
 def _values(stepper):
     h, e = stepper.memories
     return (*stepper.fields, tuple(h), tuple(e))
+
+
+def _replay(primal, reverse, history, steps, stride):
+    """Restore the next checkpoint while Metal reads the current curl tape."""
+
+    def restore(start):
+        if start:
+            row = history[start // stride - 1]
+            split = primal.packed.size
+            primal.packed.ravel()[:] = row[:split]
+            primal.memory.ravel()[:] = row[split:]
+        else:
+            primal.packed.fill(0)
+            primal.memory.fill(0)
+            if not primal.empty:
+                for dst, src in zip(
+                    jax.tree.leaves(_values(primal)),
+                    jax.tree.leaves(primal.initial[:8]),
+                    strict=True,
+                ):
+                    dst[...] = src
+
+    # Only replay touches the primal fields and CPML. Join before reusing
+    # either those buffers or the shared tape, including on callback failure.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = None
+        for start in reversed(range(0, steps, stride)):
+            n = min(stride, steps - start)
+            if pending is None:
+                restore(start)
+            else:
+                pending.result()
+            primal.session.run(primal._completed + start, n)
+            if start:
+                pending = pool.submit(restore, start - stride)
+            reverse.run(steps - start - n, n)
 
 
 def _spec(values):
@@ -269,26 +306,10 @@ def build_metal_scan(program, interval, mask=None):
         gradient = session.allocate((*gradient_shape, 3))
         scratch = session.allocate(stepper.memory.shape)
         _prepare_reverse(stepper)
-        for start in reversed(range(0, steps, stride)):
-            n = min(stride, steps - start)
-            if replay:
-                if start:
-                    row = history[start // stride - 1]
-                    split = primal.packed.size
-                    primal.packed.ravel()[:] = row[:split]
-                    primal.memory.ravel()[:] = row[split:]
-                else:
-                    primal.packed.fill(0)
-                    primal.memory.fill(0)
-                    if not primal.empty:
-                        for dst, src in zip(
-                            jax.tree.leaves(_values(primal)),
-                            jax.tree.leaves(state[:8]),
-                            strict=True,
-                        ):
-                            dst[...] = src
-                primal.session.run(primal._completed + start, n)
-            session.run(steps - start - n, n)
+        if replay:
+            _replay(primal, session, history, steps, stride)
+        else:
+            session.run(0, steps)
         # CPML adjoints alternate buffers to keep neighbor reads race-free.
         if want_state and steps % 2:
             stepper.memory[...] = scratch
