@@ -32,7 +32,10 @@ void *bz_compile(const char *source, char *error) {
             return NULL;
         }
         NSMutableArray *pipelines = [NSMutableArray array];
-        for (NSString *name in @[@"magnetic", @"electric", @"inject", @"observe", @"fused"]) {
+        NSArray *names = @[@"magnetic", @"electric", @"inject", @"observe", @"fused"];
+        if ([library.functionNames containsObject:@"reverse_h"])
+            names = [names arrayByAddingObjectsFromArray:@[@"reverse_h", @"reverse_e", @"reverse_dft"]];
+        for (NSString *name in names) {
             id<MTLFunction> fn = [library newFunctionWithName:name];
             id<MTLComputePipelineState> pipeline =
                 [solver.device newComputePipelineStateWithFunction:fn error:&err];

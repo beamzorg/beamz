@@ -15,7 +15,23 @@ segment = sim.advance(backend="metal", num_steps=100)
 continued = sim.advance(backend="metal", state=segment.state)
 ```
 
-The solver accepts uniform 3D grids, real FP32 fields, lossless nondispersive dielectrics with unit relative permeability, and CPML or PEC boundaries. It supports slab sources including the mode launch, and unwindowed mode and field DFT monitors that sample every step. Progress callbacks and fixed-length continuation are supported. Use JAX for gradients, adaptive termination, 2D, sharding, periodic boundaries, nonuniform spacing, time-domain recorders and unsupported materials. Automatic backend selection is unchanged.
+The solver accepts uniform 3D grids, real FP32 fields, lossless nondispersive dielectrics with unit relative permeability, and CPML or PEC boundaries. It supports slab sources including the mode launch, and unwindowed mode and field DFT monitors that sample every step. Progress callbacks and fixed-length continuation are supported. Use JAX for adaptive termination, 2D, sharding, periodic boundaries, nonuniform spacing, time-domain recorders and unsupported materials. Automatic backend selection is unchanged.
+
+## Inverse design
+
+For an existing `InverseDesign` and a scalar objective over modal data, build the function once and reuse it across density updates.
+
+```python
+import jax
+
+design = design.updated_copy(backend="metal", gradient_backend="autodiff")
+evaluate = jax.jit(jax.value_and_grad(design.make_objective_fn(objective)))
+value, gradient = evaluate(design.design_region.initial_parameters)
+```
+
+For direct material optimization, use `solver = sim.differentiable(backend="metal")` and differentiate a scalar function of `solver(epsilon)`. Supply cell permittivities or a tuple on the three electric Yee supports. Keep sources, conductivity and the simulation clock fixed. Use JAX for higher derivatives, trainable source amplitudes or the spectral Maxwell adjoint.
+
+JAX differentiates the design mapping and objective. Metal transposes the discrete field updates, CPML recurrences and DFT interpolation. A small design region can retain just the corrected electric curls on its staggered supports. Larger regions use field and CPML checkpoints and replay one chunk at a time. Set `checkpoint_interval` to control replay length, or use zero to retain every curl on small problems. The direct tape costs 12 bytes per padded site per timestep in its bounding box.
 
 ## Fused measurements
 

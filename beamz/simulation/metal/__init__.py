@@ -93,7 +93,9 @@ def _slabs(
     return layouts, offset, np.asarray(profiles, np.float32)
 
 
-def _materials(program: CompiledProgram, shape: Shape, defs: _Defines) -> np.ndarray:
+def _materials(
+    program: CompiledProgram, shape: Shape, defs: _Defines, scales: tuple | None = None
+) -> np.ndarray:
     cfg, coeff = program.config, program.coefficients
     if any(
         getattr(coeff, "h_source_" + axis).size
@@ -104,9 +106,13 @@ def _materials(program: CompiledProgram, shape: Shape, defs: _Defines) -> np.nda
         raise ValueError(
             "Metal supports lossless dielectrics with unit relative permeability and CPML or PEC walls"
         )
-    eps = [np.asarray(getattr(coeff, "e_permittivity_" + a)) for a in "xyz"]
+    eps = (
+        scales
+        if scales is not None
+        else [np.asarray(getattr(coeff, "e_permittivity_" + a)) for a in "xyz"]
+    )
     # Straight guides only need one cross section. Check all three Yee supports.
-    uniform_x = all(np.all(v == v[..., :1]) for v in eps)
+    uniform_x = scales is None and all(np.all(v == v[..., :1]) for v in eps)
     dims = (*shape[:2], 1) if uniform_x else shape
     defs.update(
         MATERIAL_INDEX="p.y + (NY+1)*p.z" if uniform_x else "i",
@@ -116,7 +122,7 @@ def _materials(program: CompiledProgram, shape: Shape, defs: _Defines) -> np.nda
     scale = np.float32(cfg.dt) / np.float32(EPS_0)
     for dest, values in zip(material, eps, strict=True):
         v = values[..., :1] if uniform_x else values
-        dest[_region(v.shape)] = scale * np.reciprocal(v)
+        dest[_region(v.shape)] = v if scales is not None else scale * np.reciprocal(v)
     return material
 
 
@@ -183,7 +189,7 @@ def _monitors(
     program: CompiledProgram,
     state: SimulationState,
     sites: list[Shape],
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     points, samples, bands = [], [], []
     sample_count = 0
     omega = np.zeros(state.dft_weight_sum.size, np.float32)
@@ -236,8 +242,9 @@ def _monitors(
     def upload_rows(parts: list[np.ndarray]) -> np.ndarray:
         return session.upload(np.concatenate(parts) if parts else (), np.uint32)
 
-    count = len(upload_rows(points))
-    upload_rows(samples)
+    point_data = upload_rows(points)
+    sample_data = upload_rows(samples)
+    count = len(point_data)
     session.upload(omega)
     dft = session.upload(
         np.stack((state.dft_vec_re, state.dft_vec_im), axis=-1), np.float32
@@ -246,7 +253,7 @@ def _monitors(
     upload_rows(bands)
     if count:
         session.ops.append(Dispatch(3, count, 1, 1, 128, 1, 1, omega.size))
-    return dft, weights
+    return dft, weights, point_data, sample_data
 
 
 def _validate_state(program: CompiledProgram, state: SimulationState) -> None:
@@ -283,7 +290,14 @@ def _validate_state(program: CompiledProgram, state: SimulationState) -> None:
 class MetalStepper:
     """Own Metal buffers across progress chunks and detach requested snapshots."""
 
-    def __init__(self, program: CompiledProgram, state: SimulationState) -> None:
+    def __init__(
+        self,
+        program: CompiledProgram,
+        state: SimulationState,
+        *,
+        scales: tuple | None = None,
+        tape: _Defines | None = None,
+    ) -> None:
         _validate_state(program, state)
         self.program = program
         self.initial = state
@@ -296,18 +310,20 @@ class MetalStepper:
             raise ValueError("Metal field addresses exceed 32 bits")
         defs = _geometry(program, shape)
         layouts, size, profiles = _slabs(program, shape, defs)
-        material = _materials(program, shape, defs)
+        material = _materials(program, shape, defs, scales)
+        if tape:
+            defs.update(tape)
         self.session = session = Session(
             "".join(f"#define {k} {v}\n" for k, v in defs.items()), shape
         )
-        packed = session.allocate((2, *shape, 3))
+        self.packed = packed = session.allocate((2, *shape, 3))
         # Bind the physical (unpadded) views once for upload and checkpoints.
         self.fields = tuple(
             packed[(i // 3, *_region(v.shape), i % 3)] for i, v in enumerate(state[:6])
         )
         for field, value in zip(self.fields, state[:6], strict=True):
             field[...] = value
-        memory = session.allocate((size, 2))
+        self.memory = memory = session.allocate((size, 2))
         self.memories = []
         for phase, values in enumerate(
             (state.cpml_psi_h_terms, state.cpml_psi_e_terms)
@@ -330,12 +346,17 @@ class MetalStepper:
         launch = ()
         if (
             sites
+            # Replayed chunks reuse curl slots. Every slot must be rewritten
+            # even if this earlier step is outside the wavefront.
+            and tape is None
             and not self._completed
             and not packed.view(np.uint32).any()
             and not memory.view(np.uint32).any()
         ):
             launch = tuple(sites)
-        self.dft, self.weights = _monitors(session, program, state, sites)
+        self.dft, self.weights, self.points, self.samples = _monitors(
+            session, program, state, sites
+        )
         session.prepare(sites, pre_e, launch)
 
     def _clock_state(self) -> SimulationState:

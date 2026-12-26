@@ -3,6 +3,8 @@
 import ctypes as ct
 from types import SimpleNamespace
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
 
@@ -10,10 +12,9 @@ from beamz.simulation.metal import driver
 from tests.performance.cuda_workload import build_simulation
 
 
-@pytest.mark.parametrize("schedule,depth", [("fused", 8), ("split", 16)])
-def test_metal_buffer_layout_and_checkpoint(monkeypatch, schedule, depth):
-    # Replace only the native library. Use real packing, dispatches and decoding.
-    buffers, calls = {}, []
+@pytest.fixture
+def metal_library(monkeypatch):
+    buffers = {}
 
     def allocate(pipeline, size, contents):
         memory = ct.create_string_buffer(size)
@@ -21,6 +22,25 @@ def test_metal_buffer_layout_and_checkpoint(monkeypatch, schedule, depth):
         buffers[handle] = memory
         ct.cast(contents, ct.POINTER(ct.c_void_p))[0] = handle
         return handle
+
+    library = SimpleNamespace(
+        bz_compile=lambda source, error: 1,
+        bz_release=lambda handle: buffers.pop(handle, None),
+        bz_alloc=allocate,
+    )
+    monkeypatch.setattr(driver, "driver", lambda: library)
+    driver.compile_pipeline.cache_clear()
+    yield library, buffers
+    driver.compile_pipeline.cache_clear()
+
+
+@pytest.mark.parametrize("schedule,depth", [("fused", 8), ("split", 16)])
+def test_metal_buffer_layout_and_checkpoint(
+    monkeypatch, metal_library, schedule, depth
+):
+    # Replace only the native library. Use real packing, dispatches and decoding.
+    library, buffers = metal_library
+    calls = []
 
     def submit(pipeline, handles, count, ops, nops, block, first, steps, error):
         assert block == depth and count == 13 + (schedule == "fused")
@@ -37,25 +57,15 @@ def test_metal_buffer_layout_and_checkpoint(monkeypatch, schedule, depth):
         np.frombuffer(buffers[handles[11]], np.float32)[:] += steps
         return 0
 
-    library = SimpleNamespace(
-        bz_compile=lambda source, error: 1,
-        bz_release=lambda handle: buffers.pop(handle, None),
-        bz_alloc=allocate,
-        bz_run=submit,
-    )
-    monkeypatch.setattr(driver, "driver", lambda: library)
+    library.bz_run = submit
     monkeypatch.setenv("BEAMZ_METAL_SCHEDULE", schedule)
-    driver.compile_pipeline.cache_clear()
-    try:
-        sim = build_simulation((79, 47, 95), 37, pml=8, monitor_type="mode")
-        first = sim.advance(backend="metal", num_steps=17, performance=False).state
-        histories = tuple(
-            np.full_like(v, i + 1) for i, v in enumerate(first.cpml_psi_h_terms)
-        )
-        state = first._replace(cpml_psi_h_terms=histories)
-        end = sim.advance(backend="metal", state=state, performance=False).state
-    finally:
-        driver.compile_pipeline.cache_clear()
+    sim = build_simulation((79, 47, 95), 37, pml=8, monitor_type="mode")
+    first = sim.advance(backend="metal", num_steps=17, performance=False).state
+    histories = tuple(
+        np.full_like(v, i + 1) for i, v in enumerate(first.cpml_psi_h_terms)
+    )
+    state = first._replace(cpml_psi_h_terms=histories)
+    end = sim.advance(backend="metal", state=state, performance=False).state
 
     assert calls == [(0, 17), (17, 20)]
     np.testing.assert_array_equal([v[0, 0, 0] for v in first[:6]], np.arange(6))
@@ -64,3 +74,65 @@ def test_metal_buffer_layout_and_checkpoint(monkeypatch, schedule, depth):
         np.testing.assert_array_equal(actual, expected)
     assert (end.dft_vec_re[0], end.dft_vec_im[0]) == (3, -4)
     np.testing.assert_array_equal(end.dft_weight_sum, np.full(6, 37))
+
+
+@pytest.mark.parametrize("interval", [0, 4])
+def test_metal_material_vjp_uses_absolute_steps_and_shared_curls(
+    metal_library, interval
+):
+    # A scalar update isolates the JAX/Metal boundary from the Maxwell stencil.
+    # Ex += (step + 1) * dt / (eps0 * epsilon). Reverse must use the exact
+    # saved curl at each step, including the one-step tail after two blocks.
+    library, buffers = metal_library
+    steps = 9
+
+    def submit(pipeline, handles, count, ops, nops, depth, first, n, error):
+        def data(i):
+            return np.frombuffer(buffers[handles[i]], np.float32)
+
+        if count > 14:
+            tape = data(14).reshape(interval or steps, -1)
+        if count > 15:
+            for t in range(steps - first - 1, steps - first - 1 - n, -1):
+                data(15)[0] += data(0)[0] * tape[t % len(tape), 0]
+        else:
+            for t in range(first, first + n):
+                data(0)[0] += (t + 1) * data(3)[0]
+                if count > 14:
+                    tape[t % len(tape), 0] = t + 1
+        return 0
+
+    library.bz_run = submit
+    sim = build_simulation((23, 27, 35), steps, pml=4, monitor_type="mode")
+    solver = sim.differentiable(backend="metal", checkpoint_interval=interval)
+    evaluate = jax.jit(jax.value_and_grad(lambda eps: solver(eps).ex[0, 0, 0]))
+    # Exercise eager checkpoint replay as well as a compiled direct tape.
+    with jax.disable_jit(interval != 0):
+        value, grad = evaluate(jnp.float32(2))
+    assert value > 0
+    np.testing.assert_allclose(grad, -value / 2, rtol=1e-6)
+    with pytest.raises(ValueError, match="conductivity"):
+        solver(conductivity=0.1)
+    with pytest.raises(ValueError, match="amplitudes"):
+        solver(source_amplitudes=jnp.ones(1))
+
+
+def test_metal_topology_records_only_the_design_and_yee_halo(metal_library):
+    from tests.topology_3d_case import make_3d_design, mode_power
+
+    library, buffers = metal_library
+    sizes = []
+
+    def submit(pipeline, handles, count, ops, nops, depth, first, n, error):
+        sizes.append(len(buffers[handles[14]]))
+        return 0
+
+    library.bz_run = submit
+    design = make_3d_design(run_time=10e-15).updated_copy(
+        backend="metal", checkpoint_interval=32
+    )
+    objective = design.make_objective_fn(mode_power)
+    jax.block_until_ready(jax.grad(objective)(design.design_region.initial_parameters))
+    # One forward and one reverse pass share the same 4 x 8 x 6 cell footprint.
+    size = design.simulation.num_steps * 5 * 9 * 7 * 3 * 4
+    assert sizes == [size, size]

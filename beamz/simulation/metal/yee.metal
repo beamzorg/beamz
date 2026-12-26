@@ -6,7 +6,7 @@ constant uint row = NX+1, plane = row*(NY+1), volume = plane*(NZ+1);
 // Each derivative axis owns two transverse memories. Its low and high
 // slabs are adjacent in storage; the middle of the domain has no state.
 template<uint axis, uint low, uint high, uint length, uint base, uint profile>
-inline float2 correct(float2 d, uint3 p, device float2 *psi, device const float4 *profiles) {
+inline bool slab(uint3 p, device const float4 *profiles, thread uint &index, thread float4 &c) {
     uint u = p[axis];
     if (u < low || (u >= length-high && u < length)) {
         uint j = u < low ? u : u - (length-high) + low;
@@ -14,10 +14,21 @@ inline float2 correct(float2 d, uint3 p, device float2 *psi, device const float4
         if (axis == 0) i = j + (low+high)*(p.y+(NY+1)*p.z);
         if (axis == 1) i = p.x + row*(j+(low+high)*p.z);
         if (axis == 2) i = p.x + row*p.y + plane*j;
-        float4 c = profiles[profile+j];
+        c = profiles[profile+j];
+        index = base+i;
+        return true;
+    }
+    return false;
+}
+
+template<uint axis, uint low, uint high, uint length, uint base, uint profile>
+inline float2 correct(float2 d, uint3 p, device float2 *psi, device const float4 *profiles) {
+    uint i;
+    float4 c;
+    if (slab<axis,low,high,length,base,profile>(p,profiles,i,c)) {
         // Round the drive product once, then accumulate the decayed memory.
-        float2 next = fma(float2(c.y),psi[base+i],c.x*d);
-        psi[base+i] = next;
+        float2 next = fma(float2(c.y),psi[i],c.x*d);
+        psi[i] = next;
         d = fma(d,float2(c.z),next);
     }
     return d;
@@ -59,8 +70,23 @@ inline int previous(uint u) {
     return u > 0 && (u < length || hi) ? -stride : 0;
 }
 
+#ifdef TAPE_STEPS
+inline uint tape_slot(uint3 p, uint step) {
+    uint3 q = p - uint3(TAPE_ORIGIN);
+    uint3 n = uint3(TAPE_SHAPE);
+    return all(q < n) ? q.x + n.x*(q.y + n.y*(q.z + n.z*(step % TAPE_STEPS))) : UINT_MAX;
+}
+#define TAPE_BUFFER , device packed_float3 *tape [[buffer(14)]]
+#define TAPE_PARAM , device packed_float3 *tape, uint step
+#define TAPE_ARGS(t) , tape, t
+#else
+#define TAPE_BUFFER
+#define TAPE_PARAM
+#define TAPE_ARGS(t)
+#endif
+
 inline void update_electric(uint3 p, device float *fields, device float2 *psi,
-    device const float4 *profiles, device const float *material) {
+    device const float4 *profiles, device const float *material TAPE_PARAM) {
     uint i = p.x + row*p.y + plane*p.z;
     device packed_float3 *e = (device packed_float3 *)fields + i, *h = e + volume;
     float3 src = *h;
@@ -75,7 +101,12 @@ inline void update_electric(uint3 p, device float *fields, device float2 *psi,
     z = correct<EZ>(z,p,psi,profiles);
     uint k = MATERIAL_INDEX;
     float3 scale = float3(material[k],material[k+MATERIAL_SIZE],material[k+2*MATERIAL_SIZE]);
-    float3 next = e->xyz + scale*(float3(y.x,z.x,x.x)-float3(z.y,x.y,y.y));
+    float3 curl = float3(y.x,z.x,x.x)-float3(z.y,x.y,y.y);
+#ifdef TAPE_STEPS
+    uint slot = tape_slot(p, step);
+    if (slot != UINT_MAX) tape[slot] = packed_float3(curl);
+#endif
+    float3 next = e->xyz + scale*curl;
     *e = packed_float3(select(next, float3(0), bool3(MASK_EX,MASK_EY,MASK_EZ)));
 }
 
@@ -83,14 +114,14 @@ kernel void magnetic(STATE, uint3 tid [[thread_position_in_grid]]) {
     update_magnetic(origin(args.y)+tid, fields, psi, profiles);
 }
 
-kernel void electric(STATE, uint3 tid [[thread_position_in_grid]]) {
-    update_electric(origin(args.y)+tid, fields, psi, profiles, material);
+kernel void electric(STATE TAPE_BUFFER, uint3 tid [[thread_position_in_grid]]) {
+    update_electric(origin(args.y)+tid, fields, psi, profiles, material TAPE_ARGS(args.x));
 }
 
 // A tile owns fixed coordinates q = p + t in the moving grid. Every
 // cross-tile dependency belongs to a strictly earlier diagonal. Inactive
 // lanes at the physical walls still participate in both barriers.
-kernel void fused(STATE, device const uint4 *tiles [[buffer(13)]],
+kernel void fused(STATE TAPE_BUFFER, device const uint4 *tiles [[buffer(13)]],
     uint3 local [[thread_position_in_threadgroup]], uint3 group [[threadgroup_position_in_grid]]) {
     uint4 tile = tiles[args.y+group.x];
     if (args.x < tile.w) return; // Uniform for all lanes in the group.
@@ -105,7 +136,7 @@ kernel void fused(STATE, device const uint4 *tiles [[buffer(13)]],
         #pragma clang loop unroll(full)
         for (uint j=0; j<SITES_X; ++j) {
             uint3 p = q - t + uint3(j,0,0);
-            if (all(p <= uint3(NX,NY,NZ))) update_electric(p, fields, psi, profiles, material);
+            if (all(p <= uint3(NX,NY,NZ))) update_electric(p, fields, psi, profiles, material TAPE_ARGS(args.x+t));
         }
         threadgroup_barrier(mem_flags::mem_device);
     }
@@ -144,3 +175,102 @@ kernel void observe(device const float *fields [[buffer(0)]],
     }
     for (uint j=tid; j<args.y; j+=count) weights[j] += 1.f;
 }
+
+#ifdef TAPE_STEPS
+
+// Transpose one CPML recurrence at the derivative site, before differencing.
+// Adjacent cells read the same old memory. Only the owner writes the new one.
+template<uint axis, uint low, uint high, uint length, uint base, uint profile>
+inline float2 pull(float2 g, uint3 p, device const float4 *profiles,
+                   device const float2 *old, device float2 *next) {
+    float4 c;
+    uint i;
+    if (slab<axis,low,high,length,base,profile>(p,profiles,i,c)) {
+        float2 total = old[i] + g;
+        if (next) next[i] = c.y*total;
+        g = fma(float2(c.z),g,c.x*total);
+    }
+    return g*INV;
+}
+
+inline float3 electric_bar(uint3 p, device const packed_float3 *e) {
+    return select(e->xyz, float3(0), bool3(MASK_EX,MASK_EY,MASK_EZ));
+}
+
+// The transverse pair in a curl contributes (-v.y,v.x). Its transpose
+// rotates the incoming pair the other way.
+template<bool electric, uint axis, uint low, uint high, uint length, uint base, uint profile>
+inline float2 difference(uint3 p, uint i, float3 center, device const packed_float3 *field,
+                          device const float *material, device const float4 *profiles,
+                          device const float2 *old, device float2 *next) {
+    constexpr uint stride = axis == 0 ? 1 : (axis == 1 ? NX+1 : (NX+1)*(NY+1));
+    constexpr uint a = (axis+1)%3, b = (axis+2)%3;
+    uint u = p[axis];
+    float2 g = float2(center[b],-center[a]);
+    float2 here = pull<axis,low,high,length,base,profile>(g,p,profiles,old,next);
+    // Outer backward differences are zero or masked by the PEC projection.
+    if (electric ? u == 0 || u+1 == length : u == length) here = 0;
+    float2 neighbor = 0;
+    if (electric ? u+2 < length : u > 0) {
+        uint j = electric ? i+stride : i-stride;
+        p[axis] = electric ? u+1 : u-1;
+        float3 v = electric ? electric_bar(p,field+j) : field[j].xyz;
+        float2 other = float2(v[b],-v[a]);
+        if (electric) other *= float2(material[j+b*volume],material[j+a*volume]);
+        else other *= -HM;
+        neighbor = pull<axis,low,high,length,base,profile>(other,p,profiles,old,nullptr);
+    }
+    return electric ? here-neighbor : neighbor-here;
+}
+
+#define REVERSE STATE, device float2 *scratch [[buffer(16)]]
+#define HISTORY profiles, (args.x&1) ? scratch : psi, (args.x&1) ? psi : scratch
+
+kernel void reverse_h(REVERSE, device const packed_float3 *tape [[buffer(14)]],
+    device packed_float3 *gradient [[buffer(15)]], uint3 p [[thread_position_in_grid]]) {
+    uint i = p.x + row*p.y + plane*p.z;
+    device packed_float3 *e = (device packed_float3 *)fields;
+    float3 bar = electric_bar(p,e+i);
+    uint slot = tape_slot(p,args.y-1-args.x);
+    if (slot != UINT_MAX) gradient[i] = packed_float3(gradient[i].xyz + bar*tape[slot].xyz);
+    float3 v = bar*float3(material[i],material[i+volume],material[i+2*volume]);
+    float2 x = difference<true,EX>(p,i,v,e,material,HISTORY);
+    float2 y = difference<true,EY>(p,i,v,e,material,HISTORY);
+    float2 z = difference<true,EZ>(p,i,v,e,material,HISTORY);
+    float3 h = e[volume+i].xyz + float3(y.y+z.x,z.y+x.x,x.y+y.x);
+    e[volume+i] = packed_float3(select(h, float3(0), bool3(MASK_HX,MASK_HY,MASK_HZ)));
+}
+
+kernel void reverse_e(REVERSE, uint3 p [[thread_position_in_grid]]) {
+    uint i = p.x + row*p.y + plane*p.z;
+    device packed_float3 *e = (device packed_float3 *)fields, *h = e+volume;
+    float3 v = -HM*h[i].xyz;
+    float2 x = difference<false,HX>(p,i,v,h,material,HISTORY);
+    float2 y = difference<false,HY>(p,i,v,h,material,HISTORY);
+    float2 z = difference<false,HZ>(p,i,v,h,material,HISTORY);
+    e[i] = packed_float3(electric_bar(p,e+i) + float3(y.y+z.x,z.y+x.x,x.y+y.x));
+}
+
+// One thread per sampled field address, including overlapping monitors.
+kernel void reverse_dft(device float *fields [[buffer(0)]],
+    device const uint4 *points [[buffer(7)]], device const float *omega [[buffer(9)]],
+    device const float2 *dft [[buffer(10)]], device const uint2 *bands [[buffer(12)]],
+    device const uint2 *groups [[buffer(17)]], device const uint2 *taps [[buffer(18)]],
+    constant uint2 &args [[buffer(20)]], uint tid [[thread_position_in_grid]]) {
+    float time = T0 + float(args.y-args.x)*DT;
+    uint2 group = groups[tid];
+    float v = fields[group.x];
+    for (uint j = tid ? groups[tid-1].y : 0; j < group.y; ++j) {
+        uint2 tap = taps[j];
+        uint4 point = points[tap.x];
+        uint2 band = bands[tap.x];
+        float sum = 0;
+        for (uint f=0; f<band.x; ++f) {
+            float theta = omega[point.w+f]*time;
+            sum += dot(dft[point.z+band.y*f],float2(cos(theta),sin(theta)));
+        }
+        v += sum*as_type<float>(tap.y);
+    }
+    fields[group.x] = v;
+}
+#endif

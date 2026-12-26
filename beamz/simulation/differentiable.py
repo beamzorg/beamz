@@ -73,7 +73,7 @@ def topology_coefficients(program, permittivity, mask):
         return placement.lossless_coefficients(program, values)
     components = zip(("Ex", "Ey", "Ez"), values, strict=True)
     return _bind_permittivity(
-        program, components, lossless=program.config.backend != "jax"
+        program, components, lossless=program.config.backend.startswith("cuda")
     )
 
 
