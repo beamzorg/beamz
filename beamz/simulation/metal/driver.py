@@ -141,18 +141,18 @@ class Session:
             self.depth, self.commands = schedule(self.ops, shape, planes, pre_e)
             # Convert plane offsets to the same linear addresses as the I/O box.
             self.commands[self.commands[:, 0] < 2, 7] *= area
-        self.handles = (P * len(self.buffers))(*self.buffers)
 
-    def run(self, first: int, steps: int) -> None:
+    def run(self, first: int, steps: int, *, reverse: np.ndarray | None = None) -> None:
         """Submit complete or partial blocks and wait for device completion."""
-        buffers, ops = self.handles, self.commands
+        buffers = (P * len(self.buffers))(*self.buffers)
+        ops = self.commands if reverse is None else reverse
         if driver().bz_run(
             self.pipeline,
             buffers,
             len(buffers),
             ops.ctypes.data,
             len(ops),
-            self.depth,
+            self.depth if reverse is None else 1,
             first,
             steps,
             self.error,

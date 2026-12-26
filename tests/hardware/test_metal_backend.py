@@ -230,3 +230,70 @@ def test_metal_guided_cpml_projection(direction, aperture_um):
     )
 
     check_guided_cpml_projection(direction, aperture_um, backend="metal")
+
+
+def test_metal_inverse_design_gradient(monkeypatch):
+    import jax
+
+    from tests.topology_3d_case import make_3d_design, mode_power
+
+    monkeypatch.setenv("BEAMZ_METAL_SCHEDULE", "fused")
+    design = make_3d_design(run_time=75e-15, axis="y")
+    rho = design.design_region.initial_parameters
+    reference = design.make_objective_fn(mode_power)
+    objective = design.updated_copy(backend="metal").make_objective_fn(mode_power)
+    expected, ref_grad = jax.jit(jax.value_and_grad(reference))(rho)
+    value, grad = jax.jit(jax.value_and_grad(objective))(rho)
+    assert value > 0 and np.linalg.norm(grad) > 1e-7
+    np.testing.assert_allclose(value, expected, rtol=3e-5)
+    compare((ref_grad,), (grad,), 3e-4)
+    direction = grad / np.linalg.norm(grad)
+    h = 0.005
+    up, down = (objective(rho + sign * h * direction) for sign in (1, -1))
+    assert up > value > down
+    np.testing.assert_allclose((up - down) / (2 * h), np.linalg.norm(grad), rtol=0.01)
+
+
+@pytest.mark.parametrize("boundary,interval", [("all", 4), ("ports", 3), ("pec", 0)])
+def test_metal_discrete_transpose(boundary, interval):
+    import jax
+
+    sim = build_simulation(
+        (23, 27, 35),
+        9,
+        pml=4,
+        monitor_type="mode",
+        monitor_offset_cells=0,
+        boundary=boundary,
+    )
+    rng = np.random.default_rng(42)
+
+    def random_like(v):
+        return rng.standard_normal(v.shape, dtype=np.float32)
+
+    def evaluate(backend):
+        solver = sim.differentiable(backend=backend, checkpoint_interval=interval)
+        seed = solver.initial_state
+
+        def step(fields, epsilon):
+            state = seed._replace(**dict(zip(seed._fields[:8], fields, strict=True)))
+            out = solver(epsilon, state=state)
+            return out[:8] + (out.dft_vec_re, out.dft_vec_im)
+
+        @jax.jit
+        def vjp(fields, epsilon, cotangent):
+            y, backward = jax.vjp(step, fields, epsilon)
+            return y, backward(cotangent)
+
+        return vjp
+
+    seed = sim.differentiable(backend="jax").initial_state
+    fields = jax.tree.map(random_like, seed[:8])
+    eps = 2.3 + 0.1 * random_like(sim._material_grid().permittivity)
+    cotangent = jax.tree.map(random_like, seed[:8] + (seed.dft_vec_re, seed.dft_vec_im))
+    args = fields, eps, cotangent
+    compare(
+        jax.tree.leaves(evaluate("jax")(*args)),
+        jax.tree.leaves(evaluate("metal")(*args)),
+        3e-5,
+    )
