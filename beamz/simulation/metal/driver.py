@@ -142,17 +142,17 @@ class Session:
             # Convert plane offsets to the same linear addresses as the I/O box.
             self.commands[self.commands[:, 0] < 2, 7] *= area
 
-    def run(self, first: int, steps: int, *, reverse: np.ndarray | None = None) -> None:
+    def run(self, first: int, steps: int) -> None:
         """Submit complete or partial blocks and wait for device completion."""
         buffers = (P * len(self.buffers))(*self.buffers)
-        ops = self.commands if reverse is None else reverse
+        ops = self.commands
         if driver().bz_run(
             self.pipeline,
             buffers,
             len(buffers),
             ops.ctypes.data,
             len(ops),
-            self.depth if reverse is None else 1,
+            self.depth,
             first,
             steps,
             self.error,

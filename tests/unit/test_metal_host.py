@@ -78,13 +78,14 @@ def test_metal_buffer_layout_and_checkpoint(
 
 @pytest.mark.parametrize("interval", [0, 4])
 def test_metal_material_vjp_uses_absolute_steps_and_shared_curls(
-    metal_library, interval
+    metal_library, interval, monkeypatch
 ):
     # A scalar update isolates the JAX/Metal boundary from the Maxwell stencil.
     # Ex += (step + 1) * dt / (eps0 * epsilon). Reverse must use the exact
     # saved curl at each step, including the one-step tail after two blocks.
     library, buffers = metal_library
     steps = 9
+    monkeypatch.setenv("BEAMZ_METAL_SCHEDULE", "fused" if interval else "split")
 
     def submit(pipeline, handles, count, ops, nops, depth, first, n, error):
         def data(i):
@@ -92,6 +93,13 @@ def test_metal_material_vjp_uses_absolute_steps_and_shared_curls(
 
         if count > 14:
             tape = data(14).reshape(interval or steps, -1)
+            commands = (ct.c_uint32 * (9 * nops)).from_address(ops)
+            kernels = np.ctypeslib.as_array(commands).reshape(-1, 9)[:, 0]
+            if count > 15:
+                # Inject the DFT pullback before either field update.
+                assert kernels[kernels != 8].tolist() == [7, 5, 6] * depth
+            elif interval:
+                assert 3 not in kernels  # Replay never samples monitors.
         if count > 15:
             for t in range(steps - first - 1, steps - first - 1 - n, -1):
                 data(15)[0] += data(0)[0] * tape[t % len(tape), 0]

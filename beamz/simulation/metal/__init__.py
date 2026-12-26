@@ -1,5 +1,6 @@
 """Single-device Metal execution of fixed-length 3D Yee programs."""
 
+from dataclasses import replace
 from math import prod
 from time import perf_counter
 from typing import Any
@@ -297,6 +298,7 @@ class MetalStepper:
         *,
         scales: tuple | None = None,
         tape: _Defines | None = None,
+        sweep: str = "forward",
     ) -> None:
         _validate_state(program, state)
         self.program = program
@@ -312,7 +314,7 @@ class MetalStepper:
         layouts, size, profiles = _slabs(program, shape, defs)
         material = _materials(program, shape, defs, scales)
         if tape:
-            defs.update(tape)
+            defs.update(tape, TAPE_STOP=self._stop)
         self.session = session = Session(
             "".join(f"#define {k} {v}\n" for k, v in defs.items()), shape
         )
@@ -341,22 +343,24 @@ class MetalStepper:
         session.upload(material)
         sites: list[Shape] = []
         pre_e = _sources(session, program, self._stop, sites)
-        # Only an empty domain permits skipping. Freeze source bounds
-        # before the monitor taps expand the I/O box.
-        launch = ()
-        if (
-            sites
-            # Replayed chunks reuse curl slots. Every slot must be rewritten
-            # even if this earlier step is outside the wavefront.
-            and tape is None
-            and not self._completed
-            and not packed.view(np.uint32).any()
-            and not memory.view(np.uint32).any()
-        ):
-            launch = tuple(sites)
+        # Replay needs only field curls. DFT updates never feed the fields.
+        if sweep == "replay":
+            program = replace(program, monitors=())
+        # Replayed chunks reuse curl slots and must overwrite every slot.
+        launch = tuple(sites) if tape is None and not self._completed else ()
         self.dft, self.weights, self.points, self.samples = _monitors(
             session, program, state, sites
         )
+        if sweep == "reverse" and len(self.points):
+            # Inject DFT cotangents before H. Its +axis read needs a one-site
+            # halo on the low side of the monitor box at every local step.
+            observe = session.ops.pop()
+            if sites:
+                session.ops.insert(0, observe)
+                sites.append(tuple(max(0, int(i) - 1) for i in np.min(sites, axis=0)))
+                launch = tuple(sites)
+        if launch and (packed.view(np.uint32).any() or memory.view(np.uint32).any()):
+            launch = ()
         session.prepare(sites, pre_e, launch)
 
     def _clock_state(self) -> SimulationState:

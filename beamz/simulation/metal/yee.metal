@@ -121,25 +121,31 @@ kernel void electric(STATE TAPE_BUFFER, uint3 tid [[thread_position_in_grid]]) {
 // A tile owns fixed coordinates q = p + t in the moving grid. Every
 // cross-tile dependency belongs to a strictly earlier diagonal. Inactive
 // lanes at the physical walls still participate in both barriers.
-kernel void fused(STATE TAPE_BUFFER, device const uint4 *tiles [[buffer(13)]],
-    uint3 local [[thread_position_in_threadgroup]], uint3 group [[threadgroup_position_in_grid]]) {
-    uint4 tile = tiles[args.y+group.x];
+template<typename H, typename E>
+inline void wavefront(uint4 args, uint4 tile, uint3 local, H advance_h, E advance_e) {
     if (args.x < tile.w) return; // Uniform for all lanes in the group.
     uint3 q = tile.xyz + local*uint3(SITES_X,1,1);
     for (uint t=0; t<args.z; ++t) {
         #pragma clang loop unroll(full)
         for (uint j=0; j<SITES_X; ++j) {
             uint3 p = q - t + uint3(j,0,0);
-            if (all(p <= uint3(NX,NY,NZ))) update_magnetic(p, fields, psi, profiles);
+            if (all(p <= uint3(NX,NY,NZ))) advance_h(p, args.x+t);
         }
         threadgroup_barrier(mem_flags::mem_device);
         #pragma clang loop unroll(full)
         for (uint j=0; j<SITES_X; ++j) {
             uint3 p = q - t + uint3(j,0,0);
-            if (all(p <= uint3(NX,NY,NZ))) update_electric(p, fields, psi, profiles, material TAPE_ARGS(args.x+t));
+            if (all(p <= uint3(NX,NY,NZ))) advance_e(p, args.x+t);
         }
         threadgroup_barrier(mem_flags::mem_device);
     }
+}
+
+kernel void fused(STATE TAPE_BUFFER, device const uint4 *tiles [[buffer(13)]],
+    uint3 local [[thread_position_in_threadgroup]], uint3 group [[threadgroup_position_in_grid]]) {
+    wavefront(args, tiles[args.y+group.x], local,
+        [=](uint3 p, uint step) { update_magnetic(p, fields, psi, profiles); },
+        [=](uint3 p, uint step) { update_electric(p, fields, psi, profiles, material TAPE_ARGS(step)); });
 }
 
 // One thread owns all additive contributions at the same field address.
@@ -224,14 +230,18 @@ inline float2 difference(uint3 p, uint i, float3 center, device const packed_flo
 }
 
 #define REVERSE STATE, device float2 *scratch [[buffer(16)]]
-#define HISTORY profiles, (args.x&1) ? scratch : psi, (args.x&1) ? psi : scratch
+#define GRAD device const packed_float3 *tape [[buffer(14)]], \
+    device packed_float3 *gradient [[buffer(15)]]
+#define HISTORY profiles, (step&1) ? scratch : psi, (step&1) ? psi : scratch
+#define BAR_PARAMS uint3 p, uint step, device float *fields, device float2 *psi, \
+    device const float4 *profiles, device const float *material, device float2 *scratch
+#define BAR_ARGS fields, psi, profiles, material, scratch
 
-kernel void reverse_h(REVERSE, device const packed_float3 *tape [[buffer(14)]],
-    device packed_float3 *gradient [[buffer(15)]], uint3 p [[thread_position_in_grid]]) {
+inline void backward_h(BAR_PARAMS, device const packed_float3 *tape, device packed_float3 *gradient) {
     uint i = p.x + row*p.y + plane*p.z;
     device packed_float3 *e = (device packed_float3 *)fields;
     float3 bar = electric_bar(p,e+i);
-    uint slot = tape_slot(p,args.y-1-args.x);
+    uint slot = tape_slot(p,TAPE_STOP-1-step);
     if (slot != UINT_MAX) gradient[i] = packed_float3(gradient[i].xyz + bar*tape[slot].xyz);
     float3 v = bar*float3(material[i],material[i+volume],material[i+2*volume]);
     float2 x = difference<true,EX>(p,i,v,e,material,HISTORY);
@@ -241,7 +251,7 @@ kernel void reverse_h(REVERSE, device const packed_float3 *tape [[buffer(14)]],
     e[volume+i] = packed_float3(select(h, float3(0), bool3(MASK_HX,MASK_HY,MASK_HZ)));
 }
 
-kernel void reverse_e(REVERSE, uint3 p [[thread_position_in_grid]]) {
+inline void backward_e(BAR_PARAMS) {
     uint i = p.x + row*p.y + plane*p.z;
     device packed_float3 *e = (device packed_float3 *)fields, *h = e+volume;
     float3 v = -HM*h[i].xyz;
@@ -251,13 +261,28 @@ kernel void reverse_e(REVERSE, uint3 p [[thread_position_in_grid]]) {
     e[i] = packed_float3(electric_bar(p,e+i) + float3(y.y+z.x,z.y+x.x,x.y+y.x));
 }
 
+kernel void reverse_h(REVERSE, GRAD, uint3 tid [[thread_position_in_grid]]) {
+    backward_h(origin(args.y)+tid,args.x,BAR_ARGS,tape,gradient);
+}
+
+kernel void reverse_e(REVERSE, uint3 tid [[thread_position_in_grid]]) {
+    backward_e(origin(args.y)+tid,args.x,BAR_ARGS);
+}
+
+kernel void reverse_fused(REVERSE, GRAD, device const uint4 *tiles [[buffer(13)]],
+    uint3 local [[thread_position_in_threadgroup]], uint3 group [[threadgroup_position_in_grid]]) {
+    wavefront(args, tiles[args.y+group.x], local,
+        [=](uint3 p, uint step) { backward_h(p,step,BAR_ARGS,tape,gradient); },
+        [=](uint3 p, uint step) { backward_e(p,step,BAR_ARGS); });
+}
+
 // One thread per sampled field address, including overlapping monitors.
 kernel void reverse_dft(device float *fields [[buffer(0)]],
     device const uint4 *points [[buffer(7)]], device const float *omega [[buffer(9)]],
     device const float2 *dft [[buffer(10)]], device const uint2 *bands [[buffer(12)]],
     device const uint2 *groups [[buffer(17)]], device const uint2 *taps [[buffer(18)]],
     constant uint2 &args [[buffer(20)]], uint tid [[thread_position_in_grid]]) {
-    float time = T0 + float(args.y-args.x)*DT;
+    float time = T0 + float(TAPE_STOP-args.x)*DT;
     uint2 group = groups[tid];
     float v = fields[group.x];
     for (uint j = tid ? groups[tid-1].y : 0; j < group.y; ++j) {
