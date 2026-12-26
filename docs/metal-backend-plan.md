@@ -6,7 +6,7 @@
 
 ## Running BeamZ
 
-Install the Xcode Command Line Tools on macOS. The first Metal call compiles a small Objective-C bridge into a temporary directory. Metal compiles and caches the specialized shader pipelines in process. Select the backend explicitly.
+Install the Xcode Command Line Tools on macOS. The first Metal call compiles a small Objective-C bridge into a temporary directory. Metal compiles and caches the specialized shader pipelines in process. Use an explicit backend to reproduce a measurement.
 
 ```python
 results = sim.run(backend="metal")
@@ -15,7 +15,11 @@ segment = sim.advance(backend="metal", num_steps=100)
 continued = sim.advance(backend="metal", state=segment.state)
 ```
 
-The solver accepts uniform 3D grids, real FP32 fields, lossless nondispersive dielectrics with unit relative permeability, and CPML or PEC boundaries. It supports slab sources including the mode launch, and unwindowed mode and field DFT monitors that sample every step. Progress callbacks and fixed-length continuation are supported. Use JAX for adaptive termination, 2D, sharding, periodic boundaries, nonuniform spacing, time-domain recorders and unsupported materials. Automatic backend selection is unchanged.
+On Apple Silicon, `run` and `advance` with `backend="auto"` consider native Metal for single-device 3D CPU-JAX workloads of at least 175,000 cells and 64 steps. Automatic selection skips higher precision and hybrid workloads. Use `BEAMZ_METAL_AUTO=0` to opt out or `backend="jax"` to pin JAX. Check `results.execution_plan` for the selected backend, binding and schedule. Differentiable execution still requires an explicit Metal request.
+
+The native solver handles real FP32 fields, electric conductivity, uniform and graded spacing, CPML and PEC walls, mode and sparse sources, field recorders and adaptive termination. Set a frequency monitor's `interval`, `t_start` and `t_end` in the simulation's absolute clock, with times in seconds and interval in steps. `window="hann"` requires a finite end time. The default rectangular window preserves existing monitor behavior. Recording synchronizes at capture steps. Adaptive checks read fields at chunk boundaries.
+
+Explicit Metal uses a **hybrid forward path** for periodic and Bloch seams, dispersive and tensor media, and magnetic material updates. Metal takes the six spatial differences per phase. JAX handles ghost cells, CPML, material response, sources and observations. Two host callbacks per timestep can dominate the runtime. These cases are excluded from the native speed claims. Existing BeamZ restrictions on mode ports and dispersive automatic termination still apply. Use JAX for 2D and sharded execution.
 
 ## Inverse design
 
@@ -29,15 +33,46 @@ evaluate = jax.jit(jax.value_and_grad(design.make_objective_fn(objective)))
 value, gradient = evaluate(design.design_region.initial_parameters)
 ```
 
-For direct material optimization, use `solver = sim.differentiable(backend="metal")` and differentiate a scalar function of `solver(epsilon)`. Supply cell permittivities or a tuple on the three electric Yee supports. Keep sources, conductivity and the simulation clock fixed. Use JAX for higher derivatives, trainable source amplitudes or the spectral Maxwell adjoint.
+For direct material optimization, use `solver = sim.differentiable(backend="metal")` and differentiate a scalar function of `solver(epsilon)`. Supply cell permittivities or a tuple on the three electric Yee supports. Keep sources, conductivity and the simulation clock fixed. Metal gradients require uniform, lossless, scalar 3D media with fixed sources, CPML or PEC walls and frequency monitors. Use JAX for higher derivatives and trainable source amplitudes.
 
 JAX differentiates the design mapping and objective. Metal transposes the discrete field updates, CPML recurrences and DFT interpolation. A small design region can retain just the corrected electric curls on its staggered supports. Larger regions use field and CPML checkpoints and replay one chunk at a time. Set `checkpoint_interval` to control replay length, or use zero to retain every curl on small problems. The direct tape costs 12 bytes per padded site per timestep in its bounding box.
 
-With `checkpoint_interval=None`, Metal balances the chunks to avoid allocating a large replay buffer for a run with a short final chunk. The replay buffer holds one chunk of curls. For example, 129 steps on a 79 × 95 × 127 grid use chunks of 48, 48 and 33 steps. This needs 540 MiB for curls and two saved checkpoints. An explicit interval of 64 uses 720 MiB for curls and the same number of checkpoints. Concurrent pullbacks use separate buffers. Metal keeps at most one idle replay buffer for reuse, and macOS can reclaim its contents.
+With `checkpoint_interval=None`, Metal first tries a direct tape for a local design if it fits. Otherwise it balances replay chunks and searches smaller memory footprints when needed. Inspect `design.execution_plan` or `solver.execution_plan` for the tape strategy, checkpoint interval, estimated peak bytes, tape and checkpoint bytes, and budget. The default budget is 75% of Metal's recommended working set. Override it with `BEAMZ_METAL_MEMORY_MB` in MiB. Estimates cover major solver arrays and exclude the application's other allocations, compiler caches and allocator overhead. They are planning estimates, not measured process memory.
+
+The replay buffer holds one chunk of curls. For example, 129 steps on a 79 × 95 × 127 grid use chunks of 48, 48 and 33 steps. This needs 540 MiB for curls and two saved checkpoints. An explicit interval of 64 uses 720 MiB for curls and the same number of checkpoints. Concurrent pullbacks use separate buffers. Metal keeps at most one idle replay buffer for reuse, and macOS can reclaim its contents.
 
 On CPU, JAX's `buffer_callback` lets Metal write packed checkpoints directly into JAX output buffers. Other JAX backends and releases without buffer callbacks use `pure_callback`. A pullback leaves the checkpoints unchanged. While Metal reads the current chunk of curls, a CPU worker restores the next checkpoint into separate replay fields and CPML memory. The next replay waits for both operations before overwriting the curls. Replay and reverse share read-only material coefficients and CPML profiles.
 
 For material gradients starting from zero fields and CPML memory, the fused reverse sweep can skip tiles that the source could not yet have reached. Nonzero initial fields, nonzero CPML memory and requested initial-state derivatives disable this source bound. Only monitors that contribute to the objective inject reverse signals. When all terminal field and CPML derivatives are zero, fused replay also skips work that cannot reach an active monitor in the remaining time. On short checkpointed runs with both bounds, the kernels also skip individual sites within a tile. Longer runs use tile bounds alone. Use `BEAMZ_METAL_SCHEDULE=dense` to run every tile as a control.
+
+### Spectral gradients and optimizer benchmarks
+
+For a decayed pulse and full-run rectangular DFT monitors sampled every step, select `backend="metal", gradient_backend="adjoint"`. Use `jax.value_and_grad` without an outer `jit`. Metal stores electric spectra on the design supports and runs two real quadrature sweeps per complex adjoint source. JAX groups frequencies, projects modes and computes the material pullback. No time history is retained. The plan reports `dft_bytes` for one set of design spectra. The number of stored complex values scales with frequency count and design volume.
+
+The spectral method checks the final field norm relative to the peak sampled every 64 steps and at the final step. Sampling can underestimate the peak and reject a borderline result. Inspect `design.gradient_diagnostics` for decay ratios and solve counts. For an unfinished pulse, a resonance that has yet to decay, or a time window, use exact autodiff.
+
+Run the following commands from the repository root. The benchmark reports setup, first iteration, median warm iteration, objective trajectory and gradient norms as JSON lines.
+
+```bash
+python -m tests.performance.benchmark_metal_design --backend jax
+python -m tests.performance.benchmark_metal_design --backend metal
+python -m tests.performance.benchmark_metal_design --gradient adjoint --run-fs 1000
+```
+
+On an Apple M4 with 24 GB, each 40 × 40 × 16 case used CPML, a mode source, modal readout and four Adam updates. The table shows seconds per warm iteration, including the objective, gradient and optimizer update. Exact autodiff used 2,624 timesteps, a 64-step JAX checkpoint interval and automatic Metal planning. The last column uses a longer 5,246-step window to exercise spectral decay checks.
+
+| Design | JAX CPU exact | Metal exact | Metal spectral, longer run |
+| --- | ---: | ---: | ---: |
+| Bend | 2.620 | 0.176 | 0.979 |
+| Splitter | 3.940 | 0.252 | 0.671 |
+| Two-frequency demultiplexer | 3.375 | 0.237 | 0.952 |
+| Volumetric splitter | 3.031 | 0.185 | 0.595 |
+
+The maximum absolute objective difference between the exact runs was 8.95 × 10⁻⁸. On the longer demultiplexer run the first Metal spectral gradient differed from the exact Metal gradient by 5.79 × 10⁻⁵ in relative L2 norm on both schedules. These small fixtures exercise optimizer integration. They do not predict performance on a fabrication-scale device.
+
+The optional Metal hardware workflow runs the parity suite and archives both sets of Metal timings on Mondays or by manual dispatch. It requires a trusted default-branch runner with the `self-hosted`, `macOS`, `ARM64` and `metal` labels, Xcode Command Line Tools, Rust and the repository variable `BEAMZ_METAL_RUNNER=enabled`. It never runs pull request code.
+
+### Measuring throughput
 
 Effective reverse GCUPS counts all physical cells, including skipped tiles, once per timestep. To time a complete pullback, synchronize the forward `jax.vjp` result before starting the timer and call `jax.block_until_ready` on the returned gradients. This includes transfers, checkpoint replay and JAX work in addition to the native reverse sweep.
 

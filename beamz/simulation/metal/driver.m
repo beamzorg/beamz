@@ -15,6 +15,13 @@ static void failure(char *error, NSString *message) {
     snprintf(error, 4096, "%s", message.UTF8String ?: "Metal operation failed");
 }
 
+uint64_t bz_working_set(void) {
+    @autoreleasepool {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        return device.recommendedMaxWorkingSetSize;
+    }
+}
+
 void *bz_compile(const char *source, char *error) {
     @autoreleasepool {
         BZMetalSolver *solver = [BZMetalSolver new];
@@ -33,6 +40,8 @@ void *bz_compile(const char *source, char *error) {
         }
         NSMutableArray *pipelines = [NSMutableArray array];
         NSArray *names = @[@"magnetic", @"electric", @"inject", @"observe", @"fused"];
+        if ([library.functionNames containsObject:@"difference"])
+            names = @[@"difference"];
         if ([library.functionNames containsObject:@"reverse_h"])
             names = [names arrayByAddingObjectsFromArray:@[@"reverse_h", @"reverse_e", @"reverse_dft", @"reverse_fused"]];
         for (NSString *name in names) {

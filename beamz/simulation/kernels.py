@@ -315,6 +315,7 @@ def _yee_curls(
     cpml_terms=None,
     psi=(),
     permeable=False,
+    metal=False,
 ):
     """Unroll the static stencil and advance each packed memory exactly once."""
     magnetic = terms[0].target[0] == "H"
@@ -341,13 +342,32 @@ def _yee_curls(
         and not cpml
         and not permeable
     )
+    if metal:
+        from .metal.hybrid import differences
+
+        raw = differences(terms, sources)
     curls = {}
     next_psi = []
     for index, (term, field) in enumerate(zip(terms, sources, strict=True)):
         target = term.target
-        value = _derivative(
-            term, field, None if scale_after_curl else resolution, metrics, permeable
-        )
+        if metal:
+            value = raw[index]
+            if metrics is not None:
+                prefix = "e_to_h_" if magnetic else "h_to_e_"
+                scale = jnp.asarray(getattr(metrics, prefix + term.direction))
+                value = value * scale.reshape(
+                    (-1,) + (1,) * (field.ndim - term.axis - 1)
+                )
+            elif not scale_after_curl:
+                value = value / resolution
+        else:
+            value = _derivative(
+                term,
+                field,
+                None if scale_after_curl else resolution,
+                metrics,
+                permeable,
+            )
         if target_shapes is not None and is_3d:
             value = fit_array_to_shape(value, target_shapes[target])
         if cpml_terms is not None:
@@ -607,7 +627,7 @@ def replace_phase(state, phase, fields, psi):
     )
 
 
-def _phase_update(ctx: CompiledStepContext, phase: Literal["H", "E"]):
+def _phase_update(ctx: CompiledStepContext, phase: Literal["H", "E"], *, metal=False):
     """Specialize a phase before tracing; only array operations enter the scan."""
     magnetic = phase == "H"
     is_3d = ctx.is_3d
@@ -643,6 +663,7 @@ def _phase_update(ctx: CompiledStepContext, phase: Literal["H", "E"]):
             cpml_terms=getattr(boundary.cpml, prefix + "_terms") if cpml else None,
             psi=getattr(state, memory) if cpml else (),
             permeable=permeable,
+            metal=metal,
         )
         if not magnetic and len(targets) > 1 and coeffs.e_inverse_offdiagonal.size:
 
@@ -709,6 +730,12 @@ def _phase_update(ctx: CompiledStepContext, phase: Literal["H", "E"]):
 def select_update_kernel(ctx: CompiledStepContext) -> StepUpdateKernel:
     """Select the static update-kernel variant before JAX tracing."""
 
+    if ctx.config.backend == "metal":
+        return StepUpdateKernel(
+            "metal",
+            _phase_update(ctx, "H", metal=True),
+            _phase_update(ctx, "E", metal=True),
+        )
     if ctx.config.backend != "jax":
         if not ctx.is_3d:
             raise ValueError(

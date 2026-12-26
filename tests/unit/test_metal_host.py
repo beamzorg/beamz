@@ -24,6 +24,7 @@ def metal_library(monkeypatch):
         return handle
 
     library = SimpleNamespace(
+        bz_working_set=lambda: 16 << 30,
         bz_compile=lambda source, error: 1,
         bz_release=lambda handle: buffers.pop(handle, None),
         bz_alloc=allocate,
@@ -191,3 +192,150 @@ def test_metal_topology_records_only_the_design_and_yee_halo(metal_library):
     # One forward and one reverse pass share the same 4 x 8 x 6 cell footprint.
     size = design.simulation.num_steps * 5 * 9 * 7 * 3 * 4
     assert sizes == [size, size]
+
+
+def test_metal_memory_policy(monkeypatch, metal_library):
+    from beamz.simulation.metal.planning import memory_budget, tape_plan
+
+    assert memory_budget() == 12 << 30
+    monkeypatch.setenv("BEAMZ_METAL_MEMORY_MB", "1")
+    assert memory_budget() == 1 << 20
+    monkeypatch.setenv("BEAMZ_METAL_MEMORY_MB", "0")
+    with pytest.raises(ValueError, match="positive"):
+        memory_budget()
+
+    def choose(budget, automatic=True):
+        return tape_plan(
+            100, 100, 0, 100, 1, automatic=automatic, local=True, budget=budget
+        )
+
+    assert choose(300000)["material_tape"] == "electric_curl"
+    plan = choose(50000)
+    assert plan["material_tape"] == "replay"
+    assert plan["estimated_peak_bytes"] <= 50000
+    assert plan["checkpoint_bytes"] == ((100 - 1) // plan["checkpoint_interval"]) * 2400
+    with pytest.raises(MemoryError, match="budget"):
+        choose(20000)
+    with pytest.raises(ValueError, match="32-bit"):
+        tape_plan(
+            2, 1 << 30, 0, 1 << 30, 0, automatic=False, local=False, budget=1 << 40
+        )
+    with pytest.raises(ValueError, match="checkpoint_interval"):
+        tape_plan(
+            100, 1 << 23, 0, 1 << 23, 0, automatic=False, local=False, budget=1 << 40
+        )
+
+
+def test_native_auto_selection(monkeypatch, metal_library):
+    from beamz import Periodic
+    from beamz.simulation import execute
+
+    sim = build_simulation((47, 63, 79), 65, pml=8)
+    monkeypatch.setattr(execute, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(execute, "platform", SimpleNamespace(machine=lambda: "arm64"))
+    monkeypatch.setattr(jax, "default_backend", lambda: "cpu")
+    monkeypatch.delenv("BEAMZ_METAL_AUTO", raising=False)
+    with (
+        jax.experimental.enable_x64(False)
+        if hasattr(jax.experimental, "enable_x64")
+        else jax.enable_x64(False)
+    ):
+        assert execute._prefer_metal(sim, 65, None)
+        assert not execute._prefer_metal(sim, 2, None)
+        assert not execute._prefer_metal(
+            sim.updated_copy(boundaries=(Periodic(),)), 65, None
+        )
+        monkeypatch.setenv("BEAMZ_METAL_AUTO", "0")
+        assert not execute._prefer_metal(sim, 65, None)
+
+
+def test_metal_spectral_dispatch(metal_library):
+    from tests.topology_3d_case import make_3d_design
+
+    library, _ = metal_library
+    calls = []
+
+    def submit(pipeline, handles, count, ops, nops, depth, first, n, error):
+        words = np.ctypeslib.as_array((ct.c_uint32 * (9 * nops)).from_address(ops))
+        calls.append(set(words.reshape(-1, 9)[:, 0]))
+        return 0
+
+    library.bz_run = submit
+    design = make_3d_design(backend="adjoint", run_time=100e-15).updated_copy(
+        backend="metal"
+    )
+    problem = design._problem
+    adj = problem._spectral_adjoint
+    density = design._density(design.design_region.initial_parameters)
+    _, spectra, ratio = adj._forward(density, 1.0)
+    assert ratio == 0 and design.execution_plan["checkpoint_bytes"] == 0
+    assert design.execution_plan["dft_bytes"] == sum(s.nbytes for s in spectra)
+    backward = adj._adjoint_run(
+        problem._coefficients(density, 1.0),
+        np.ones(adj.size, np.complex64),
+        adj.frequencies,
+    )
+    assert backward[1] == 0 and backward[2] == design.simulation.num_steps
+    assert calls[0] == {0, 1, 2, 3} and calls[-1] == {2, 3, 5, 6}
+
+
+def test_metal_recorder_clock_and_windows(metal_library):
+    import beamz as bz
+    from tests.hardware.test_cuda_native_effects import _scene
+
+    library, _ = metal_library
+    calls = []
+
+    def submit(pipeline, handles, count, ops, nops, depth, first, n, error):
+        calls.append((first, n))
+        return 0
+
+    library.bz_run = submit
+    sim = _scene(40)
+    with pytest.raises(ValueError, match="finite"):
+        sim.monitors[-1].updated_copy(window="hann")
+    with pytest.raises(ValueError, match="t_start"):
+        sim.monitors[-1].updated_copy(t_start=1.0, t_end=0.5)
+    monitor = sim.monitors[-1].updated_copy(interval=2, window="hann", t_end=4e-15)
+    sim = sim.updated_copy(monitors=(*sim.monitors[:-1], monitor))
+    first = sim.advance(backend="metal", num_steps=18, performance=False).state
+    np.testing.assert_array_equal(first.recorded_counts, [1, 2])
+    last = sim.advance(backend="metal", state=first, performance=False).state
+    np.testing.assert_array_equal(last.recorded_counts, [2, 4])
+    assert calls == [(0, 9), (9, 8), (17, 1), (18, 9), (27, 7), (34, 2), (36, 4)]
+    policy = bz.AutoTermination(chunk_steps=18, max_wall_time=1e-12)
+    stopped = sim.run(backend="metal", termination=policy, performance=False)
+    assert stopped.termination.steps == 18
+
+
+def test_hybrid_dispatch(metal_library):
+    from beamz import Periodic
+    from tests.hardware.test_cuda_native_effects import _scene
+
+    library, buffers = metal_library
+    calls = []
+
+    def submit(pipeline, handles, count, ops, nops, depth, first, n, error):
+        assert nops == 6 and count == 3
+        metadata = np.frombuffer(buffers[handles[2]], np.uint32).reshape(-1, 4)
+        src = np.frombuffer(buffers[handles[0]], np.float32)
+        dest = np.frombuffer(buffers[handles[1]], np.float32)
+        commands = np.ctypeslib.as_array(
+            (ct.c_uint32 * (9 * nops)).from_address(ops)
+        ).reshape(-1, 9)
+        for (_, size, *_), (base, stride, width, _) in zip(
+            commands, metadata, strict=True
+        ):
+            i = np.arange(size)
+            j = base + i + i // width * stride
+            dest[base + i] = src[j + stride] - src[j]
+        calls.append(n)
+        return 0
+
+    library.bz_run = submit
+    sim = _scene(4).updated_copy(boundaries=(Periodic(),), monitors=())
+    actual = sim.advance(backend="metal", performance=False)
+    assert calls == [1] * 8
+    assert actual.results.execution_plan["binding"] == "hybrid"
+    expected = sim.advance(backend="jax", performance=False)
+    np.testing.assert_allclose(actual.state.ez, expected.state.ez, atol=1e-9)

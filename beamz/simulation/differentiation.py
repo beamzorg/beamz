@@ -192,7 +192,9 @@ def _build_differentiable_scan(program: CompiledProgram, checkpoint_interval):
     if cfg.backend == "metal":
         from .metal.adjoint import build_metal_scan
 
-        return build_metal_scan(program, interval)
+        return build_metal_scan(
+            program, interval, automatic=checkpoint_interval is None
+        )
     layout = program.sharding.layout
     distributed = layout.enabled
     native = cfg.backend != "jax" and not distributed

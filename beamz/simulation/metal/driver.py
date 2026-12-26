@@ -51,6 +51,7 @@ def driver() -> ct.CDLL:
                 f"Metal requires Xcode Command Line Tools: {result.stderr}"
             )
         lib = ct.CDLL(str(path))
+    lib.bz_working_set.restype = ct.c_uint64
     lib.bz_compile.argtypes = [ct.c_char_p, ct.c_char_p]
     lib.bz_compile.restype = P
     lib.bz_release.argtypes = [P]

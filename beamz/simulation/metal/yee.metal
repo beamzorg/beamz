@@ -1,6 +1,20 @@
 // Specialization constants are supplied by the compiled BeamZ program.
 #include <metal_stdlib>
 using namespace metal;
+#ifdef HYBRID_CURL
+kernel void difference(device const float *src [[buffer(0)]], device float *out [[buffer(1)]],
+    device const uint4 *metadata [[buffer(2)]], constant uint2 &args [[buffer(20)]],
+    uint i [[thread_position_in_grid]]) {
+    uint4 m = metadata[args.y];
+    uint j = m.x + i + (i / m.z)*m.y;
+    out[m.x+i] = src[j+m.y] - src[j];
+}
+#else
+#ifdef INVHX
+#define METRIC(key, pos) profiles[INV##key + pos].x
+#else
+#define METRIC(key, pos) INV
+#endif
 constant uint row = NX+1, plane = row*(NY+1), volume = plane*(NZ+1);
 
 // Each derivative axis owns two transverse memories. Its low and high
@@ -48,9 +62,9 @@ inline void update_magnetic(uint3 p, device float *fields, device float2 *psi,
     uint i = p.x + row*p.y + plane*p.z;
     device packed_float3 *e = (device packed_float3 *)fields + i, *h = e + volume;
     float3 src = *e;
-    float2 x = (e[p.x < NX ? 1 : 0].yz - src.yz)*INV;
-    float2 y = (e[p.y < NY ? row : 0].zx - src.zx)*INV;
-    float2 z = (e[p.z < NZ ? plane : 0].xy - src.xy)*INV;
+    float2 x = (e[p.x < NX ? 1 : 0].yz - src.yz)*METRIC(HX,p.x);
+    float2 y = (e[p.y < NY ? row : 0].zx - src.zx)*METRIC(HY,p.y);
+    float2 z = (e[p.z < NZ ? plane : 0].xy - src.xy)*METRIC(HZ,p.z);
     x = correct<HX>(x,p,psi,profiles);
     y = correct<HY>(y,p,psi,profiles);
     z = correct<HZ>(z,p,psi,profiles);
@@ -124,9 +138,9 @@ inline void update_electric(uint3 p, device float *fields, device float2 *psi,
     float2 px = h[previous<1,NX,PEC_X>(p.x)].yz;
     float2 py = h[previous<row,NY,PEC_Y>(p.y)].zx;
     float2 pz = h[previous<plane,NZ,PEC_Z>(p.z)].xy;
-    float2 x = wall<NX,PEC_X>(src.yz-px,src.yz,px,p.x)*INV;
-    float2 y = wall<NY,PEC_Y>(src.zx-py,src.zx,py,p.y)*INV;
-    float2 z = wall<NZ,PEC_Z>(src.xy-pz,src.xy,pz,p.z)*INV;
+    float2 x = wall<NX,PEC_X>(src.yz-px,src.yz,px,p.x)*METRIC(EX,p.x);
+    float2 y = wall<NY,PEC_Y>(src.zx-py,src.zx,py,p.y)*METRIC(EY,p.y);
+    float2 z = wall<NZ,PEC_Z>(src.xy-pz,src.xy,pz,p.z)*METRIC(EZ,p.z);
     x = correct<EX>(x,p,psi,profiles);
     y = correct<EY>(y,p,psi,profiles);
     z = correct<EZ>(z,p,psi,profiles);
@@ -136,7 +150,12 @@ inline void update_electric(uint3 p, device float *fields, device float2 *psi,
     uint slot = tape_slot(p, step);
     if (slot != UINT_MAX) tape[slot] = packed_float3(curl);
 #endif
+#ifdef LOSSY
+    float3 loss = scales(p,material + 3*MATERIAL_SIZE);
+    float3 next = ((1.f-loss)*e->xyz + scale*curl)/(1.f+loss);
+#else
     float3 next = e->xyz + scale*curl;
+#endif
     *e = packed_float3(select(next, float3(0), bool3(MASK_EX,MASK_EY,MASK_EZ)));
 }
 
@@ -237,6 +256,18 @@ kernel void inject(device float *fields [[buffer(0)]], device const uint4 *group
     fields[g.x] = v;
 }
 
+#ifdef WINDOWS
+inline float2 sample_weight(device const float *omega,uint j,uint step,float time) {
+    if (j>=WINDOWS) return 1.f; // spectral design sites have no monitor window
+    device const float *w = omega + WINDOWS + 5*j;
+    if (time<w[0] || time>w[1] || step%uint(w[2])) return 0.f;
+    float gain = 1.f;
+    if (w[3] && isfinite(w[1]) && w[1]>w[0])
+        gain=0.5f-0.5f*cos(2.f*M_PI_F*(time-w[0])/(w[1]-w[0]));
+    return float2(gain, gain*w[4]);
+}
+#endif
+
 kernel void observe(device const float *fields [[buffer(0)]],
     device const uint4 *points [[buffer(7)]], device const uint2 *samples [[buffer(8)]],
     device const float *omega [[buffer(9)]], device float2 *dft [[buffer(10)]],
@@ -251,14 +282,23 @@ kernel void observe(device const float *fields [[buffer(0)]],
     }
     float time = T0 + float(args.x+1)*DT;
     uint2 band = bands[tid];
+#ifdef WINDOWS
+    v *= sample_weight(omega,point.w,args.x,time).y;
+#endif
     for(uint f=0; f<band.x; ++f) {
         float theta = omega[point.w+f]*time;
         dft[point.z+band.y*f] += v*float2(cos(theta),sin(theta));
     }
-    for (uint j=tid; j<args.y; j+=count) weights[j] += 1.f;
+    for (uint j=tid; j<args.y; j+=count) {
+#ifdef WINDOWS
+        weights[j] += sample_weight(omega,j,args.x,time).x;
+#else
+        weights[j] += 1.f;
+#endif
+    }
 }
 
-#ifdef TAPE_STEPS
+#if defined(TAPE_STEPS) || defined(SPECTRAL)
 
 // Transpose one CPML recurrence at the derivative site, before differencing.
 // Adjacent cells read the same old memory. Only the owner writes the new one.
@@ -322,6 +362,7 @@ inline void backward_h(BAR_PARAMS, device const packed_float3 *tape, device pack
     uint i = p.x + row*p.y + plane*p.z;
     device packed_float3 *e = (device packed_float3 *)fields;
     float3 bar = electric_bar(p,e+i);
+#ifdef TAPE_STEPS
     uint slot = tape_slot(p,TAPE_STOP-1-step);
 #if defined(SOURCE_MIN) && TAPE_STEPS < REVERSE_STEPS
     // A skipped replay tile can leave a later chunk's curl in this slot.
@@ -337,6 +378,7 @@ inline void backward_h(BAR_PARAMS, device const packed_float3 *tape, device pack
     // stale or discarded tape slot for a zero cotangent.
     if (slot != UINT_MAX && any(bar != 0.f))
         gradient[k] = packed_float3(gradient[k].xyz + bar*tape[slot].xyz);
+#endif
     float3 v = bar*scales(p,material);
     float2 x = difference<true,EX>(p,i,v,e,material,HISTORY);
     float2 y = difference<true,EY>(p,i,v,e,material,HISTORY);
@@ -389,8 +431,13 @@ kernel void reverse_dft(device float *fields [[buffer(0)]],
             float theta = omega[point.w+f]*time;
             sum += dot(dft[point.z+band.y*f],float2(cos(theta),sin(theta)));
         }
+#ifdef WINDOWS
+        sum *= sample_weight(omega,point.w,TAPE_STOP-1-args.x,time).y;
+#endif
         v += sum*as_type<float>(tap.y);
     }
     fields[group.x] = v;
 }
+#endif
+
 #endif

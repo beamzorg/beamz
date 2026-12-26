@@ -178,7 +178,7 @@ def _spec(values):
     return jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), values)
 
 
-def build_metal_scan(program, interval, mask=None):
+def build_metal_scan(program, interval, mask=None, *, automatic=False, spectral=False):
     """Retain local curls for topology, or replay bounded chunks for full grids."""
     cfg = program.config
     shape = tuple(n + 1 for n in program.grid.permittivity.shape)
@@ -189,16 +189,44 @@ def build_metal_scan(program, interval, mask=None):
     gradient_shape = tuple(s.stop - s.start for s in region) or shape
     reach = _source_bounds(program)
     steps = cfg.num_steps
-    # Use a direct tape if smaller than the full field checkpoints alone.
-    direct = (
-        mask is not None
-        and prod(size) * interval <= 2 * prod(shape)
-        and 12 * steps * prod(size) < 2**32
-    )
-    replay = 0 < interval < steps and not direct
-    stride = interval if replay else steps
-    if 12 * stride * prod(size) >= 2**32:
-        raise ValueError("Metal curl tape too large, use a smaller checkpoint_interval")
+    from .planning import memory_budget, tape_plan
+
+    _, slots, _ = _slabs(program, shape, {})
+    from .hybrid import requires_hybrid
+
+    if (
+        cfg.metric_kind != "isotropic_uniform"
+        or requires_hybrid(program)
+        or any(
+            np.any(getattr(program.coefficients, "e_conductivity_" + axis))
+            for axis in "xyz"
+        )
+    ):
+        raise ValueError(
+            "Metal differentiation requires lossless scalar uniform 3D without periodic or dispersive media"
+        )
+    if spectral:
+        plan = dict(
+            material_tape="spectral_dft",
+            checkpoint_interval=None,
+            tape_bytes=0,
+            checkpoint_bytes=0,
+            memory_budget_bytes=memory_budget(),
+            estimated_peak_bytes=96 * prod(shape) + 24 * slots,
+        )
+    else:
+        plan = tape_plan(
+            steps,
+            prod(shape),
+            slots,
+            prod(size),
+            interval,
+            automatic=automatic,
+            local=mask is not None,
+            budget=memory_budget(),
+        )
+    replay = plan["material_tape"] == "replay"
+    stride = cast(int, plan["checkpoint_interval"]) if replay else steps
     checkpoints = range(stride, steps, stride)
     tape_shape = (stride, *size, 3)
     tape: _Defines = dict(
@@ -209,7 +237,6 @@ def build_metal_scan(program, interval, mask=None):
     )
     if replay:
         # Store contiguous packed snapshots to avoid a gather per Yee component.
-        _, slots, _ = _slabs(program, shape, {})
         history_shape = (len(checkpoints), 6 * prod(shape) + 2 * slots)
     else:
         history_shape = tape_shape
@@ -373,15 +400,14 @@ def build_metal_scan(program, interval, mask=None):
             scale * jnp.reciprocal(getattr(coefficients, "e_permittivity_" + a)[region])
             for a in "xyz"
         )
-        return solve(state, scales)
+        return apply(state, scales, False)[0] if spectral else solve(state, scales)
 
     return jax.jit(run), MappingProxyType(
         dict(
             backend="metal",
             metric=cfg.metric_kind,
             forward="metal",
-            reverse="metal_vjp",
-            checkpoint_interval=interval,
-            material_tape="replay" if replay else "electric_curl",
+            reverse="metal_spectral" if spectral else "metal_vjp",
+            **plan,
         )
     )
