@@ -113,6 +113,7 @@ endif()
 add_library(beamz_cuda_native OBJECT
   src/bindings/native_launch.cc src/runtime/native_deep.cc src/temporal/host/native_moving.cc
   src/runtime/native_runtime.cu src/temporal/native_moving_kernel.cu
+  src/temporal/stencils/packed/sweep.cu src/temporal/stencils/packed/plan.cc
   src/ordinary/compiled_ordinary.cu src/temporal/compiled_temporal_dft.cu src/physics/compiled_electric_coefficients.cu)
 add_dependencies(beamz_cuda_native beamz_cuda_physics)
 target_include_directories(beamz_cuda_native PRIVATE ${BEAMZ_CUDA_INCLUDE_DIRS} ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})

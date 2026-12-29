@@ -6,8 +6,47 @@ import pytest
 from beamz import ModeSpec
 from beamz._cache_tokens import cache_token
 from beamz.design.grid import RectilinearGrid
-from beamz.devices._placement import snap_mode_source_region_grid
+from beamz.devices._placement import (
+    snap_mode_source_region,
+    snap_mode_source_region_grid,
+)
 from beamz.devices.modes.plane import _local_mode_plane_spec
+
+
+@pytest.mark.parametrize("axis", "xyz")
+@pytest.mark.parametrize("translate", [False, True])
+def test_identical_uniform_ports_have_identical_local_coordinates(axis, translate):
+    h = 40e-9
+
+    def local(index):
+        transverse = index if translate else 32
+        center = tuple((index + 0.5 if a == axis else transverse) * h for a in "xyz")
+        region = snap_mode_source_region(
+            center=center,
+            width=24 * h,
+            height=16 * h,
+            axis=axis,
+            direction_sign=1,
+            is_3d=True,
+            grid_shape=(128,) * 3,
+            resolution=h,
+        )
+        return _local_mode_plane_spec(
+            axis=axis,
+            grid_shape=(128,) * 3,
+            center=center,
+            width=24 * h,
+            height=16 * h,
+            plane_index=region.plane_index,
+            offset_index=region.companion_index,
+            resolution=h,
+            snapped_region=region,
+        )
+
+    near, far = (local(44), local(100)) if translate else (local(13), local(95))
+    assert near.axis_origins[axis] != far.axis_origins[axis]
+    assert near.center == far.center
+    assert near.center["xyz".index(axis)] == (near.plane_index + 0.5) * h
 
 
 @pytest.mark.parametrize("value", [-1, (0, -1)])

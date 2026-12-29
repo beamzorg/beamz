@@ -115,6 +115,10 @@ class _CudaOptions:
     memory_policy: str
     budget: int
     overrides: tuple[tuple[str, str], ...]
+    packed: bool | None = None
+    mirror: bool = True
+    skip_empty: bool = True
+    monitor_cone: bool = True
 
     @classmethod
     def from_env(cls, *, sharded=False):
@@ -123,6 +127,9 @@ class _CudaOptions:
         budget = int(os.getenv("BEAMZ_CUDA_MEMORY_BUDGET_BYTES", "0"))
         if budget < 0:
             raise ValueError("CUDA memory budget must be nonnegative")
+        packed = os.getenv("BEAMZ_CUDA_PACKED", "auto").strip().lower()
+        if packed not in {"auto", "0", "1"}:
+            raise ValueError("BEAMZ_CUDA_PACKED must be auto, 0, or 1")
         return cls(
             cuda_flags_from_env(),
             cuda_graph_cache_capacity_from_env(),
@@ -130,6 +137,10 @@ class _CudaOptions:
             cuda_memory_policy_from_env(),
             budget,
             _cuda_legacy_schedule_options(),
+            None if packed == "auto" else packed == "1",
+            _env_enabled("BEAMZ_CUDA_MIRROR", default=True),
+            _env_enabled("BEAMZ_CUDA_SPARSE", default=True),
+            _env_enabled("BEAMZ_CUDA_MONITOR_CONE", default=True),
         )
 
     @property

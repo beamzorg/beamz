@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import cast
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from numpy import typing as npt
@@ -116,8 +117,8 @@ def sample_source_waveforms(
         else:
             quadrature = evaluate(analytic_signal_quadrature(source))
     return (
-        jnp.asarray(np.asarray(signal, dtype=np.float64).reshape(-1)),
-        jnp.asarray(np.asarray(quadrature, dtype=np.float64).reshape(-1)),
+        jax.device_put(np.asarray(signal, dtype=np.float64).reshape(-1)),
+        jax.device_put(np.asarray(quadrature, dtype=np.float64).reshape(-1)),
     )
 
 

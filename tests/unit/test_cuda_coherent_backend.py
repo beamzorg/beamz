@@ -881,7 +881,7 @@ def test_alias_budget_requires_explicit_module_capability_and_preserves_mutable_
     assert before.payload_bytes - after.payload_bytes == 2 * palette.nbytes
 
 
-@pytest.mark.parametrize("memory_budget", [0, 128 << 20])
+@pytest.mark.parametrize("memory_budget", [0, 128 << 20, lambda: 128 << 20])
 def test_small_budget_rejects_before_coefficient_preparation(
     monkeypatch, memory_budget
 ):
@@ -936,6 +936,38 @@ def test_unsupported_scene_declines_before_native_reserve_guard(
     monkeypatch.setenv("BEAMZ_CUDA_MEMORY_BUDGET_BYTES", str(budget))
     with pytest.raises(_Unsupported, match="capability before native reserve"):
         runtime._Session(SimpleNamespace(num_steps=33), native)
+
+
+def test_context_setup_checks_current_free_memory_after_cpu_work():
+    from beamz.simulation.backend import CudaBackendUnavailable
+    from beamz.simulation.cuda.engine._runtime import _device_uuid, _preparation_budget
+
+    calls = []
+
+    def begin():
+        calls.append("start")
+
+        def finish():
+            calls.append("ready")
+            return {"total_memory_bytes": 24 << 30, "free_memory_bytes": free}
+
+        return finish
+
+    free = 12 << 30
+    native = SimpleNamespace(device_uuid=lambda: "gpu", begin_device_setup=begin)
+    assert _device_uuid(native) == "gpu"
+    budget = _preparation_budget(native, 10 << 30)
+    assert calls == ["start"]
+    free = 8 << 30
+    assert budget() == free
+    assert calls == ["start", "ready"]
+
+    def failed():
+        raise RuntimeError("context unavailable")
+
+    native.begin_device_setup = lambda: failed
+    with pytest.raises(CudaBackendUnavailable, match="context unavailable"):
+        _preparation_budget(native, 0)()
 
 
 @pytest.mark.parametrize("failure", ["capability", "runtime", "physics"])

@@ -12,6 +12,7 @@ from beamz.const import LIGHT_SPEED as _C0
 from beamz.const import MU_0 as _MU0
 from beamz.lattice import _FIELD_COMPONENTS
 
+from ._ordering import MIN_REORDER_SIZE
 from .fields import _dominant_phase, _modal_power
 
 _E_COMPONENTS, _H_COMPONENTS = _FIELD_COMPONENTS[:3], _FIELD_COMPONENTS[3:]
@@ -92,7 +93,7 @@ def refine_x_mode_at_fixed_beta(
         curl_e, curl_h = base_e + delta * e_beta, base_h + delta * h_beta
         eig = None
         # The reduced transverse system must reach the factorization reuse threshold.
-        if seed.size - longitudinal_size >= 16384:
+        if seed.size - longitudinal_size >= MIN_REORDER_SIZE:
             eig = _transverse_eigenpairs(
                 sparse,
                 spla,
@@ -128,9 +129,7 @@ def refine_x_mode_at_fixed_beta(
         value = values[selected]
         if _prior_factor:
             gaps = np.abs(np.delete(values, selected) - value)
-            if not gaps.size or gaps.min() <= max(
-                1e-6 * target, 16 * abs(value - target)
-            ):
+            if gaps.size and gaps.min() <= max(1e-6 * target, 16 * abs(value - target)):
                 _prior_factor.clear()
         electric = np.asarray(vectors[:, selected], dtype=np.complex128)
         phase = np.vdot(seed, electric)
@@ -270,7 +269,7 @@ def _track_corrected_mode(operator, mass, target, seed, factor):
         return None
     reference = seed / seed_norm
     vector = reference
-    for _ in range(5):
+    for _ in range(10):
         applied = operator @ vector
         weighted = mass @ vector
         value = np.vdot(vector, applied) / np.vdot(vector, weighted)
@@ -372,6 +371,9 @@ def _converged_shift_invert_eigenpairs(
         )
         valid = np.isfinite(relative) & (relative <= 1e-6)
         if valid.any():
+            # Reuse the initial factor only for an isolated branch.
+            if prior_factor and valid.sum() < 2:
+                prior_factor.clear()
             selected = vectors[:, valid]
             if phases is not None:
                 selected = phases[:, None] * selected

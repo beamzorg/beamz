@@ -266,7 +266,7 @@ def _compile_derivative_metrics(
 ) -> DerivativeMetricPlan:
     """Precompute O(nx + ny + nz) staggered inverse-distance metrics."""
     kind = material_grid.metric_kind
-    empty = jnp.zeros((0,), dtype=jnp.float32)
+    empty = jax.device_put(np.empty(0, dtype=np.float32))
     forward, backward = [empty] * 3, [empty] * 3
     if kind != "isotropic_uniform":
         assert material_grid.grid is not None
@@ -442,8 +442,11 @@ def _compile_grid(
 
         for name, raw in boundary_data.yee_materials.items():
             value = raw if isinstance(raw, _region_array.RegionArray) else array(raw)
+            # Native coefficient packing can read a direct host array in
+            # bounded tiles. Keep its strides for repeated planes and runs.
             if (
                 region_setup
+                and not (request._native_preparation and name.startswith("eps_"))
                 and value.ndim
                 and not isinstance(value, _region_array.RegionArray)
                 and plane_owner(value) is None
@@ -692,7 +695,7 @@ def _compile_coefficients(
     native = request._native_preparation
     cuda = config.backend in {"cuda_streamed", "cuda_mstep"}
     use_material_grids = config.is_3d and not cuda
-    empty = jnp.zeros((0, 0, 0), dtype=jnp.float32)
+    empty = (np if native else jnp).zeros((0, 0, 0), dtype=np.float32)
     compute_h = (
         not use_material_grids
         or _region_array.uniform_value(media.permeability) != 1
@@ -710,7 +713,7 @@ def _compile_coefficients(
 
     # Disabled volume coefficients have rank three. The inverse operator
     # uses rank-one sentinels. Both sets of empty arrays are immutable.
-    empty_inverse = jnp.zeros((0,), dtype=jnp.float32)
+    empty_inverse = empty.reshape(-1)
     data: dict[str, Any] = {
         name: empty_inverse if name.startswith("e_inverse_") else empty
         for name in UpdateCoefficients._fields
