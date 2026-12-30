@@ -198,6 +198,9 @@ class ModeMonitorData:
         Relative field reconstruction residual.
     condition_number : array-like or xarray.DataArray, optional
         Conditioning of the modal overlap system.
+    normal_power_response : array-like or xarray.DataArray, optional
+        Ratio of each 3D basis wave's flux after and before normal Yee
+        interpolation, in the same frequency, direction and mode order as amps.
     """
 
     monitor: object
@@ -206,6 +209,7 @@ class ModeMonitorData:
     modal_flux: Any = None
     projection_residual: Any = None
     condition_number: Any = None
+    normal_power_response: Any = None
 
     def _variables(self):
         return {
@@ -237,6 +241,21 @@ class ModeMonitorData:
         measured-field power accounting.
         """
         return _power_data(np.abs(self.amps) ** 2, "power", "modal")
+
+    @property
+    def propagation_power(self):
+        """Estimate directional power before normal interpolation, in W.
+
+        For comparing planes in a locally uniform 3D guide. This assumes the
+        solved propagation constant describes each wave across the stencil.
+        Sampled flux accounting still uses ``power`` and ``modal_flux``.
+        """
+        response = self.normal_power_response
+        if response is None:
+            raise ValueError("Propagation power requires a 3D modal sampling response.")
+        if np.any(~np.isfinite(response)) or np.any(response <= 0):
+            raise ValueError("Normal power response must be finite and positive.")
+        return _power_data(self.power / response, "propagation_power", "propagation")
 
     @property
     def unresolved_flux(self):
@@ -317,9 +336,14 @@ def mode_data(results, name):
         {monitor_name: data}, ports=ports, frequencies=freqs
     )
     amps = np.empty((freqs.size, 2, num_modes), dtype=np.complex128)
+    response = np.full(amps.shape, np.nan) if data.is_3d else None
     for idx, port in enumerate(ports):
         for lane, side in enumerate(_sp._wave_selectors(port, is_3d=data.is_3d)):
             amps[:, lane, idx] = waves[port.name]["a_" + side]
+            if response is not None:
+                response[:, lane, idx] = waves[port.name].get(
+                    "response_" + side, np.nan
+                )
 
     amp_data = _frequency_array(
         "amps",
@@ -343,4 +367,8 @@ def mode_data(results, name):
         key: _frequency_array(key, np.asarray(values), freqs)
         for key, values in series.items()
     }
+    if response is not None:
+        labeled["normal_power_response"] = amp_data.copy(data=response).rename(
+            "normal_power_response"
+        )
     return ModeMonitorData(monitor=monitor, amps=amp_data, **labeled)
