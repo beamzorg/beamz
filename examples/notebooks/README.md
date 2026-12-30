@@ -1,4 +1,16 @@
-# Metasurface notebooks
+# BeamZ optics notebooks
+
+Run these self-contained examples in order within each notebook. All three use
+the CPU by default and include numerical checks alongside the plots.
+
+- [Thin-film interference](thin_film_interference.ipynb) compares a free-standing slab and a quarter-wave coating with exact reflection and transmission spectra.
+- [Photonic crystal waveguide](photonic_crystal_waveguide.ipynb) follows a pulse through straight, blocked and bent channels and checks how the recorded flux changes with time.
+- [Dipole radiation](dipole_far_field.ipynb) reconstructs the far field from two enclosing cubes and checks the result against the ideal dipole pattern.
+
+From the repository root, run `uv run --extra dev --with jupyterlab jupyter lab examples/notebooks`
+and select the project kernel.
+
+## Metasurface notebooks
 
 These two independently implemented Beamz notebooks follow the linked Tidy3D
 examples' physical setups, experiment order, and plot layouts. To see the
@@ -20,7 +32,7 @@ copying a notebook.
   and a comparison against a periodic cell at the same coarse mesh target.
   [Tidy3D example source](https://www.flexcompute.com/tidy3d/examples/notebooks/DielectricMetasurfaceAbsorber/).
 
-## Run
+### Run the metasurface notebooks
 
 From the repository root, install the development environment and register its
 kernel. CPU JAX works; for the finite array a GPU with a compatible JAX CUDA
@@ -47,7 +59,7 @@ and JAX 0.10.2. The 93 focused solver regression tests passed separately in the
 repository's CPU JAX 0.9.0 environment. Execution and validation details are in
 [the archived validation record](https://github.com/beamzorg/beamz/blob/e76fde40c229f019868c5c6c99f5ce8ebfe7c6e0/examples/results/metasurface_notebooks_validation.json).
 
-## Differences from the source notebooks
+### Differences from the source notebooks
 
 The main periodic cases use explicit graded rectilinear meshes and Beamz's native
 cylinder rasterization/subpixel averaging. Their interfaces are snapped to grid edges;
