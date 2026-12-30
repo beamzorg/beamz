@@ -9,6 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from beamz.const import EPS_0
 from beamz.constitutive import collocate_yee_component
 from beamz.lattice import component_shapes
 from beamz.simulation import distributed_differentiation as placement
@@ -77,14 +78,27 @@ def topology_coefficients(program, permittivity, mask):
     )
 
 
+@jax.custom_jvp
+def _lossless_drive(epsilon, dt):
+    return dt / (EPS_0 * epsilon)
+
+
+# Form the small derivative before multiplying by the field cotangent.
+# The reciprocal of squared absolute permittivity can overflow that product.
+_lossless_drive.defjvps(
+    lambda de, drive, epsilon, dt: -(drive / epsilon) * de,
+    lambda ddt, drive, epsilon, dt: ddt / (EPS_0 * epsilon),
+)
+
+
 def _electric_pair(grid, axis, sigma, epsilon, dt, *, lossless):
     shape = grid.component_shapes["E" + axis]
     region = getattr(grid, "region_" + axis)
-    decay, source = precompute_e_update_coefficients(shape, sigma, epsilon, dt, region)
-    # With fixed zero conductivity the decay is identically one.
-    # Express that independence explicitly so AD does not retain
-    # old E fields to form a coefficient VJP that is later zeroed.
-    return (jnp.float32(1.0) if lossless else decay), source
+    if not lossless:
+        return precompute_e_update_coefficients(shape, sigma, epsilon, dt, region)
+    # Scalar unit decay avoids retaining old E fields in the transpose.
+    source = _lossless_drive(epsilon, dt).astype(jnp.float32)
+    return jnp.float32(1), jnp.zeros(shape, jnp.float32).at[region].set(source)
 
 
 def _bind_permittivity(program, components, *, lossless: bool = False):
