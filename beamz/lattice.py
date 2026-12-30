@@ -419,7 +419,18 @@ def _component_plane_plan_3d(
                     slice(column, column + columns_per_batch),
                 )
 
+    # On a regularly aligned axis every sample has the same weights,
+    # even when its field indices differ. Normalize and sort one copy,
+    # then broadcast the lane order over the full index batch.
+    same_rows, same_columns = (
+        all(np.all(w == w[0]) for w in pair) for pair in weights[:2]
+    )
+
     def corner_weights(rows, columns):
+        if same_rows:
+            rows = slice(0, 1)
+        if same_columns:
+            columns = slice(0, 1)
         return np.stack(
             [
                 weights[0][i][rows, None] * weights[1][j][columns] * weights[2][k][0]
@@ -450,7 +461,9 @@ def _component_plane_plan_3d(
         values[~valid] = 0
         total = values.sum(axis=-1, keepdims=True)
         np.divide(values, total, out=values, where=total != 0)
-        block = indices[rows, columns] if width == 8 else np.empty(values.shape, dtype)
+        block = indices[rows, columns]
+        if width != 8:
+            block = np.empty((*block.shape[:2], 8), dtype)
         for lane, (i, j, k) in enumerate(corners):
             block[..., lane] = (
                 offsets[0][i][rows, None] + offsets[1][j][columns] + offsets[2][k][0]

@@ -24,6 +24,7 @@ def _plan(
     major=8,
     packed=None,
     metric=0,
+    savings=0,
     **options,
 ):
     module = SimpleNamespace(
@@ -31,6 +32,8 @@ def _plan(
         compiled_temporal_sources=True,
         compiled_temporal_diagonal_materials=True,
         compiled_packed_temporal=supported,
+        compiled_layered_material=bool(savings),
+        layered_savings=lambda *args: savings,
         moving_resource_plan=lambda *a, **kw: dict(
             packed_extra_bytes=extra, observation_keys=keys
         ),
@@ -39,7 +42,7 @@ def _plan(
         multiprocessors=64, major=major, shared_memory_per_block_optin=shared_kib * 1024
     )
     return _schedule(
-        (SimpleNamespace(shape=cells),) * 6,
+        (SimpleNamespace(shape=cells),) * _CPML.input_count,
         module,
         device,
         _CPML,
@@ -94,6 +97,15 @@ def test_port_density_threshold_relaxes_with_more_parallel_work():
     assert not _plan(keys=40_000).packed_temporal
     assert _plan(cells=(128, 128, 256), keys=80_000).packed_temporal
     assert not _plan(cells=(128, 128, 256), keys=90_000).packed_temporal
+
+
+def test_packed_sweep_cannot_spend_layered_storage_savings():
+    plan = _plan(savings=200, workspace=-100, packed=True)
+    assert plan.schedule == "ordinary"
+    assert plan.payload_bytes == 800
+    assert plan.layered_savings_bytes == 200
+    with pytest.raises(MemoryError):
+        _plan(savings=99, workspace=-100, packed=True)
 
 
 def test_sweep_options_are_part_of_resident_cache_key(monkeypatch):
