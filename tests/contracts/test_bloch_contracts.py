@@ -10,6 +10,8 @@ from beamz.devices.boundaries import (
     bloch_storage_phases,
     validate_boundary_compatibility,
 )
+from beamz.simulation.backend import CudaBackendUnavailable
+from tests.cpu_devices import run_on_cpu_devices
 
 
 @pytest.mark.contract
@@ -128,23 +130,49 @@ def test_oblique_source_rejects_incompatible_configurations(case):
         sim.compile()
 
 
-def test_bloch_rejects_cuda_and_sharding_explicitly():
+def test_bloch_rejects_cuda():
     sim = bz.Simulation(
         size=(160e-9, 160e-9, 160e-9),
         resolution=40e-9,
         run_time=1e-15,
         boundaries=[bz.Bloch(wavevector=(1e6, 0, 0))],
     )
-    from beamz.simulation.backend import CudaBackendUnavailable
-
     with pytest.raises(CudaBackendUnavailable, match="periodic"):
         sim.compile(backend="cuda_streamed")
-    from dataclasses import replace
 
-    from beamz.simulation.compile import compile_simulation
 
-    request = sim.to_request()
-    with pytest.raises(ValueError, match="single-device JAX"):
-        compile_simulation(
-            replace(request, run=replace(request.run, sharding=(True, "auto", 2, None)))
+def test_bloch_rejects_2d_sharding():
+    sim = bz.Simulation(
+        size=(160e-9, 160e-9, 0),
+        resolution=40e-9,
+        run_time=1e-15,
+        boundaries=[bz.Bloch(axes="x", wavevector=(1e6, 0, 0))],
+    )
+    with pytest.raises(ValueError, match="diagonal 3D JAX grid"):
+        sim.compile(backend="jax", sharding={"num_devices": 2, "backend": "cpu"})
+
+
+def test_sharded_bloch_requires_cpml_and_preserves_phase():
+    run_on_cpu_devices(
+        2,
+        """
+        import numpy as np
+        import pytest
+        import beamz as bz
+
+        bloch = bz.Bloch(axes="x", wavevector=(1e6, 0, 0))
+        sim = bz.Simulation(
+            size=(400e-9,) * 3, resolution=40e-9, run_time=1e-15, boundaries=[bloch]
         )
+        shards = {"axis": "x", "num_devices": 2, "backend": "cpu"}
+        with pytest.raises(ValueError, match="JAX CPML kernel"):
+            sim.compile(backend="jax", sharding=shards)
+
+        pml = bz.PML(edges=("top", "bottom"), thickness=80e-9, formulation="cpml")
+        sim = sim.updated_copy(boundaries=[bloch, pml])
+        plan = sim.compile(backend="jax", sharding=shards)
+        assert plan.sharding.layout.num_devices == 2
+        np.testing.assert_allclose(plan.boundary.periodic_phases[-1], np.exp(0.4j))
+        """,
+        timeout=120,
+    )

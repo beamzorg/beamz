@@ -62,7 +62,11 @@ def map_phase(plan, inputs, update, *, metrics=()):
     spec = field_spec(axis)
     material_specs = tuple(P() if value.ndim == 0 else spec for value in materials)
     psi_specs = tuple(
-        P(MESH_AXIS) if value.ndim == 4 else P() if term.axis == axis else spec
+        P(MESH_AXIS)
+        if value.ndim == 4
+        else P()
+        if term.axis == axis or not value.size
+        else spec
         for term, value in zip(terms, psi, strict=True)
     )
     profiles = tuple((term.a, term.b, term.inv_kappa) for term in terms)
@@ -180,7 +184,7 @@ def scan_local_cpml(state, program, *, assemble=False):
     layout = plan.layout
 
     def convert(value, term):
-        if term.axis != layout.axis:
+        if term.axis != layout.axis or not value.size:
             return value
 
         def distribute(buffer):

@@ -96,6 +96,62 @@ def test_mesh_override_refines_selected_axis_and_preserves_snapping_point():
     assert np.allclose(grid.cell_widths("y"), grid.cell_widths("y")[0])
 
 
+def test_exact_mesh_override_preserves_topology_cell_pitch():
+    design = bz.Design(width=4.0, height=3.0)
+    spec = bz.GridSpec.auto(
+        wavelength=2.0,
+        min_steps_per_wvl=4,
+        max_scale=1.25,
+        dl_min=0.1,
+        dl_max=0.5,
+        overrides=(
+            bz.MeshOverride(
+                center=(2.0, 1.5),
+                size=(1.0, 1.0),
+                dl=0.1,
+                exact=True,
+            ),
+        ),
+    )
+
+    grid = spec.realize(design)
+
+    for axis, lower in (("x", 1.5), ("y", 1.0)):
+        edges = grid.axis_edges(axis)
+        start, stop = np.searchsorted(edges, (lower, lower + 1.0))
+        np.testing.assert_allclose(np.diff(edges)[start:stop], 0.1, rtol=1e-12)
+        assert stop - start == 10
+
+    invalid = bz.GridSpec.auto(
+        wavelength=2.0,
+        min_steps_per_wvl=4,
+        overrides=(
+            bz.MeshOverride(
+                center=(2.0, 1.5),
+                size=(1.05, 1.0),
+                dl=0.1,
+                exact=True,
+            ),
+        ),
+    )
+    with pytest.raises(ValueError, match="integer number of requested cells"):
+        invalid.realize(design)
+
+
+@pytest.mark.parametrize("spacing", [0.05, 0.25])
+def test_exact_mesh_override_rejects_clipped_spacing(spacing):
+    spec = bz.GridSpec.auto(
+        wavelength=1.0,
+        dl_min=0.1,
+        dl_max=0.2,
+        overrides=(
+            bz.MeshOverride(center=(1.0, 1.0), size=(1.0, 1.0), dl=spacing, exact=True),
+        ),
+    )
+    with pytest.raises(ValueError, match="within dl_min and dl_max"):
+        spec.realize(bz.Design(width=2.0, height=2.0))
+
+
 def test_grid_spec_auto_is_nonuniform_and_uniform_is_explicit():
     design = bz.Design(width=2.0, height=1.0)
 

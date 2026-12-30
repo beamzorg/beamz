@@ -561,9 +561,15 @@ def _validate_media(
 ) -> None:
     materials = request.materials
     single_jax = request.run.backend in {"jax", "metal"} and not request.run.sharding[0]
-    if bloch and not single_jax:
+    sharded_bloch = (
+        request.run.backend == "jax"
+        and request.run.sharding[0]
+        and request.domain.is_3d
+        and not full_tensor
+    )
+    if bloch and not (single_jax or sharded_bloch):
         raise ValueError(
-            "Nonzero Bloch wavevectors require single-device JAX execution or the hybrid Metal forward path."
+            "Nonzero Bloch wavevectors require JAX or hybrid Metal. Sharded Bloch runs require a diagonal 3D JAX grid."
         )
     tensor_media = materials.tensor_dispersion or materials.uses_magnetic_tensors
     if not (bloch or full_tensor or tensor_media or materials.dispersion):
@@ -884,6 +890,8 @@ def compile_simulation(request: SimulationRequest) -> CompiledProgram:
         full_tensor=full_tensor,
     )
     boundary = _compile_boundary(fields, config, boundary_data)
+    if bloch and layout.enabled and not boundary.cpml.enabled:
+        raise ValueError("Sharded Bloch boundaries require the JAX CPML kernel.")
     coefficients, boundary = lower_compiled_arrays(coefficients, boundary, layout)
     metrics = lower_derivative_metrics(
         _compile_derivative_metrics(media, periodic), layout

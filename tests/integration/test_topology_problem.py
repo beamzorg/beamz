@@ -231,7 +231,7 @@ def test_rejects_moving_ports_and_absorber_overlap(problem):
 
 
 def test_rejects_invalid_objective_and_density(problem):
-    with pytest.raises(TypeError, match="modal objectives"):
+    with pytest.raises(TypeError, match="power/intensity and weighted objectives"):
         TopologyProblem(problem.simulation, problem.topology, lambda data: 1)
     with pytest.raises(ValueError, match="Supply an objective"):
         TopologyProblem(problem.simulation, problem.topology)

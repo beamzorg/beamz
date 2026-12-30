@@ -204,6 +204,7 @@ class _GradedMesher:
         interval_coords,
         max_spacings,
         *,
+        exact_intervals=None,
         max_cells: int | None = None,
         axis_name: str | None = None,
     ) -> np.ndarray:
@@ -239,11 +240,38 @@ class _GradedMesher:
                 "local refinement."
             )
 
+        exact = (
+            np.zeros(caps.size, dtype=bool)
+            if exact_intervals is None
+            else np.asarray(exact_intervals, dtype=bool)
+        )
+        if exact.shape != caps.shape:
+            raise ValueError(
+                "exact_intervals must contain one flag per coordinate interval."
+            )
+        lengths = np.diff(coords)
+        exact_counts = np.rint(lengths[exact] / caps[exact]).astype(np.int64)
+        if exact_counts.size and (
+            np.any(exact_counts < 1)
+            or not np.allclose(
+                lengths[exact] / exact_counts,
+                caps[exact],
+                rtol=1e-10,
+                atol=0,
+            )
+        ):
+            raise ValueError(
+                "Exact mesh override bounds must contain an integer number of requested cells."
+            )
+        exact_count_by_interval = np.zeros(caps.size, dtype=np.int64)
+        exact_count_by_interval[exact] = exact_counts
+
         scale = self.max_scale
         slope = 2.0 * (scale - 1.0) / (scale + 1.0) * self.transition_safety
-        interval_lengths = np.diff(coords)
+        fixed = np.flatnonzero(exact)
         tolerance = 1.0 + 128.0 * np.finfo(float).eps
         width_limits = caps * tolerance
+        width_limits[exact] = caps[exact] * (1.0 + 1e-10)
         ratio_limit = scale * tolerance
 
         for _slope_pass in range(self.max_slope_passes):
@@ -251,20 +279,27 @@ class _GradedMesher:
             initial_counts = [
                 _cell_count(profile.total_density) for profile in profiles
             ]
+            for index in fixed:
+                initial_counts[index] = int(exact_count_by_interval[index])
             check_budget(initial_counts, "initial graded-spacing envelope")
             counts = np.asarray(initial_counts, dtype=np.int64)
             # Keep a mandatory interval as one cell when it already satisfies its
             # hard cap. Its profile density can be just above one because the
             # envelope also grades neighboring cells; blindly taking ceil would
             # split it into the new sliver that this propagation is meant to avoid.
-            counts[interval_lengths <= width_limits] = 1
+            counts[lengths <= width_limits] = 1
             for _refinement_pass in range(self.max_refinement_passes):
                 edges, starts = self._realize(profiles, counts)
+                for index in fixed:
+                    start, count = starts[index], counts[index]
+                    edges[start : start + count + 1] = np.linspace(
+                        coords[index], coords[index + 1], count + 1
+                    )
                 widths = np.diff(edges)
                 widest = np.maximum.reduceat(widths, starts)
                 if np.any(widest > width_limits):
                     factors = widest / caps
-                    refine = np.flatnonzero(widest > caps)
+                    refine = np.flatnonzero(widest > width_limits)
                     reason = "hard-spacing refinement"
                 else:
                     pairs = np.flatnonzero(_adjacent_ratios(widths) > ratio_limit)
@@ -283,6 +318,8 @@ class _GradedMesher:
                     np.maximum.at(factors, owners, required)
                     refine = np.unique(owners)
                     reason = "neighbor-ratio refinement"
+                if np.any(exact[refine]):
+                    break
                 # Bound growth at both ends so a correction doesn't over-refine
                 # the neighbouring interval and reverse the violation.
                 growth = np.clip(factors[refine] - 1.0, 0.0, 0.05)

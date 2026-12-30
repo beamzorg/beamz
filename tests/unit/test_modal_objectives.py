@@ -81,3 +81,13 @@ def test_rejects_invalid_combinations():
         term + 1
     with pytest.raises(ValueError, match="reference_mode_index"):
         ModePower("output", reference_mode_index=-1)
+
+
+def test_field_objective_callback_requires_topology_problem():
+    from beamz.optimization import TimeIntegratedIntensity
+
+    objective = 0.5 * TimeIntegratedIntensity("focus", (1.0,))
+    with pytest.raises(
+        TypeError, match="Flux and field intensity objectives require TopologyProblem"
+    ):
+        objective({})

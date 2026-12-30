@@ -41,12 +41,16 @@ inverse phase. Axes are physical Cartesian axes, including in `xy`, `xz`, and
 `yz` 2D simulations. Opposite faces belong to one boundary specification;
 conflicting periodic/Bloch wavevectors or overlapping PEC/PML faces are rejected.
 
-Nonzero wavevectors use complex64 fields on single-device JAX. Both 2D
+Nonzero wavevectors use complex64 fields. On a single JAX device, both 2D
 polarizations and 3D support uniform and rectilinear derivative metrics, CPML,
 and scalar dispersive media. Complex dispersion retains independent states for
 both conjugate poles, including normal-interface constitutive updates. Zero
-wavevectors preserve the real periodic path. Native CUDA, multi-device Bloch
-execution, and Bloch mode sources/monitors are not supported.
+wavevectors preserve the real periodic path.
+
+JAX can shard a 3D Bloch simulation with diagonal permittivity and CPML.
+The shards exchange periodic faces and apply the Bloch phase at the outer
+edges of the domain. Native CUDA and Bloch mode sources and monitors remain
+unsupported.
 
 The initial oblique plane-wave source supports 3D, a full transverse aperture,
 and analytic quadrature pulses with `fwidth <= 0.1 * freq0`. Its transverse

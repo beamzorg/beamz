@@ -51,7 +51,7 @@ def test_tm_source_coefficients_use_mirror_closed_node_support(problem):
         assert relative_mirror_error(coefficients) < 2e-7
 
 
-@pytest.mark.parametrize("backend", ["autodiff", "adjoint"])
+@pytest.mark.parametrize("backend", ["autodiff", "frequency"])
 def test_objective_gradient_is_reflection_equivariant(problem, backend):
     p = TopologyProblem(
         problem.simulation,
@@ -69,7 +69,7 @@ def test_objective_gradient_is_reflection_equivariant(problem, backend):
     assert relative_mirror_error(g) < 2e-4
     # Include a boundary-pixel perturbation: the spectral adjoint must retain
     # every staggered field sample touched by the interpolation stencil.
-    if backend == "adjoint":
+    if backend == "frequency":
         _, reference = problem.value_and_grad(symmetric)
         assert np.linalg.norm(g - reference) / np.linalg.norm(reference) < 0.005
 

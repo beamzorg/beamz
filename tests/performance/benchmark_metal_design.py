@@ -142,7 +142,7 @@ if __name__ == "__main__":
     parser.add_argument("--case", choices=CASES, nargs="+", default=CASES)
     parser.add_argument("--backend", choices=("jax", "metal"), default="metal")
     parser.add_argument(
-        "--gradient", choices=("autodiff", "adjoint"), default="autodiff"
+        "--gradient", choices=("autodiff", "frequency", "adjoint"), default="autodiff"
     )
     parser.add_argument("--run-fs", type=float, default=500)
     parser.add_argument("--steps", type=int, default=4)

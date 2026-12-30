@@ -2,7 +2,13 @@
 
 from . import adjoint_memmap, topology, utils
 from .design import InverseDesign
-from .objectives import ModePower, SoftMinModePower, WeightedObjective
+from .objectives import (
+    FieldIntensity,
+    ModePower,
+    SoftMinModePower,
+    TimeIntegratedIntensity,
+    WeightedObjective,
+)
 from .optimizer import AdamOptimizer
 from .polygonize import (
     density_to_polygons,
@@ -39,6 +45,8 @@ __all__ = [
     "UniformInitializationSpec",
     "utils",
     "ModePower",
+    "FieldIntensity",
+    "TimeIntegratedIntensity",
     "SoftMinModePower",
     "WeightedObjective",
     "TopologyProblem",

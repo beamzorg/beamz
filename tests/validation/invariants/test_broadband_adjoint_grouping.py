@@ -28,8 +28,8 @@ def test_broadband_basis_preserves_full_gradient(polarization):
     gradients = {}
     for name, backend, grouping in [
         ("ad", "autodiff", "frequency"),
-        ("frequency", "adjoint", "frequency"),
-        ("grouped", "adjoint", "auto"),
+        ("frequency", "frequency", "frequency"),
+        ("grouped", "frequency", "auto"),
     ]:
         problem = TopologyProblem(
             simulation,
@@ -97,7 +97,7 @@ def test_vector_3d_broadband_basis_matches_autodiff():
         ]
     )
     ad = base.updated_copy(simulation=simulation)
-    adj = ad.updated_copy(gradient_backend="adjoint", adjoint_source_grouping="auto")
+    adj = ad.updated_copy(gradient_backend="frequency", adjoint_source_grouping="auto")
     params = ad.design_region.initial_parameters + np.random.default_rng(5).uniform(
         -0.05, 0.05, ad.design_region.params_shape
     )

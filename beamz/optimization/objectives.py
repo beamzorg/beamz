@@ -1,4 +1,4 @@
-"""Differentiable objectives sharing BeamZ's ordinary modal-analysis conventions."""
+"""Differentiable modal-power and field-intensity objectives."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from beamz.analysis.data import analysis_data
 from beamz.analysis.modal_projection import geometry
 from beamz.analysis.mode_projection import _monitor_ports
 from beamz.analysis.sparameters import _projection_frame, _projection_group
-from beamz.devices.monitors import ModeMonitor
+from beamz.devices.monitors import FluxMonitor, ModeMonitor
 from beamz.lattice import _FIELD_COMPONENTS
 from beamz.simulation.observe import normalization_from_result
 
@@ -48,7 +48,7 @@ def _weighted_sum(weights, objectives, state):
 
 
 class ModalObjective:
-    """Composable scalar modal objective; all optimization objectives are maximized.
+    """Composable scalar monitor objective; all optimization objectives are maximized.
 
     Combine objectives with ``+``, ``-``, and multiplication by finite real weights.
     For example, ``transmission - 0.2 * reflection`` rewards transmission while
@@ -89,7 +89,9 @@ class ModalObjective:
         return self + (-other)
 
     @property
-    def terms(self) -> tuple[ModePower, ...]:
+    def terms(
+        self,
+    ) -> tuple[ModePower | FieldIntensity | FluxPower | TimeIntegratedIntensity, ...]:
         raise NotImplementedError
 
     @property
@@ -98,6 +100,281 @@ class ModalObjective:
 
     def bind(self, results, program, cache=None):
         raise NotImplementedError
+
+
+@dataclass(frozen=True)
+class TimeIntegratedIntensity(ModalObjective):
+    """Weighted integral of a field's squared time signal.
+
+    reference_integral=None returns the raw integral in field squared seconds;
+    a positive reference divides by that fixed value. Uses a point or slice
+    FieldRecorder at interval 1, with no DFTs. A normalized ratio is not focusing
+    efficiency. Weights follow flattened recorder point order. Multiply by 0.5
+    for the focal-point objective in the paper's supplementary Eq S5.
+    """
+
+    monitor: str
+    spatial_weights: tuple[float, ...]
+    reference_integral: float | None = None
+    component: str = "Ez"
+    frequencies: None = None
+    reference_monitor: None = None
+
+    def __post_init__(self):
+        # Reuse component/name/spatial-weight validation, without representing
+        # the time integral as a frequency sample in any bound computation.
+        checked = FieldIntensity(
+            self.monitor, self.spatial_weights, (1.0,), self.component
+        )
+        object.__setattr__(self, "spatial_weights", checked.spatial_weights)
+        if self.reference_integral is not None:
+            if (
+                isinstance(self.reference_integral, (bool, np.bool_))
+                or not isinstance(
+                    self.reference_integral, (int, float, np.integer, np.floating)
+                )
+                or not np.isfinite(self.reference_integral)
+                or self.reference_integral <= 0
+            ):
+                raise ValueError("reference_integral must be finite and positive.")
+            object.__setattr__(
+                self, "reference_integral", float(self.reference_integral)
+            )
+        if self.frequencies is not None or self.reference_monitor is not None:
+            raise ValueError(
+                "TimeIntegratedIntensity uses a fixed time-domain reference."
+            )
+
+    @property
+    def terms(self):
+        return (self,)
+
+    @property
+    def weights(self):
+        return (1.0,)
+
+    def canonical_spec(self):
+        return (
+            self.monitor,
+            self.component,
+            self.spatial_weights,
+            self.reference_integral,
+        )
+
+    def bind(self, results, program, cache=None):
+        mon = next(m for m in program.monitors if m.name == self.monitor)
+        if mon.recorder_index < 0 or mon.record_interval != 1:
+            raise ValueError(
+                "TimeIntegratedIntensity requires an interval-one FieldRecorder."
+            )
+        if self.component not in mon.components:
+            raise ValueError("Intensity component is not recorded by the monitor.")
+        ci = mon.components.index(self.component)
+        size = int(np.prod(mon.field_shapes[ci]))
+        if len(self.spatial_weights) != size:
+            raise ValueError("Intensity weights must match the recorder point count.")
+        weights = np.asarray(self.spatial_weights)
+        weights = jnp.asarray(weights / weights.sum())
+        # Form the ratio in host precision to avoid underflow of tiny reference
+        # integrals (particularly H-field recordings) before division in FP32.
+        gain = (
+            program.config.dt
+            if self.reference_integral is None
+            else program.config.dt / self.reference_integral
+        )
+        if not np.isfinite(gain) or gain > np.finfo(np.float32).max:
+            raise ValueError("Time-integral normalization exceeds the FP32 range.")
+        buffer = mon.field_buffer_indices[ci]
+
+        def objective(state):
+            fields = state.recorded_fields[buffer].reshape(
+                program.config.num_steps, size
+            )
+            return jnp.sum(jnp.abs(fields) ** 2 @ weights) * gain
+
+        return objective
+
+
+@dataclass(frozen=True)
+class FieldIntensity(ModalObjective):
+    """Mean normalized DFT intensity of one field component on a monitor.
+
+    ``spatial_weights`` are nonnegative point weights in flattened monitor order;
+    they are normalized to sum to one. ``reference_intensity`` is a fixed,
+    positive value per monitor frequency, e.g. an empty-domain focal intensity.
+    This is an intensity ratio, not an integrated power efficiency. All monitor
+    frequencies are used in their configured order; no source normalization is
+    applied in addition to the explicit reference.
+    """
+
+    monitor: str
+    spatial_weights: tuple[float, ...]
+    reference_intensity: tuple[float, ...]
+    component: str = "Ez"
+    frequencies: None = None
+    reference_monitor: None = None
+
+    def __post_init__(self):
+        if not isinstance(self.monitor, str) or not self.monitor:
+            raise ValueError("FieldIntensity.monitor must be a nonempty name.")
+        if self.component not in ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz"):
+            raise ValueError("Unsupported intensity field component.")
+        for name in ("spatial_weights", "reference_intensity"):
+            values = np.asarray(getattr(self, name), dtype=float)
+            if values.ndim != 1 or not values.size or not np.isfinite(values).all():
+                raise ValueError(f"{name} must be a nonempty finite vector.")
+            if (
+                name == "spatial_weights"
+                and (np.any(values < 0) or not np.any(values > 0))
+            ) or (name == "reference_intensity" and np.any(values <= 0)):
+                raise ValueError(f"Invalid {name} values.")
+            object.__setattr__(self, name, tuple(float(v) for v in values))
+        if self.frequencies is not None or self.reference_monitor is not None:
+            raise ValueError(
+                "FieldIntensity uses all frequencies and a fixed reference."
+            )
+
+    @property
+    def terms(self):
+        return (self,)
+
+    @property
+    def weights(self):
+        return (1.0,)
+
+    def canonical_spec(self):
+        return (
+            self.monitor,
+            self.component,
+            self.spatial_weights,
+            self.reference_intensity,
+        )
+
+    def bind(self, results, program, cache=None):
+        spectrum = self.bind_spectrum(results, program, cache)
+        return lambda state: jnp.mean(spectrum(state))
+
+    def bind_spectrum(self, results, program, cache=None):
+        mon = next(m for m in program.monitors if m.name == self.monitor)
+        original = results[self.monitor]
+        if self.component not in original.monitor.dft_components:
+            raise ValueError("Intensity component is not recorded by the monitor.")
+        if len(self.spatial_weights) != mon.dft_point_count:
+            raise ValueError("Intensity weights must match the monitor point count.")
+        if len(self.reference_intensity) != mon.freq_count:
+            raise ValueError(
+                "Reference intensity must match the monitor frequency count."
+            )
+        weights = jnp.asarray(self.spatial_weights)
+        weights = weights / jnp.sum(weights)
+        reference = jnp.asarray(self.reference_intensity)
+        ci = ("Ex", "Ey", "Ez", "Hx", "Hy", "Hz").index(self.component)
+        start = mon.dft_value_offset
+        count = 6 * mon.freq_count * mon.dft_point_count
+
+        def spectrum(state):
+            field = (
+                state.dft_vec_re[start : start + count]
+                + 1j * state.dft_vec_im[start : start + count]
+            ).reshape(6, mon.freq_count, mon.dft_point_count)[ci]
+            temporal = state.dft_weight_sum[
+                mon.dft_weight_offset : mon.dft_weight_offset + mon.freq_count
+            ]
+            field = field * (2.0 / jnp.maximum(temporal, 1e-18))[:, None]
+            return (jnp.abs(field) ** 2 @ weights) / reference
+
+        return spectrum
+
+
+@dataclass(frozen=True)
+class FluxPower(ModalObjective):
+    """Mean signed detector flux divided by a fixed per-frequency reference.
+
+    Use the incident flux from a separate reference run with the same source
+    and normalization. References follow the detector's configured frequency
+    order. The normalized power is not clipped.
+    """
+
+    monitor: str
+    reference_power: tuple[float, ...]
+    frequencies: None = None
+    reference_monitor: None = None
+
+    def __post_init__(self):
+        if not isinstance(self.monitor, str) or not self.monitor:
+            raise ValueError("FluxPower.monitor must be a nonempty name.")
+        power = np.asarray(self.reference_power, dtype=float)
+        if (
+            power.ndim != 1
+            or not power.size
+            or not np.all(np.isfinite(power) & (power > 0))
+        ):
+            raise ValueError("FluxPower requires finite positive reference powers.")
+        if self.frequencies is not None or self.reference_monitor is not None:
+            raise ValueError(
+                "FluxPower uses all monitor frequencies and a fixed reference."
+            )
+        object.__setattr__(self, "reference_power", tuple(float(v) for v in power))
+
+    @property
+    def terms(self):
+        return (self,)
+
+    @property
+    def weights(self):
+        return (1.0,)
+
+    def canonical_spec(self):
+        return self.monitor, self.reference_power
+
+    def bind(self, results, program, cache=None):
+        spectrum = self.bind_spectrum(results, program, cache)
+        return lambda state: jnp.mean(spectrum(state))
+
+    def bind_spectrum(self, results, program, cache=None):
+        mon = next(m for m in program.monitors if m.name == self.monitor)
+        result = results[self.monitor]
+        if not isinstance(result.monitor, FluxMonitor):
+            raise ValueError("FluxPower requires a FluxMonitor.")
+        if len(self.reference_power) != mon.freq_count or not mon.dft_point_count:
+            raise ValueError(
+                "Reference power must match the populated monitor frequencies."
+            )
+        if not 0 <= mon.normal_axis < 3:
+            raise ValueError("FluxPower requires an axis-aligned detector.")
+
+        start = mon.dft_value_offset
+        count = 6 * mon.freq_count * mon.dft_point_count
+        weights = (
+            mon.integration_weights
+            if mon.integration_weights.size
+            else jnp.full((mon.dft_point_count,), mon.power_scale)
+        )
+        # Match the H half-step phase correction in monitor_dft_flux.
+        phase = jnp.asarray(
+            np.exp(-1j * np.pi * np.asarray(mon.freq_hz) * program.config.dt)
+        )
+        j, k = (mon.normal_axis + 1) % 3, (mon.normal_axis + 2) % 3
+        reference = jnp.asarray(self.reference_power)
+
+        def spectrum(state):
+            raw = (
+                state.dft_vec_re[start : start + count]
+                + 1j * state.dft_vec_im[start : start + count]
+            ).reshape(6, mon.freq_count, mon.dft_point_count)
+            temporal = state.dft_weight_sum[
+                mon.dft_weight_offset : mon.dft_weight_offset + mon.freq_count
+            ]
+            field = (
+                raw
+                * (result.dft_amplitude_scale / jnp.maximum(temporal, 1e-18))[:, None]
+            )
+            cross = field[j] * jnp.conj(field[3 + k] * phase[:, None]) - field[
+                k
+            ] * jnp.conj(field[3 + j] * phase[:, None])
+            return 0.5 * mon.normal_sign * (jnp.real(cross) @ weights) / reference
+
+        return spectrum
 
 
 @dataclass(frozen=True)
@@ -340,20 +617,27 @@ class SoftMinModePower(ModePower):
 
 @dataclass(frozen=True, init=False)
 class WeightedObjective(ModalObjective):
-    """A weighted sum of reduced modal powers, evaluated in one FDTD solve.
+    """A weighted sum of power/intensity objectives evaluated in one FDTD solve.
 
     Negative weights penalize unwanted powers. Weights are not automatically
     normalized, and no power values are clipped. Usually construct this through
     objective arithmetic, e.g. ``0.5 * (short_to_top + long_to_bottom) - leakage``.
     """
 
-    _terms: tuple[ModePower, ...]
+    _terms: tuple[ModePower | FieldIntensity | FluxPower | TimeIntegratedIntensity, ...]
     _weights: tuple[float, ...]
 
     def __init__(self, terms, weights):
         terms, weights = tuple(terms), tuple(float(w) for w in weights)
-        if not terms or not all(isinstance(t, ModePower) for t in terms):
-            raise ValueError("WeightedObjective requires nonempty ModePower terms.")
+        if not terms or not all(
+            isinstance(
+                t, (ModePower, FieldIntensity, FluxPower, TimeIntegratedIntensity)
+            )
+            for t in terms
+        ):
+            raise ValueError(
+                "WeightedObjective requires nonempty power/intensity terms."
+            )
         if len(terms) != len(weights) or not np.isfinite(weights).all():
             raise ValueError("Objective weights must be finite and match the terms.")
         object.__setattr__(self, "_terms", terms)
@@ -368,6 +652,10 @@ class WeightedObjective(ModalObjective):
         return self._weights
 
     def __call__(self, data):
+        if any(not isinstance(term, ModePower) for term in self.terms):
+            raise TypeError(
+                "Flux and field intensity objectives require TopologyProblem; the modal-data callback supports ModePower terms only."
+            )
         return _weighted_sum(jnp.asarray(self.weights), self.terms, data)
 
     def canonical_spec(self):

@@ -91,3 +91,13 @@ scattering and is labeled apparent absorptance.
 The original notebook authors and research papers are credited in each notebook.
 The notebooks reproduce the physical experiments with Beamz code rather than
 including source notebook code or plots.
+
+## Adjoint methods
+
+[2D metalens adjoint comparison](topology_metalens_2d.ipynb) compares the
+frequency adjoint, time adjoint at stride one, and Nyquist-sampled time adjoint
+on the same broadband focusing objective. It reports gradient error, retained
+forward design storage, and warmed runtime. A stride sweep checks the gradient
+against full-rate accumulation and directional finite differences. See the
+[peak memory measurements](../../beamz/optimization/README.md#broadband-metalens-check)
+for the same device.

@@ -150,6 +150,13 @@ manifest-path = "rust/fdtd-raster-py/Cargo.toml"
 python-source = "."
 module-name = "beamz.design.raster._native"
 features = ["pyo3/extension-module"]
+# Source archives have no Git metadata for Maturin to apply .gitignore.
+exclude = [
+    "beamz/**/.beamz_cache/**",
+    "beamz/**/.cache/**",
+    "beamz/**/__pycache__/**",
+    "beamz/**/site/**",
+]
 include = [
     { path = "beamz/material_library/data/*", format = ["sdist", "wheel"] },
     { path = "beamz/simulation/metal/driver.m", format = ["sdist", "wheel"] },

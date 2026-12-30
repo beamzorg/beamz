@@ -47,7 +47,7 @@ def test_beam_voxel_gradients_and_ordinary_modal_parity(pol_angle):
     direction = gradient / jnp.linalg.norm(gradient)
     fd = (fun(params + 0.003 * direction) - fun(params - 0.003 * direction)) / 0.006
     np.testing.assert_allclose(fd, jnp.sum(gradient * direction), rtol=0.008, atol=1e-7)
-    adjoint = design.updated_copy(gradient_backend="adjoint")
+    adjoint = design.updated_copy(gradient_backend="frequency")
     adj_value, adj_gradient = jax.value_and_grad(adjoint.make_objective_fn(mode_power))(
         params
     )

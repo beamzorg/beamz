@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="362" viewBox="0 0 960 362"
+     role="img" aria-labelledby="title description">
+  <title id="title">Metalens and focal plane in the 2D simulation</title>
+  <desc id="description">A line of sources at x = 1.2 micrometers illuminates a
+    4 micrometer aperture. The design region extends from x = 2.5 to 3.5 micrometers.
+    The monitor at x = 6 micrometers measures the focus in a central 0.2 micrometer window.</desc>
+  <rect width="960" height="362" fill="white"/>
+  <g font-family="Helvetica, Arial, sans-serif" font-size="18" fill="#22364B">
+    <g text-anchor="middle">
+      <g font-size="20" font-weight="bold">
+        <text x="146" y="26" fill="#185C8D">Sources</text>
+        <text x="362" y="26">Design region</text>
+        <text x="722" y="26" fill="#007669">Monitor</text>
+      </g>
+      <text x="146" y="51">x = 1.2 µm</text>
+      <text x="362" y="51">x = 2.5 to 3.5 µm</text>
+      <text x="722" y="51">x = 6 µm</text>
+    </g>
+
+    <!-- Incoming pulse, optical axis and illustrative paths to the focus. -->
+    <path d="M146 190H722" stroke="#75869A" stroke-width="1.5" stroke-dasharray="6 6"/>
+    <path d="M146 70V310" stroke="#185C8D" stroke-linecap="round" stroke-width="6"
+          stroke-dasharray="0 6"/>
+    <g fill="none" stroke="#185C8D" stroke-width="2.5" stroke-linejoin="round">
+      <path d="M166 90H280m-11 -7 11 7-11 7 M166 140H280m-11 -7 11 7-11 7"/>
+      <path d="M166 240H280m-11 -7 11 7-11 7 M166 290H280m-11 -7 11 7-11 7"/>
+    </g>
+    <path d="M422 90L722 190 422 290 M422 140L722 190 422 240"
+          fill="none" stroke="#185C8D" stroke-width="2" opacity=".65"/>
+    <rect x="302" y="70" width="120" height="240" fill="#F3F6F9"/>
+    <path d="M302 70H332 Q500 190 332 310H302Z" fill="#BBD5EA" stroke="#185C8D"
+          stroke-width="2"/>
+    <rect x="302" y="70" width="120" height="240" stroke="#455B72" fill="none"
+          stroke-dasharray="6 5" stroke-width="2"/>
+    <text x="353" y="196" text-anchor="middle" font-weight="bold">Lens</text>
+
+    <!-- The scoring window is centered on the optical axis. -->
+    <path d="M722 70V310" stroke="#007669" stroke-width="4"/>
+    <rect x="712" y="184" width="20" height="12" rx="2" fill="#AD4515"/>
+    <path d="M738 190H762" stroke="#AD4515" stroke-width="2"/>
+    <g fill="#98390E">
+      <text x="774" y="185" font-weight="bold">0.2 µm</text>
+      <text x="774" y="208">scoring window</text>
+    </g>
+
+    <!-- Dimensions refer to the design box, independent of the lens profile. -->
+    <path d="M120 70H100V310H120 M422 320V336H722V320" fill="none"
+          stroke="#455B72" stroke-width="1.8"/>
+    <text transform="translate(82 190) rotate(-90)" text-anchor="middle">4 µm aperture</text>
+    <rect x="476" y="320" width="192" height="32" fill="white"/>
+    <text x="572" y="342" text-anchor="middle">2.5 µm focal length</text>
+  </g>
+</svg>

@@ -427,7 +427,13 @@ _known_primal.defvjp(_known_primal_forward, _known_primal_backward)
 
 
 def constrain_phase(
-    state, boundary, timing, *, kernel_owns_pec=False, known_fields=None
+    state,
+    boundary,
+    timing,
+    *,
+    kernel_owns_pec=False,
+    known_fields=None,
+    sharding_plan=None,
 ):
     """Restore the phase boundary before substituting any saved primal fields."""
     if kernel_owns_pec and known_fields is None:
@@ -445,6 +451,7 @@ def constrain_phase(
             periodic_phases=boundary.periodic_phases,
             material_shape=boundary.material_shape,
             logical_shapes=boundary.logical_component_shapes,
+            sharding_plan=sharding_plan,
         )
     if known_fields is not None:
         values = tuple(
@@ -452,6 +459,34 @@ def constrain_phase(
             for name, value in zip(names, values, strict=True)
         )
     return state._replace(**dict(zip(names, values, strict=True)))
+
+
+@overload
+def forward_step(
+    carry,
+    *,
+    ctx: update_runtime.CompiledStepContext,
+    coeffs: UpdateCoefficients,
+    program,
+    update_kernel: update_runtime.StepUpdateKernel,
+    known_fields=None,
+    observation_time=None,
+    return_e_increment: Literal[False] = False,
+) -> SimulationState: ...
+
+
+@overload
+def forward_step(
+    carry,
+    *,
+    ctx: update_runtime.CompiledStepContext,
+    coeffs: UpdateCoefficients,
+    program,
+    update_kernel: update_runtime.StepUpdateKernel,
+    known_fields=None,
+    observation_time=None,
+    return_e_increment: Literal[True],
+) -> tuple[SimulationState, tuple]: ...
 
 
 def forward_step(
@@ -463,6 +498,7 @@ def forward_step(
     update_kernel: update_runtime.StepUpdateKernel,
     known_fields=None,
     observation_time=None,
+    return_e_increment: bool = False,
 ):
     """Advance one compiled timestep."""
     from . import dispersion as media
@@ -483,7 +519,9 @@ def forward_step(
     # Pre-E sources precede the magnetic half-step on the leapfrog grid.
     state = inject(carry, "pre_e")
     if ctx.boundary.periodic_axes:
-        state = constrain_phase(state, ctx.boundary, "pre_e")
+        state = constrain_phase(
+            state, ctx.boundary, "pre_e", sharding_plan=ctx.sharding_plan
+        )
     dispersion = program.dispersion
     anisotropic = getattr(dispersion, "anisotropic", None)
     if anisotropic is not None:
@@ -509,6 +547,7 @@ def forward_step(
     if (
         update_kernel.kind in {"cuda_streamed_sharded", "jax_local_cpml"}
         and ctx.boundary.cpml.enabled
+        and not ctx.boundary.periodic_axes
         and not coeffs.e_inverse_offdiagonal.size
     ):
         # These kernels already constrain their output. Interior source patches
@@ -521,6 +560,7 @@ def forward_step(
         constrain_phase,
         boundary=ctx.boundary,
         kernel_owns_pec=kernel_owns_pec,
+        sharding_plan=ctx.sharding_plan,
         known_fields=known_fields,
     )
     state = finish(state, timing="h")
@@ -535,6 +575,14 @@ def forward_step(
         # sources inject, mirroring the permeability mapping above.
         state = tensor.update_static_electric(
             old_e_boxes, state, anisotropic, native_tensor
+        )
+    # Periodic projections mix the two seam faces. The increment form of the
+    # time adjoint uses the material update before sources and projection.
+    increment = None
+    if return_e_increment:
+        increment = tuple(
+            getattr(state, name) - getattr(old_e_state, name)
+            for name in ("ex", "ey", "ez")
         )
     state = inject(state, "e")
     if dispersion is not None:
@@ -575,7 +623,8 @@ def forward_step(
             state = state._replace(
                 **dict(zip(SimulationState._fields[:6], fields, strict=True))
             )
-    return state._replace(t=t_phys, current_step=next_step)
+    state = state._replace(t=t_phys, current_step=next_step)
+    return state if increment is None else (state, increment)
 
 
 class _BoundedCompileScan:
@@ -830,13 +879,14 @@ def _runtime_program(program, poles, anisotropic):
 
 
 def _material_scales(context, coeffs):
-    """Compute differentiable lossy increments once, not every timestep."""
+    """Precompute the source scales used by the JAX CPML update."""
     cfg = context.config
+    # The local halo kernel consumes precomputed scales on every mesh.
     if (
         cfg.backend == "jax"
         and cfg.is_3d
         and context.boundary.cpml.enabled
-        and cfg.metric_kind == "isotropic_uniform"
+        and (cfg.sharding.enabled or cfg.metric_kind == "isotropic_uniform")
         and not coeffs.e_inverse_offdiagonal.size
     ):
         from .material_blocks import MaterialBlocks, material_values

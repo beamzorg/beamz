@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="266" viewBox="0 0 960 266"
+     role="img" aria-labelledby="title description">
+  <title id="title">Sampling at the end of the metalens simulation</title>
+  <desc id="description">From step 1772 through 1785, the monitor records every step.
+    Stride 1 saves all fourteen field changes. Stride 4 saves steps 1772, 1776, 1780
+    and 1784. The last sample represents only two steps.</desc>
+  <rect width="960" height="266" fill="white"/>
+  <g font-family="Helvetica, Arial, sans-serif" fill="#22364B">
+    <g font-size="19" font-weight="bold">
+      <text x="24" y="33">Step index</text>
+      <text x="24" y="84" fill="#185C8D">Monitor</text>
+      <text x="24" y="138">Stride 1</text>
+      <text x="24" y="192" fill="#007669">Stride 4</text>
+    </g>
+    <g text-anchor="middle" font-size="17">
+      <text x="206" y="33">1772</text>
+      <text x="260" y="33">1773</text>
+      <text x="314" y="33">1774</text>
+      <text x="368" y="33">1775</text>
+      <text x="422" y="33">1776</text>
+      <text x="476" y="33">1777</text>
+      <text x="530" y="33">1778</text>
+      <text x="584" y="33">1779</text>
+      <text x="638" y="33">1780</text>
+      <text x="692" y="33">1781</text>
+      <text x="746" y="33">1782</text>
+      <text x="800" y="33">1783</text>
+      <text x="854" y="33">1784</text>
+      <text x="908" y="33">1785</text>
+    </g>
+    <path d="M182 77H932 M182 131H932 M182 185H932" stroke="#C1CBD5" stroke-width="2"/>
+    <path d="M206 66V88 M260 66V88 M314 66V88 M368 66V88 M422 66V88 M476 66V88
+             M530 66V88 M584 66V88 M638 66V88 M692 66V88 M746 66V88 M800 66V88
+             M854 66V88 M908 66V88" stroke="#185C8D" stroke-width="4"/>
+    <g fill="#596D83">
+      <circle cx="206" cy="131" r="8"/>
+      <circle cx="260" cy="131" r="8"/>
+      <circle cx="314" cy="131" r="8"/>
+      <circle cx="368" cy="131" r="8"/>
+      <circle cx="422" cy="131" r="8"/>
+      <circle cx="476" cy="131" r="8"/>
+      <circle cx="530" cy="131" r="8"/>
+      <circle cx="584" cy="131" r="8"/>
+      <circle cx="638" cy="131" r="8"/>
+      <circle cx="692" cy="131" r="8"/>
+      <circle cx="746" cy="131" r="8"/>
+      <circle cx="800" cy="131" r="8"/>
+      <circle cx="854" cy="131" r="8"/>
+      <circle cx="908" cy="131" r="8"/>
+    </g>
+    <g fill="#007669">
+      <circle cx="206" cy="185" r="10"/>
+      <circle cx="422" cy="185" r="10"/>
+      <circle cx="638" cy="185" r="10"/>
+      <circle cx="854" cy="185" r="10"/>
+    </g>
+    <g fill="white" stroke="#75869A" stroke-width="2">
+      <circle cx="260" cy="185" r="5"/>
+      <circle cx="314" cy="185" r="5"/>
+      <circle cx="368" cy="185" r="5"/>
+      <circle cx="476" cy="185" r="5"/>
+      <circle cx="530" cy="185" r="5"/>
+      <circle cx="584" cy="185" r="5"/>
+      <circle cx="692" cy="185" r="5"/>
+      <circle cx="746" cy="185" r="5"/>
+      <circle cx="800" cy="185" r="5"/>
+      <circle cx="908" cy="185" r="5"/>
+    </g>
+    <path d="M186 209V219H388V209 M402 209V219H604V209 M618 209V219H820V209
+             M834 209V219H928V209" fill="none" stroke="#007669" stroke-width="2"/>
+    <g font-size="18" text-anchor="middle" fill="#007669">
+      <text x="287" y="246">4 steps</text>
+      <text x="503" y="246">4 steps</text>
+      <text x="719" y="246">4 steps</text>
+      <text x="881" y="246">2 steps</text>
+    </g>
+  </g>
+</svg>
