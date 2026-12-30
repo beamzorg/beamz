@@ -18,28 +18,21 @@ import numpy as np
 def measure(method):
     import resource
 
-    # Reuse the two setup cells so the calibration, density and material
-    # mapping cannot drift away from the example. Skip plots and AD tapes.
+    # Run the notebook's setup in order, skipping plots and gradient comparisons.
     notebook = (
         Path(__file__).parents[2] / "examples/notebooks/topology_metalens_2d.ipynb"
     )
-    cells = {c["id"]: c for c in json.loads(notebook.read_text())["cells"]}
     lens = {}
-    for key in ("metalens-1", "lens-objective"):
-        exec(compile("".join(cells[key]["source"]), str(notebook), "exec"), lens)
+    for cell in json.loads(notebook.read_text())["cells"]:
+        if cell["cell_type"] == "code" and "benchmark-setup" in cell["metadata"].get(
+            "tags", ()
+        ):
+            exec(compile("".join(cell["source"]), str(notebook), "exec"), lens)
     frequency = method == "frequency"
-    options = (
-        {}
+    problem = (
+        lens["make_problem"]("frequency")
         if frequency
-        else dict(sampling_stride=method, sampling_max_frequency=lens["f_max"])
-    )
-    problem = lens["TopologyProblem"](
-        lens["sim"],
-        lens["topology"],
-        lens["objective"],
-        gradient_backend="frequency" if frequency else "time",
-        material_sampling="nearest",
-        **options,
+        else lens["make_problem"]("time", method, lens["f_max"])
     )
     problem.value_and_grad(lens["rho"])
     elapsed = []
