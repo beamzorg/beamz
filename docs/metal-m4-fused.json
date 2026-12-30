@@ -1,0 +1,1101 @@
+{
+  "hardware": "Apple M4, 10 GPU cores, 24 GB unified memory, battery",
+  "os": "macOS 15.6",
+  "python": "3.11.14",
+  "jax_version": "0.10.2",
+  "jax_device": "CPU",
+  "workload": "FP32, 80 nm, silicon guide in silica, 12-cell CPML on six faces, single TE mode source, two three-frequency mode monitors sampled every step",
+  "timing": "Synchronized solver time, one unreported warm-up per backend. Wall time includes setup and checkpoint extraction. Modal projection is outside both timers.",
+  "gcups": "Physical grid volume times steps divided by solver seconds and 1e9. Effective for cold-start fused runs. Executed rate removes unreachable physical sites left unchanged. Dense advances all tiles.",
+  "relative_l2_limit": 0.0001,
+  "runs": [
+    {
+      "shape": [
+        159,
+        47,
+        95
+      ],
+      "continuous_wave": false,
+      "steps": 1024,
+      "pml": 12,
+      "boundary": "all",
+      "reference": "jax",
+      "schedule": "fused",
+      "rest_seconds": 0,
+      "alternate": false,
+      "jax": {
+        "gcups": 0.1528658403229446,
+        "samples": [
+          0.1528658403229446,
+          0.14925802679102546,
+          0.16426741818977034
+        ],
+        "wall_seconds": 4.769145958125591,
+        "wall_samples": [
+          4.769145958125591,
+          4.882277749944478,
+          4.440953374840319
+        ],
+        "wall_gcups": 0.15243262554407563
+      },
+      "metal": {
+        "gcups": 2.474626289591315,
+        "samples": [
+          2.5219766793137723,
+          2.4918114939349643,
+          2.474626289591315,
+          2.472596103870695,
+          2.47322910589823
+        ],
+        "wall_seconds": 0.31477570766583085,
+        "wall_samples": [
+          0.3254004162736237,
+          0.3282443326897919,
+          0.3129190830513835,
+          0.3145741247572005,
+          0.31477570766583085
+        ],
+        "wall_gcups": 2.309496642516527,
+        "executed_gcups": 2.375292563700258
+      },
+      "speedup": 16.188222851903447,
+      "metal_peak_mode_amplitudes": {
+        "mode_0": 0.9641289221050477,
+        "mode_1": 0.9671806820746436
+      },
+      "relative_l2": {
+        "ex": 0.0,
+        "ey": 0.0,
+        "ez": 0.0,
+        "hx": 0.0,
+        "hy": 0.0,
+        "hz": 0.0,
+        "dft_vec_re": 1.180077523552007e-07,
+        "dft_vec_im": 1.1308690105144708e-07,
+        "dft_weight_sum": 0.0,
+        "cpml_psi_h_terms": 0.0,
+        "cpml_psi_e_terms": 0.0,
+        "mode_0": 3.7938629953393714e-08,
+        "mode_1": 1.228242402133562e-08
+      },
+      "cpml_term_relative_l2": {
+        "h": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "e": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "passed": true,
+      "skipped_fraction": 0.040140899783078735,
+      "skipped_cell_steps": 29181368,
+      "physical_cell_steps": 726973440
+    },
+    {
+      "shape": [
+        95,
+        63,
+        127
+      ],
+      "continuous_wave": true,
+      "steps": 1024,
+      "pml": 12,
+      "boundary": "all",
+      "reference": "jax",
+      "schedule": "fused",
+      "rest_seconds": 0,
+      "alternate": false,
+      "jax": {
+        "gcups": 0.1571725825429524,
+        "samples": [
+          0.1574912094680618,
+          0.1435801734530949,
+          0.1571725825429524
+        ],
+        "wall_seconds": 4.96277929097414,
+        "wall_samples": [
+          4.952343459241092,
+          5.430071874987334,
+          4.96277929097414
+        ],
+        "wall_gcups": 0.1568349576648654
+      },
+      "metal": {
+        "gcups": 2.404756082301899,
+        "samples": [
+          2.623185856595127,
+          2.5214531285201023,
+          2.404756082301899,
+          2.009166040117033,
+          1.984655834442114
+        ],
+        "wall_seconds": 0.3686914169229567,
+        "wall_samples": [
+          0.32282825000584126,
+          0.32941975025460124,
+          0.3686914169229567,
+          0.4647826668806374,
+          0.4581323331221938
+        ],
+        "wall_gcups": 2.111080552121029,
+        "executed_gcups": 2.3209706321923953
+      },
+      "speedup": 15.30009905922824,
+      "metal_peak_mode_amplitudes": {
+        "mode_0": 1.7878363940114155,
+        "mode_1": 1.7049436233217239
+      },
+      "relative_l2": {
+        "ex": 0.0,
+        "ey": 0.0,
+        "ez": 0.0,
+        "hx": 0.0,
+        "hy": 0.0,
+        "hz": 0.0,
+        "dft_vec_re": 7.158394430100881e-08,
+        "dft_vec_im": 6.59033487867406e-08,
+        "dft_weight_sum": 0.0,
+        "cpml_psi_h_terms": 0.0,
+        "cpml_psi_e_terms": 0.0,
+        "mode_0": 1.9805011742070584e-08,
+        "mode_1": 1.509148208270502e-08
+      },
+      "cpml_term_relative_l2": {
+        "h": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "e": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "passed": true,
+      "skipped_fraction": 0.03484155866207513,
+      "skipped_cell_steps": 27118484,
+      "physical_cell_steps": 778337280
+    },
+    {
+      "shape": [
+        103,
+        95,
+        127
+      ],
+      "continuous_wave": false,
+      "steps": 512,
+      "pml": 12,
+      "boundary": "all",
+      "reference": "jax",
+      "schedule": "fused",
+      "rest_seconds": 0,
+      "alternate": false,
+      "jax": {
+        "gcups": 0.15038482319220667,
+        "samples": [
+          0.16323596886479724,
+          0.15038482319220667,
+          0.09784714654663709
+        ],
+        "wall_seconds": 4.242268374655396,
+        "wall_samples": [
+          3.9100039582699537,
+          4.242268374655396,
+          6.53032054239884
+        ],
+        "wall_gcups": 0.14998104405680937
+      },
+      "metal": {
+        "gcups": 2.4408375640277895,
+        "samples": [
+          2.5837862508131386,
+          2.4518081293572056,
+          2.403073779885225,
+          2.360110539371268,
+          2.4408375640277895
+        ],
+        "wall_seconds": 0.30431883316487074,
+        "wall_samples": [
+          0.2856983747333288,
+          0.30561591731384397,
+          0.30431883316487074,
+          0.30461845779791474,
+          0.2982126669958234
+        ],
+        "wall_gcups": 2.0907672173391045,
+        "executed_gcups": 2.2859734786659183
+      },
+      "speedup": 16.23061098996777,
+      "metal_peak_mode_amplitudes": {
+        "mode_0": 1.0245196259932456,
+        "mode_1": 0.6569543626076289
+      },
+      "relative_l2": {
+        "ex": 0.0,
+        "ey": 0.0,
+        "ez": 0.0,
+        "hx": 0.0,
+        "hy": 0.0,
+        "hz": 0.0,
+        "dft_vec_re": 8.041964007096376e-08,
+        "dft_vec_im": 8.330066340914937e-08,
+        "dft_weight_sum": 0.0,
+        "cpml_psi_h_terms": 0.0,
+        "cpml_psi_e_terms": 0.0,
+        "mode_0": 1.317564264496339e-08,
+        "mode_1": 2.120290017024418e-08
+      },
+      "cpml_term_relative_l2": {
+        "h": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "e": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "passed": true,
+      "skipped_fraction": 0.06344710833863096,
+      "skipped_cell_steps": 40368847,
+      "physical_cell_steps": 636259840
+    },
+    {
+      "shape": [
+        319,
+        319,
+        95
+      ],
+      "continuous_wave": false,
+      "steps": 384,
+      "pml": 12,
+      "boundary": "all",
+      "reference": "jax",
+      "schedule": "fused",
+      "rest_seconds": 0,
+      "alternate": false,
+      "jax": {
+        "gcups": 0.20241736926432416,
+        "samples": [
+          0.20241736926432416
+        ],
+        "wall_seconds": 18.558555125258863,
+        "wall_samples": [
+          18.558555125258863
+        ],
+        "wall_gcups": 0.20002857199521454
+      },
+      "metal": {
+        "gcups": 4.0037226299630735,
+        "samples": [
+          4.734136373343767,
+          4.1826399685616265,
+          3.787146623353838,
+          4.0037226299630735,
+          3.7587960059470364
+        ],
+        "wall_seconds": 1.3387964577414095,
+        "wall_samples": [
+          1.03757245792076,
+          1.1039309576153755,
+          1.3387964577414095,
+          2.343611333053559,
+          1.4218903752043843
+        ],
+        "wall_gcups": 2.7728197654949462,
+        "executed_gcups": 2.828866169744904
+      },
+      "speedup": 19.779540878899887,
+      "metal_peak_mode_amplitudes": {
+        "mode_0": 0.9522515279367397,
+        "mode_1": 0.3679810229226287
+      },
+      "relative_l2": {
+        "ex": 0.0,
+        "ey": 0.0,
+        "ez": 0.0,
+        "hx": 0.0,
+        "hy": 0.0,
+        "hz": 0.0,
+        "dft_vec_re": 9.817444431003718e-08,
+        "dft_vec_im": 8.7361217560786e-08,
+        "dft_weight_sum": 0.0,
+        "cpml_psi_h_terms": 0.0,
+        "cpml_psi_e_terms": 0.0,
+        "mode_0": 2.5477090217806038e-08,
+        "mode_1": 2.0724173617667102e-08
+      },
+      "cpml_term_relative_l2": {
+        "h": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "e": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "passed": true,
+      "skipped_fraction": 0.29344102196934785,
+      "skipped_cell_steps": 1089323875,
+      "physical_cell_steps": 3712241280
+    },
+    {
+      "shape": [
+        383,
+        383,
+        127
+      ],
+      "continuous_wave": false,
+      "steps": 512,
+      "pml": 12,
+      "boundary": "all",
+      "reference": "dense",
+      "schedule": "fused",
+      "rest_seconds": 0,
+      "dense": {
+        "gcups": 3.382840690238277,
+        "samples": [
+          3.486486989242778,
+          3.3492537394568154,
+          3.382840690238277
+        ],
+        "wall_seconds": 3.417761125136167,
+        "wall_samples": [
+          3.599425582680851,
+          3.259394499938935,
+          3.417761125136167
+        ],
+        "wall_gcups": 2.7908052045679423
+      },
+      "metal": {
+        "gcups": 4.507188672439973,
+        "samples": [
+          4.994553645777011,
+          4.749917088551331,
+          4.507188672439973,
+          4.391162674854953,
+          4.364092520414384
+        ],
+        "wall_seconds": 2.668793708086014,
+        "wall_samples": [
+          2.511286874767393,
+          2.3921357500366867,
+          3.9402284170500934,
+          2.9743317500688136,
+          2.668793708086014
+        ],
+        "wall_gcups": 3.57401379773209,
+        "executed_gcups": 3.2407701635045485
+      },
+      "speedup": 1.3323679963547146,
+      "metal_peak_mode_amplitudes": {
+        "mode_0": 1.0245195889150518,
+        "mode_1": 0.6569542950359354
+      },
+      "relative_l2": {
+        "ex": 0.0,
+        "ey": 0.0,
+        "ez": 0.0,
+        "hx": 0.0,
+        "hy": 0.0,
+        "hz": 0.0,
+        "dft_vec_re": 0.0,
+        "dft_vec_im": 0.0,
+        "dft_weight_sum": 0.0,
+        "cpml_psi_h_terms": 0.0,
+        "cpml_psi_e_terms": 0.0,
+        "mode_0": 0.0,
+        "mode_1": 0.0
+      },
+      "cpml_term_relative_l2": {
+        "h": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "e": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "passed": true,
+      "alternate": false,
+      "skipped_fraction": 0.280977478639661,
+      "skipped_cell_steps": 2680049040,
+      "physical_cell_steps": 9538305536
+    },
+    {
+      "shape": [
+        255,
+        255,
+        255
+      ],
+      "continuous_wave": false,
+      "steps": 1024,
+      "pml": 12,
+      "boundary": "all",
+      "reference": "dense",
+      "schedule": "fused",
+      "rest_seconds": 0,
+      "dense": {
+        "gcups": 3.00444710706552,
+        "samples": [
+          3.097840512607264,
+          2.7854262143575026,
+          3.00444710706552
+        ],
+        "wall_seconds": 6.039073375053704,
+        "wall_samples": [
+          5.973454207647592,
+          6.561984667088836,
+          6.039073375053704
+        ],
+        "wall_gcups": 2.8115783573914617
+      },
+      "metal": {
+        "gcups": 2.645299634269652,
+        "samples": [
+          3.0230520627797257,
+          2.65764485572194,
+          2.645299634269652,
+          2.62071661383543,
+          2.524691524069233
+        ],
+        "wall_seconds": 7.416509458329529,
+        "wall_samples": [
+          6.171318416018039,
+          7.416509458329529,
+          7.490607833024114,
+          7.131483541801572,
+          7.4805217501707375
+        ],
+        "wall_gcups": 2.2893961229875344,
+        "executed_gcups": 2.3397261536653273
+      },
+      "speedup": 0.8804613760877117,
+      "metal_peak_mode_amplitudes": {
+        "mode_0": 0.9581872627719458,
+        "mode_1": 1.0572617640667434
+      },
+      "relative_l2": {
+        "ex": 0.0,
+        "ey": 0.0,
+        "ez": 0.0,
+        "hx": 0.0,
+        "hy": 0.0,
+        "hz": 0.0,
+        "dft_vec_re": 0.0,
+        "dft_vec_im": 0.0,
+        "dft_weight_sum": 0.0,
+        "cpml_psi_h_terms": 0.0,
+        "cpml_psi_e_terms": 0.0,
+        "mode_0": 0.0,
+        "mode_1": 0.0
+      },
+      "cpml_term_relative_l2": {
+        "h": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "e": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "passed": true,
+      "alternate": false,
+      "skipped_fraction": 0.1155156401360525,
+      "skipped_cell_steps": 1961377943,
+      "physical_cell_steps": 16979328000
+    },
+    {
+      "shape": [
+        319,
+        319,
+        191
+      ],
+      "continuous_wave": true,
+      "steps": 768,
+      "pml": 12,
+      "boundary": "all",
+      "reference": "dense",
+      "schedule": "fused",
+      "rest_seconds": 0,
+      "dense": {
+        "gcups": 2.2460656318636345,
+        "samples": [
+          2.2460656318636345,
+          2.303829106513452,
+          2.047934040741722
+        ],
+        "wall_seconds": 7.965705750044435,
+        "wall_samples": [
+          7.965705750044435,
+          7.4604099579155445,
+          8.167958667036146
+        ],
+        "wall_gcups": 1.8739227930829272
+      },
+      "metal": {
+        "gcups": 2.7223075645751633,
+        "samples": [
+          2.900868138851283,
+          2.553123676512425,
+          3.1316516829839074,
+          2.5837564965844297,
+          2.7223075645751633
+        ],
+        "wall_seconds": 6.331742791924626,
+        "wall_samples": [
+          5.809461916796863,
+          6.39858229085803,
+          5.630973415914923,
+          6.393308250233531,
+          6.331742791924626
+        ],
+        "wall_gcups": 2.3575053596677584,
+        "executed_gcups": 2.264519435313466
+      },
+      "speedup": 1.2120338452961301,
+      "metal_peak_mode_amplitudes": {
+        "mode_0": 0.3879202304340093,
+        "mode_1": 0.027195236103142666
+      },
+      "relative_l2": {
+        "ex": 0.0,
+        "ey": 0.0,
+        "ez": 0.0,
+        "hx": 0.0,
+        "hy": 0.0,
+        "hz": 0.0,
+        "dft_vec_re": 0.0,
+        "dft_vec_im": 0.0,
+        "dft_weight_sum": 0.0,
+        "cpml_psi_h_terms": 0.0,
+        "cpml_psi_e_terms": 0.0,
+        "mode_0": 0.0,
+        "mode_1": 0.0
+      },
+      "cpml_term_relative_l2": {
+        "h": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "e": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "passed": true,
+      "alternate": false,
+      "skipped_fraction": 0.1681617959773545,
+      "skipped_cell_steps": 2510170899,
+      "physical_cell_steps": 14927117568
+    },
+    {
+      "shape": [
+        383,
+        383,
+        127
+      ],
+      "continuous_wave": false,
+      "steps": 512,
+      "pml": 12,
+      "boundary": "all",
+      "reference": "dense",
+      "schedule": "fused",
+      "rest_seconds": 5.0,
+      "alternate": true,
+      "dense": {
+        "gcups": 3.599239784520195,
+        "samples": [
+          3.6306021965089403,
+          3.7137229861955854,
+          3.256410157274317,
+          3.5678773725314494
+        ],
+        "wall_seconds": 3.5681608337908983,
+        "wall_samples": [
+          3.6276973336935043,
+          3.042148374952376,
+          3.735253707971424,
+          3.5086243338882923
+        ],
+        "wall_gcups": 2.6731714124742187
+      },
+      "metal": {
+        "gcups": 5.062079842892626,
+        "samples": [
+          5.053984378396493,
+          4.038147317058688,
+          5.107758757864869,
+          5.070175307388758
+        ],
+        "wall_seconds": 2.7218755204230547,
+        "wall_samples": [
+          2.4072232078760862,
+          3.036527832970023,
+          2.3621749160811305,
+          3.2600128329358995
+        ],
+        "wall_gcups": 3.50431364859679,
+        "executed_gcups": 3.6397494119640044
+      },
+      "speedup": 1.4064302869355614,
+      "metal_peak_mode_amplitudes": {
+        "mode_0": 1.0245195889150518,
+        "mode_1": 0.6569542950359354
+      },
+      "relative_l2": {
+        "ex": 0.0,
+        "ey": 0.0,
+        "ez": 0.0,
+        "hx": 0.0,
+        "hy": 0.0,
+        "hz": 0.0,
+        "dft_vec_re": 0.0,
+        "dft_vec_im": 0.0,
+        "dft_weight_sum": 0.0,
+        "cpml_psi_h_terms": 0.0,
+        "cpml_psi_e_terms": 0.0,
+        "mode_0": 0.0,
+        "mode_1": 0.0
+      },
+      "cpml_term_relative_l2": {
+        "h": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "e": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "passed": true,
+      "skipped_fraction": 0.280977478639661,
+      "skipped_cell_steps": 2680049040,
+      "physical_cell_steps": 9538305536
+    },
+    {
+      "shape": [
+        255,
+        255,
+        255
+      ],
+      "continuous_wave": false,
+      "steps": 1024,
+      "pml": 12,
+      "boundary": "all",
+      "reference": "dense",
+      "schedule": "fused",
+      "rest_seconds": 5.0,
+      "alternate": true,
+      "dense": {
+        "gcups": 3.5868054524206783,
+        "samples": [
+          3.6277904874046563,
+          2.789907406326079,
+          3.6171834522660133,
+          3.556427452575343
+        ],
+        "wall_seconds": 5.415993041591719,
+        "wall_samples": [
+          5.488398583140224,
+          6.839285624679178,
+          5.1952885002829134,
+          5.343587500043213
+        ],
+        "wall_gcups": 3.13503504705573
+      },
+      "metal": {
+        "gcups": 4.15227042005872,
+        "samples": [
+          4.132690622625746,
+          2.4016580157965364,
+          4.274629910629463,
+          4.171850217491693
+        ],
+        "wall_seconds": 4.760440062731504,
+        "wall_samples": [
+          4.608516042120755,
+          7.959204792045057,
+          4.361441624816507,
+          4.912364083342254
+        ],
+        "wall_gcups": 3.566755967148422,
+        "executed_gcups": 3.672618244467641
+      },
+      "speedup": 1.157651418550292,
+      "metal_peak_mode_amplitudes": {
+        "mode_0": 0.9581872627719458,
+        "mode_1": 1.0572617640667434
+      },
+      "relative_l2": {
+        "ex": 0.0,
+        "ey": 0.0,
+        "ez": 0.0,
+        "hx": 0.0,
+        "hy": 0.0,
+        "hz": 0.0,
+        "dft_vec_re": 0.0,
+        "dft_vec_im": 0.0,
+        "dft_weight_sum": 0.0,
+        "cpml_psi_h_terms": 0.0,
+        "cpml_psi_e_terms": 0.0,
+        "mode_0": 0.0,
+        "mode_1": 0.0
+      },
+      "cpml_term_relative_l2": {
+        "h": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "e": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "passed": true,
+      "skipped_fraction": 0.1155156401360525,
+      "skipped_cell_steps": 1961377943,
+      "physical_cell_steps": 16979328000
+    }
+  ],
+  "auto_runs": [
+    {
+      "shape": [
+        95,
+        63,
+        127
+      ],
+      "continuous_wave": true,
+      "steps": 1024,
+      "pml": 12,
+      "boundary": "all",
+      "reference": "jax",
+      "schedule": "auto",
+      "rest_seconds": 0,
+      "alternate": false,
+      "jax": {
+        "gcups": 0.21791640648183586,
+        "samples": [
+          0.2284701512750563,
+          0.20736266168861542
+        ],
+        "wall_seconds": 3.5890358122996986,
+        "wall_samples": [
+          3.4156509996391833,
+          3.762420624960214
+        ]
+      },
+      "metal": {
+        "gcups": 2.508762117199389,
+        "samples": [
+          2.49628462672139,
+          2.5024270156181507,
+          2.508762117199389,
+          2.619757540030488,
+          2.6211176407019456
+        ],
+        "wall_seconds": 0.3310395418666303,
+        "wall_samples": [
+          0.3384810406714678,
+          0.3333577089942992,
+          0.3310395418666303,
+          0.3163315411657095,
+          0.3185925418511033
+        ],
+        "executed_gcups": 2.4213529347237945
+      },
+      "speedup": 11.512497648535259,
+      "metal_peak_mode_amplitudes": {
+        "mode_0": 1.7878363940114155,
+        "mode_1": 1.7049436233217239
+      },
+      "relative_l2": {
+        "ex": 0.0,
+        "ey": 0.0,
+        "ez": 0.0,
+        "hx": 0.0,
+        "hy": 0.0,
+        "hz": 0.0,
+        "dft_vec_re": 7.158394430100881e-08,
+        "dft_vec_im": 6.59033487867406e-08,
+        "dft_weight_sum": 0.0,
+        "cpml_psi_h_terms": 0.0,
+        "cpml_psi_e_terms": 0.0,
+        "mode_0": 1.9805011742070584e-08,
+        "mode_1": 1.509148208270502e-08
+      },
+      "cpml_term_relative_l2": {
+        "h": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "e": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "passed": true,
+      "physical_cell_steps": 778337280,
+      "skipped_cell_steps": 27118484,
+      "skipped_fraction": 0.03484155866207513
+    },
+    {
+      "shape": [
+        103,
+        95,
+        127
+      ],
+      "continuous_wave": false,
+      "steps": 512,
+      "pml": 12,
+      "boundary": "all",
+      "reference": "jax",
+      "schedule": "auto",
+      "rest_seconds": 0,
+      "alternate": false,
+      "jax": {
+        "gcups": 0.20072081779477627,
+        "samples": [
+          0.20548463739551906,
+          0.19595699819403348
+        ],
+        "wall_seconds": 3.1787578749936074,
+        "wall_samples": [
+          3.103375291917473,
+          3.2541404580697417
+        ]
+      },
+      "metal": {
+        "gcups": 2.594881848231971,
+        "samples": [
+          2.594881848231971,
+          2.6031725451925536,
+          2.5937204638683005,
+          2.605021276508187,
+          2.5815938678832318
+        ],
+        "wall_seconds": 0.27355162519961596,
+        "wall_samples": [
+          0.27355162519961596,
+          0.2733000828884542,
+          0.27435612492263317,
+          0.27095512486994267,
+          0.35798683390021324
+        ],
+        "executed_gcups": 2.43024409848125
+      },
+      "speedup": 12.927816241188623,
+      "metal_peak_mode_amplitudes": {
+        "mode_0": 1.0245196259932456,
+        "mode_1": 0.6569543626076289
+      },
+      "relative_l2": {
+        "ex": 0.0,
+        "ey": 0.0,
+        "ez": 0.0,
+        "hx": 0.0,
+        "hy": 0.0,
+        "hz": 0.0,
+        "dft_vec_re": 8.041964007096376e-08,
+        "dft_vec_im": 8.330066340914937e-08,
+        "dft_weight_sum": 0.0,
+        "cpml_psi_h_terms": 0.0,
+        "cpml_psi_e_terms": 0.0,
+        "mode_0": 1.317564264496339e-08,
+        "mode_1": 2.120290017024418e-08
+      },
+      "cpml_term_relative_l2": {
+        "h": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "e": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "passed": true,
+      "physical_cell_steps": 636259840,
+      "skipped_cell_steps": 40368847,
+      "skipped_fraction": 0.06344710833863096
+    },
+    {
+      "shape": [
+        383,
+        383,
+        127
+      ],
+      "continuous_wave": false,
+      "steps": 512,
+      "pml": 12,
+      "boundary": "all",
+      "reference": "dense",
+      "schedule": "auto",
+      "rest_seconds": 0,
+      "alternate": true,
+      "dense": {
+        "gcups": 3.546368248189198,
+        "samples": [
+          3.644707735195202,
+          3.546368248189198,
+          3.427132103108853
+        ],
+        "wall_seconds": 3.0835035000927746,
+        "wall_samples": [
+          3.0808930001221597,
+          3.0835035000927746,
+          3.8986745420843363
+        ]
+      },
+      "metal": {
+        "gcups": 4.925566386130024,
+        "samples": [
+          5.03616354956292,
+          4.925566386130024,
+          4.684037655897916
+        ],
+        "wall_seconds": 2.4029523748904467,
+        "wall_samples": [
+          2.242506249807775,
+          2.4029523748904467,
+          3.246258750092238
+        ],
+        "executed_gcups": 3.5415931620829424
+      },
+      "speedup": 1.3889043780619947,
+      "metal_peak_mode_amplitudes": {
+        "mode_0": 1.0245195889150518,
+        "mode_1": 0.6569542950359354
+      },
+      "relative_l2": {
+        "ex": 0.0,
+        "ey": 0.0,
+        "ez": 0.0,
+        "hx": 0.0,
+        "hy": 0.0,
+        "hz": 0.0,
+        "dft_vec_re": 0.0,
+        "dft_vec_im": 0.0,
+        "dft_weight_sum": 0.0,
+        "cpml_psi_h_terms": 0.0,
+        "cpml_psi_e_terms": 0.0,
+        "mode_0": 0.0,
+        "mode_1": 0.0
+      },
+      "cpml_term_relative_l2": {
+        "h": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "e": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "passed": true,
+      "physical_cell_steps": 9538305536,
+      "skipped_cell_steps": 2680049040,
+      "skipped_fraction": 0.280977478639661
+    }
+  ]
+}

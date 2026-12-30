@@ -17,6 +17,9 @@ from ._contracts import _CPML, _FIELDS, _YEE, _Buffer, _Layout, _ResourcePlanner
 
 _RESERVE_BYTES = 512 << 20
 _SLAB_MACROS = 16
+# A 32 x 32 transverse tile owns 24 x 24 cells after the four-step
+# halo. Tiles containing sources or monitors are split every 16 planes.
+_PACKED_JOB_CELLS = 24 * 24 * 16
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,6 +31,7 @@ class _Plan:
     ordinary_general: bool = False
     depth: int = 1
     rolling_band: int = 0
+    packed_temporal: bool = False
     direct_volume_recording: bool = False
     boundary_gather_bytes: int = 0
     raw_slots: int = 0
@@ -267,6 +271,22 @@ def _short_slab(fit_depth, fit, steps, cells, effects, compiled):
     return fit
 
 
+def _packed_candidate(shape, steps, device, requested, enabled):
+    """Keep small jobs on the ordinary path and explicit wavefront requests intact."""
+    if enabled is False or steps < 8 or min(shape) < 48:
+        return False
+    if int(device.get("major", 0)) < 8:
+        return False
+    if int(device.get("shared_memory_per_block_optin", 0)) < 88 * 1024:
+        return False
+    if enabled:
+        return True
+    # Require at least two waves of short jobs per SM to cover latency.
+    sms = int(device.get("multiprocessors", 0))
+    return (requested == "auto" and steps >= 128 and sms > 0
+            and math.prod(shape) >= 2 * sms * _PACKED_JOB_CELLS)
+
+
 def _schedule(
     inputs: tuple[_Buffer, ...],
     module: _ResourcePlanner,
@@ -279,6 +299,7 @@ def _schedule(
     requested: str = "auto",
     temporal_reason: str = "",
     memory_policy: str = "auto",
+    packed: bool | None = False,
     extra_payload_bytes: int = 0,
     scatters: tuple = (),
     recorders: tuple = (),
@@ -308,6 +329,25 @@ def _schedule(
         return replace(base, reason="ordinary explicitly requested")
     if tensor and not explicit:
         return replace(base, reason="ordinary CUDA is faster for measured full tensor workloads")
+    if (getattr(module, "compiled_packed_temporal", False)
+            and layout is _CPML and not (tensor or direct_volume_recording or boundary_gather_bytes)
+            and attributes.get("metric_kind") == 0 and attributes.get("boundary_code", 0) > 0
+            and _packed_candidate(shape, steps, device, requested, packed)):
+        resource = module.moving_resource_plan(
+            inputs, depth=4, raw_slots=2, scatters=scatters, recorders=recorders,
+            boundary_code=attributes["boundary_code"], macro_slab_count=2, packed_only=True,
+        )
+        extra = resource.get("packed_extra_bytes")
+        # A dense observation grid turns most columns into gather work.
+        # Measured port workloads break even near 50 cells per field
+        # sample. Use the stricter cutoff with fewer than four waves.
+        wave = int(device.get("multiprocessors", 0)) * _PACKED_JOB_CELLS
+        cells_per_key = 48 if cells >= 4 * wave else 56
+        sparse = resource.get("observation_keys", 0) * cells_per_key <= cells
+        if extra is not None and extra <= base._available and (packed or sparse):
+            return replace(base, schedule="temporal", depth=4, packed_temporal=True, raw_slots=2,
+                           macro_slab_count=2, observation_slots=int(bool(resource.get("observation_keys"))),
+                           payload_bytes=payload + extra, reason="four-step packed temporal sweep")
     model = str(device.get("name", "")).removeprefix("NVIDIA ").removeprefix("GeForce ")
     capability = (int(device.get("major", 0)), int(device.get("minor", 0)))
     hardware = model, capability

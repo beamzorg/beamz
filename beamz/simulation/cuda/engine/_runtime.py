@@ -1,7 +1,6 @@
 """One CUDA controller, with a frozen plan and owned native state per simulation."""
 from __future__ import annotations
 
-import gc
 import os
 import threading
 import time
@@ -173,6 +172,28 @@ def _run_native(
     return result
 
 
+def _device_uuid(module):
+    # Querying free memory would synchronously create the CUDA context.
+    device = module.device_identity() if hasattr(module, "device_identity") else module.device_info()
+    backends._require_native_device(module, device)
+    return str(device["uuid"])
+
+
+def _preparation_budget(module, budget):
+    """Overlap context creation with CPU work, then check memory before upload."""
+    if not hasattr(module, "begin_device_setup"):
+        return _effective_budget(module.device_info(), budget)
+    ready = module.begin_device_setup()
+
+    def available():
+        try:
+            return _effective_budget(ready(), budget)
+        except RuntimeError as error:
+            raise backends.CudaBackendUnavailable(str(error)) from error
+
+    return available
+
+
 class _Session:
     _shared_recordings = False
     _recorder_specs: tuple = ()
@@ -190,21 +211,26 @@ class _Session:
         self._checkpoint_tree = None
         self._completed = 0
         self._temporal_blocks = self._ordinary_tail_steps = 0
+        self._mirror_y = False
+        self._skip_empty = False
+        self._monitor_cone = False
+        self._observations_only = False
         self._on_grid = True
         self._compact_monitors = False
         self._monitor_check_bytes = -1
         if diagnostics and not hasattr(module.NativeSession, "configure_diagnostics"):
             raise _Unsupported("Installed CUDA component lacks native termination diagnostics; rebuild it")
         with jax.default_device(jax.devices("cpu")[0]):
-            device = module.device_info()
-            self.device_uuid = str(device["uuid"])
+            self.device_uuid = _device_uuid(module)
             self.device_uuids = (self.device_uuid,)
             self.key = (requested, cuda, self.device_uuid)
-            effective_budget = _effective_budget(device, cuda.budget)
             prepared_steps = min(execute._chunk_lengths(simulation.num_steps)[0], _CHUNK_STEPS)
             if cuda.budget and not getattr(module,"compiled_coefficient_staging_bytes",0):
                 raise _Unsupported("Installed component lacks bounded native coefficient preparation")
-            self.program = _compile(simulation, module, steps=prepared_steps, memory_budget=effective_budget, cuda=cuda)
+            self.program = _compile(
+                simulation, module, steps=prepared_steps, cuda=cuda,
+                memory_budget=_preparation_budget(module, cuda.budget),
+            )
             if compact_monitors and getattr(module, "compiled_compact_dft_components", False):
                 self.program = self._pack_monitor_components(self.program)
                 self._compact_monitors = any(m.dft_packed_components is not None for m in self.program.monitors)
@@ -227,6 +253,7 @@ class _Session:
             self.plan = _choose(
                 self.packet.arguments, module, device, steps=simulation.num_steps,
                 requested=requested, budget=cuda.budget, temporal_reason=temporal_reason, memory_policy=cuda.memory_policy,
+                packed=cuda.packed,
                 extra_payload_bytes=diagnostic_bytes + effects_bytes,
                 recorder_staging_bytes=effects_bytes if recorders and not (tensor or scatters) else 0,
                 scatters=scatters, recorders=recorders, tensor=bool(tensor), attributes=self.packet.attributes,
@@ -236,11 +263,22 @@ class _Session:
             if self.plan.payload_bytes + self.plan.reserve_bytes > int(device["free_memory_bytes"]):
                 raise MemoryError("The frozen CUDA plan does not fit currently free GPU memory")
             self.initial = self.initial._replace(**self.packet._state_inputs())
-            gc.collect()
             native_attributes = dict(self.packet.attributes)
             temporal = self.plan.schedule == "temporal"
             if temporal and getattr(module, "compiled_rolling_tiles", False):
                 native_attributes.update(moving_macros=self.plan.macro_slab_count, rolling_band=self.plan.rolling_band)
+            if self.plan.packed_temporal:
+                native_attributes["packed_temporal"] = 1
+                native_attributes["packed_sparse"] = int(cuda.skip_empty)
+                native_attributes["packed_mirror"] = int(cuda.mirror)
+                # Only a plain run discards its terminal fields. Diagnostics
+                # and advance() require the entire grid, even on a cache hit.
+                self._observations_only = (
+                    compact_monitors and not diagnostics and cuda.skip_empty
+                    and cuda.monitor_cone and bool(self.program.monitors)
+                )
+                if self._observations_only:
+                    native_attributes["packed_monitor_steps"] = simulation.num_steps
             self.native = module.NativeSession(self.packet.arguments, native_attributes, preserve_inputs=False,
                 kind="mstep" if temporal else "generated", initialize_scratch=False)
             try:
@@ -290,6 +328,9 @@ class _Session:
                 if report is not None:
                     self._temporal_blocks += int(report["moving_macro_count"])
                     self._ordinary_tail_steps += int(report["ordinary_tail_steps"])
+                    self._mirror_y = bool(report.get("mirror_y", False))
+                    self._skip_empty = bool(report.get("skip_empty", False))
+                    self._monitor_cone = bool(report.get("monitor_cone", False))
                 step += length
                 if interval and step % interval == 0:
                     self._download_volume_frames(step)
@@ -423,6 +464,9 @@ class _Session:
         return {
             "temporal_blocks": self._temporal_blocks,
             "ordinary_tail_steps": self._ordinary_tail_steps,
+            "mirror_y": self._mirror_y,
+            "skip_empty": self._skip_empty,
+            "monitor_cone": self._monitor_cone,
             "dft_storage": "compact" if self._compact_monitors else "dense",
             "dft_accumulator_bytes": sum(self.packet._buffer(name).nbytes for name in _DFT),
             "dft_gather_bytes": sum(value.nbytes for value in gathers),
@@ -623,15 +667,21 @@ def _dispatch(simulation: Any = "", *, backend="auto", schedule="auto", sharding
         )):
             return None, _Plan(binding="ffi", reason="continuation requires unsharded FP32 Yee state")
     try:
-        uuid = str(module.device_info()["uuid"])
+        uuid = _device_uuid(module)
+    except backends.CudaBackendUnavailable as error:
+        if backend == "auto": return None, _Plan(binding="jax", reason=str(error))
+        raise
     except RuntimeError as error:
         if backend == "auto": return None, _Plan(binding="jax", reason="native CUDA device unavailable")
         raise backends.CudaBackendUnavailable(str(error)) from error
     short = requested == "auto" and segment is not None and segment.steps < 16
     diagnostics = termination is not None
 
+    def needs_full_state(owner):
+        return segment is not None and (owner._compact_monitors or owner._observations_only)
+
     def schedule_for(owner):
-        if short and (owner is None or owner.key != (requested, cuda, uuid) or owner._compact_monitors):
+        if short and (owner is None or owner.key != (requested, cuda, uuid) or needs_full_state(owner)):
             return "ordinary"
         return requested
 
@@ -639,7 +689,7 @@ def _dispatch(simulation: Any = "", *, backend="auto", schedule="auto", sharding
         return (
             owner.key == (schedule_for(owner), cuda, uuid)
             and (not diagnostics or owner.has_diagnostics)
-            and (segment is None or not owner._compact_monitors)
+            and not needs_full_state(owner)
         )
 
     def prepare(previous):
@@ -650,6 +700,10 @@ def _dispatch(simulation: Any = "", *, backend="auto", schedule="auto", sharding
         try:
             owner, _ = _reserve(ownership, simulation, {uuid}, reuse, prepare)
             session = cast(_Session, owner)
+        except backends.CudaBackendUnavailable as error:
+            if backend == "auto":
+                return None, _Plan(binding="jax", reason=str(error))
+            raise
         except _Unsupported as error:
             if requested == "temporal" and segment is None:
                 raise backends.CudaBackendUnavailable(str(error)) from error

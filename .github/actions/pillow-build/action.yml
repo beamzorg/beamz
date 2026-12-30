@@ -1,0 +1,11 @@
+name: Pillow build headers
+description: Install the JPEG and zlib development headers for the pinned Pillow source on Ubuntu.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        if ! pkg-config --exists libjpeg zlib; then
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libjpeg-dev zlib1g-dev
+        fi

@@ -116,7 +116,7 @@ __device__ __forceinline__ void Observe(const Parameters&p,int field,int version
 #endif
 }
 
-__device__ __noinline__ void RecordVolume(const Parameters&p,int field,int offset,int version,
+static __device__ __noinline__ void RecordVolume(const Parameters&p,int field,int offset,int version,
                                           int z,int y,int x,float value){
  const int start=*p.current_step, step=start+p.macro_step+offset+version;
  const auto& f=FinalField(p,field);
@@ -150,7 +150,7 @@ __device__ __forceinline__ void StageSourceWaves(const Parameters&p,int step_off
  }
 }
 
-__device__ __noinline__ float ApplySparse(const beamz::cuda::moving::Scatter* sources,
+static __device__ __noinline__ float ApplySparse(const beamz::cuda::moving::Scatter* sources,
     int first,int last,int index,int time,float value) {
  for(int s=first;s<last;++s){
   const auto& source=sources[s];
@@ -163,7 +163,7 @@ __device__ __noinline__ float ApplySparse(const beamz::cuda::moving::Scatter* so
  return value;
 }
 
-__device__ __noinline__ float ApplyUnstagedGroup(const Source& source,int time,
+static __device__ __noinline__ float ApplyUnstagedGroup(const Source& source,int time,
     int z,int y,int x,float value) {
  const int volume=source.nz*source.ny*source.nx;
  time=min(time,source.ntime-1);
@@ -257,6 +257,9 @@ __device__ __forceinline__ Three AdvanceThree(Env&env,Read read,int version,int 
           AdvanceCell<Phase,1,Support>(env,read,version,z,y,x),
           AdvanceCell<Phase,2,Support>(env,read,version,z,y,x)}};
 }
+#ifdef BEAMZ_CUDA_TEMPORAL_CELL_ONLY
+} // namespace beamz::cuda::moving_native
+#else
 // Canonical staggering was proved by Prepare before this kernel can run.
 // Bounds are rectangular; imports outside every support never touch trails.
 template<int Axes=-1>__device__ __forceinline__ unsigned NativeSupportMask(const Parameters&p,int z,int y,int x){
@@ -851,3 +854,4 @@ int BeamzEnqueueNativeMacroSlab(void*opaque_stream,const BeamzProgramLaunch&prog
  p.face_lines=p.slots+size_t(base.tile_count)*(1+(base.slab_level_count-base.rank_count)/base.slab_macro_stride);
  return DispatchRanks(static_cast<cudaStream_t>(opaque_stream),p,slab,program.e_ab,begin_epoch);
 }
+#endif

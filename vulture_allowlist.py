@@ -196,6 +196,7 @@ MaterialVariant.conditions
 inverse_operator
 inverse_magnetic_operator
 unresolved_flux
+propagation_power
 normalized_to
 RunTermination.peak_energy
 MonitorResults.objective_value
@@ -203,6 +204,11 @@ MonitorResults.objective_value
 # JAX calls registered pytree protocols dynamically.
 tree_flatten
 tree_unflatten
+
+# JAX registers the CPML derivative by decorator. ctypes reads the native ABI.
+_rounded_derivative_jvp
+_.argtypes
+_.restype
 
 # Region rasterization is opt-in from examples and external benchmark scripts.
 rasterize_regions
@@ -220,6 +226,7 @@ _.estimated_ordinary_s
 _.estimated_first_solve_s
 
 # Native resource planner keywords and reported plan fields.
+_.packed_only
 _.minimum_overlap
 _.macro_level_stride
 _.observation_slots

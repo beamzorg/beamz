@@ -29,21 +29,20 @@ jobs:
       - name: Verify and export the complete locked dependency set
         run: |
           uv lock --check
-          uv export --frozen --all-extras --no-emit-project --no-hashes --output-file audit-requirements.txt
+          uv export --frozen --all-extras --no-emit-project --no-emit-package beamz-cuda --no-hashes --output-file audit-requirements.txt
       # Exported versions are pinned and complete. Evaluate their environment
       # markers with each supported interpreter without installing project code.
       - name: Audit runtime and optional dependencies
         run: >-
-          uv tool run --python "${{ matrix.python }}" pip-audit==2.10.1
-          --requirement audit-requirements.txt --no-deps --disable-pip
-          --format json --output python-audit.json
+          uv run --no-project --python "${{ matrix.python }}" --with pip-audit==2.10.1
+          python scripts/audit_locked.py
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: python-audit-${{ matrix.python }}
           path: |
-            audit-requirements.txt
-            python-audit.json
+            audit-*.txt
+            python-audit-*.json
           if-no-files-found: ignore
 
   rust:

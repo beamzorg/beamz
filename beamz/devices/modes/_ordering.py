@@ -2,6 +2,9 @@
 
 import numpy as np
 
+# On tiny planes the default ARPACK factorization costs less than reordering.
+MIN_REORDER_SIZE = 512
+
 
 def _separator_order(shapes):
     """Eliminate the interior of each grid partition before its separator."""
@@ -33,24 +36,35 @@ def _separator_order(shapes):
 
 
 def shift_inverse(spla, operator, target, shapes, mass=None):
-    """Supply ARPACK a lower-fill solve for large real transverse stencils."""
-    if not shapes or operator.shape[0] < 16384 or np.iscomplexobj(operator.data):
+    """Supply ARPACK a lower-fill solve for real transverse stencils."""
+    if (
+        not shapes
+        or operator.shape[0] < MIN_REORDER_SIZE
+        or np.iscomplexobj(operator.data)
+    ):
         return {}
     if mass is None:
         shifted = operator.tocsc(copy=True)
         shifted.setdiag(shifted.diagonal() - target)
     else:
         shifted = (operator - target * mass).tocsc()
-    order = _separator_order(shapes)
     try:
-        factor = spla.splu(shifted[order, :][:, order], permc_spec="NATURAL")
+        # Minimum degree on the symmetric sparsity pattern is inexpensive
+        # on small planes, including the staggered transverse reduction.
+        if operator.shape[0] < 16384:
+            solve = spla.splu(
+                shifted, permc_spec="MMD_AT_PLUS_A", options={"SymmetricMode": True}
+            ).solve
+        else:
+            order = _separator_order(shapes)
+            unpermute = np.argsort(order)
+            factor = spla.splu(shifted[order, :][:, order], permc_spec="NATURAL")
+
+            def solve(x):
+                return factor.solve(x[order])[unpermute]
+
     except RuntimeError:
         return {}
-    unpermute = np.argsort(order)
     return {
-        "OPinv": spla.LinearOperator(
-            operator.shape,
-            matvec=lambda x: factor.solve(x[order])[unpermute],
-            dtype=shifted.dtype,
-        )
+        "OPinv": spla.LinearOperator(operator.shape, matvec=solve, dtype=shifted.dtype)
     }

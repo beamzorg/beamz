@@ -23,7 +23,11 @@ from beamz.optimization import InverseDesign, ModePower, TopologyProblem, Topolo
 
 def legacy_checkpoint_fingerprint(fingerprint):
     """Hash the suite's fixtures using the dataclass fields of the old release."""
-    removed = {ModeSource: "band_taper", InverseDesign: "backend"}
+    removed = {
+        ModeSource: {"band_taper"},
+        InverseDesign: {"backend"},
+        ModeMonitor: {"window", "t_start", "t_end"},
+    }
 
     def old_fields(value, *, legacy_defaults=False):
         return tuple(
@@ -31,7 +35,7 @@ def legacy_checkpoint_fingerprint(fingerprint):
             for item in fields(value)
             if not item.name.startswith("_")
             and item.metadata.get("beamz_cache", True)
-            and item.name != removed.get(type(value))
+            and item.name not in removed.get(type(value), ())
         )
 
     with patch.object(_cache_tokens, "dataclass_cache_spec", old_fields):

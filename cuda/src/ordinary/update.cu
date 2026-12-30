@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cuda_pipeline.h>
+#include <iterator>
 #include <limits>
 #include <type_traits>
 #include <utility>

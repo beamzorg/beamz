@@ -253,9 +253,24 @@ class _Monitor:
 
 @dataclass(frozen=True, kw_only=True, eq=False)
 class _FrequencyMonitor(_Monitor):
+    t_start: float = field(default=0.0, metadata={"beamz_cache_skip_default": True})
+    t_end: float = field(
+        default=float("inf"), metadata={"beamz_cache_skip_default": True}
+    )
+    window: str = field(default="rect", metadata={"beamz_cache_skip_default": True})
+
+    def _comparison_key(self):
+        return (*super()._comparison_key(), self.t_start, self.t_end, self.window)
+
     def __post_init__(self) -> None:
         super().__post_init__()
         name = type(self).__name__
+        if not np.isfinite(self.t_start) or not self.t_end > self.t_start:
+            raise ValueError("DFT window requires t_start < t_end")
+        if self.window not in ("rect", "hann") or (
+            self.window == "hann" and not np.isfinite(self.t_end)
+        ):
+            raise ValueError("Use window='rect' or 'hann' with finite t_end for Hann")
         if self.freqs.size == 0:
             raise ValueError(f"{name} requires at least one frequency.")
         if (

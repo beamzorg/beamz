@@ -104,7 +104,7 @@ class _ResourcePlanner(Protocol):
         self, inputs: tuple[_Buffer, ...], *, depth: int = 16, raw_slots: int = 3,
         scatters: tuple = (), recorders: tuple = (), tensor: bool = False,
         budget: int = ..., minimum_overlap: int = 0, scheduling_sms: int = 0, macro_slab_count: int = 16,
-        boundary_code: int = 0, rolling_band: int = 0,
+        boundary_code: int = 0, rolling_band: int = 0, packed_only: bool = False,
     ) -> Mapping[str, Any]: ...
 
 

@@ -37,6 +37,10 @@ For a step-by-step waveguide example with gradient checks and before/after field
 plots, open [`cuda_autodiff_waveguide_bend.ipynb`](../../examples/notebooks/cuda_autodiff_waveguide_bend.ipynb).
 
 - `backend="jax"` supports the portable 2D TM/TE and 3D solvers.
+- `backend="metal"` supports first-order permittivity gradients on lossless
+  3D Apple Silicon simulations. Keep conductivity, sources and clock fixed.
+  For `InverseDesign`, select `gradient_backend="autodiff"`. See the
+  [Metal example](../../docs/metal-backend-plan.md#inverse-design).
 - `backend="cuda"` uses native streamed forward and reverse-mode Yee/CPML
   kernels for the existing single-GPU, float32 3D physics. Both lossy materials
   and mixed absorbing/PEC faces are supported. The CUDA component must be

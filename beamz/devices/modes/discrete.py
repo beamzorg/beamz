@@ -875,13 +875,17 @@ def _boundary_refractive_index(permittivity: np.ndarray) -> float:
 
 
 def _candidate_modes(result, spec: ModePlaneSpec) -> list[_ModeCandidate]:
-    result = _sampling.collocate_result(
-        result,
-        spec.transverse_axes,
-        tuple(_axis_edges(spec, axis) / 1e-6 for axis in spec.transverse_axes),
-    )
-    fields = _sampling._mode_planes(result, spec.axis, spec.transverse_axes)
-    planes = {name: np.asarray(fields[name], dtype=complex) for name in _COMPONENTS}
+    # Candidate ranking only needs samples. Avoid constructing a second set
+    # of coordinate arrays and indexes for every field in the pool.
+    axes = spec.transverse_axes
+    planes = _sampling._mode_planes(result, spec.axis, axes)
+    for name, data in result.field_components.items():
+        values = np.asarray(planes[name], dtype=complex)
+        if data.attrs.get("grid_sampling") != "cell_centres":
+            values = _sampling._center_component(
+                values, name, axes, pec_dims=("mode_index", *axes)
+            )
+        planes[name] = values
     return [
         _ModeCandidate(
             neff=complex(neff), fields={name: data[i] for name, data in planes.items()}

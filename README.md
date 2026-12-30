@@ -27,6 +27,7 @@
 - **Multi-GPU** runs, handling **large-scale simulations** with _billions of cells_.
 - CPU-capable for **fast prototyping**, even on your laptop.
 - Dedicated CUDA backend for acceleration beyond default JAX.
+- Experimental [Metal backend](docs/metal-backend-plan.md) for 3D simulations and inverse design on Apple Silicon.
 - **CPML**, absorbing layers and PEC boundaries.
 - **Unidirectional mode sources** (single freq. and broadband, Huygens fields + TFSF, TE/TM).
 - **3D Gaussian sources**, e.g. for grating coupler simulations.
@@ -66,11 +67,17 @@ BeamZ is used by several other OSS packages as an FDTD engine and integrates wit
 
 ## Installation
 
-Install BeamZ using pip:
+Use Python 3.11–3.14. For CPU, run `python -m pip install beamz` and
+`beamz doctor`. For supported NVIDIA GPUs on Linux x86-64, run
 
 ```bash
-pip install beamz
+python -m pip install -U "beamz[cuda]"
+beamz doctor --require-cuda
 ```
+
+The CUDA extra and diagnostics require a release newer than 0.7.0.
+See [installation and migration](docs/getting-started.md#install) or
+[build from source](cuda/README.md#build-from-source).
 
 Development uses [uv](https://docs.astral.sh/uv/). Clone the repository and sync
 the package with its contributor dependencies:

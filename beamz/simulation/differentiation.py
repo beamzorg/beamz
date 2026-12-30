@@ -1,8 +1,8 @@
 """Pure, checkpointed FDTD execution with dynamic inverse-design parameters.
 
 Build the solver outside ``jit``/``grad``. Compilation, rasterization, mode
-solving, and analysis-result decoding remain setup operations; fields and raw
-monitor accumulators stay in JAX throughout the differentiable execution.
+solving, and analysis-result decoding remain setup operations. All backends
+expose fields and raw monitor accumulators as JAX arrays.
 """
 
 from __future__ import annotations
@@ -75,6 +75,15 @@ def _checkpoint_interval(value, program, groups=()):
     if value is not None:
         error = "checkpoint_interval must be an integer >= 0 or None"
         return min(_step_index(value, 0, error), steps)
+    if program.config.backend == "metal":
+        # Each retained boundary includes E, H and CPML. A replay step only
+        # records the electric curl. Align to GPU command batches when possible.
+        stride = 64 * math.ceil(math.sqrt(4 * steps) / 64)
+        # Balance partial final batches without adding more checkpoints.
+        chunks = math.ceil(steps / stride)
+        stride = 8 * math.ceil(steps / (8 * chunks))
+        bytes_per_step = 12 * math.prod(n + 1 for n in program.grid.permittivity.shape)
+        return min(steps, stride, max(1, (2**32 - 1) // bytes_per_step))
     if program.config.backend == "jax":
         chunks = steps
         for width in groups:
@@ -133,6 +142,7 @@ def build_differentiable_scan(
     discrete transition as ordinary execution, including sources and monitors.
     CUDA uses float32 native timestep graphs where source/monitor plans permit,
     with out-of-place phase calls as the fallback and native first-order VJPs.
+    Metal uses a native discrete transpose for lossless permittivity gradients.
     Material-codebook compression is bypassed for trainable coefficients.
     A group size or tuple of sizes (innermost first) trades additional
     forward replay for fewer simultaneously retained boundaries.
@@ -144,7 +154,7 @@ def build_differentiable_scan(
 
 def _scan_config(program, checkpoint_interval, groups):
     cfg = program.config
-    cuda = cfg.backend != "jax"
+    cuda = cfg.backend.startswith("cuda")
     dispersion = program.dispersion
     if cuda and program.coefficients.e_inverse_offdiagonal.size:
         raise ValueError("Full-tensor CUDA autodiff requires backend='jax'.")
@@ -254,6 +264,14 @@ def _build_differentiable_scan(
     groups = tuple(_step_index(size, 1, error) for size in sizes)
     groups = tuple(size for size in groups if size > 1)
     cfg, interval = _scan_config(program, checkpoint_interval, groups)
+    if cfg.backend == "metal":
+        if groups:
+            raise ValueError("Metal requires checkpoint_group_size=1")
+        from .metal.adjoint import build_metal_scan
+
+        return build_metal_scan(
+            program, interval, automatic=checkpoint_interval is None
+        )
     if groups and not interval:
         raise ValueError("checkpoint_group_size > 1 requires checkpointing")
     span = interval
@@ -467,6 +485,8 @@ class DifferentiableSimulation:
         program = self.program
         if program.sharding.layout.enabled:
             sample = partial(placement.sample_material, program)
+        elif program.config.backend == "metal":
+            from .metal.adjoint import sample_permittivity as sample
         elif program.config.is_3d:
             sample = sample_voxel_grid_at_component_3d
         else:
@@ -524,6 +544,13 @@ class DifferentiableSimulation:
         program, grid = self.program, self.program.grid
         base, dt = program.coefficients, program.config.dt
         layout = program.sharding.layout
+        if program.config.backend == "metal":
+            if conductivity is not None:
+                raise ValueError("Metal autodiff requires fixed zero conductivity")
+            x, y, z = self._electric_material(permittivity, "eps")
+            return base._replace(
+                e_permittivity_x=x, e_permittivity_y=y, e_permittivity_z=z
+            )
         if layout.enabled and conductivity is not None:
             raise ValueError("Sharded autodiff supports fixed zero conductivity only")
         if (
@@ -585,6 +612,10 @@ class DifferentiableSimulation:
         with box volume and steps. Use checkpoint groups to limit this history.
         """
         program = self.program
+        if program.config.backend == "metal":
+            raise ValueError(
+                "Use the Metal solver's built-in regional gradient support"
+            )
         if not program.config.is_3d or program.sharding.layout.enabled:
             raise ValueError("A permittivity region requires a single 3D grid")
         if program.grid.material_grid.uses_direct_yee_materials:

@@ -370,15 +370,29 @@ def _local_mode_plane_spec(
         lengths_xyz = grid.extent
     offsets = dict(zip("xyz", origin, strict=True))
     lengths = dict(zip("xyz", lengths_xyz, strict=True))
-    x, y, z = (centers[a] - offsets[a] for a in "xyz")
     normal_start = spans[axis][0]
+    local_center = {a: centers[a] - offsets[a] for a in "xyz"}
+    # Subtract snapped indices before scaling. Translated copies of a port
+    # then share the same local coordinates, even far from the grid origin.
+    if grid is None and isinstance(snapped_region, _placement.SnappedRegion):
+        if centers[axis] == (plane_index + 0.5) * resolution:
+            local_center[axis] = (plane_index - normal_start + 0.5) * resolution
+        for name, interval in snapped_region.intervals.items():
+            if (
+                interval.edges is None
+                and interval.physical_bounds is None
+                and interval.step == resolution
+            ):
+                local_center[name] = (
+                    (interval.start + interval.stop) * 0.5 - spans[name][0]
+                ) * resolution
     return _PlaneWindow(
         origin_zyx=window.origin,
         material_start=local.origin,
         crop_slices=crop,
         grid_shape=window.shape,
         grid=grid,
-        center=(x, y, z),
+        center=(local_center["x"], local_center["y"], local_center["z"]),
         plane_index=int(plane_index) - normal_start,
         offset_index=int(offset_index) - normal_start,
         axis_origins=offsets,

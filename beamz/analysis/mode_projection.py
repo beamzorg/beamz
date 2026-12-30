@@ -176,7 +176,7 @@ def _build_discrete_port_projection_3d(
     else:
         integration_weights = float(d_area)
 
-    def measured(profiles: dict, direction: int) -> dict:
+    def measured(profiles: dict, direction: int) -> tuple[dict, float]:
         fields = colocation._discrete_mode_samples(
             sim,
             discrete_mode,
@@ -210,11 +210,12 @@ def _build_discrete_port_projection_3d(
             grid=grid,
         )
 
-    plus = measured(discrete_mode.backward_profiles, -1)
-    minus = measured(discrete_mode.profiles, 1)
+    plus, response_plus = measured(discrete_mode.backward_profiles, -1)
+    minus, response_minus = measured(discrete_mode.profiles, 1)
     if axis == "z" and discrete_mode.diagnostics.get("canonical_axis_rotation", False):
         # The canonical x-frame solver carries +z in its forward profiles.
         plus, minus = minus, plus
+        response_plus, response_minus = response_minus, response_plus
     overlap_matrix = _overlap_matrix(
         (plus, minus), axis, integration_weights, direction_sign
     )
@@ -231,6 +232,7 @@ def _build_discrete_port_projection_3d(
         "mode_neff": mode_neff,
         "mode_components": plus,
         "mode_components_bwd": minus,
+        "normal_power_response": (response_plus, response_minus),
         "overlap_matrix": overlap_matrix,
         "axis": axis,
         "direction_sign": float(direction_sign),

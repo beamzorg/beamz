@@ -476,6 +476,34 @@ def _cell_widths(grid):
     return None if grid is None else tuple(grid.cell_widths(axis) for axis in AXES)
 
 
+def _host_incident_state(values):
+    # The incident phasor is a one-off local host solve. Avoid compiling
+    # two XLA executables for every different aperture and crop shape.
+    return not jax.config.read("jax_enable_x64") and all(
+        isinstance(v, np.ndarray) and v.dtype == np.complex64 for v in values
+    )
+
+
+def _lossless_incident_e(electric, magnetic, permittivity, dt, resolution):
+    """Uniform-grid curl(H) with the default repeated outer H samples."""
+    from beamz.const import EPS_0
+
+    def derivative(component, axis):
+        pads = [(0, 0)] * 3
+        pads[axis] = (1, 1)
+        values = np.pad(magnetic[component], pads, mode="edge")
+        return np.diff(values, axis=axis) / np.float32(resolution)
+
+    updated = {}
+    for name, field, eps, (first, second) in zip(
+        _E_COMPONENTS_3D, electric, permittivity, lattice.CURL_TERMS, strict=True
+    ):
+        curl = derivative(*first) - derivative(*second)
+        step = np.float32(dt) / (np.float32(EPS_0) * eps)
+        updated[name] = field + step * curl
+    return updated
+
+
 @partial(jax.jit, static_argnames=("dt", "resolution", "grid"))
 def _incident_h_step(state, sigma, dt, *, resolution, grid):
     electric, magnetic = state[:3], state[3:]
@@ -489,10 +517,26 @@ def _incident_h_step(state, sigma, dt, *, resolution, grid):
 def advance_incident_h_3d(
     fields, state, dt, *, resolution: float
 ) -> dict[str, np.ndarray]:
-    """Advance a static incident state with one compiled H half-step."""
+    """Advance a static incident state with one H half-step."""
     grid = _metric_grid(getattr(fields, "geometry", None))
     components = _H_COMPONENTS_3D
     sigma = tuple(getattr(fields, "sigma_m_h" + a) for a in "xyz")
+    tensors = _incident_tensors(fields, "magnetic_tensors")
+    if (
+        grid is None
+        and not tensors
+        and _host_incident_state(state.values())
+        and not any(map(any_nonzero, sigma))
+    ):
+        from beamz.const import MU_0
+
+        curls = lattice.curl_e_to_h_3d(
+            state["Ex"], state["Ey"], state["Ez"], np.float32(resolution)
+        )
+        return {
+            c: state[c] - np.float32(dt / MU_0) * curl
+            for c, curl in zip(components, curls, strict=True)
+        }
     updated = _incident_h_step(
         tuple(jnp.asarray(state[c]) for c in lattice._FIELD_COMPONENTS),
         tuple(map(jnp.asarray, sigma)),
@@ -501,7 +545,6 @@ def advance_incident_h_3d(
         grid=grid,
     )
     after = dict(zip(components, map(np.asarray, updated), strict=True))
-    tensors = _incident_tensors(fields, "magnetic_tensors")
     if not tensors:
         return after
     from beamz.const import MU_0
@@ -574,11 +617,17 @@ def _incident_e_step(
 def advance_incident_e_3d(
     fields, state, h_next, dt, *, resolution: float
 ) -> dict[str, np.ndarray]:
-    """Advance a static incident state with one compiled E half-step."""
+    """Advance a static incident state with one E half-step."""
     from beamz.devices._boundary_compile import resolve_metallic_edges
     from beamz.devices.modes.constitutive import has_cross_terms
 
     tensors = _incident_tensors(fields, "yee_tensors")
+    grid = _metric_grid(getattr(fields, "geometry", None))
+    edges = frozenset(
+        resolve_metallic_edges(getattr(fields, "boundaries", None), is_3d=True)
+    )
+    electric = tuple(state[c] for c in _E_COMPONENTS_3D)
+    magnetic = tuple(h_next[c] for c in _H_COMPONENTS_3D)
     regions = None
     if has_cross_terms(tensors):
         from beamz.constitutive import electric_tensor_coefficients
@@ -588,24 +637,36 @@ def advance_incident_e_3d(
         diagonal, cross = electric_tensor_coefficients(tensors)
         materials = (tuple(map(jnp.asarray, diagonal)), jnp.asarray(cross))
     else:
-        materials = tuple(
-            tuple(jnp.asarray(getattr(fields, key + axis)) for key in ("sig_", "eps_"))
-            for axis in AXES
-        )
         regions = tuple(
             tuple((s.start, s.stop, s.step) for s in getattr(fields, "region_" + axis))
             for axis in AXES
         )
+        if (
+            grid is None
+            and not edges
+            and _host_incident_state(electric + magnetic)
+            and all(
+                slice(*bounds).indices(size) == (0, size, 1)
+                for field, region in zip(electric, regions, strict=True)
+                for bounds, size in zip(region, field.shape, strict=True)
+            )
+            and not any(any_nonzero(getattr(fields, "sig_" + a)) for a in AXES)
+        ):
+            eps = tuple(np.asarray(getattr(fields, "eps_" + a)) for a in AXES)
+            if all(v.dtype == np.float32 for v in eps):
+                return _lossless_incident_e(electric, magnetic, eps, dt, resolution)
+        materials = tuple(
+            tuple(jnp.asarray(getattr(fields, key + axis)) for key in ("sig_", "eps_"))
+            for axis in AXES
+        )
     updated = _incident_e_step(
-        tuple(jnp.asarray(state[c]) for c in _E_COMPONENTS_3D),
-        tuple(jnp.asarray(h_next[c]) for c in _H_COMPONENTS_3D),
+        tuple(map(jnp.asarray, electric)),
+        tuple(map(jnp.asarray, magnetic)),
         materials,
         float(dt),
         resolution=resolution,
-        grid=_metric_grid(getattr(fields, "geometry", None)),
-        edges=frozenset(
-            resolve_metallic_edges(getattr(fields, "boundaries", None), is_3d=True)
-        ),
+        grid=grid,
+        edges=edges,
         regions=regions,
     )
     return dict(zip(_E_COMPONENTS_3D, map(np.asarray, updated), strict=True))

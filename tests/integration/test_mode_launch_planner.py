@@ -35,6 +35,39 @@ from tests.utils import compiled_grid
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def test_lossless_host_phasor_matches_both_compiled_half_steps(monkeypatch):
+    from beamz.devices.sources import planar_tfsf as incident
+    from tests.jax_compat import enable_x64
+
+    rng = np.random.default_rng(42)
+    resolution, dt = 37e-9, 6.7e-17
+    shapes = component_shapes((12, 9, 14))
+    state = {
+        name: (rng.normal(size=s) + 1j * rng.normal(size=s)).astype(np.complex64)
+        for name, s in shapes.items()
+    }
+    fields = SimpleNamespace(boundaries=())
+    for axis in "xyz":
+        es, hs = shapes["E" + axis], shapes["H" + axis]
+        setattr(fields, "sigma_m_h" + axis, np.zeros(hs, np.float32))
+        setattr(fields, "sig_" + axis, np.zeros(es, np.float32))
+        setattr(fields, "eps_" + axis, rng.uniform(1, 12, size=es).astype(np.float32))
+        setattr(fields, "region_" + axis, (slice(None),) * 3)
+
+    def run():
+        h = incident.advance_incident_h_3d(fields, state, dt, resolution=resolution)
+        e = incident.advance_incident_e_3d(fields, state, h, dt, resolution=resolution)
+        return {**h, **e}
+
+    with enable_x64(False):
+        assert incident._host_incident_state(state.values())
+        actual = run()
+        monkeypatch.setattr(incident, "_host_incident_state", lambda values: False)
+        expected = run()
+    for name in actual:
+        np.testing.assert_allclose(actual[name], expected[name], rtol=2e-6, atol=2e-6)
+
+
 @pytest.mark.parametrize("axis", ("x", "y", "z"))
 @pytest.mark.parametrize("direction", (-1, 1))
 @pytest.mark.parametrize("position", (0.4, 0.45, 0.427))
