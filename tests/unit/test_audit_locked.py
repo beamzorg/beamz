@@ -62,6 +62,11 @@ def test_audit_rejects_skips_and_findings(tmp_path, monkeypatch, service):
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(audit.subprocess, "run", run)
+    if service == "osv":
+        # A clean report for the old PyPI release cannot clear the patched build.
+        change = {"version": "13.0.0"}
+        with pytest.raises(ValueError, match="locked Pillow build"):
+            audit.main()
     change = {"vulns": [{"id": "test-finding"}]}
     assert audit.main() == 1
     change = {"skip_reason": "test-skip"}
