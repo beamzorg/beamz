@@ -1038,3 +1038,198 @@ def test_temporal_profile_respects_device_identity_and_memory(
     assert (
         _choose(inputs, runtime, dict(info, minor=1), steps=4096).schedule == "ordinary"
     )
+
+
+@pytest.mark.parametrize(
+    "name,major,minor",
+    [("NVIDIA GeForce RTX 3090", 8, 6), ("NVIDIA H100 80GB HBM3", 9, 0)],
+)
+@pytest.mark.parametrize("side", [1024, 1280])
+def test_layered_sweep_prices_compression_and_guard(name, major, minor, side):
+    native = module()
+    native.compiled_temporal_diagonal_materials = True
+    native.compiled_layered_material = native.compiled_layered_rolling = True
+    shape = (100, side, side)
+    cells = int(np.prod(shape))
+    inputs = list(packet())
+    for i in [*range(6), *range(37, 43)]:
+        inputs[i] = SimpleNamespace(nbytes=cells * 4, shape=shape, dtype=np.float32)
+    gpu = dict(device(name), major=major, minor=minor)
+    savings = cells * 20
+    native.layered_savings = lambda *a: savings
+    speed_cap = 64 if major == 8 else 128
+    preferred = 34 if major == 8 and side >= 1280 else speed_cap
+    bytes_per_xy = {
+        4: 128,
+        8: 256,
+        16: 512,
+        21: 768,
+        32: 1024,
+        34: 1536,
+        64: 2048,
+        128: 3072,
+    }
+    widths = {band: size * side**2 for band, size in bytes_per_xy.items()}
+
+    def resources(*a, **kw):
+        choices = {w: size for w, size in widths.items() if w <= kw["rolling_band"]}
+        return dict(layered_band_bytes=choices, observation_keys=100)
+
+    native.moving_resource_plan = resources
+
+    def choose(steps=1024, monitors=1, **options):
+        return _choose(
+            tuple(inputs),
+            native,
+            gpu,
+            steps=steps,
+            attributes={"boundary_code": 12 << 8, "monitor_count": monitors},
+            **options,
+        )
+
+    assert choose(steps=128).schedule == "ordinary"
+    assert choose(memory_policy="capacity").schedule == "ordinary"
+    assert choose(requested="ordinary").schedule == "ordinary"
+    assert choose(memory_policy="speed").rolling_band == speed_cap
+    plan = choose()
+    assert (plan.schedule, plan.depth) == ("temporal", 8)
+    assert (plan.rolling_band, plan.observation_slots) == (preferred, 1)
+    assert plan.layered_savings_bytes == savings
+    resident = plan.payload_bytes - widths[preferred]
+    for width, size in widths.items():
+        limit = resident + size + plan.reserve_bytes
+        constrained = choose(budget=limit)
+        assert constrained.rolling_band == min(width, preferred)
+        if width > preferred:
+            continue
+        assert constrained.payload_bytes + constrained.reserve_bytes == limit
+        assert choose(budget=limit - 1).rolling_band < width
+    native.compiled_layered_depth4 = True
+    short = choose()
+    assert short.depth == (4 if major == 8 else 8)
+    assert choose(monitors=0).depth == 8
+    assert choose(memory_policy="speed").depth == 8
+    native.layered_savings = lambda *a: 0
+    assert choose().schedule == "ordinary"
+
+
+def test_rolling_reserve_accounts_for_pec_graph_replay_and_short_cpml():
+    from beamz.simulation.cuda.engine._plan import _Plan, _rolling_graph_reserve
+
+    base = _Plan()
+    limit = 2 << 30
+
+    def reserve(steps, code=63, keys=0):
+        return _rolling_graph_reserve(
+            base,
+            limit,
+            1024,
+            steps,
+            16,
+            {"boundary_code": code},
+            {"observation_keys": keys},
+        )
+
+    assert reserve(64) == base.reserve_bytes
+    assert reserve(192, 12 << 8, 8192) == base.reserve_bytes
+    assert reserve(192, 12 << 8, 8193) == limit
+    assert reserve(256) == (320 << 20) + 33 * 64 * (128 << 10)
+    assert reserve(257) == reserve(256, keys=1) == limit
+    assert reserve(496) == limit
+
+
+@pytest.mark.parametrize("layout_name", ["_YEE", "_CPML"])
+def test_wide_rolling_respects_drive_support_and_budget(layout_name):
+    from beamz.simulation.cuda.engine import _plan as planner
+
+    layout = getattr(planner, layout_name)
+    native = module()
+    native.compiled_temporal_sources = native.compiled_temporal_boundary_widths = True
+    native.compiled_temporal_diagonal_materials = True
+    native.compiled_rolling_tiles = native.compiled_rolling_pec = True
+    native.compiled_budgeted_overlap = native.compiled_rolling_cpml_bounds = True
+
+    class Zero:
+        shape = (100, 768, 768)
+        nbytes = 0
+
+    native.ZeroBuffer = Zero
+    inputs = [np.empty(0, np.float32) for _ in range(layout.input_count)]
+    inputs[:6] = [Zero() for _ in range(6)]
+    for axis in "xyz":
+        inputs[layout.inputs[f"e_decay_{axis}"]] = np.ones(1, np.float32)
+    slots = layout.source_slots(planner.abi.SOURCE_GROUP_COEFFICIENTS_INPUT)
+    inputs[next(iter(slots))] = np.ones(1, np.float32)
+    attrs = {"boundary_code": 63}
+    if layout is _CPML:
+        attrs["boundary_code"] = 12 << 8
+        for phase in ("h", "e"):
+            for i in range(6):
+                inputs[layout.inputs[f"{phase}_psi_{i}"]] = Zero()
+        assert planner._compact_cpml_drive(inputs, native)
+    else:
+        assert planner._short_pec_point(inputs, native, attrs)
+    seen = []
+
+    def resources(inputs, **opts):
+        seen.append(opts.get("rolling_band"))
+        return dict(
+            extra_gpu_bytes=500,
+            rolling_band_bytes={8: 80, 24: 240, 32: 320},
+            macro_slab_count=opts["macro_slab_count"],
+            macro_levels=100,
+            tile_count=10000,
+            max_frontier=512,
+            policy_tile_counts=[10000, 0, 0],
+        )
+
+    native.moving_resource_plan = resources
+    plan = planner._schedule(
+        tuple(inputs),
+        native,
+        dict(device(), major=8, minor=6),
+        layout,
+        1000,
+        steps=512,
+        budget=planner._RESERVE_BYTES + 1240,
+        attributes=attrs,
+    )
+    assert seen[0] == (24 if layout is _CPML else 32)
+    assert plan.rolling_band == 24
+    assert plan.payload_bytes == 1240
+    assert plan.estimated_first_solve_s < plan.estimated_ordinary_s
+
+
+@pytest.mark.parametrize(
+    "shape,steps,band",
+    [
+        ((48, 1024, 1024), 512, 0),
+        ((100, 768, 1024), 511, 0),
+        ((100, 768, 1024), 512, 32),
+        ((128, 1024, 1024), 128, 32),
+        ((256, 512, 512), 512, 64),
+        ((256, 512, 512), 128, 0),
+        ((256, 1024, 1024), 128, 64),
+        ((1024, 512, 512), 128, 256),
+    ],
+)
+def test_hopper_rolling_width_depends_on_work_and_aperture(shape, steps, band):
+    from beamz.simulation.cuda.engine._plan import _rolling_band
+
+    gpu = dict(device("NVIDIA H100 80GB HBM3"), major=9, minor=0)
+    assert _rolling_band(shape, gpu, steps) == band
+
+
+def test_shared_electric_headers_charge_largest_prefix_only():
+    from beamz.simulation.cuda.engine._plan import _resident_packet_bytes
+
+    native = module()
+    args = list(packet(16))
+    table = np.zeros((12, 4), dtype=np.int32)
+    offset = _CPML.inputs["e_decay_x"] + 3
+    args[offset : offset + 3] = table[:4], table, table[:7]
+    dense = _resident_packet_bytes(args, native, _CPML)
+    native.compiled_shared_material_headers = True
+    assert _resident_packet_bytes(args, native, _CPML) == dense - 11 * 4 * 4
+    args[offset] = table[:4].copy()
+    assert _resident_packet_bytes(args, native, _CPML) == dense

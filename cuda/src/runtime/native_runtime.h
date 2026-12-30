@@ -82,7 +82,14 @@ struct BeamzNativeRecorder {
 int BeamzLaunchProgramEffects(void*, const BeamzProgramLaunch&,
                               const BeamzNativeStepEffects*);
 int BeamzLaunchTracedProgramEffects(void*, const BeamzProgramLaunch&,
-                                    const BeamzNativeStepEffects*);
+                                    const BeamzNativeStepEffects*,
+                                    const int32_t* h_terms = nullptr, const int32_t* e_terms = nullptr);
+
+// A rank-two affine DFT table stores one translated stencil per component.
+// row_stride is the point capacity and plane_stride is the packed launch size.
+inline constexpr int kAffineDftColumns = 12;
+inline constexpr int kAffineDftThreads = 128;
+inline constexpr int kAffineDftBatch = 8;
 int BeamzEnqueueProgramStepAtWithEffects(void*, const BeamzProgramLaunch&, int,
                                         const BeamzNativeStepEffects&);
 bool BeamzEnqueueTracedReplayStep(void*, const BeamzProgramLaunch&, int step,

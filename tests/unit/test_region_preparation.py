@@ -323,3 +323,110 @@ def test_region_physical_conductivity_keeps_magnetic_update_lossless(scalar):
             np.asarray(getattr(regional, "sig_" + axis)),
             np.asarray(getattr(eager, "sig_" + axis)),
         )
+
+
+@pytest.mark.parametrize("component", ["Ex", "Ey", "Ez"])
+def test_layered_material_packet_matches_dense_at_every_yee_interface(
+    monkeypatch, component
+):
+    from beamz import _plane_array
+    from beamz.design.raster import _native
+    from beamz.simulation import region_materials
+
+    if not hasattr(_native, "map_planes"):
+        # Verify the full dictionary and staggered indexing on non-Linux hosts.
+        monkeypatch.setattr(_plane_array, "mapped_planes", lambda bank, ids: bank[ids])
+    monkeypatch.setattr(region_materials, "TILE_BYTES", 4096)
+    monkeypatch.setattr("beamz._region_array.TILE_BYTES", 512)
+    # A single changed sample splits both staggered targets on averaged axes.
+    eps = np.full((30, 17, 19), 2.5, np.float32)
+    eps[5:19, 3:14, 2:9] = 4
+    eps[8, 8, 7] = np.nextafter(np.float32(4), np.float32(0))
+    sigma = np.zeros_like(eps)
+    sigma[22:26] = np.float32(1e6)
+    sigma[25, 4, 1] = 0
+    eps.setflags(write=False)
+    sigma.setflags(write=False)
+    shape = component_shapes(eps.shape)[component]
+    coefficients = electric_coefficients(
+        shape,
+        sample_material(sigma, component, shape),
+        sample_material(eps, component, shape),
+        1e-16,
+    )
+    cache = {}
+    for coefficient in coefficients:
+        mapped = coefficient.mapped_planes(cache)
+        assert mapped is not None
+        np.testing.assert_array_equal(
+            mapped.view(np.uint32), np.asarray(coefficient).view(np.uint32)
+        )
+
+
+def test_layered_material_skips_unrepeated_or_mutable_input(monkeypatch):
+    from beamz.simulation import region_materials
+
+    monkeypatch.setattr(region_materials, "TILE_BYTES", 1024)
+    grid = np.arange(30 * 7 * 9, dtype=np.float32).reshape(30, 7, 9)
+    shape = component_shapes(grid.shape)["Ez"]
+    assert not hasattr(sample_material(grid, "Ez", shape), "mapped_planes")
+    grid.setflags(write=False)
+    assert sample_material(grid, "Ez", shape).mapped_planes({}) is None
+
+
+def test_layered_snapshot_keeps_signed_zero_and_owns_input(monkeypatch):
+    from beamz.design import discretization
+
+    monkeypatch.setattr(discretization, "TILE_BYTES", 128)
+    grid = np.zeros((12, 4, 5), np.float32)
+    grid[4:8, 0, 0] = -0.0
+    expected = grid.copy()
+
+    def map_planes(bank, ids):
+        assert len(bank) == 3
+        return bank[ids]
+
+    monkeypatch.setattr(discretization, "mapped_planes", map_planes)
+    saved = discretization._layered_snapshot(grid)
+    grid.fill(1)
+    np.testing.assert_array_equal(saved.view(np.uint32), expected.view(np.uint32))
+    grid[:, 0, 0] = np.arange(len(grid))
+    assert discretization._layered_snapshot(grid) is None
+
+
+@pytest.mark.parametrize("component", ["Ex", "Ey", "Ez"])
+def test_mapped_uniform_columns_preserve_yee_halo_and_last_edge(monkeypatch, component):
+    from beamz._plane_array import mapped_planes, plane_dictionary
+    from beamz.simulation import region_materials
+
+    monkeypatch.setattr(region_materials, "TILE_BYTES", 1024)
+    bank = np.zeros((3, 11, 13), np.float32)
+    bank[0] = 2.5
+    bank[1, 4, 5] = 1.0
+    bank[2, 5:8, 7:10] = -0.0
+    ids = np.array([[0, 0, 1, 0, 2, 2, 0, 0]], np.int32)
+    try:
+        grid = mapped_planes(bank, ids)[0]
+    except (ImportError, AttributeError):
+        grid = bank[ids[0]]
+        grid.setflags(write=False)
+    if plane_dictionary(grid) is None:
+        # Exercise the same physical plane lookup without Linux virtual mappings.
+        monkeypatch.setattr(
+            region_materials,
+            "plane_dictionary",
+            lambda value: (bank, ids[0]) if value is grid else None,
+        )
+    shape = component_shapes(grid.shape)[component]
+    actual = sample_material(grid, component, shape)
+    dense = sample_material(grid.copy(), component, shape)
+
+    def supports(sigma):
+        return sigma, *electric_coefficients(shape, sigma, np.float32(2), 1e-16)
+
+    for compact, reference in zip(supports(actual), supports(dense), strict=True):
+        assert compact[:2].strides[1:] == (0, 0)
+        for z in range(shape[0]):
+            np.testing.assert_array_equal(
+                compact[z].view("u4"), reference[z].view("u4")
+            )
