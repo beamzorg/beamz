@@ -875,6 +875,16 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
     Checkpointed JAX execution uses the ordinary timestep, source, boundary,
     dispersion, and absolute observation-clock transition.
     """
+    hybrid = program.config.backend == "metal"
+    if hybrid:
+        from .metal.hybrid import requires_hybrid
+
+        if not requires_hybrid(program) or checkpoint_interval is not None:
+            raise ValueError(
+                "Metal programs use native execution and cannot build a JAX scan"
+            )
+        metal_config = program.config
+        program = replace(program, config=replace(metal_config, backend="jax"))
     if checkpoint_interval is not None:
         if (
             isinstance(checkpoint_interval, bool)
@@ -891,6 +901,10 @@ def build_scan(program, *, donate_state: bool = False, checkpoint_interval=None)
     from beamz.simulation import distributed_monitors
 
     update_kernel, sharded = _step_kernel(program, context)
+    if hybrid:
+        update_kernel = update_runtime.select_update_kernel(
+            replace(context, config=metal_config)
+        )
     layout = partial(
         _scan_layout,
         program=program,
@@ -999,8 +1013,11 @@ def execution_cache(program: CompiledProgram) -> _ExecutionCache:
 def clear_execution_cache() -> None:
     from beamz.simulation.cuda.engine._runtime import _clear
 
+    from .metal.driver import compile_pipeline
+
     _clear()
     execution_cache.cache_clear()
+    compile_pipeline.cache_clear()
 
 
 def _promoted(value, dtype):
@@ -1120,6 +1137,12 @@ def run_program(
     program: CompiledProgram, state: SimulationState, *, donate_state: bool = False
 ) -> SimulationState:
     """Place state and coefficients, then execute the program's cached scan."""
+    if program.config.backend == "metal":
+        from .metal import make_stepper
+
+        stepper = make_stepper(program, state)
+        stepper._advance(program.config.num_steps, snapshot=False)
+        return stepper.collect()
     scan, arguments = _prepare_execution(program, state, donate_state=donate_state)
     return scan(*arguments)
 
@@ -1433,36 +1456,64 @@ def _run_chunks(
     return state, elapsed
 
 
+def _prefer_metal(simulation, steps, sharding):
+    # Automatic dispatch is limited to the native FP32 path on Apple Silicon.
+    if (
+        sys.platform != "darwin"
+        or platform.machine() != "arm64"
+        or sharding is not None
+        or steps < 64
+        or os.getenv("BEAMZ_METAL_AUTO") == "0"
+        or jax.config.read("jax_enable_x64")
+        or jax.default_backend() != "cpu"
+        or simulation.grid.shape[2] == 1
+        or np.prod(simulation.grid.shape) < 175_000
+    ):
+        return False
+    from .metal.driver import driver
+    from .metal.hybrid import requires_hybrid
+
+    try:
+        if not driver().bz_working_set():
+            return False
+        program = simulation.compile(backend="metal", num_steps=steps)
+        return not requires_hybrid(program) and all(
+            m.dft_packed_components is None for m in program.monitors
+        )
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 @overload
 def execute_simulation(
-    simulation, mode: Literal["step"], **kwargs
+    simulation: Any, mode: Literal["step"], **kwargs: Any
 ) -> SimulationState: ...
 
 
 @overload
 def execute_simulation(
-    simulation, mode: Literal["advance"], **kwargs
+    simulation: Any, mode: Literal["advance"], **kwargs: Any
 ) -> SimulationRun: ...
 
 
 @overload
 def execute_simulation(
-    simulation, mode: Literal["run"], **kwargs
+    simulation: Any, mode: Literal["run"], **kwargs: Any
 ) -> SimulationResults: ...
 
 
 def execute_simulation(
-    simulation,
+    simulation: Any,
     mode: Literal["step", "advance", "run"],
     *,
-    state=None,
-    num_steps=None,
-    donate_state=False,
-    sharding=None,
-    termination=None,
-    expected_runs=1,
+    state: SimulationState | None = None,
+    num_steps: int | None = None,
+    donate_state: bool = False,
+    sharding: Any = None,
+    termination: AutoTermination | None = None,
+    expected_runs: int = 1,
     **options: Any,
-):
+) -> SimulationState | SimulationRun | SimulationResults | None:
     """Dispatch once, keeping full runs distinct from checkpoint-producing segments."""
     from beamz.simulation.backend import normalize_execution_request
     from beamz.simulation.cuda.engine._runtime import _clear, _dispatch
@@ -1486,25 +1537,31 @@ def execute_simulation(
             options["backend"], options["schedule"], expected_runs
         )
     )
-    result, plan = _dispatch(
-        simulation,
-        **options,
-        sharding=sharding,
-        segment=None if mode == "run" else contract,
-        state=state,
-        termination=termination,
-        state_only=mode == "step",
-        wall_start=wall_start,
-    )
-    if result is not None:
-        return result
-    assert plan is not None
+    if (
+        options["backend"] == "auto"
+        and options["schedule"] == "auto"
+        and _prefer_metal(simulation, contract.steps, sharding)
+    ):
+        options["backend"] = "metal"
+    if options["backend"] != "metal":
+        result, plan = _dispatch(
+            simulation,
+            **options,
+            sharding=sharding,
+            segment=None if mode == "run" else contract,
+            state=state,
+            termination=termination,
+            state_only=mode == "step",
+            wall_start=wall_start,
+        )
+        if result is not None:
+            return result
+        assert plan is not None
+        if plan.binding == "jax" and options["schedule"] == "auto":
+            options["backend"] = "jax"
+        options["dispatch_reason"] = plan.reason
     _clear(simulation)
-    if plan.binding == "jax" and options["schedule"] == "auto":
-        options["backend"] = "jax"
-    options.update(
-        sharding=sharding, expected_runs=expected_runs, dispatch_reason=plan.reason
-    )
+    options.update(sharding=sharding, expected_runs=expected_runs)
     if termination is not None:
         return run_until_terminated(
             simulation, termination, _wall_start=wall_start, **options
@@ -1521,26 +1578,30 @@ def execute_simulation(
 
 
 def _advance_interop(
-    simulation,
+    simulation: Any,
     *,
-    contract,
-    state=None,
-    progress=False,
-    store_full_materials=False,
-    sharding=None,
-    donate_state=False,
-    backend="auto",
-    schedule=None,
-    expected_runs=1,
-    performance=True,
-    dispatch_reason="",
-    progress_callback=None,
-    wall_start=None,
-    mode="advance",
-):
-    """Run a fixed JAX or CUDA FFI segment, with one scan per distinct length."""
+    contract: _StateContract,
+    state: SimulationState | None = None,
+    progress: bool = False,
+    store_full_materials: bool = False,
+    sharding: Any = None,
+    donate_state: bool = False,
+    backend: str = "auto",
+    schedule: str | None = None,
+    expected_runs: int = 1,
+    performance: bool = True,
+    dispatch_reason: str = "",
+    progress_callback: Callable[[RunProgress], None] | None = None,
+    wall_start: float | None = None,
+    mode: Literal["step", "advance", "run"] = "advance",
+) -> SimulationState | SimulationRun | SimulationResults | None:
+    """Run one fixed segment, with progress and collection shared by all steppers."""
     lengths = _chunk_lengths(contract.steps, progress, progress_callback)
-    with _compiling(progress):
+    metal = backend == "metal"
+    # Metal retains one session across progress boundaries. JAX and CUDA
+    # FFI compile one scan for each distinct chunk length.
+    horizons = (contract.steps,) if metal else lengths
+    with _compiling(progress and not metal):
         programs = {
             length: simulation.compile(
                 num_steps=length,
@@ -1550,7 +1611,7 @@ def _advance_interop(
                 expected_runs=expected_runs * uses,
                 progress=False,
             )
-            for length, uses in Counter(lengths).items()
+            for length, uses in Counter(horizons).items()
         }
         remaining = contract.total_steps - contract.initial_step
         if mode == "step":
@@ -1559,20 +1620,30 @@ def _advance_interop(
             return sharding_runtime.crop_state(
                 program, step_program(program, state, donate_state=donate_state)
             )
-        stepper = _ProgramStepper(
-            programs,
-            state,
-            monitor_steps=remaining,
-            donate_state=donate_state,
-            timed=performance,
-            precompile=progress or progress_callback is not None,
-        )
+        collect = None
+        if metal:
+            from .metal import make_stepper
+
+            program = programs[contract.steps]
+            inputs = runtime_inputs(program, state, monitor_steps=remaining)
+            stepper = make_stepper(program, inputs)
+            collect = partial(stepper.collect, fields=mode != "run")
+        else:
+            stepper = _ProgramStepper(
+                programs,
+                state,
+                monitor_steps=remaining,
+                donate_state=donate_state,
+                timed=performance,
+                precompile=progress or progress_callback is not None,
+            )
     return _run_schedule(
         simulation,
         stepper,
         lengths,
         contract=contract,
         checkpoint=mode == "advance",
+        collect=collect,
         dispatch_reason=dispatch_reason,
         progress=progress,
         progress_callback=progress_callback,
@@ -1646,7 +1717,7 @@ class _AdaptiveSchedule:
 
     def update(self, state, program):
         previous = self.energy
-        if self.native is None:
+        if self.native is None or program.config.backend == "metal":
             if self.terms is None:
                 self.terms = _energy_terms(program, state)
             diagnostics = _field_diagnostics(state, self.terms)
@@ -1776,6 +1847,11 @@ def _run_schedule(
             contract=contract,
         )
         object.__setattr__(results, "_cuda_plan", plan)
+    elif hasattr(stepper, "_execution_report"):
+        # Native CUDA attaches its own report after the schedule returns.
+        object.__setattr__(
+            results, "_cuda_plan", MappingProxyType(stepper._execution_report())
+        )
     if not checkpoint:
         return results
     assert state is not None
@@ -1810,6 +1886,13 @@ def run_until_terminated(
         schedule=schedule,
         expected_runs=expected_runs,
     )
+    if backend == "metal":
+        from .metal import make_stepper
+
+        program = compile_segment(num_steps=total, progress=progress)
+        _native = make_stepper(
+            program, runtime_inputs(program, None, monitor_steps=total)
+        )
     checks = _AdaptiveSchedule(policy, total, compile_segment, _native, progress)
     first, stepper = checks.program, _native
     if stepper is None:

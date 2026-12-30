@@ -259,8 +259,16 @@ def test_scheduled_resume_and_material_history(
         schedule=schedule,
         store_full_results=store_full_results,
     )
-    full = optimizer.run(objective, steps=4)
-    partial = optimizer.run(objective, steps=2)
+    # Resume the same trajectory. Independently recomputing the first two
+    # steps can introduce FP32 differences before serialization even begins.
+    midpoint = []
+
+    def capture(result):
+        if result.completed_steps == 2:
+            midpoint.append(result)
+
+    full = optimizer.run(objective, steps=4, callback=capture)
+    (partial,) = midpoint
     path = tmp_path / "scheduled.npz"
     partial.save(path)
     restored = optimizer.load_result(path, objective)
@@ -273,9 +281,7 @@ def test_scheduled_resume_and_material_history(
         np.testing.assert_array_equal(expected_state, restored_state)
     assert restored.settings()["beta"] == schedule.values(1)["beta"]
     resumed = optimizer.run(objective, steps=4, resume=restored)
-    # Independent JAX compilations can differ by a few float32 ULPs, even before
-    # saving the partial run. Check serialization exactly and recomputation to
-    # float32 precision.
+    # Check serialization exactly and the recomputed suffix to FP32 precision.
     np.testing.assert_allclose(
         full.params[-1], resumed.params[-1], rtol=1e-6, atol=1e-7
     )

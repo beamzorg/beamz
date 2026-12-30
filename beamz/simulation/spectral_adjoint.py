@@ -79,7 +79,12 @@ class SpectralAdjoint:
         self.design_indices = tuple(
             jnp.asarray(np.flatnonzero(m)) for m in electric_masks
         )
-        self._build_solves()
+        if program.config.backend == "metal":
+            from .metal.spectral import metal_solves
+
+            self._forward, self._adjoint_run = metal_solves(self, _IMPEDANCE)
+        else:
+            self._build_solves()
 
         def objective(density, beta):
             return reduce_objective(self._monitor_state(density, beta))

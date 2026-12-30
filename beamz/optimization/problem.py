@@ -60,11 +60,12 @@ class TopologyProblem:
         Modal power averaged across selected frequencies, or a weighted combination
         rewarding transmission and penalizing reflection/unwanted-port power.
         SoftMinModePower targets the weakest selected frequencies instead.
-    checkpoint_interval : int, default=32
+    checkpoint_interval : int or None, default=32
         Timestep chunk length for reverse-mode rematerialization. With ``None``,
-        JAX retains ordinary history and CUDA balances saved boundary and replay storage.
-    backend : {"jax", "cuda"}, default="jax"
-        Execution backend. CUDA supports exact checkpointed autodiff on 3D grids.
+        JAX retains ordinary history, CUDA balances checkpoint and replay storage,
+        and Metal plans a direct or replay tape within its memory budget.
+    backend : {"jax", "cuda", "metal"}, default="jax"
+        Execution backend. CUDA and Metal support checkpointed autodiff on 3D grids.
     gradient_backend : {"autodiff", "adjoint"}, default="autodiff"
         Exact checkpointed differentiation through FDTD, or a spectral Maxwell
         adjoint after a pulsed FDTD forward run. The latter runs adjoint FDTD
@@ -92,10 +93,12 @@ class TopologyProblem:
     ):
         if gradient_backend not in ("autodiff", "adjoint"):
             raise ValueError("gradient_backend must be 'autodiff' or 'adjoint'.")
-        if backend not in ("jax", "cuda"):
-            raise ValueError("backend must be 'jax' or 'cuda'.")
+        if backend not in ("jax", "cuda", "metal"):
+            raise ValueError("backend must be 'jax', 'cuda' or 'metal'.")
         if backend == "cuda" and gradient_backend == "adjoint":
-            raise ValueError("The spectral Maxwell adjoint requires backend='jax'.")
+            raise ValueError(
+                "The spectral Maxwell adjoint requires backend='jax' or 'metal'."
+            )
         tolerance = adjoint_decay_tolerance
         if not isinstance(tolerance, (int, float)) or not 0 < tolerance < 1:
             raise ValueError(
@@ -144,13 +147,16 @@ class TopologyProblem:
         )
         self.checkpoint_interval = (
             _checkpoint_interval(checkpoint_interval, program)
-            if backend == "cuda"
+            if backend != "jax"
             else checkpoint_interval
         )
         self._distributed = program.sharding.layout.enabled
         self._validate()
         self._transform_options = topology._transform_options
-        scan = self._prepare_scan(float(simulation.time[0]))
+        self.execution_plan = None
+        scan = self._prepare_scan(
+            float(simulation.time[0]), checkpoint_interval is None
+        )
         self._mask = cast(jax.Array, self._transform_options["mask"])
         self._binding_results = empty_results = _run_results(
             simulation,
@@ -202,11 +208,22 @@ class TopologyProblem:
             self._value_and_grad = jax.jit(jax.value_and_grad(evaluate))
         self.fingerprint = self._fingerprint()
 
-    def _prepare_scan(self, t0):
+    def _prepare_scan(self, t0, automatic):
         program, options = self.program, self._transform_options
-        needs_ad = self._distributed or self.backend == "cuda"
-        build = build_differentiable_scan if needs_ad else build_scan
-        scan = build(program, checkpoint_interval=self.checkpoint_interval)
+        if self.backend == "metal":
+            from beamz.simulation.metal.adjoint import build_metal_scan
+
+            scan, self.execution_plan = build_metal_scan(
+                program,
+                self.checkpoint_interval,
+                self.topology.region_mask,
+                automatic=automatic,
+                spectral=self.gradient_backend == "adjoint",
+            )
+        else:
+            needs_ad = self._distributed or self.backend == "cuda"
+            build = build_differentiable_scan if needs_ad else build_scan
+            scan = build(program, checkpoint_interval=self.checkpoint_interval)
         self._initial = _initial_state(program, t0)
         if self._distributed:
             # Place the immutable masks once. Sharded runs never stage the whole
