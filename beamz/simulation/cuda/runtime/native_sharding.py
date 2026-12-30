@@ -15,7 +15,11 @@ import numpy as np
 
 from beamz.devices.monitors.compiler import dft_sizes, pack_monitor_layout
 from beamz.simulation import _cuda_abi as abi
-from beamz.simulation.backend import CudaBackendUnavailable, _CudaOptions
+from beamz.simulation.backend import (
+    CudaBackendUnavailable,
+    _CudaOptions,
+    _require_native_device,
+)
 from beamz.simulation.cuda.engine import _prepare as host
 from beamz.simulation.cuda.engine import _runtime as runtime
 from beamz.simulation.cuda.engine._capabilities import _Unsupported, _validate
@@ -1084,6 +1088,8 @@ def _run_shards(
         options["wall_start"] = perf_counter()
     checkpoint = segment is not None
     infos = {ordinal: module.device_info(ordinal) for ordinal in set(devices)}
+    for info in infos.values():
+        _require_native_device(module, info)
     uuids = tuple(sorted({str(info["uuid"]) for info in infos.values()}))
     with (
         runtime._device_ownership(uuids) as stack,

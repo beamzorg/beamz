@@ -90,8 +90,8 @@ def _uniform_cpml_thickness(ctx) -> int:
     return _slab_thickness((*cpml.h_terms, *cpml.e_terms))
 
 
-def _term_metadata(terms) -> jnp.ndarray:
-    return jnp.asarray(
+def _term_metadata(terms) -> np.ndarray:
+    return np.asarray(
         [
             (
                 _COMPONENT_CODE[term.component],
@@ -102,7 +102,7 @@ def _term_metadata(terms) -> jnp.ndarray:
             )
             for term in terms
         ],
-        dtype=jnp.int32,
+        dtype=np.int32,
     ).reshape((len(terms), 5))
 
 
@@ -820,6 +820,8 @@ def replay_source_group_steps(
 
 def _host_monitor_gathers(monitors, max_points, neighbors, *, ragged):
     """Pack static gather rows directly into their final host upload buffers."""
+    from beamz.simulation.gpu import dft_gathers
+
     components = len(monitors) * _FIELD_COUNT
     shape = (len(monitors), _FIELD_COUNT, max_points, neighbors)
     if ragged:
@@ -837,15 +839,8 @@ def _host_monitor_gathers(monitors, max_points, neighbors, *, ragged):
     if ragged:
         offsets = indices.ravel()[:components].reshape(-1, _FIELD_COUNT)
     for row, monitor in enumerate(monitors):
-        gathers = zip(monitor.dft_flat_idx, monitor.dft_weights, strict=True)
-        for component, (source, weight) in enumerate(gathers):
+        for component, source, weight in dft_gathers(monitor, dense=not ragged):
             if ragged:
-                if not active[row, component] or not monitor.dft_point_count:
-                    continue
-                if source.shape[0] != monitor.dft_point_count:
-                    raise ValueError(
-                        "Ragged DFT gather does not cover its monitor points"
-                    )
                 offsets[row, component] = start
                 target = slice(start, start + source.shape[0])
                 start = target.stop

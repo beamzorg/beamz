@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from functools import singledispatch
 from typing import Any, cast
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 
@@ -68,9 +69,9 @@ class BatchedSlabGroup:
     regardless of source count.
     """
 
-    waveforms: jnp.ndarray  # (n, total_steps)
-    coeffs: jnp.ndarray  # (n, *max_sizes)
-    starts: jnp.ndarray  # (n, ndim) int32
+    waveforms: jnp.ndarray | np.ndarray  # (n, total_steps)
+    coeffs: jnp.ndarray | np.ndarray  # (n, *max_sizes)
+    starts: jnp.ndarray | np.ndarray  # (n, ndim) int32
     starts_tuple: tuple[tuple[int, ...], ...]  # static starts for tiny-n fast paths
     max_sizes: tuple[int, ...]  # static — used for dynamic_slice
     n: int  # static — number of specs
@@ -78,6 +79,8 @@ class BatchedSlabGroup:
 
 def batch_slab_specs(
     specs: tuple[CompiledSourceSpec, ...],
+    *,
+    host: bool = False,
 ) -> tuple[BatchedSlabGroup | None, tuple[CompiledSourceSpec, ...]]:
     """Batch one exact slab shape and leave incompatible specs on the general path."""
     # Padded batch shapes would change JAX's clamped origin at domain edges.
@@ -97,10 +100,13 @@ def batch_slab_specs(
     starts = tuple(
         tuple(map(int, s.slab_starts)) for s in batch if s.slab_starts is not None
     )
+    # Native sessions consume host buffers. Avoid compiling a device stack
+    # for every slab shape only to immediately read the result back.
+    xp = np if host else jnp
     group = BatchedSlabGroup(
-        waveforms=jnp.stack([s.waveform for s in batch]),
-        coeffs=jnp.stack([s.coeff for s in batch]),
-        starts=jnp.asarray(starts, dtype=jnp.int32),
+        waveforms=xp.stack([s.waveform for s in batch]),
+        coeffs=xp.stack([s.coeff for s in batch]),
+        starts=xp.asarray(starts, dtype=xp.int32),
         starts_tuple=starts,
         max_sizes=sizes,
         n=len(batch),
@@ -304,7 +310,7 @@ def _as_slab_spec(
         profile.component,
         profile.timing,
         index,
-        jnp.asarray(values.reshape(sizes) if slab else values),
+        jax.device_put(values.reshape(sizes) if slab else values),
         waveform,
         is_slab=slab,
         slab_starts=tuple(starts) if slab else None,

@@ -105,6 +105,24 @@ def test_constant_interiors_share_pool_and_reduce_storage():
     )
 
 
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("width", [64, 65])
+def test_repeated_dense_planes_share_literals_without_losing_page_alignment(
+    reverse, width
+):
+    value = np.zeros((96, 7, width), dtype=np.float32, order="F")
+    if reverse:
+        value = value[::-1, :, ::-1]
+    value[:, :, 13:20] = 2.5
+    value[48:, -1, -1] = -0.0
+    pools, headers = pack_material_blocks([value], max_bytes=np.inf, host=True)
+    restored = unpack_material_blocks(pools[0], headers[0], value.shape)
+    np.testing.assert_array_equal(restored.view("u4"), value.view("u4"))
+    assert pools[0].size < 96 * 7 * 32  # At least one mixed block per row.
+    value[-1, -1, -1] = np.inf
+    assert pack_material_blocks([value], max_bytes=np.inf, host=True) is None
+
+
 def test_unprofitable_or_nonfinite_encoding_falls_back():
     rng = np.random.default_rng(7)
     values = [rng.uniform(1, 2, (8, 8, 8)).astype(np.float32) for _ in range(3)]

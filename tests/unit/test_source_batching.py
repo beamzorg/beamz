@@ -61,6 +61,14 @@ def test_source_batch_selects_largest_exact_shape_group_stably():
     assert batch.starts_tuple == ((0, 0, 0), (2, 0, 0))
     assert rest == (second,)
 
+    host, remainder = batch_slab_specs((first, second, third), host=True)
+    assert host is not None and remainder == rest
+    assert host.starts_tuple == batch.starts_tuple
+    for name in ("waveforms", "coeffs", "starts"):
+        value = getattr(host, name)
+        assert isinstance(value, np.ndarray)
+        np.testing.assert_array_equal(value, getattr(batch, name), strict=True)
+
 
 @pytest.mark.parametrize("source_count", [1, 2, 3])
 def test_source_slabs_preserve_overlap_and_dynamic_slice_clamping(source_count):

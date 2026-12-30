@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 
 from beamz import lattice
-from beamz.devices.modes.fields import _normalize_profiles
+from beamz.devices.modes.fields import _modal_power, _normalize_profiles
 
 from . import geometry
 
@@ -144,7 +144,7 @@ def _sample_modal_basis_normal_3d(
     measure,
     direction_sign=1.0,
 ):
-    """Measure a directional mode, then normalize to one discrete flux watt.
+    """Return a unit sampled-flux basis and its normal power response.
 
     Opposite directions retain their distinct complex Yee interpolation factors.
     Scaling the entire measured E/H basis by a real scalar preserves that phase
@@ -163,7 +163,11 @@ def _sample_modal_basis_normal_3d(
             grid=grid,
         )
         sampled[name] = np.asarray(values, dtype=np.complex128) * transfer
-    _normalize_profiles(
+    # Compare signed self-overlaps on the same transverse quadrature. This
+    # includes both tangential pairs and their complex E/H phase relationship.
+    reference = _modal_power(profiles, axis, measure, direction_sign)
+    measured = _normalize_profiles(
         sampled, axis=axis, measure=measure, direction_sign=direction_sign
     )
-    return sampled
+    response = measured / reference if reference else np.nan
+    return sampled, response

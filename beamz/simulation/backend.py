@@ -27,11 +27,12 @@ from beamz.simulation._cuda_abi import (
 ExecutionBackend = Literal[
     "auto",
     "jax",
+    "metal",
     "cuda",
     "cuda_streamed",
     "cuda_mstep",
 ]
-ResolvedBackend = Literal["jax", "cuda_streamed", "cuda_mstep"]
+ResolvedBackend = Literal["jax", "metal", "cuda_streamed", "cuda_mstep"]
 
 _EXTENSION_MODULE = "beamz._cuda"
 _REGISTERED_MODULE: ModuleType | None = None
@@ -114,6 +115,10 @@ class _CudaOptions:
     memory_policy: str
     budget: int
     overrides: tuple[tuple[str, str], ...]
+    packed: bool | None = None
+    mirror: bool = True
+    skip_empty: bool = True
+    monitor_cone: bool = True
 
     @classmethod
     def from_env(cls, *, sharded=False):
@@ -122,6 +127,9 @@ class _CudaOptions:
         budget = int(os.getenv("BEAMZ_CUDA_MEMORY_BUDGET_BYTES", "0"))
         if budget < 0:
             raise ValueError("CUDA memory budget must be nonnegative")
+        packed = os.getenv("BEAMZ_CUDA_PACKED", "auto").strip().lower()
+        if packed not in {"auto", "0", "1"}:
+            raise ValueError("BEAMZ_CUDA_PACKED must be auto, 0, or 1")
         return cls(
             cuda_flags_from_env(),
             cuda_graph_cache_capacity_from_env(),
@@ -129,6 +137,10 @@ class _CudaOptions:
             cuda_memory_policy_from_env(),
             budget,
             _cuda_legacy_schedule_options(),
+            None if packed == "auto" else packed == "1",
+            _env_enabled("BEAMZ_CUDA_MIRROR", default=True),
+            _env_enabled("BEAMZ_CUDA_SPARSE", default=True),
+            _env_enabled("BEAMZ_CUDA_MONITOR_CONE", default=True),
         )
 
     @property
@@ -286,12 +298,51 @@ def register_cuda_ffi_targets(module: ModuleType | None = None) -> tuple[str, ..
     return tuple(registrations)
 
 
+def _require_cuda_architecture(extension, capability: int) -> None:
+    """Reject missing kernel images before allocating a native session."""
+    targets = getattr(extension, "cuda_architectures", "")
+    if not targets or not capability:
+        return  # Older components or devices without capability metadata.
+    for target in targets.split(","):
+        arch, _, kind = target.partition("-")
+        if not arch.isdecimal():
+            return  # CMake selectors such as 'native' are resolved at build time.
+        sm = int(arch)
+        # The device linker can drop PTX for separately compiled kernels.
+        # Only promise a complete backend where we shipped compatible cubins.
+        if kind != "virtual" and capability >= sm and capability // 10 == sm // 10:
+            return
+    raise CudaBackendUnavailable(
+        f"CUDA extension built for {targets} cannot run on SM{capability}. "
+        "Use JAX or build the extension for this GPU."
+    )
+
+
+def _require_native_device(extension, device) -> None:
+    capability = 10 * int(device.get("major", 0)) + int(device.get("minor", 0))
+    _require_cuda_architecture(extension, capability)
+
+
 def _available_status(extension, devices, capabilities, register):
+    version = str(getattr(extension, "__version__", "unknown"))
+    try:
+        for capability in capabilities:
+            _require_cuda_architecture(extension, capability)
+    except CudaBackendUnavailable as exc:
+        return CudaBackendStatus(
+            False,
+            version,
+            getattr(extension, "__abi_version__", None),
+            (),
+            devices,
+            capabilities,
+            str(exc),
+        )
     targets = register_cuda_ffi_targets if register else _validated_registrations
     registrations = tuple(targets(extension))
     return CudaBackendStatus(
         True,
-        str(getattr(extension, "__version__", "unknown")),
+        version,
         CUDA_ABI_VERSION,
         registrations,
         devices,
@@ -339,13 +390,18 @@ def resolve_backend(backend: str | None) -> ResolvedBackend:
     requested = normalize_backend(backend)
     if requested == "jax":
         return "jax"
+    if requested == "metal":
+        from .metal.driver import driver
+
+        driver()
+        return "metal"
     status = _ffi_status()
     if not status.available:
         if requested == "auto":
             return "jax"
         raise CudaBackendUnavailable(
             f"CUDA execution backend was requested but is unavailable: {status.reason}. "
-            "Build BeamZ's optional CUDA component, or use backend='jax'."
+            "Run `beamz doctor` for installation help, or use backend='jax'."
         )
     if requested == "cuda_mstep":
         from ._cuda_abi import CUDA_MSTEP_TARGET
@@ -404,6 +460,28 @@ def _resolve_run(request, resolver, native):
     multi = run.sharding[0] and run.sharding[2] != 1
     full = materials.uses_full_permittivity
     tensor = materials.tensor_dispersion or materials.requires_magnetic_tensor_update
+    if name == "metal":
+        from beamz.devices.boundaries import Periodic
+
+        if (
+            not request.domain.is_3d
+            or run.sharding[0]
+            or (
+                resolver is not None
+                and (
+                    full
+                    or tensor
+                    or materials.dispersion
+                    or materials.metric_kind != "isotropic_uniform"
+                    or any(isinstance(b, Periodic) for b in request.boundaries)
+                )
+            )
+        ):
+            raise ValueError(
+                "Metal requires a single-device 3D grid. Differentiation requires uniform grids without periodic, dispersive or tensor updates"
+            )
+        (resolver or resolve_backend)(name)
+        return replace(run, cuda_graph_cache_capacity=0), ()
     rejection = _cuda_rejection(request, full, tensor, multi)
 
     if rejection and name != "jax" and (name != "auto" or mstep):

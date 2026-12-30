@@ -665,9 +665,10 @@ class Simulation:
             if f.name not in derived
         }
 
-    def _comparison_key(self):
-        # MaterialGrid hashes metadata and checks the full snapshot on collision.
-        # Keep canonical_spec intact for content-based checkpoint fingerprints.
+    def _identity_key(self):
+        # MaterialGrid already has a lazy, content-aware equality contract.
+        # Let it compare snapshots only on a collision. Tokenizing the whole
+        # simulation here would read every Yee array on the first cache lookup.
         values = self._spec_values()
         material = values.pop("material_grid")
         return cache_token(tuple(values.values())), material
@@ -675,10 +676,10 @@ class Simulation:
     def __eq__(self, other):
         if not isinstance(other, Simulation):
             return NotImplemented
-        return self is other or self._comparison_key() == other._comparison_key()
+        return self is other or self._identity_key() == other._identity_key()
 
     def __hash__(self):
-        return hash(self._comparison_key())
+        return hash(self._identity_key())
 
     def updated_copy(self, **changes):
         """Return a validated simulation with selected fields replaced.
@@ -895,9 +896,9 @@ class Simulation:
             Allow JAX to recycle buffers owned by ``state``. After a donating call,
             the input state must not be read or reused.
             CUDA selects its execution schedule separately from buffer ownership.
-        backend : {"auto", "jax", "cuda", "cuda_streamed", "cuda_mstep"}, default="auto"
-            Execution policy. ``auto`` uses the optional CUDA extension when it is
-            compatible and otherwise retains the JAX implementation. ``cuda_mstep``
+        backend : {"auto", "jax", "metal", "cuda", "cuda_streamed", "cuda_mstep"}, default="auto"
+            Execution policy. ``auto`` can use native Metal on Apple Silicon,
+            the optional CUDA extension, or JAX. ``cuda_mstep``
             explicitly selects the experimental two-step CUDA scheduler.
         schedule, expected_runs
             CUDA schedule and reuse hint follow :meth:`compile`. Explicit backend
@@ -1039,7 +1040,7 @@ class Simulation:
             length is used when omitted.
         sharding : ShardingConfig or compatible value, optional
             Runtime device-sharding policy. ``None`` selects the default placement.
-        backend : {"auto", "jax", "cuda", "cuda_streamed", "cuda_mstep"}, default="auto"
+        backend : {"auto", "jax", "metal", "cuda", "cuda_streamed", "cuda_mstep"}, default="auto"
             Execution policy. Explicit CUDA variants fail if their required typed
             FFI target or GPU architecture is unavailable.
         progress : bool, default=False
@@ -1107,11 +1108,13 @@ class Simulation:
         num_steps : int, optional
             Number of fixed timesteps to execute; defaults to this time grid.
         backend : str, default "auto"
-            Select native CUDA autodiff when supported, or use JAX. Set
-            "jax" or "cuda" to select a backend explicitly.
+            Select native CUDA autodiff when supported, or use JAX. Explicit
+            "metal" provides first-order reverse mode for lossless 3D
+            permittivity design with fixed sources and clock on Apple Silicon.
         checkpoint_interval : int or None, optional
             Steps per retained checkpoint. None balances boundary and replay
-            storage for CUDA and selects sqrt(T) for JAX. Zero disables chunking.
+            storage for CUDA, aligns replay to command batches on Metal and
+            selects sqrt(T) for JAX. Zero disables chunking.
         sharding : ShardingConfig or compatible value, optional
             Single-host spatial partitioning for FP32, lossless scalar 3D grids.
             Place spatial inputs with ``solver.prepare_permittivity`` before AD.
@@ -1274,9 +1277,9 @@ class Simulation:
             CUDA keeps its fast schedule when estimated workspace fits; otherwise
             it selects in-place execution. Set BEAMZ_CUDA_MEMORY_POLICY to
             ``speed`` or ``capacity`` to override the default ``auto`` policy.
-        backend : {"auto", "jax", "cuda", "cuda_streamed", "cuda_mstep"}, default="auto"
-            Execution policy. ``auto`` preserves JAX as the fallback when the
-            optional CUDA runtime is not installed.
+        backend : {"auto", "jax", "metal", "cuda", "cuda_streamed", "cuda_mstep"}, default="auto"
+            Execution policy. ``auto`` can use native Metal on Apple Silicon,
+            the optional CUDA runtime, or JAX.
         performance : bool, default=True
             Print JIT- and setup-free runtime and GCUPS after this segment finishes.
         schedule, expected_runs
@@ -1373,8 +1376,12 @@ class Simulation:
             material regions needed by configured analysis monitors.
         sharding : ShardingConfig or compatible value, optional
             Runtime device-sharding policy.
-        backend : {"auto", "jax", "cuda", "cuda_streamed", "cuda_mstep"}, default="auto"
+        backend : {"auto", "jax", "metal", "cuda", "cuda_streamed", "cuda_mstep"}, default="auto"
             Execution policy. ``cuda`` chooses the best compatible CUDA target.
+            ``metal`` supports native 3D FP32 propagation, CPML, electric loss,
+            graded spacing and field recordings on macOS. Periodic, dispersive
+            and tensor simulations use a hybrid Metal/JAX path. Xcode Command
+            Line Tools are required to compile the native bridge on first use.
         termination : AutoTermination, optional
             Bounded convergence policy. When supplied, BeamZ executes reusable
             chunks and may stop before the end of the time grid after sources are

@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 from math import prod
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
 from beamz.simulation import _cuda_abi as abi
+from beamz.simulation.gpu import recorder_channels as _recorder_channels
+from beamz.simulation.gpu import source_indices
 
 from ..storage.material_blocks import (
     _pack_epsilon,
@@ -131,7 +133,8 @@ def _coefficient_table(simulation, module):
     return module.electric_coefficient_table
 
 
-def _compile(simulation: Any = "", module: Any = "", *, steps: int = 0, memory_budget: int = -1, cuda=None) -> Any:
+def _compile(simulation: Any = "", module: Any = "", *, steps: int = 0,
+             memory_budget: int | Callable[[], int] = -1, cuda=None) -> Any:
     from beamz.simulation.backend import (
         CudaBackendUnavailable,
         _CudaOptions,
@@ -159,6 +162,8 @@ def _compile(simulation: Any = "", module: Any = "", *, steps: int = 0, memory_b
         # established frontend preserve auto/JAX and explicit-CUDA error policy.
         raise _Unsupported(str(error)) from error
     _validate(program, native_effects=hasattr(getattr(module, "NativeSession", None), "configure_effects"))
+    if callable(memory_budget):
+        memory_budget = memory_budget()
     if 0 <= memory_budget <= _RESERVE_BYTES:
         raise MemoryError("CUDA memory budget cannot fit preparation and context reserve")
     if exact_coefficients and not program.coefficients.e_inverse_offdiagonal.size:
@@ -197,15 +202,10 @@ def _source_scatter(spec, shape, timing, component, *, index_dtype: type[np.int3
     """Flatten NumPy-style indices without constructing a dense coordinate grid."""
     if prod(shape) > np.iinfo(index_dtype).max:
         raise _Unsupported("Native sparse sources exceed the field index range")
-    flat = np.asarray(0, dtype=index_dtype)
-    for axis, coordinates in enumerate(np.indices(shape, dtype=index_dtype, sparse=True)):
-        try:
-            local = np.broadcast_to(coordinates, shape)[spec.index]
-        except (IndexError, TypeError) as error:
-            raise _Unsupported("Source index requires the general scatter binding") from error
-        flat = flat + local * index_dtype(prod(shape[axis + 1 :]))
-    coefficients = np.broadcast_to(np.asarray(spec.coeff, np.float32), flat.shape)
-    flat, coefficients = flat.reshape(-1), coefficients.reshape(-1)
+    try:
+        flat, coefficients = source_indices(spec, shape, index_dtype)
+    except (IndexError, TypeError) as error:
+        raise _Unsupported("Source index requires the general scatter binding") from error
     if not flat.size:
         return None
     if flat.size > np.iinfo(np.int32).max:
@@ -245,17 +245,6 @@ def _host_tensor(ctx, coeffs):
         ctx, coeffs, scratch_factory=lambda shape, dtype: np.broadcast_to(np.zeros((), dtype), shape),
     )
     return coefficients(ctx, coeffs), tensor
-
-
-def _recorder_channels(monitors):
-    for spec in monitors:
-        if spec.recorder_index < 0:
-            continue
-        for component, sign, index, indices, weights in zip(
-            spec.canonical_components, spec.component_signs, spec.field_buffer_indices,
-            spec.field_interp_flat_idx, spec.field_interp_weights, strict=True,
-        ):
-            yield component.lower(), int(spec.record_interval), sign, index, indices, weights
 
 
 def _history_view(history):
@@ -358,7 +347,7 @@ def _resident_inputs(module, program, *, state=None, temporal=()):
 
     sharded = state is None
     native_effects = bool(temporal) if sharded else hasattr(module.NativeSession, "configure_effects")
-    context = build_step_context(program, low_memory=True)
+    context = build_step_context(program, low_memory=True, host_sources=True)
     _validate(program, context, native_effects=native_effects)
     if not sharded and state.polarization:
         raise _Unsupported("Native compiler does not support dispersive state")

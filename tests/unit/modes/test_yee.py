@@ -292,6 +292,43 @@ def test_corrected_propagation_constant_tracks_an_isolated_real_mode():
     assert _track_corrected_mode(operator, mass, target, np.ones(2), previous) is None
 
 
+@pytest.mark.parametrize("valid_count", [1, 2])
+def test_tracking_needs_a_second_converged_eigenpair(monkeypatch, valid_count):
+    from scipy import sparse
+    from scipy.sparse import linalg as spla
+
+    from beamz.devices.modes._yee import _converged_shift_invert_eigenpairs
+
+    # One accepted vector alone cannot establish a gap to the other branch.
+    n = 2 * 17 * 16
+    values = np.linspace(1.0, 3.0, n)
+    seed = np.eye(n, 2)
+    calls = []
+
+    def eigs(*args, **kwargs):
+        calls.append(kwargs["OPinv"])
+        reported = values[:2].copy()
+        reported[valid_count:] += 1
+        return reported, seed.copy()
+
+    monkeypatch.setattr(spla, "eigs", eigs)
+    prior = {}
+    for perturbation in (1e-4, 1e-8, 1e-10):
+        values[0] = 1 + perturbation
+        result, _ = _converged_shift_invert_eigenpairs(
+            spla,
+            sparse.diags(values),
+            sparse.eye(n),
+            target=1.0,
+            seed=seed[:, 0],
+            count=2,
+            transverse_shape=(17, 17),
+            prior_factor=prior,
+        )
+        assert result[0] == pytest.approx(values[0], abs=1e-13)
+    assert len(calls) == (3 if valid_count == 1 else 1)
+
+
 def test_transverse_projection_restores_full_maxwell_eigenpairs_on_a_graded_grid():
     from scipy import linalg, sparse
     from scipy.sparse import linalg as spla

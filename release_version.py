@@ -103,6 +103,12 @@ def verify_version_sync(expected_version=None):
         "pyproject.toml": _version_in_file(
             "pyproject.toml", r'(?m)^version = "([^"]+)"$', "Python package"
         ),
+        "cuda/pyproject.toml": _version_in_file(
+            "cuda/pyproject.toml", r'(?m)^version = "([^"]+)"$', "CUDA package"
+        ),
+        "cuda extra": _version_in_file(
+            "pyproject.toml", r'"beamz-cuda==([^"]+)"', "CUDA wheel pin"
+        ),
         "beamz/__init__.py": _version_in_file(
             "beamz/__init__.py", r'(?m)^__version__ = "([^"]+)"$', "Python runtime"
         ),
@@ -151,6 +157,25 @@ def update_version(version):
         )
     )
 
+    # The binary distribution ships with each BeamZ release. Its internal
+    # component and ABI versions change independently in cuda/abi_layout.json.
+    changes.append(
+        update_version_in_file(
+            "cuda/pyproject.toml",
+            version,
+            r'(?m)^version = "[^"]+"$',
+            'version = "{version}"',
+        )
+    )
+    changes.append(
+        update_version_in_file(
+            "pyproject.toml",
+            version,
+            r'"beamz-cuda==[^"]+"',
+            '"beamz-cuda=={version}"',
+        )
+    )
+
     # Update beamz/__init__.py
     changes.append(
         update_version_in_file(
@@ -184,6 +209,7 @@ def commit_version_changes(version):
     """Commit the version changes to git."""
     files_to_add = [
         "pyproject.toml",
+        "cuda/pyproject.toml",
         "uv.lock",
         "beamz/__init__.py",
         "CITATION.cff",

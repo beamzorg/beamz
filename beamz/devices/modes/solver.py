@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from typing import Any, Literal, cast
 
 import numpy as np
+import pandas as pd
 import xarray as xr
 
 from beamz.lattice import _FIELD_COMPONENTS as _COMPONENTS
@@ -200,15 +201,20 @@ def _solve_materials(
 
     # Convert accumulated lists into the public Result layout only once.
     n_values = np.asarray(n_rows, dtype=np.complex128)
+    # Share the host indexes across all six components and the eigenvalues.
+    # Passing raw arrays makes xarray probe optional device array backends.
+    coords = {
+        "f": pd.Index(solve_freqs),
+        "mode_index": pd.RangeIndex(n_values.shape[1]),
+    }
     field_components = _field_data_arrays(
         fields_by_component,
         x_edges,
         y_edges,
-        solve_freqs,
+        coords,
         normal_axis=grid.normal_axis,
         normal_coordinate=grid.normal_coordinate,
     )
-    coords = {"f": np.asarray(solve_freqs), "mode_index": np.arange(n_values.shape[1])}
     return Result(
         n_complex=xr.DataArray(n_values, dims=("f", "mode_index"), coords=coords),
         field_components=field_components,
@@ -281,7 +287,7 @@ def _field_data_arrays(
     fields_by_component: dict[str, list[np.ndarray]],
     x_edges: np.ndarray,
     y_edges: np.ndarray,
-    freqs: Sequence[float],
+    indexes: dict[str, pd.Index],
     *,
     normal_axis: int,
     normal_coordinate: float,
@@ -293,19 +299,20 @@ def _field_data_arrays(
     axes = solver_axes(normal)
     dims = (*axes, normal, "f", "mode_index")
     edges = x_edges, y_edges
+    shared = {
+        **indexes,
+        normal: pd.Index([normal_coordinate]),
+        normal + "_width": (normal, np.ones(1)),
+    }
     out = {}
     for component, rows in fields_by_component.items():
         values = np.stack(rows, axis=2)[:, :, None, :, :]
-        coords = {}
+        coords = shared.copy()
         for axis, edge, samples in zip(
             axes, edges, native_coordinates(component, axes, edges), strict=True
         ):
-            coords[axis] = samples
+            coords[axis] = pd.Index(samples)
             coords[axis + "_width"] = (axis, np.diff(edge))
-        coords[normal] = np.asarray([normal_coordinate])
-        coords[normal + "_width"] = (normal, np.ones(1))
-        coords["f"] = np.asarray(freqs)
-        coords["mode_index"] = np.arange(values.shape[-1])
         out[component] = xr.DataArray(
             values,
             dims=dims,

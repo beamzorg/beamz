@@ -377,18 +377,24 @@ def test_mapped_uniform_columns_preserve_yee_halo_and_last_edge(monkeypatch, com
     from beamz._plane_array import mapped_planes, plane_dictionary
     from beamz.simulation import region_materials
 
-    native = pytest.importorskip("beamz.design.raster._native")
-    if not hasattr(native, "map_planes"):
-        pytest.skip("Plane mapping unavailable")
     monkeypatch.setattr(region_materials, "TILE_BYTES", 1024)
     bank = np.zeros((3, 11, 13), np.float32)
     bank[0] = 2.5
     bank[1, 4, 5] = 1.0
     bank[2, 5:8, 7:10] = -0.0
     ids = np.array([[0, 0, 1, 0, 2, 2, 0, 0]], np.int32)
-    grid = mapped_planes(bank, ids)[0]
+    try:
+        grid = mapped_planes(bank, ids)[0]
+    except (ImportError, AttributeError):
+        grid = bank[ids[0]]
+        grid.setflags(write=False)
     if plane_dictionary(grid) is None:
-        pytest.skip("Plane mapping unavailable")
+        # Exercise the same physical plane lookup without Linux virtual mappings.
+        monkeypatch.setattr(
+            region_materials,
+            "plane_dictionary",
+            lambda value: (bank, ids[0]) if value is grid else None,
+        )
     shape = component_shapes(grid.shape)[component]
     actual = sample_material(grid, component, shape)
     dense = sample_material(grid.copy(), component, shape)

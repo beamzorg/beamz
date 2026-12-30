@@ -1,0 +1,32 @@
+name: Metal hardware validation
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 5 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  metal:
+    # Only trusted default-branch code may run on the lab Mac.
+    if: github.ref_name == github.event.repository.default_branch && vars.BEAMZ_METAL_RUNNER == 'enabled'
+    runs-on: [self-hosted, macOS, ARM64, metal]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --locked --python 3.11 --extra test
+      - name: Verify native and hybrid execution against JAX
+        run: uv run --locked python -m pytest -q tests/hardware/test_metal_backend.py
+      - name: Measure warm iterations
+        run: |
+          uv run --locked python -m tests.performance.benchmark_metal_design > autodiff.jsonl
+          uv run --locked python -m tests.performance.benchmark_metal_design --gradient adjoint --run-fs 1000 > adjoint.jsonl
+      - uses: actions/upload-artifact@v7
+        with:
+          name: metal-iterations
+          path: "*.jsonl"

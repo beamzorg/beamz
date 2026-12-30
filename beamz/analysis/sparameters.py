@@ -300,6 +300,9 @@ def _extract_port_waves_dft(
             name: np.full(freqs.size, default)
             for name, default in _WAVE_DEFAULTS.items()
         }
+        if context.is_3d:
+            for side in ("plus", "minus"):
+                waves[spec.name]["response_" + side] = np.full(freqs.size, np.nan)
 
     dft_cache, projection_cache = {}, {}
     for group in groups.values():
@@ -321,6 +324,10 @@ def _extract_port_waves_dft(
             for spec, proj, coeff in zip(group, projections, pairs, strict=True):
                 values = waves[spec.name]
                 values["a_plus"][idx], values["a_minus"][idx] = coeff[:2]
+                if "normal_power_response" in proj:
+                    values["response_plus"][idx], values["response_minus"][idx] = proj[
+                        "normal_power_response"
+                    ]
                 values["mode_neff"][idx] = float(proj.get("mode_neff", np.nan))
                 for name, value in diagnostics.items():
                     values[name][idx] = value
