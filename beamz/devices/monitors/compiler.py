@@ -21,6 +21,7 @@ from beamz.devices.monitors.monitors import (
     FieldMonitor,
     FieldRecorder,
     ModeMonitor,
+    _FrequencyMonitor,
     _line_normal_2d,
     _Monitor,
 )
@@ -404,6 +405,7 @@ def compile_monitor_specs(
                 geometry["integration_weights"] = static_array(
                     geometry.get("integration_weights", ())
                 )
+                assert isinstance(monitor, _FrequencyMonitor)
                 spec = CompiledMonitorSpec(
                     **common,
                     **geometry,
@@ -411,6 +413,9 @@ def compile_monitor_specs(
                     freq_hz=static_array(monitor.freqs),
                     dft_enabled=True,
                     dft_record_interval=monitor.interval,
+                    dft_t_start=monitor.t_start,
+                    dft_t_end=monitor.t_end,
+                    dft_window_code=int(monitor.window == "hann"),
                     dft_point_count=prod(shape),
                     dft_component_mask=static_array(
                         [name in components for name in order]

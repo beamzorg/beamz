@@ -135,12 +135,28 @@ and on demand. Audit reports are uploaded even when a check fails. These checks
 cover the locked Python and Rust dependencies, not system packages in CUDA or
 RunPod base images.
 
-To reproduce the Python audit, choose a supported interpreter and run:
+Until a fixed Pillow release reaches PyPI, the uv lock pins the upstream
+[ImageMath fix](https://github.com/python-pillow/Pillow/commit/f1d7ae17507a9131ee5f7599dd045a6ef4d40e08).
+Building it requires a C compiler and JPEG and zlib headers. The pin applies to
+uv project environments. A standalone wheel install resolves registry versions
+independently. To use the same pin with pip, pass the hashed source shown below.
+
+```bash
+python -m pip install "pillow @ https://github.com/python-pillow/Pillow/archive/f1d7ae17507a9131ee5f7599dd045a6ef4d40e08.tar.gz#sha256=df52016021bf423b62e56a09d5feb303d3ff429c320df4b2dbe7dff6bff25e05"
+```
+
+The audit verifies the source URL, locked digest and version before querying
+OSV for that exact development version. Registry dependencies use the PyPI
+service as before. Skipped packages and any known vulnerabilities fail CI.
+Remove the temporary source handling and raise the public Pillow floor when a
+patched release ships.
+
+To reproduce the Python audit in the repository root, run
 
 ```bash
 uv lock --check
-uv export --frozen --all-extras --no-emit-project --no-hashes --output-file /tmp/beamz-audit-requirements.txt
-uv tool run --python 3.11 pip-audit==2.10.1 --requirement /tmp/beamz-audit-requirements.txt --no-deps --disable-pip
+uv export --frozen --all-extras --no-emit-project --no-hashes --output-file audit-requirements.txt
+uv run --no-project --python 3.11 --with pip-audit==2.10.1 python scripts/audit_locked.py
 ```
 
 For Rust, install `cargo-audit` 0.22.2 with `cargo install cargo-audit --version

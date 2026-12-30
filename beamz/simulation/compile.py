@@ -95,7 +95,7 @@ def _preparation_key(key: CompiledProgramKey):
         key.boundaries,
         key.dt,
         key.sharding,
-        key.backend != "jax",
+        key.backend if key.backend in {"jax", "metal"} else "cuda",
         key.cuda_flags & _FIELD_PADDING,
     )
 
@@ -522,7 +522,7 @@ def _check_magnetic_cfl(request: Any = "") -> None:
 
     mu = minimum("H", "mu_h", materials.permeability)
     if mu >= 1 and not (
-        request.run.backend == "jax" and materials.uses_magnetic_tensors
+        request.run.backend in {"jax", "metal"} and materials.uses_magnetic_tensors
     ):
         return
     epsilon = minimum("E", "eps_", materials.permittivity)
@@ -557,10 +557,10 @@ def _validate_media(
     request: SimulationRequest, *, bloch: bool, full_tensor: bool
 ) -> None:
     materials = request.materials
-    single_jax = request.run.backend == "jax" and not request.run.sharding[0]
+    single_jax = request.run.backend in {"jax", "metal"} and not request.run.sharding[0]
     if bloch and not single_jax:
         raise ValueError(
-            "Nonzero Bloch wavevectors require single-device JAX execution."
+            "Nonzero Bloch wavevectors require single-device JAX execution or the hybrid Metal forward path."
         )
     tensor_media = materials.tensor_dispersion or materials.uses_magnetic_tensors
     if not (bloch or full_tensor or tensor_media or materials.dispersion):
@@ -574,7 +574,8 @@ def _validate_media(
         monitor for monitor in request.monitors if isinstance(monitor, ModeMonitor)
     ]
     tensor_supported = (
-        request.run.backend in {"jax", "cuda_streamed"} and not request.run.sharding[0]
+        request.run.backend in {"jax", "metal", "cuda_streamed"}
+        and not request.run.sharding[0]
     )
     if sources or monitors:
         if bloch:
@@ -602,7 +603,9 @@ def _validate_media(
                 "Dispersive mode sources and mode monitors are not yet supported; use plane-wave excitation and field/flux monitors."
             )
         if not single_jax:
-            raise ValueError("Dispersive media require single-device JAX execution.")
+            raise ValueError(
+                "Dispersive media require single-device JAX execution or the hybrid Metal forward path."
+            )
         if full_tensor:
             raise ValueError(
                 "Dispersive media cannot yet be combined with full-tensor permittivity."
@@ -746,7 +749,7 @@ def _compile_coefficients(
             np.any(np.asarray(value) != 0.0)
             for value in (fields.sig_x, fields.sig_y, fields.sig_z)
         )
-        if lossy and request.run.backend != "jax":
+        if lossy and request.run.backend not in {"jax", "metal"}:
             raise ValueError(
                 "Full-tensor permittivity with conductive or sponge-PML loss "
                 "requires backend='jax'; native CUDA updates are lossless."
@@ -986,7 +989,7 @@ def compile_program(
             return compile_factory(request)
 
     tuning = None
-    if run.backend != "jax" and native_options is None:
+    if run.backend not in {"jax", "metal"} and native_options is None:
         from .cuda.mstep.tuning import tuning_policy_from_env
 
         policy = tuning_policy_from_env()
