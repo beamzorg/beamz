@@ -1111,3 +1111,125 @@ def test_layered_sweep_prices_compression_and_guard(name, major, minor, side):
     assert choose(memory_policy="speed").depth == 8
     native.layered_savings = lambda *a: 0
     assert choose().schedule == "ordinary"
+
+
+def test_rolling_reserve_accounts_for_pec_graph_replay_and_short_cpml():
+    from beamz.simulation.cuda.engine._plan import _Plan, _rolling_graph_reserve
+
+    base = _Plan()
+    limit = 2 << 30
+
+    def reserve(steps, code=63, keys=0):
+        return _rolling_graph_reserve(
+            base,
+            limit,
+            1024,
+            steps,
+            16,
+            {"boundary_code": code},
+            {"observation_keys": keys},
+        )
+
+    assert reserve(64) == base.reserve_bytes
+    assert reserve(192, 12 << 8, 8192) == base.reserve_bytes
+    assert reserve(192, 12 << 8, 8193) == limit
+    assert reserve(256) == (320 << 20) + 33 * 64 * (128 << 10)
+    assert reserve(257) == reserve(256, keys=1) == limit
+    assert reserve(496) == limit
+
+
+@pytest.mark.parametrize("layout_name", ["_YEE", "_CPML"])
+def test_wide_rolling_respects_drive_support_and_budget(layout_name):
+    from beamz.simulation.cuda.engine import _plan as planner
+
+    layout = getattr(planner, layout_name)
+    native = module()
+    native.compiled_temporal_sources = native.compiled_temporal_boundary_widths = True
+    native.compiled_temporal_diagonal_materials = True
+    native.compiled_rolling_tiles = native.compiled_rolling_pec = True
+    native.compiled_budgeted_overlap = native.compiled_rolling_cpml_bounds = True
+
+    class Zero:
+        shape = (100, 768, 768)
+        nbytes = 0
+
+    native.ZeroBuffer = Zero
+    inputs = [np.empty(0, np.float32) for _ in range(layout.input_count)]
+    inputs[:6] = [Zero() for _ in range(6)]
+    for axis in "xyz":
+        inputs[layout.inputs[f"e_decay_{axis}"]] = np.ones(1, np.float32)
+    slots = layout.source_slots(planner.abi.SOURCE_GROUP_COEFFICIENTS_INPUT)
+    inputs[next(iter(slots))] = np.ones(1, np.float32)
+    attrs = {"boundary_code": 63}
+    if layout is _CPML:
+        attrs["boundary_code"] = 12 << 8
+        for phase in ("h", "e"):
+            for i in range(6):
+                inputs[layout.inputs[f"{phase}_psi_{i}"]] = Zero()
+        assert planner._compact_cpml_drive(inputs, native)
+    else:
+        assert planner._short_pec_point(inputs, native, attrs)
+    seen = []
+
+    def resources(inputs, **opts):
+        seen.append(opts.get("rolling_band"))
+        return dict(
+            extra_gpu_bytes=500,
+            rolling_band_bytes={8: 80, 24: 240, 32: 320},
+            macro_slab_count=opts["macro_slab_count"],
+            macro_levels=100,
+            tile_count=10000,
+            max_frontier=512,
+            policy_tile_counts=[10000, 0, 0],
+        )
+
+    native.moving_resource_plan = resources
+    plan = planner._schedule(
+        tuple(inputs),
+        native,
+        dict(device(), major=8, minor=6),
+        layout,
+        1000,
+        steps=512,
+        budget=planner._RESERVE_BYTES + 1240,
+        attributes=attrs,
+    )
+    assert seen[0] == (24 if layout is _CPML else 32)
+    assert plan.rolling_band == 24
+    assert plan.payload_bytes == 1240
+    assert plan.estimated_first_solve_s < plan.estimated_ordinary_s
+
+
+@pytest.mark.parametrize(
+    "shape,steps,band",
+    [
+        ((48, 1024, 1024), 512, 0),
+        ((100, 768, 1024), 511, 0),
+        ((100, 768, 1024), 512, 32),
+        ((128, 1024, 1024), 128, 32),
+        ((256, 512, 512), 512, 64),
+        ((256, 512, 512), 128, 0),
+        ((256, 1024, 1024), 128, 64),
+        ((1024, 512, 512), 128, 256),
+    ],
+)
+def test_hopper_rolling_width_depends_on_work_and_aperture(shape, steps, band):
+    from beamz.simulation.cuda.engine._plan import _rolling_band
+
+    gpu = dict(device("NVIDIA H100 80GB HBM3"), major=9, minor=0)
+    assert _rolling_band(shape, gpu, steps) == band
+
+
+def test_shared_electric_headers_charge_largest_prefix_only():
+    from beamz.simulation.cuda.engine._plan import _resident_packet_bytes
+
+    native = module()
+    args = list(packet(16))
+    table = np.zeros((12, 4), dtype=np.int32)
+    offset = _CPML.inputs["e_decay_x"] + 3
+    args[offset : offset + 3] = table[:4], table, table[:7]
+    dense = _resident_packet_bytes(args, native, _CPML)
+    native.compiled_shared_material_headers = True
+    assert _resident_packet_bytes(args, native, _CPML) == dense - 11 * 4 * 4
+    args[offset] = table[:4].copy()
+    assert _resident_packet_bytes(args, native, _CPML) == dense

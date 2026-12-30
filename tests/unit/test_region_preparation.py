@@ -329,11 +329,13 @@ def test_region_physical_conductivity_keeps_magnetic_update_lossless(scalar):
 def test_layered_material_packet_matches_dense_at_every_yee_interface(
     monkeypatch, component
 ):
+    from beamz import _plane_array
+    from beamz.design.raster import _native
     from beamz.simulation import region_materials
 
-    native = pytest.importorskip("beamz.design.raster._native")
-    if not hasattr(native, "map_planes"):
-        pytest.skip("Plane mapping unavailable")
+    if not hasattr(_native, "map_planes"):
+        # Verify the full dictionary and staggered indexing on non-Linux hosts.
+        monkeypatch.setattr(_plane_array, "mapped_planes", lambda bank, ids: bank[ids])
     monkeypatch.setattr(region_materials, "TILE_BYTES", 4096)
     monkeypatch.setattr("beamz._region_array.TILE_BYTES", 512)
     # A single changed sample splits both staggered targets on averaged axes.
@@ -370,6 +372,26 @@ def test_layered_material_skips_unrepeated_or_mutable_input(monkeypatch):
     assert not hasattr(sample_material(grid, "Ez", shape), "mapped_planes")
     grid.setflags(write=False)
     assert sample_material(grid, "Ez", shape).mapped_planes({}) is None
+
+
+def test_layered_snapshot_keeps_signed_zero_and_owns_input(monkeypatch):
+    from beamz.design import discretization
+
+    monkeypatch.setattr(discretization, "TILE_BYTES", 128)
+    grid = np.zeros((12, 4, 5), np.float32)
+    grid[4:8, 0, 0] = -0.0
+    expected = grid.copy()
+
+    def map_planes(bank, ids):
+        assert len(bank) == 3
+        return bank[ids]
+
+    monkeypatch.setattr(discretization, "mapped_planes", map_planes)
+    saved = discretization._layered_snapshot(grid)
+    grid.fill(1)
+    np.testing.assert_array_equal(saved.view(np.uint32), expected.view(np.uint32))
+    grid[:, 0, 0] = np.arange(len(grid))
+    assert discretization._layered_snapshot(grid) is None
 
 
 @pytest.mark.parametrize("component", ["Ex", "Ey", "Ez"])

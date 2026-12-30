@@ -853,3 +853,29 @@ def test_source_waveforms_share_only_identical_bits():
     )
     assert shared[1] is shared[4]
     assert shared[7] is different
+
+
+def test_affine_monitor_rectangular_layout_rejects_invalid_masks_and_sizes():
+    from beamz.simulation.cuda.engine._prepare import _affine_gathers
+
+    indices = np.full((1, 6, 384, 2), -1, np.int32)
+    shift = np.arange(384) // 24 * 50 + np.arange(384) % 24 * 2
+    indices[0, 1] = shift[:, None] + [5, 6]
+    weights = np.full(indices.shape, 0.5, np.float32)
+    masks = np.array([[0, 1, 0, 0, 0, 0]])
+    counts = np.array([[0, 384, 0, -1]])
+
+    def compress():
+        return _affine_gathers(indices, weights, None, masks, counts)
+
+    maps, scales = compress()
+    np.testing.assert_array_equal(maps[1, :6], [24, 2, 50, 2, 5, 6])
+    np.testing.assert_array_equal(scales[1, :2], 0.5)
+    masks[0, 1] = 2
+    assert compress() is None
+    masks[0, 1] = 1
+    counts[0, 1] = 0
+    assert compress() is None
+    counts[0, 1] = 384
+    counts[0, 3] = 0
+    assert compress() is None
