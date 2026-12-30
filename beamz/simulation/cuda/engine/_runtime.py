@@ -623,7 +623,12 @@ def _dispatch(simulation: Any = "", *, backend="auto", schedule="auto", sharding
         )):
             return None, _Plan(binding="ffi", reason="continuation requires unsharded FP32 Yee state")
     try:
-        uuid = str(module.device_info()["uuid"])
+        device = module.device_info()
+        backends._require_native_device(module, device)
+        uuid = str(device["uuid"])
+    except backends.CudaBackendUnavailable as error:
+        if backend == "auto": return None, _Plan(binding="jax", reason=str(error))
+        raise
     except RuntimeError as error:
         if backend == "auto": return None, _Plan(binding="jax", reason="native CUDA device unavailable")
         raise backends.CudaBackendUnavailable(str(error)) from error

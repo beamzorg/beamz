@@ -155,7 +155,7 @@ To reproduce the Python audit in the repository root, run
 
 ```bash
 uv lock --check
-uv export --frozen --all-extras --no-emit-project --no-hashes --output-file audit-requirements.txt
+uv export --frozen --all-extras --no-emit-project --no-emit-package beamz-cuda --no-hashes --output-file audit-requirements.txt
 uv run --no-project --python 3.11 --with pip-audit==2.10.1 python scripts/audit_locked.py
 ```
 
