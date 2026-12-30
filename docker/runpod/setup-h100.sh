@@ -35,7 +35,7 @@ python3 -c 'import sys; assert (3, 11) <= sys.version_info[:2] <= (3, 12), "Use 
 if [[ "$(id -u)" == 0 ]]; then
     apt-get update
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        build-essential curl ca-certificates git pkg-config python3-venv
+        build-essential curl ca-certificates git pkg-config python3-venv libjpeg-dev zlib1g-dev
 fi
 for tool in g++ curl git pkg-config; do
     command -v "$tool" >/dev/null || { echo "Missing prerequisite: $tool" >&2; exit 1; }

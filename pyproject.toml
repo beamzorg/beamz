@@ -72,7 +72,6 @@ dev = [
     "trimesh>=4.5",
     "pytest>=7.0.0",
     "pytest-cov>=7.0.0",
-    "myst-parser>=2.0.0",
     "mkdocs>=1.5.0",
     "mkdocs-material>=9.0.0",
     "pyright>=1.1.400",
@@ -111,6 +110,9 @@ exclude-dependencies = ["orjson"]
 [tool.uv.sources]
 # Develop against this checkout. Published metadata resolves the matching wheel.
 beamz-cuda = { path = "cuda" }
+# Upstream ImageMath fix, pending a patched PyPI release. The security workflow
+# verifies the archive digest and audits this build separately through OSV.
+pillow = { url = "https://github.com/python-pillow/Pillow/archive/f1d7ae17507a9131ee5f7599dd045a6ef4d40e08.tar.gz" }
 
 [tool.coverage.run]
 # CPU sharding contracts initialize JAX devices in fresh Python processes.
@@ -150,6 +152,8 @@ module-name = "beamz.design.raster._native"
 features = ["pyo3/extension-module"]
 include = [
     { path = "beamz/material_library/data/*", format = ["sdist", "wheel"] },
+    { path = "beamz/simulation/metal/driver.m", format = ["sdist", "wheel"] },
+    { path = "beamz/simulation/metal/yee.metal", format = ["sdist", "wheel"] },
     { path = "cuda/CMakeLists.txt", format = "sdist" },
     { path = "cuda/README.md", format = "sdist" },
     { path = "cuda/abi_layout.json", format = "sdist" },

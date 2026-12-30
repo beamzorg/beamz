@@ -71,7 +71,7 @@ jobs:
         run: >-
           apt-get update &&
           DEBIAN_FRONTEND=noninteractive apt-get install -y
-          build-essential ca-certificates curl git
+          build-essential ca-certificates curl git libjpeg-dev zlib1g-dev
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
         with:

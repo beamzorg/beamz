@@ -20,6 +20,7 @@ jobs:
           version: "latest"
           enable-cache: true
       - run: uv python install 3.11
+      - uses: ./.github/actions/pillow-build
       - name: Install test dependencies
         run: uv sync --python 3.11 --extra test --extra gds
       - name: Run release-only CPU evidence
