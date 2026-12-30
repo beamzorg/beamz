@@ -879,13 +879,14 @@ def _runtime_program(program, poles, anisotropic):
 
 
 def _material_scales(context, coeffs):
-    """Compute differentiable lossy increments once, not every timestep."""
+    """Precompute the source scales used by the JAX CPML update."""
     cfg = context.config
+    # The local halo kernel consumes precomputed scales on every mesh.
     if (
         cfg.backend == "jax"
         and cfg.is_3d
         and context.boundary.cpml.enabled
-        and cfg.metric_kind == "isotropic_uniform"
+        and (cfg.sharding.enabled or cfg.metric_kind == "isotropic_uniform")
         and not coeffs.e_inverse_offdiagonal.size
     ):
         from .material_blocks import MaterialBlocks, material_values

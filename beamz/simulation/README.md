@@ -31,9 +31,10 @@ The supported `beamz.simulation` surface is intentionally small:
 `Periodic` means zero-phase periodicity. `Bloch(axes=("x", "y"),
 wavevector=(kx, ky, 0))` applies `F(r + L_i e_i) = exp(1j * k_i * L_i) F(r)`,
 with physical Cartesian wavevectors in rad/m. Periodic and Bloch boundaries
-execute through JAX; nonzero Bloch wavevectors require single-device execution
-and complex E/H, CPML, and polarization state. CUDA periodic kernels remain
-unsupported. A zero Bloch wavevector keeps the ordinary real-field path.
+execute through JAX. Nonzero Bloch wavevectors use complex E/H, CPML and
+polarization state. Sharding requires the JAX CPML kernel and a diagonal 3D
+grid. CUDA periodic kernels remain unsupported. A zero Bloch wavevector
+keeps the ordinary real-field path.
 
 `PlaneWaveSource.transverse_wavevector` must match the Bloch vector. Oblique
 sources currently require 3D, full-cell apertures, and a quadrature pulse with

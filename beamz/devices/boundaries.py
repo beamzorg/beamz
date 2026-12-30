@@ -288,7 +288,7 @@ class Bloch(Periodic):
 
     ``F(r + L_i e_i) = exp(1j * wavevector[i] * L_i) * F(r)``.
     Components outside the selected axes must be zero. Nonzero wavevectors
-    require complex fields and single-device JAX execution.
+    require complex fields. JAX can shard a diagonal 3D grid with CPML.
     """
 
     wavevector: tuple[float, float, float] = (0.0, 0.0, 0.0)
