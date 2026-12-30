@@ -12,6 +12,7 @@ void RegisterNativeCuda(nb::module_& module);
 NB_MODULE(_cuda, module) {
   RegisterNativeCuda(module);
   module.attr("coherent_backend_version") = 1;
+  module.attr("cuda_architectures") = BEAMZ_CUDA_TARGETS;
   for (const char* capability : {"compiled_adjoint_replay", "compiled_adjoint_general_replay",
        "compiled_adjoint_curl_replay", "compiled_adjoint_decay_replay", "compiled_adjoint_chunk",
        "compiled_adjoint_compact", "compiled_adjoint_batched_dft"})

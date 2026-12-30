@@ -17,6 +17,9 @@ from ._contracts import _CPML, _FIELDS, _YEE, _Buffer, _Layout, _ResourcePlanner
 
 _RESERVE_BYTES = 512 << 20
 _SLAB_MACROS = 16
+# A 32 x 32 transverse tile owns 24 x 24 cells after the four-step
+# halo. Tiles containing sources or monitors are split every 16 planes.
+_PACKED_JOB_CELLS = 24 * 24 * 16
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,6 +31,7 @@ class _Plan:
     ordinary_general: bool = False
     depth: int = 1
     rolling_band: int = 0
+    packed_temporal: bool = False
     direct_volume_recording: bool = False
     boundary_gather_bytes: int = 0
     raw_slots: int = 0
@@ -458,6 +462,74 @@ def _ordinary_preference(base, inputs, layout, module, temporal_reason, requeste
     return None
 
 
+def _packed_candidate(shape, steps, device, requested, enabled):
+    """Keep small jobs on the ordinary path and explicit wavefront requests intact."""
+    if enabled is False or steps < 8 or min(shape) < 48:
+        return False
+    if int(device.get("major", 0)) < 8:
+        return False
+    if int(device.get("shared_memory_per_block_optin", 0)) < 88 * 1024:
+        return False
+    if enabled:
+        return True
+    # Require at least two waves of short jobs per SM to cover latency.
+    sms = int(device.get("multiprocessors", 0))
+    return (requested == "auto" and steps >= 128 and sms > 0
+            and math.prod(shape) >= 2 * sms * _PACKED_JOB_CELLS)
+
+
+def _packed_plan(base, module, inputs, layout, attributes, device, shape, steps,
+                 requested, packed, tensor, direct_volume_recording, boundary_gather_bytes,
+                 scatters, recorders):
+    # Packed sweeps cannot use the layered ordinary solver's storage discount.
+    cells = math.prod(shape)
+    if (not base.layered_savings_bytes and getattr(module, "compiled_packed_temporal", False)
+            and layout is _CPML and not (tensor or direct_volume_recording or boundary_gather_bytes)
+            and attributes.get("metric_kind") == 0 and attributes.get("boundary_code", 0) > 0
+            and _packed_candidate(shape, steps, device, requested, packed)):
+        resource = module.moving_resource_plan(
+            inputs, depth=4, raw_slots=2, scatters=scatters, recorders=recorders,
+            boundary_code=attributes["boundary_code"], macro_slab_count=2, packed_only=True,
+        )
+        extra = resource.get("packed_extra_bytes")
+        # A dense observation grid turns most columns into gather work.
+        # Measured port workloads break even near 50 cells per field
+        # sample. Use the stricter cutoff with fewer than four waves.
+        wave = int(device.get("multiprocessors", 0)) * _PACKED_JOB_CELLS
+        cells_per_key = 48 if cells >= 4 * wave else 56
+        sparse = resource.get("observation_keys", 0) * cells_per_key <= cells
+        if extra is not None and extra <= base._available and (packed or sparse):
+            return replace(base, schedule="temporal", depth=4, packed_temporal=True, raw_slots=2,
+                           macro_slab_count=2, observation_slots=int(bool(resource.get("observation_keys"))),
+                           payload_bytes=base.payload_bytes + extra, reason="four-step packed temporal sweep")
+    return None
+
+
+def _layered_preference(base, module, inputs, attributes, shape, hardware, steps, requested, effects):
+    if (requested != "temporal" and hardware in (("RTX 3090", (8, 6)), ("H100 80GB HBM3", (9, 0)))
+            and not attributes.get("metric_kind") and shape[0] <= 128 and min(shape[1:]) >= 256):
+        if (requested == "auto" and steps >= 512 and shape[0] >= 64 and min(shape[1:]) >= 512
+                and getattr(module, "compiled_layered_rolling", False)
+                and not effects):
+            # Wide XY planes fill the 3090 with three shorter launches.
+            # Keep the larger cap for smaller apertures and the speed policy.
+            band = 128 if hardware[1] == (9, 0) and shape[0] > 64 else 64
+            if (hardware[1] == (8, 6) and base.memory_policy == "auto"
+                    and shape[0] >= 96 and min(shape[1:]) >= 1280):
+                band = 1 + shape[0] // 3
+            # A forward and reverse two-step sweep restore the original
+            # field addresses. Accumulate the DFT at that point so only
+            # four samples per observation site have to remain resident.
+            short = (hardware[1] == (8, 6) and base.memory_policy == "auto"
+                     and attributes.get("monitor_count")
+                     and getattr(module, "compiled_layered_depth4", False))
+            return _layered_plan(base, module, inputs, attributes, shape, base.layered_savings_bytes, band, compact_dft=short)
+        return replace(base, reason="ordinary CUDA avoids dense temporal loads on wide conductive grids")
+    if base.layered_savings_bytes:
+        return replace(base, reason="layered ordinary CUDA fits within the memory budget")
+    return None
+
+
 def _schedule(
     inputs: tuple[_Buffer, ...],
     module: _ResourcePlanner,
@@ -470,6 +542,7 @@ def _schedule(
     requested: str = "auto",
     temporal_reason: str = "",
     memory_policy: str = "auto",
+    packed: bool | None = False,
     extra_payload_bytes: int = 0,
     scatters: tuple = (),
     recorders: tuple = (),
@@ -500,30 +573,19 @@ def _schedule(
     if ordinary_plan is not None:
         return ordinary_plan
     explicit = requested == "temporal"
+    sweep = _packed_plan(base, module, inputs, layout, attributes, device, shape, steps,
+                         requested, packed, tensor, direct_volume_recording, boundary_gather_bytes,
+                         scatters, recorders)
+    if sweep is not None:
+        return sweep
     model = str(device.get("name", "")).removeprefix("NVIDIA ").removeprefix("GeForce ")
     capability = (int(device.get("major", 0)), int(device.get("minor", 0)))
     hardware = model, capability
-    if (not explicit and hardware in (("RTX 3090", (8, 6)), ("H100 80GB HBM3", (9, 0)))
-            and layered and not attributes.get("metric_kind") and shape[0] <= 128 and min(shape[1:]) >= 256):
-        if (requested == "auto" and steps >= 512 and shape[0] >= 64 and min(shape[1:]) >= 512
-                and getattr(module, "compiled_layered_rolling", False)
-                and not (recorders or scatters or direct_volume_recording or boundary_gather_bytes)):
-            # Wide XY planes fill the 3090 with three shorter launches.
-            # Keep the larger cap for smaller apertures and the speed policy.
-            band = 128 if capability == (9, 0) and shape[0] > 64 else 64
-            if (capability == (8, 6) and memory_policy == "auto"
-                    and shape[0] >= 96 and min(shape[1:]) >= 1280):
-                band = 1 + shape[0] // 3
-            # A forward and reverse two-step sweep restore the original
-            # field addresses. Accumulate the DFT at that point so only
-            # four samples per observation site have to remain resident.
-            short = (capability == (8, 6) and memory_policy == "auto"
-                     and attributes.get("monitor_count")
-                     and getattr(module, "compiled_layered_depth4", False))
-            return _layered_plan(base, module, inputs, attributes, shape, savings, band, compact_dft=short)
-        return replace(base, reason="ordinary CUDA avoids dense temporal loads on wide conductive grids")
-    if savings:
-        return replace(base, reason="layered ordinary CUDA fits within the memory budget")
+    if layered:
+        slab = _layered_preference(base, module, inputs, attributes, shape, hardware,
+                                   steps, requested, recorders or scatters or direct_volume_recording or boundary_gather_bytes)
+        if slab is not None:
+            return slab
     # Cold setup scans material blocks and builds the graph. Measured costs
     # grow with the grid and the distinct field values gathered by monitors.
     startup = 0.04 + 4.5e-9 * cells if hardware == ("RTX 3090", (8, 6)) else 2.0

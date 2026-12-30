@@ -226,6 +226,22 @@ def test_reused_material_snapshot_does_not_need_content_fingerprints(monkeypatch
     first = sim.compile(backend="jax")
     monkeypatch.setattr(_cache_tokens, "array_cache_token", token)
     assert sim.compile(backend="jax") is first
+    # Resident sessions use the simulation itself as a weak dictionary key.
+    equivalent = simulation.Simulation(material_grid=grid, time=sim.time)
+    assert {sim: first}[equivalent] is first
+    assert grid._cache_spec is None
+
+
+def test_simulation_keys_compare_distinct_snapshot_contents():
+    def make(epsilon):
+        grid = design.MaterialGrid(np.full((8, 9), epsilon), 0.0, 1.0, 1e-7, (8, 9))
+        return simulation.Simulation(material_grid=grid, time=np.arange(3) * 1e-17)
+
+    first, copied, changed = make(1.0), make(1.0), make(2.0)
+    registry = {first: "first", changed: "changed"}
+    assert first == copied and first != changed
+    assert registry[copied] == "first"
+    assert registry[changed] == "changed"
 
 
 @pytest.mark.parametrize("warm_shape", [(5, 6), (8, 10)])

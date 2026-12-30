@@ -260,12 +260,12 @@ def _array_sharding(program, arr, mesh):
 def place_tree(program, tree, *, shard_arrays: bool = True, replicate=None):
     """Place one complete pytree according to the program's backend plan."""
     if not program.sharding.layout.enabled:
-        try:
-            devices = jax.devices(jax.default_backend())
-        except Exception:
-            devices = jax.devices()
+        # Respect an explicit jax.default_device context on mixed CPU/GPU hosts.
+        device = getattr(jax.config, "jax_default_device", None)
+        if not isinstance(device, jax.Device):
+            device = jax.local_devices()[0]
         arrays = jax.tree_util.tree_map(jnp.asarray, tree)
-        return jax.device_put(arrays, devices[0]) if devices else arrays
+        return jax.device_put(arrays, device)
     mesh = program.sharding.mesh
     trace = os.getenv("BEAMZ_TRACE_PLACEMENT")
     replicated = _replicated_sharding(mesh)

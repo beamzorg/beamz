@@ -255,6 +255,8 @@ def test_3d_mode_monitor_labels_positive_axis_power_as_forward(monkeypatch):
                 # for physical +x propagation.
                 "a_minus": np.array([2.0 + 0.0j]),
                 "a_plus": np.array([0.25 + 0.0j]),
+                "response_minus": np.array([0.8]),
+                "response_plus": np.array([0.9]),
                 "projected_signed_power": np.array([3.9375]),
                 "projection_residual": np.array([0.0]),
                 "condition_number": np.array([1.0]),
@@ -284,6 +286,11 @@ def test_3d_mode_monitor_labels_positive_axis_power_as_forward(monkeypatch):
 
     np.testing.assert_allclose(data.amps.sel(direction="+").values[:, 0], [2.0])
     np.testing.assert_allclose(data.amps.sel(direction="-").values[:, 0], [0.25])
+    np.testing.assert_allclose(data.power.sel(direction="+"), 4.0)
+    np.testing.assert_allclose(data.propagation_power.sel(direction="+"), 4.0 / 0.8)
+    np.testing.assert_allclose(data.propagation_power.sel(direction="-"), 0.25**2 / 0.9)
+    assert data.propagation_power.attrs["units"] == "W"
+    assert not data.normal_power_response.values.flags.writeable
 
 
 def test_mode_monitor_analysis_exposes_flux_computed_from_dft_fields():

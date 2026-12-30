@@ -107,10 +107,12 @@ def dataclass_cache_spec(value, *, legacy_defaults: bool = False) -> HashToken:
             continue
         item = getattr(value, field.name)
         if (
-            legacy_defaults
-            and field.metadata.get("beamz_checkpoint_legacy_default")
-            and item == field.default
-        ):
+            field.metadata.get("beamz_cache_skip_default")
+            or (
+                legacy_defaults
+                and field.metadata.get("beamz_checkpoint_legacy_default")
+            )
+        ) and (item == field.default):
             continue
         tokens.append((field.name, tokenize(item)))
     return tuple(tokens)

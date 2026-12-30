@@ -533,6 +533,7 @@ def _yee_plane_power_3d(
             else quadrature.sample_area
         ),
         phasor=True,
+        xp=np,
     )
     return float(np.asarray(power))
 

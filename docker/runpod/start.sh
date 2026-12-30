@@ -24,4 +24,8 @@ if ! git config --global --get-all safe.directory | grep -Fxq "${repo_dir}"; the
     git config --global --add safe.directory "${repo_dir}"
 fi
 
+# Compile the rasterizer against the actual persistent checkout, even on a
+# replacement Pod. An import alone succeeds without this required extension.
+uv pip install --python "${UV_PROJECT_ENVIRONMENT}/bin/python" --no-deps --editable "$repo_dir"
+"${UV_PROJECT_ENVIRONMENT}/bin/python" -c 'from beamz.design.raster import _native; print(_native.ENGINE_VERSION)'
 echo "BeamZ environment ready. The checkout is not updated automatically."
