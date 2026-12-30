@@ -12,7 +12,13 @@ import jax.numpy as jnp
 import numpy as np
 
 from beamz._plane_array import physical_crop, plane_dictionary
-from beamz._region_array import TILE_BYTES, RegionArray, broadcast_base, flat_tiles
+from beamz._region_array import (
+    TILE_BYTES,
+    RegionArray,
+    broadcast_base,
+    flat_tiles,
+    tiles,
+)
 
 BLOCK_SIZE = 32
 
@@ -126,6 +132,32 @@ def _layer_pages(run, size):
         yield None, data, repeats
 
 
+def _material_planes(array):
+    """Reuse page templates when flattening strided layers would require copies."""
+    mapped = plane_dictionary(array)
+    if (
+        mapped is not None
+        or not isinstance(array, np.ndarray)
+        or array.flags.c_contiguous
+    ):
+        return mapped
+    nz, ny, nx = array.shape
+    if array.dtype != np.float32 or 0 in array.strides or nz < 2:
+        return None
+    # Bound the contiguous plane cache as well as comparison scratch. Compare
+    # bits so even a change between signed zeros starts a new plane.
+    limit = min(nz // 2, TILE_BYTES // (ny * nx * array.itemsize))
+    if not limit:
+        return None
+    bits = array.view(np.uint32)
+    changed = np.zeros(nz - 1, dtype=bool)
+    for tile in tiles(bits[1:].shape, np.bool_):
+        changed[tile[0]] |= np.any(bits[1:][tile] != bits[:-1][tile], axis=(1, 2))
+        if np.count_nonzero(changed) >= limit:
+            return None
+    return array, np.maximum.accumulate(np.arange(nz) * np.r_[True, changed])
+
+
 def _material_rows(array, dictionary, cache):
     """Replay only compact uniform tiles and distinct physical planes."""
     if dictionary is not None:
@@ -196,12 +228,8 @@ def pack_material_blocks(
     limit = min(max_bytes / 4 - sum(counts), np.iinfo(np.int32).max - 1)
     if limit < 0:
         return None
-    dictionaries = [plane_dictionary(array) for array in arrays]
-    if None in dictionaries:
-        dictionaries = [None] * len(arrays)
     sources = [
-        (array, dictionary, _layer_runs(array), {})
-        for array, dictionary in zip(arrays, dictionaries, strict=True)
+        (array, _material_planes(array), _layer_runs(array), {}) for array in arrays
     ]
     constants = np.empty(0, np.uint32)
     words = 0

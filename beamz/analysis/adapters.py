@@ -151,9 +151,13 @@ def to_xarray(results):
 
 
 def _frequency_array(name, values, freqs, *dims, **axes):
+    import pandas as pd
     import xarray as xr
 
-    coords = {"f": ("f", freqs, {"units": "Hz"}), **axes}
+    coords = {
+        "f": ("f", pd.Index(freqs), {"units": "Hz"}),
+        **{axis: pd.Index(labels, dtype=labels.dtype) for axis, labels in axes.items()},
+    }
     return xr.DataArray(values, dims=("f", *dims, *axes), coords=coords, name=name)
 
 

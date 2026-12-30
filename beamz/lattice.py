@@ -567,21 +567,27 @@ def compile_yee_plane_quadrature_3d(
 
 
 def yee_flux(
-    samples, normal_axis: int, *, normal_sign=1.0, measure: Any = 1.0, phasor=False
+    samples,
+    normal_axis: int,
+    *,
+    normal_sign=1.0,
+    measure: Any = 1.0,
+    phasor=False,
+    xp=jnp,
 ):
     """Integrate signed Poynting flux from six colocated Yee field samples."""
-    ex, ey, ez, hx, hy, hz = (jnp.asarray(value) for value in samples)
+    ex, ey, ez, hx, hy, hz = (xp.asarray(value) for value in samples)
     if phasor:
-        hx, hy, hz = jnp.conjugate(hx), jnp.conjugate(hy), jnp.conjugate(hz)
+        hx, hy, hz = xp.conjugate(hx), xp.conjugate(hy), xp.conjugate(hz)
     sx = ey * hz - ez * hy
     sy = ez * hx - ex * hz
     sz = ex * hy - ey * hx
     if int(normal_axis) < 0:
-        flux = jnp.sqrt(jnp.abs(sx) ** 2 + jnp.abs(sy) ** 2 + jnp.abs(sz) ** 2)
+        flux = xp.sqrt(xp.abs(sx) ** 2 + xp.abs(sy) ** 2 + xp.abs(sz) ** 2)
     else:
         flux = (sx, sy, sz)[int(normal_axis)] * float(normal_sign)
-    total = jnp.sum(flux * jnp.asarray(measure, dtype=flux.dtype))
-    return 0.5 * jnp.real(total) if phasor else total
+    total = xp.sum(flux * xp.asarray(measure, dtype=flux.dtype))
+    return 0.5 * xp.real(total) if phasor else total
 
 
 CURL_TERMS = (((2, 1), (1, 0)), ((0, 0), (2, 2)), ((1, 2), (0, 1)))

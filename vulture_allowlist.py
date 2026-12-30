@@ -225,6 +225,7 @@ _.estimated_ordinary_s
 _.estimated_first_solve_s
 
 # Native resource planner keywords and reported plan fields.
+_.packed_only
 _.minimum_overlap
 _.macro_level_stride
 _.observation_slots

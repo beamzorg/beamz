@@ -283,6 +283,8 @@ def _configured_dft_weight_sum(simulation, spec) -> float:
 
 def compiled_source_batches(
     source_specs: tuple[CompiledSourceSpec, ...],
+    *,
+    host: bool = False,
 ) -> SourceBatchMap:
     # Apply sources in their scheduled leapfrog phase so amplitude normalization
     # matches field time.
@@ -290,7 +292,7 @@ def compiled_source_batches(
     for spec in source_specs:
         groups[spec.timing, spec.component].append(spec)
     return {
-        (phase, name): batch_slab_specs(tuple(groups[phase, name]))
+        (phase, name): batch_slab_specs(tuple(groups[phase, name]), host=host)
         for phase, components in SOURCE_PHASE_COMPONENTS.items()
         for name in components
     }
@@ -343,7 +345,7 @@ def _apply_batched_slabs(
     # Batch equal-shaped slabs so source count does not linearly grow generated code.
     safe_idx = jnp.clip(abs_step, 0, group.waveforms.shape[1] - 1)
 
-    def patch(i: Any) -> jnp.ndarray:
+    def patch(i: Any) -> jnp.ndarray | np.ndarray:
         return (group.coeffs[i] * group.waveforms[i, safe_idx]).astype(arr.dtype)
 
     if group.n == 1 and dense_single_slab:
@@ -612,11 +614,19 @@ def scan_compiler_options(program) -> dict:
 
 
 def build_step_context(
-    program, *, donate_state: bool = False, low_memory: bool | str = ""
+    program,
+    *,
+    donate_state: bool = False,
+    low_memory: bool | str = "",
+    host_sources: bool = False,
 ):
     """Bind the shared source, boundary, and memory plan for one timestep."""
     return _step_context(
-        program, program.config, donate_state=donate_state, low_memory=low_memory
+        program,
+        program.config,
+        donate_state=donate_state,
+        low_memory=low_memory,
+        host_sources=host_sources,
     )
 
 
@@ -627,6 +637,7 @@ def _step_context(
     donate_state: bool = False,
     low_memory: bool | str = "",
     differentiable: bool = False,
+    host_sources: bool = False,
 ) -> update_runtime.CompiledStepContext:
     # Single-device AD binds dynamic sources and uses the logical boundary and
     # storage layout. Sharded AD retains the distributed capacity and mask plan.
@@ -643,11 +654,11 @@ def _step_context(
         boundary=boundary,
         source_batches=None
         if differentiable
-        else compiled_source_batches(program.sources),
+        else compiled_source_batches(program.sources, host=host_sources),
         metrics=program.metrics,
         resolution=float(cfg.resolution),
         dt=float(cfg.dt),
-        dt_scalar=jnp.asarray(cfg.dt, dtype=jnp.float32),
+        dt_scalar=jax.device_put(np.float32(cfg.dt)),
         is_3d=cfg.is_3d,
         differentiable=differentiable,
         sharding_plan=None if logical else program.sharding,

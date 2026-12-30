@@ -90,8 +90,8 @@ def _uniform_cpml_thickness(ctx) -> int:
     return _slab_thickness((*cpml.h_terms, *cpml.e_terms))
 
 
-def _term_metadata(terms) -> jnp.ndarray:
-    return jnp.asarray(
+def _term_metadata(terms) -> np.ndarray:
+    return np.asarray(
         [
             (
                 _COMPONENT_CODE[term.component],
@@ -102,7 +102,7 @@ def _term_metadata(terms) -> jnp.ndarray:
             )
             for term in terms
         ],
-        dtype=jnp.int32,
+        dtype=np.int32,
     ).reshape((len(terms), 5))
 
 

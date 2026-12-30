@@ -6,6 +6,24 @@ environment. The `benchmark_*.py` modules are explicit commands. Pytest collects
 only `test_*.py`. Use a fresh directory under the ignored `results/` tree for
 each run. Store raw results as CI artifacts or attach them to a release.
 
+## CUDA sphere
+
+Run each command in a fresh process with the native CUDA component built
+for the checkout under test. The default 256³ grid uses 50 nm cells, a
+dielectric sphere of radius 800 nm and index 1.45, eight cells of CPML
+on all faces and 4,000 steps. Each run returns every Ez probe sample.
+
+```sh
+BEAMZ_CUDA_MIRROR=0 BEAMZ_CUDA_SPARSE=0 python -m tests.performance.benchmark_cuda_sphere --output results/full.json
+python -m tests.performance.benchmark_cuda_sphere --output results/auto.json
+```
+
+Compare synchronized loop GCUPS only for full-grid runs. Compare wall
+seconds for automatic runs, which can exploit symmetry and skip work.
+The JSON separates the first call from warm medians. Check the adjacent
+`.npy` traces for equality. Use `--cells 512 --cpml 12 --steps 1000` for
+the larger domain or `--offset-y 5` to move both nodes off axis.
+
 ## Compare matched workloads
 
 Use one process per backend with the same device visibility, grid, steps,

@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <future>
 #include <limits>
 #include <map>
 #include <memory>
@@ -30,6 +31,7 @@
 #include "native_moving.h"
 #include "native_macro_slab.h"
 #include "temporal/rolling.cuh"
+#include "temporal/stencils/packed/packed.h"
 #include "host/observation/dft_work.h"
 #include "native_zero_reset.inc"
 #include "native_observation_rows.inc"
@@ -567,6 +569,10 @@ struct PreparedPacket {
     if (stateful && !input.zero && (input.deferred || !preserve)) input.keep = Session;
 #if BEAMZ_CUDA_NATIVE_MOVING
     if (attributes.cpml_enabled && (index == 12 || index == electric + 6)) input.keep = Session;
+    // Packed sweeps compare the two tangential profiles at planning time.
+    const auto profile = [&](int psi) { return index >= psi - 3 * int(kCpmlTermCount) && index < psi; };
+    if (moving && rolling && (profile(kCpmlHPsiInputOffset) || profile(kCpmlEPsiInputOffset)))
+      input.keep = Planning;
     const bool starts = index >= source && index < monitor && (index - source) % 3 == 2;
     if (moving && ((index >= 6 && index < 12 && !input.descriptor.rank) || starts ||
                    (input.material && !rolling) || index == monitor || index == monitor + int(kMonitorCountsInput)))
@@ -700,8 +706,9 @@ std::vector<int32_t> MovingMonitorRows(const BeamzBuffer&indices,const BeamzBuff
 struct MovingFootprint {
   size_t indices = 0, offsets = 0, lookup = 0, samples = 0, phases = 0, effects = 0;
   size_t Observations(int slots) const { return indices + offsets + lookup + samples * slots; }
+  size_t SingleSlot() const { return sizeof(int32_t) + Observations(1) + phases + effects; }
   size_t Rolling(const BeamzNativeMovingPlan& plan) const {
-    return plan.tile_flags.size() + sizeof(int32_t) + Observations(1) + phases + effects;
+    return plan.tile_flags.size() + SingleSlot();
   }
 };
 
@@ -792,6 +799,42 @@ struct MovingPreparation {
     return true;
   }
 
+  bool CanPack(int boundary_code) const {
+    const int width = widths[0].low;
+    if (depth != beamz::cuda::packed::Depth || tensor || volumes || cut[0] >= 0 ||
+        !packet.attributes.cpml_enabled || !beamz::cuda::packed::Supports(shape, width) ||
+        boundary_code != (width << 8) || !LosslessMagnetic())
+      return false;
+    for (const auto& pair : widths) if (pair.low != width || pair.high != width) return false;
+    for (int c = 0; c < int(kFieldCount); ++c) {
+      const auto& field = packet.inputs[c];
+      if (field.rank != 3 || field.element_type != kBeamzF32) return false;
+      for (int a = 0; a < 3; ++a)
+        if (field.dims[a] != int64_t(shape[a]) + BeamzYeeStagger(c, a)) return false;
+    }
+    for (int group = 0; group < int(kSourceGroupCount); ++group) {
+      const int offset = packet.source + group * kSourceGroupBufferCount;
+      if (packet.inputs[offset].dims[0] && !packet.host[offset + kSourceGroupStartsInput].data)
+        throw std::invalid_argument("moving source starts missing");
+    }
+    for (int c = 0; c < 3; ++c)
+      if (!packet.host[packet.electric + c + 3].Is(kBeamzS32, 2)) return false;
+    for (int term = 0; term < 6; ++term)
+      if (packet.inputs[kCpmlHPsiInputOffset + term].element_type != kBeamzF32 ||
+          packet.inputs[kCpmlEPsiInputOffset + term].element_type != kBeamzF32) return false;
+    // Two tangential differences share each axial profile. Validate
+    // both phases and all three coefficients before sharing a load.
+    for (int base : {13, int(kCpmlEInputOffset) + 7}) {
+      constexpr int first[] = {0, 1, 1, 3, 3, 0};
+      for (int t : {2, 4, 5}) for (int k = 0; k < 3; ++k) {
+        const auto& a = packet.host[base + 3 * t + k];
+        const auto& b = packet.host[base + 3 * first[t] + k];
+        if (!a.data || !b.data || a.bytes != b.bytes || std::memcmp(a.data, b.data, a.bytes)) return false;
+      }
+    }
+    return true;
+  }
+
   void Record(int component, int interval, const HostBuffer& indices) {
     if (indices.bytes) {
       AppendMovingRecorderKeys(observation, packet.inputs.data(), component, indices);
@@ -805,14 +848,19 @@ struct MovingPreparation {
 
   bool RecordVolume() const { return volumes && !RecordVolumesAtBoundaries(volume_rate, depth); }
 
-  BeamzNativeMovingPlan Build(const std::vector<beamz::cuda::moving::SourceCell>& cells,
-                             size_t scatters, bool rolling, unsigned neutral_faces) {
+  // Key validation is shared. Only wavefront and rolling schedules need
+  // to enumerate legacy moving tiles and partition them into ranks.
+  void PrepareEffects(size_t scatters) {
     using namespace beamz::cuda::moving;
-    const auto* fields = packet.inputs.data();
     if (storage.effects) SortMovingKeys(observation);
-    const auto& keys = observation.keys;
-    storage.samples = size_t(depth) * keys.size() * sizeof(float);
+    storage.samples = size_t(depth) * observation.keys.size() * sizeof(float);
     storage.effects += scatters * sizeof(Scatter) + (RecordVolume() ? volumes * sizeof(VolumeRecording) : 0);
+  }
+
+  BeamzNativeMovingPlan Build(const std::vector<beamz::cuda::moving::SourceCell>& cells,
+                             bool rolling, unsigned neutral_faces) {
+    const auto* fields = packet.inputs.data();
+    const auto& keys = observation.keys;
     BeamzSourceGroupLaunch groups[kSourceGroupCount]{};
     const int32_t* starts[kSourceGroupCount]{};
     for (int group = 0; group < int(kSourceGroupCount); ++group) {
@@ -880,7 +928,7 @@ struct MovingPreparation {
   }
 };
 
-nb::dict MovingResourcePlan(nb::sequence inputs,int depth,int raw_slots,nb::sequence scatters,nb::sequence recorders,bool tensor,size_t budget,int minimum_overlap,int scheduling_sms,int macros,std::array<int,3> cut,int boundary_code,int rolling_band){
+nb::dict MovingResourcePlan(nb::sequence inputs,int depth,int raw_slots,nb::sequence scatters,nb::sequence recorders,bool tensor,size_t budget,int minimum_overlap,int scheduling_sms,int macros,std::array<int,3> cut,int boundary_code,int rolling_band,bool packed_only){
   if(macros<2||macros>kSlabMacros||macros%2)throw std::invalid_argument("macro slab count must be even and within the compiled limit");
   if(minimum_overlap==0)minimum_overlap=raw_slots;
   if(minimum_overlap<2||minimum_overlap>raw_slots)throw std::invalid_argument("minimum macro overlap exceeds the requested overlap range");
@@ -905,20 +953,31 @@ nb::dict MovingResourcePlan(nb::sequence inputs,int depth,int raw_slots,nb::sequ
     if(nb::len(spec)!=6)throw std::invalid_argument("invalid moving sparse source descriptor");
     AppendMovingSourceCells(sparse,fields.data(),nb::cast<int>(spec[0]),nb::cast<int>(spec[1]),Describe(spec[2],numpy));
   }
-  const unsigned neutral = cpml && cut[0] >= 0 ? TransparentCpmlFaces(host.data(), boundary_code) : 0;
-  auto p = prepared.Build(sparse, nb::len(scatters), rolling_band != 0, neutral);
-  decltype(sparse)().swap(sparse);
+  prepared.PrepareEffects(nb::len(scatters));
   prepared.PrepareObservations<false>();
-  BeamzCompactNativeMovingUniformTiles(p, false);
   const auto& storage = prepared.storage;
   const auto& obs = prepared.observation;
+  nb::dict r;
+  if (packed_only) {
+    if (!prepared.CanPack(boundary_code)) return r;
+    const auto packed = beamz::cuda::packed::MakePlan(prepared.shape, prepared.widths[0].low, false);
+    size_t state_bytes = 0;
+    for (int c = 0; c < 6; ++c) state_bytes += host[c].bytes;
+    for (int term = 0; term < kCpmlTermCount; ++term)
+      state_bytes += host[kCpmlHPsiInputOffset + term].bytes + host[kCpmlEPsiInputOffset + term].bytes;
+    r["packed_extra_bytes"] = storage.SingleSlot() + packed.Bytes() - state_bytes;
+    r["observation_keys"] = obs.keys.size();
+    return r;
+  }
+
+  const unsigned neutral = cpml && cut[0] >= 0 ? TransparentCpmlFaces(host.data(), boundary_code) : 0;
+  auto p = prepared.Build(sparse, rolling_band != 0, neutral);
+  decltype(sparse)().swap(sparse);
+  BeamzCompactNativeMovingUniformTiles(p, false);
   const int scatter_sweep_planes = prepared.source_z[1] - prepared.source_z[0];
   BeamzNativeMovingMacroSlab slab;
   const size_t extra_bytes = prepared.Wavefront(p, slab, macros, raw_slots, scheduling_sms,
                                                 false, minimum_overlap, budget);
-  // Both schedules consume the same frozen material, sources and DFT maps.
-  // Only their live field storage, raw observations and tile indexing differ.
-  nb::dict r;
   // A rolling band may spend one additional live frontier of field values.
   // The caller always caps the total against the available device memory.
   if(scatter_sweep_planes)r["scatter_sweep_planes"]=scatter_sweep_planes;
@@ -1081,6 +1140,13 @@ class NativeSession {
       throw std::invalid_argument("invalid temporal macro count");
     allow_peer_packets_=AttributeInt(attributes,"allow_peer_packets",1)!=0;
     rolling_band_=AttributeInt(attributes,"rolling_band",0);
+    packed_enabled_ = AttributeInt(attributes, "packed_temporal", 0) != 0;
+    packed_mirror_ = AttributeInt(attributes, "packed_mirror", 0) != 0;
+    packed_sparse_ = AttributeInt(attributes, "packed_sparse", 0) != 0;
+    packed_monitor_steps_ = AttributeInt(attributes, "packed_monitor_steps", 0);
+    if (packed_enabled_ && (!mstep_ || rolling_band_ || packet_.attributes.metric_kind ||
+                            !packet_.attributes.cpml_enabled))
+      throw std::invalid_argument("invalid packed temporal storage contract");
     if(rolling_band_&&(!BEAMZ_CUDA_NATIVE_MOVING||!mstep_||!packet_.attributes.cpml_enabled||packet_.attributes.metric_kind||
        packet_.attributes.boundary_code!=(12<<8)||rolling_band_<32||rolling_band_>512||rolling_band_%32))
       throw std::invalid_argument("invalid rolling CUDA storage contract");
@@ -1393,6 +1459,7 @@ class NativeSession {
 
     nb::gil_scoped_release release;
     last_nsteps_ = 0;
+    packed_restored_ = true;
     for (size_t leaf = 0; leaf < checkpoint.size(); ++leaf)
       RestoreBuffer(packet_.state[leaf], &checkpoint[leaf]);
     stream_.Upload(packet_.inputs[clock].data, origin, "restore observation origin");
@@ -2206,21 +2273,34 @@ class NativeSession {
     if (!beamz::cuda::moving::ValidDepth(depth))
       throw std::invalid_argument("temporal depth must be a multiple of four from 4 to 32");
     const int capacity = recordings_.empty() ? kSlabMacros * depth : recording_chunk_steps_;
-    auto chunks = BeamzAlignNativeMovingChunks(requested_chunks, depth, capacity);
+    const int alignment = packed_enabled_ ? 2 * beamz::cuda::packed::Depth : depth;
+    auto chunks = BeamzAlignNativeMovingChunks(requested_chunks, alignment, capacity);
     const int total = std::accumulate(chunks.begin(), chunks.end(), 0);
     CheckHorizon(total);
     EnsureMovingResources(depth, raw_slots, scheduling_sms, moving_macros_);
+    if (packed_plan_) {
+      packed_plan_->mirror = packed_plan_->half_jobs && !packed_restored_;
+      packed_plan_->skip_empty = packed_plan_->zero_start && !packed_restored_;
+      Check(static_cast<cudaError_t>(beamz::cuda::packed::SelectBoundary(
+                stream_.value, *packed_plan_, packed_restored_)), "select packed boundary support");
+    }
     if (volume_boundaries_) {
       const int first = preserve_ ? initial_step_ : step_;
       chunks = MovingVolumeChunks(first, first + total, depth, capacity);
     }
+    int progress = 0;
+    const int packed_steps = total / alignment * alignment;
     auto result = RunChunks(chunks, total, &moving_workspace_, [&](const BeamzProgramLaunch& program) {
-      LaunchMoving(program);
+      LaunchMoving(program, progress == 0, progress + program.nsteps >= packed_steps);
+      progress += program.nsteps;
     });
     int macros = 0;
-    for (int count : chunks) macros += count / depth;
+    for (int count : chunks) macros += (count / alignment) * (alignment / depth);
     result["requested_chunks"] = nb::cast(requested_chunks);
-    result["algorithm"] = "asymmetric_moving";
+    result["algorithm"] = packed_enabled_ ? "packed_temporal" : "asymmetric_moving";
+    result["mirror_y"] = packed_plan_ && packed_plan_->mirror;
+    result["skip_empty"] = packed_plan_ && packed_plan_->skip_empty;
+    result["monitor_cone"] = packed_plan_ && packed_plan_->skip_empty && packed_plan_->monitor_steps > 0;
     result["moving_depth"] = depth;
     result["moving_macro_count"] = macros;
     result["ordinary_tail_steps"] = total - macros * depth;
@@ -2317,6 +2397,7 @@ class NativeSession {
     result["moving_uniform_noio_tiles"]=moving_uniform_noio_;result["moving_noio_uniform_isotropic_only"]=true;result["moving_uniform_bulk_tiles"]=moving_uniform_bulk_;result["moving_uniform_certificate_prefix_bytes"]=moving_uniform_prefix_bytes_;
     result["moving_uniform_certificate_host_scratch_bytes"]=moving_uniform_prefix_bytes_;
     result["rolling_band"]=rolling_band_;
+    result["packed_temporal"] = packed_enabled_;
     result["moving_depth"]=moving_workspace_.depth;result["moving_rank_count"]=moving_workspace_.rank_count;
     result["moving_epoch_policy"]="monotone_operational_epoch_not_restored_with_physics";
 #endif
@@ -2658,7 +2739,9 @@ class NativeSession {
     for (const auto& record : moving_recordings)
       prepared.Record(record.plan.component, record.plan.interval, record.host_indices);
     volume_boundaries_ = boundary_gathers_ || (prepared.volumes && !prepared.RecordVolume());
-    moving_plan_ = prepared.Build(moving_source_cells_, scatters_.size(), rolling_band_ != 0, neutral_faces_);
+    prepared.PrepareEffects(scatters_.size());
+    if (!packed_enabled_)
+      moving_plan_ = prepared.Build(moving_source_cells_, rolling_band_ != 0, neutral_faces_);
     std::vector<beamz::cuda::moving::Scatter> moving_scatters;
     moving_scatters.reserve(scatters_.size());
     for(int group=0;group<9;++group){
@@ -2676,13 +2759,39 @@ class NativeSession {
                            record.plan.interval,int(record.destination.frames),record.plan.sign});
       moving_workspace_.volume_offsets[component+1]=int(volumes.size());
     }
-    CertifyMovingTiles(packed_e, depth);
+    if (!packed_enabled_) CertifyMovingTiles(packed_e, depth);
     prepared.PrepareObservations<true>();
     const auto& sparse = prepared.sparse;
     moving_dft_tiles_ = prepared.dft_tiles;
     moving_storage_ = prepared.storage;
     moving_cut_=cut;
-    if(rolling_band_){
+    if (packed_enabled_) {
+      if (!prepared.CanPack(packet_.attributes.boundary_code) ||
+          prop.major < 8 || prop.sharedMemPerBlockOptin < beamz::cuda::packed::SharedBytes)
+        throw std::invalid_argument("unsupported packed temporal packet or shared memory limit");
+      packed_plan_ = std::make_unique<beamz::cuda::packed::Plan>(
+          beamz::cuda::packed::MakePlan(prepared.shape, prepared.widths[0].low));
+      // Initial fields and all twelve convolution histories must start at
+      // zero. External checkpoint uploads disable the reflection reduction.
+      bool zero_start = scatters_.empty();
+      for (int i = 0; i < 18; ++i) zero_start &= packet_.host[packet_.state[i]].zero;
+      packed_zero_ = zero_start;
+      packed_plan_->can_use_zero_boundary = zero_start;
+      packed_plan_->zero_start = zero_start && packed_sparse_;
+      if (packed_plan_->zero_start && !observation.keys.empty())
+        packed_plan_->monitor_steps = packed_monitor_steps_;
+      packed_plan_->mirror_allowed = zero_start && packed_mirror_;
+      moving_macro_slab_ = {};
+      moving_macro_slab_.macro_count = macros;
+      moving_macro_slab_.overlap_slots = raw_slots;
+      moving_macro_slab_.observation_slots = 1;
+      moving_macro_slab_.observation_end = !observation.keys.empty();
+      moving_plan_.trail_floats = 0;
+      if (packed_plan_->bank_floats != packed_bank_floats_)
+        throw std::logic_error("packed field storage differs from planned support");
+      moving_extra_bytes_ = moving_storage_.SingleSlot() + packed_plan_->Bytes()
+                          - packed_bank_floats_ * sizeof(float);
+    } else if(rolling_band_){
       auto retained = cut;
       if (retained[0] == 0) {
         // A raw DFT gather can explicitly observe an unowned overlap cell.
@@ -2715,21 +2824,29 @@ class NativeSession {
     moving_macro_slab_.scheduling_sms = scheduling_sms;
     const int observation_slots = moving_workspace_.raw_slots = moving_macro_slab_.observation_slots;
 #if BEAMZ_CUDA_NATIVE_MOVING_PARALLEL_POLICIES
-    if(!BEAMZ_CUDA_NATIVE_MOVING_POLICIES)throw std::invalid_argument("parallel moving requires policy partition");
-    if (!policies_) policies_ = std::make_unique<Policies>();
-    if (!moving_policy_fork_) moving_policy_fork_ = std::make_unique<Event>(cudaEventDisableTiming, "create moving dependency event");
-    for (size_t index = 0; index < policies_->size(); ++index) {
-      moving_workspace_.policy_streams[index] = (*policies_)[index].stream.value;
-      moving_workspace_.policy_done_events[index] = (*policies_)[index].done.value;
+    if (!packed_enabled_) {
+      if(!BEAMZ_CUDA_NATIVE_MOVING_POLICIES)throw std::invalid_argument("parallel moving requires policy partition");
+      if (!policies_) policies_ = std::make_unique<Policies>();
+      if (!moving_policy_fork_) moving_policy_fork_ = std::make_unique<Event>(cudaEventDisableTiming, "create moving dependency event");
+      for (size_t index = 0; index < policies_->size(); ++index) {
+        moving_workspace_.policy_streams[index] = (*policies_)[index].stream.value;
+        moving_workspace_.policy_done_events[index] = (*policies_)[index].done.value;
+      }
+      moving_workspace_.policy_fork_event = moving_policy_fork_->value;
+      moving_workspace_.parallel_policies = true;
     }
-    moving_workspace_.policy_fork_event = moving_policy_fork_->value;
-    moving_workspace_.parallel_policies = true;
 #endif
     size_t free,total;Check(cudaMemGetInfo(&free,&total),"query moving admission");
     if(moving_extra_bytes_+(256ULL<<20)>free)throw std::invalid_argument("moving workspace plus256MiB reserve exceeds actual free GPU memory");
     auto& upload = moving_uploads_;
     upload.stream = stream_.value;
     if (rolling_band_) moving_workspace_.rolling_masks = upload.Allocate<uint8_t>(rolling_plan_->mask_bytes);
+    if (packed_plan_) {
+      auto& plan = *packed_plan_;
+      plan.storage = packed_bank_;
+      plan.profiles = upload.Allocate<float>(plan.ProfileFloats());
+      plan.device_tiles = upload.Allocate<beamz::cuda::packed::Tile>(plan.capacity);
+    }
 
     if (!moving_scatters.empty()) moving_workspace_.scatters = upload.Copy(moving_scatters);
     if (!volumes.empty()) moving_workspace_.volumes = upload.Copy(volumes);
@@ -2761,13 +2878,14 @@ class NativeSession {
     moving_workspace_.slab_slots_device = upload.Copy(moving_macro_slab_.slots);
     moving_workspace_.slab_max_frontier = moving_macro_slab_.max_frontier;
     moving_workspace_.slab_macro_stride = moving_macro_slab_.macro_level_stride;
-    moving_workspace_.tile_ids_device = upload.Copy(moving_plan_.tile_ids, !rolling_band_);
-    moving_workspace_.slots_device = upload.Copy(moving_plan_.slots, !rolling_band_);
+    const bool wavefront = !rolling_band_ && !packed_enabled_;
+    moving_workspace_.tile_ids_device = upload.Copy(moving_plan_.tile_ids, wavefront);
+    moving_workspace_.slots_device = upload.Copy(moving_plan_.slots, wavefront);
     moving_workspace_.tile_flags_device = upload.Copy(moving_plan_.tile_flags);
     moving_workspace_.trails = upload.Allocate<float>(moving_plan_.trail_floats);
-    const size_t tags = rolling_band_ ? 0 : size_t(moving_plan_.epochs) * moving_macro_slab_.max_frontier;
+    const size_t tags = wavefront ? size_t(moving_plan_.epochs) * moving_macro_slab_.max_frontier : 0;
     moving_workspace_.owner_tags = upload.Allocate<uint64_t>(tags, true);
-    moving_workspace_.epoch = upload.Allocate<uint32_t>(!rolling_band_, true);
+    moving_workspace_.epoch = upload.Allocate<uint32_t>(wavefront, true);
     moving_workspace_.bad = upload.Allocate<int32_t>(1, true);
     moving_workspace_.uniform_observer_counts_host=moving_plan_.uniform_observer_counts.data();
     moving_workspace_.uniform_noio_counts_host=moving_plan_.uniform_noio_counts.data();
@@ -2809,6 +2927,10 @@ class NativeSession {
     static std::atomic<uint64_t> next_plan_id{1};
     moving_plan_id_=next_plan_id.fetch_add(1,std::memory_order_relaxed);
     if(rolling_band_)Check(static_cast<cudaError_t>(BeamzPrepareNativeRolling(stream_.value,program,outputs_.data(),moving_workspace_)),"compile rolling CUDA tile effects");
+    if (packed_plan_)
+      Check(static_cast<cudaError_t>(beamz::cuda::packed::Prepare(
+          stream_.value, program, outputs_.data(), moving_workspace_, *packed_plan_)),
+          "prepare packed temporal tiles");
     stream_.Finish("finish moving workspace preparation");
     if (upload.bytes != moving_extra_bytes_)
       throw std::logic_error("temporal allocation differs from planned storage");
@@ -2893,18 +3015,43 @@ class NativeSession {
                            attributes.graph_cache_capacity, enqueue), operation);
   }
 
-  void LaunchMoving(const BeamzProgramLaunch& program) {
+  void LaunchMoving(const BeamzProgramLaunch& program, bool first, bool last) {
     const int steps = program.nsteps;
     const int depth = moving_workspace_.depth;
     const int slab_steps = moving_macro_slab_.macro_count * depth;
-    SubmitMoving(-1, -1, "execute native temporal schedule", [&]() -> cudaError_t {
+    // A zero state is already in both layouts after a single clear.
+    // The graph for a continuation must still import the canonical state.
+    const bool clear = first && packed_zero_ && !packed_restored_ && step_ == initial_step_;
+    const int stage = packed_plan_ ? 1 + int(first) + 2 * int(last) + 4 * int(clear) : 1;
+    const int mode = packed_plan_ ? int(packed_plan_->mirror) + 2 * int(packed_plan_->skip_empty)
+                                      + 4 * int(packed_plan_->zero_boundary) : 0;
+    SubmitMoving(-1 - mode, -stage,
+                 "execute native temporal schedule", [&]() -> cudaError_t {
       int offset = 0;
-      while (!rolling_band_ && steps - offset >= slab_steps) {
+      if (packed_plan_ && steps >= 2 * depth) {
+        namespace packed = beamz::cuda::packed;
+        const auto& plan = *packed_plan_;
+        int error = clear ? cudaMemsetAsync(plan.storage, 0, plan.bank_floats * sizeof(float), stream_.value)
+                          : first ? packed::Convert(stream_.value, outputs_.data(), plan, true) : 0;
+        if (error) return static_cast<cudaError_t>(error);
+        // Pairs return fields and histories to bank zero. Internal graph
+        // boundaries consume raw observations and require no transposes.
+        const int stop = steps / (2 * depth) * (2 * depth);
+        for (; offset < stop; offset += depth) {
+          error = packed::Advance(stream_.value, program, outputs_.data(), moving_workspace_, plan,
+                                  offset, first && !offset && !clear, last && offset + depth == stop);
+          if (!error) error = EnqueueObservations(offset, 0);
+          if (error) return static_cast<cudaError_t>(error);
+        }
+        error = last ? packed::Convert(stream_.value, outputs_.data(), plan, false) : 0;
+        if (error) return static_cast<cudaError_t>(error);
+      }
+      while (!packed_plan_ && !rolling_band_ && steps - offset >= slab_steps) {
         const auto error = EnqueueSlab(program, offset, 0, moving_macro_slab_.level_count);
         if (error != cudaSuccess) return error;
         offset += slab_steps;
       }
-      while (steps - offset >= depth) {
+      while (!packed_plan_ && steps - offset >= depth) {
         const auto error = EnqueueBlock(program, offset, true);
         if (error != cudaSuccess) return error;
         offset += depth;
@@ -2966,6 +3113,7 @@ class NativeSession {
   }
 
   void RestoreInitial() {
+    packed_restored_ = false;
     last_nsteps_ = 0;
     step_ = initial_step_;
     elapsed_ = initial_elapsed_;
@@ -2982,9 +3130,23 @@ class NativeSession {
     auto& upload = allocations_;
     upload.stream = stream_.value;
     upload.allocations.reserve(packet_.host.size());
+    // Canonical state occupies the low endpoint of each sliding region.
+    beamz::cuda::packed::Plan layout{};
+    if (packed_enabled_) {
+      const auto* fields = packet_.inputs.data();
+      const auto& d = fields[0].dims;
+      const int64_t nx = fields[1].dims[2], ny = d[1], nz = d[0];
+      if (nx < 48 || ny < 48 || nz < 48 || nx > INT32_MAX || ny > INT32_MAX ||
+          nz > INT32_MAX || (nx + 1) * (ny + 1) > INT32_MAX / (nz + 1))
+        throw std::invalid_argument("invalid packed field extent");
+      layout = beamz::cuda::packed::Layout(
+          {int(nz), int(ny), int(nx)}, packet_.attributes.boundary_code >> 8);
+      packed_bank_floats_ = layout.bank_floats;
+      packed_bank_ = upload.Allocate<float>(packed_bank_floats_);
+    }
     std::map<std::string, int> immutable;
     for (int index = 0; index < int(packet_.host.size()); ++index) {
-      packet_.PlanInput(index, mstep_, rolling_band_ != 0, preserve_);
+      packet_.PlanInput(index, mstep_, rolling_band_ != 0 || packed_enabled_, preserve_);
       auto& host = packet_.host[index];
       auto& descriptor = packet_.inputs[index];
       const bool capture = host.keep != PreparedPacket::Upload;
@@ -3013,7 +3175,20 @@ class NativeSession {
           descriptor.plane_stride = descriptor.row_stride * int(descriptor.dims[1]);
         }
       }
-      if (host.deferred) descriptor.data = upload(nullptr, 0);
+      const auto cpml = [&](int start) { return index >= start && index < start + kCpmlTermCount; };
+      if (packed_enabled_ && (index < kFieldCount || cpml(kCpmlHPsiInputOffset) || cpml(kCpmlEPsiInputOffset))) {
+        const bool electric = cpml(kCpmlEPsiInputOffset);
+        const int term = index - (electric ? kCpmlEPsiInputOffset : kCpmlHPsiInputOffset);
+        const bool field = index < kFieldCount;
+        const auto& region = field ? layout.fields : layout.history[beamz::cuda::moving::kCpmlAxes[term]];
+        const int slot = field ? index : 2 * int(electric) + int(term == 2 || term >= 4);
+        if (host.bytes > region.slot * sizeof(float))
+          throw std::invalid_argument("canonical state exceeds packed component slot");
+        descriptor.data = packed_bank_ + region.base + slot * region.slot;
+        if (host.literal_zero)
+          Check(cudaMemsetAsync(descriptor.data, 0, host.bytes, stream_.value), "clear packed field");
+        else TransferField(descriptor, host.data, host.bytes, cudaMemcpyHostToDevice, stream_.value);
+      } else if (host.deferred) descriptor.data = upload(nullptr, 0);
       else if (host.role == PreparedPacket::Final) descriptor.data = packet_.inputs[index - packet_.graph].data;
       else {
         const size_t guard = RollingGuardBytes(descriptor, index, rolling_band_);
@@ -3072,6 +3247,13 @@ class NativeSession {
   BeamzNativeMovingPlan moving_plan_;
   int neutral_faces_ = 0;
   std::unique_ptr<beamz::cuda::rolling::Plan> rolling_plan_;
+  std::unique_ptr<beamz::cuda::packed::Plan> packed_plan_;
+  bool packed_enabled_ = false;
+  int packed_monitor_steps_ = 0;
+  bool packed_zero_ = false;
+  bool packed_mirror_ = false, packed_restored_ = false, packed_sparse_ = false;
+  float* packed_bank_ = nullptr;
+  size_t packed_bank_floats_ = 0;
   bool moving_direct_submission_=false;
   BeamzNativeMovingWorkspace moving_workspace_{};
   std::vector<beamz::cuda::moving::SourceCell> moving_source_cells_;
@@ -3136,6 +3318,24 @@ class NativeSession {
 
 }  // namespace
 
+std::string DeviceUuid(const cudaDeviceProp& prop) {
+  constexpr char digits[] = "0123456789abcdef";
+  std::string uuid;
+  for (unsigned char byte : prop.uuid.bytes) {
+    uuid += digits[byte >> 4];
+    uuid += digits[byte & 15];
+  }
+  return uuid;
+}
+
+nb::dict DeviceIdentity(const cudaDeviceProp& prop) {
+  nb::dict result;
+  result["uuid"] = DeviceUuid(prop);
+  result["major"] = prop.major;
+  result["minor"] = prop.minor;
+  return result;
+}
+
 nb::dict CompiledDeviceInfo(int device){
  DeviceScope device_scope;
  if(device<0)device=device_scope.previous;
@@ -3143,12 +3343,11 @@ nb::dict CompiledDeviceInfo(int device){
  int runtime=0,driver=0;
  cudaDeviceProp prop{};Check(cudaGetDeviceProperties(&prop,device),"query native properties");
  Check(cudaRuntimeGetVersion(&runtime),"query runtime version");Check(cudaDriverGetVersion(&driver),"query driver version");
- nb::dict r;r["name"]=prop.name;r["ordinal"]=device;r["major"]=prop.major;r["minor"]=prop.minor;
+ nb::dict r=DeviceIdentity(prop);r["name"]=prop.name;r["ordinal"]=device;
  r["multiprocessors"]=prop.multiProcessorCount;r["total_memory_bytes"]=prop.totalGlobalMem;
+ r["shared_memory_per_block_optin"] = prop.sharedMemPerBlockOptin;
  size_t free_bytes=0,total_bytes=0;Check(cudaMemGetInfo(&free_bytes,&total_bytes),"query native memory");
  r["free_memory_bytes"]=free_bytes;r["runtime_version"]=runtime;r["driver_version"]=driver;
- std::string uuid;const char*digits="0123456789abcdef";
- for(unsigned char byte:prop.uuid.bytes){uuid+=digits[byte>>4];uuid+=digits[byte&15];}r["uuid"]=uuid;
  return r;
 }
 
@@ -3162,6 +3361,7 @@ void RegisterNativeCuda(nb::module_& module) {
       "generated_ordinary", "temporal_dft", "unified_temporal", "moving_key_only_observations",
       "moving_observation_row_rank", "moving_terminal_e_pruning", "moving_unified_sources",
       "compiled_rolling_tiles", "compiled_rolling_material_trace", "compiled_rolling_volume_windows",
+      "compiled_packed_temporal",
       "compiled_rolling_source_bounds", "compiled_boundary_acquisition", "moving_block_uniform_e",
       "dynamic_macro_pipeline", "native_lazy_mstep_scratch", "moving_noio_uniform_e",
       "moving_observer_uniform_1024", "moving_compact_observer_dispatch", "moving_compact_noio_dispatch",
@@ -3208,6 +3408,23 @@ void RegisterNativeCuda(nb::module_& module) {
     .def_prop_ro("size",[](const CompiledZeroBuffer&z){return z.elements;});
 
   module.def("device_info",&CompiledDeviceInfo,"ordinal"_a=-1);
+ module.def("device_identity", [] {
+   cudaDeviceProp prop{};
+   Check(cudaGetDeviceProperties(&prop, CurrentDevice()), "query native properties");
+   return DeviceIdentity(prop);
+ });
+ module.def("begin_device_setup", [] {
+   // Initialize the selected primary context while the caller compiles the CPU
+   // plan. No Python objects or user streams are accessed on the worker.
+   auto ready = std::async(std::launch::async, [device = CurrentDevice()] {
+     Check(cudaSetDevice(device), "select native device");
+     Check(cudaFree(nullptr), "initialize native device");
+   }).share();
+   return nb::cpp_function([ready] {
+     { nb::gil_scoped_release release; ready.get(); }
+     return CompiledDeviceInfo(-1);
+   });
+ });
   module.def("_device_count", []{
     int count = 0;
     Check(cudaGetDeviceCount(&count), "count native CUDA devices");
@@ -3236,7 +3453,7 @@ void RegisterNativeCuda(nb::module_& module) {
   module.attr("moving")=bool(BEAMZ_CUDA_NATIVE_MOVING);
 #if BEAMZ_CUDA_NATIVE_MOVING
   module.attr("temporal_peer_staging_bytes") = beamz::cuda::halo::kEndpointBytes;
-  module.def("moving_resource_plan",&MovingResourcePlan,"inputs"_a,"depth"_a=16,"raw_slots"_a=3,"scatters"_a=nb::tuple(),"recorders"_a=nb::tuple(),"tensor"_a=false,"budget"_a=SIZE_MAX,"minimum_overlap"_a=0,"scheduling_sms"_a=0,"macro_slab_count"_a=kSlabMacros,"partition_cut"_a=std::array<int,3>{-1,-1,-1},"boundary_code"_a=0,"rolling_band"_a=0);
+  module.def("moving_resource_plan",&MovingResourcePlan,"inputs"_a,"depth"_a=16,"raw_slots"_a=3,"scatters"_a=nb::tuple(),"recorders"_a=nb::tuple(),"tensor"_a=false,"budget"_a=SIZE_MAX,"minimum_overlap"_a=0,"scheduling_sms"_a=0,"macro_slab_count"_a=kSlabMacros,"partition_cut"_a=std::array<int,3>{-1,-1,-1},"boundary_code"_a=0,"rolling_band"_a=0,"packed_only"_a=false);
 #endif
   module.attr("deep_d4") = false;
   module.attr("deep_admission_kind") = -1;

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from math import prod
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -133,7 +133,8 @@ def _coefficient_table(simulation, module):
     return module.electric_coefficient_table
 
 
-def _compile(simulation: Any = "", module: Any = "", *, steps: int = 0, memory_budget: int = -1, cuda=None) -> Any:
+def _compile(simulation: Any = "", module: Any = "", *, steps: int = 0,
+             memory_budget: int | Callable[[], int] = -1, cuda=None) -> Any:
     from beamz.simulation.backend import (
         CudaBackendUnavailable,
         _CudaOptions,
@@ -161,6 +162,8 @@ def _compile(simulation: Any = "", module: Any = "", *, steps: int = 0, memory_b
         # established frontend preserve auto/JAX and explicit-CUDA error policy.
         raise _Unsupported(str(error)) from error
     _validate(program, native_effects=hasattr(getattr(module, "NativeSession", None), "configure_effects"))
+    if callable(memory_budget):
+        memory_budget = memory_budget()
     if 0 <= memory_budget <= _RESERVE_BYTES:
         raise MemoryError("CUDA memory budget cannot fit preparation and context reserve")
     if exact_coefficients and not program.coefficients.e_inverse_offdiagonal.size:
@@ -329,7 +332,7 @@ def _resident_inputs(module, program, *, state=None, temporal=()):
 
     sharded = state is None
     native_effects = bool(temporal) if sharded else hasattr(module.NativeSession, "configure_effects")
-    context = build_step_context(program, low_memory=True)
+    context = build_step_context(program, low_memory=True, host_sources=True)
     _validate(program, context, native_effects=native_effects)
     if not sharded and state.polarization:
         raise _Unsupported("Native compiler does not support dispersive state")

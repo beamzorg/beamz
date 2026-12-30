@@ -665,13 +665,21 @@ class Simulation:
             if f.name not in derived
         }
 
+    def _identity_key(self):
+        # MaterialGrid already has a lazy, content-aware equality contract.
+        # Let it compare snapshots only on a collision. Tokenizing the whole
+        # simulation here would read every Yee array on the first cache lookup.
+        values = self._spec_values()
+        material = values.pop("material_grid")
+        return cache_token(tuple(values.values())), material
+
     def __eq__(self, other):
         if not isinstance(other, Simulation):
             return NotImplemented
-        return cache_token(self.canonical_spec()) == cache_token(other.canonical_spec())
+        return self is other or self._identity_key() == other._identity_key()
 
     def __hash__(self):
-        return hash(cache_token(self.canonical_spec()))
+        return hash(self._identity_key())
 
     def updated_copy(self, **changes):
         """Return a validated simulation with selected fields replaced.
