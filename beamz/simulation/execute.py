@@ -28,7 +28,7 @@ from beamz._helpers import (
     env_bool,
 )
 from beamz.const import EPS_0, MU_0
-from beamz.devices.monitors.compiler import vector_dft_only
+from beamz.devices.monitors.compiler import compact_dft_program, vector_dft_only
 from beamz.devices.sources.compiler import (
     BatchedSlabGroup,
     CompiledSourceSpec,
@@ -1007,6 +1007,7 @@ def _init_persistent_cache():
 class _ExecutionCache:
     # Cache lowered/compiled functions per runtime signature. Keeping it outside immutable
     # plan equality prevents compilation artifacts from changing semantic identity.
+    private_program: CompiledProgram | None = None
     compiled_scan: Callable[..., ScanResult] | None = None
     compiled_scan_donating: Callable[..., ScanResult] | None = None
     executables: dict[bool, Any] = field(default_factory=dict)
@@ -1590,6 +1591,24 @@ def execute_simulation(
     )
 
 
+def _compile_segment(simulation, *, private: bool, **options) -> CompiledProgram:
+    """Keep public, resumable and sharded programs on their original layout."""
+    program = simulation.compile(**options)
+    if (
+        not private
+        or not program.monitors
+        or program.config.backend != "jax"
+        or program.sharding.layout.enabled
+    ):
+        return program
+    cache = execution_cache(program)
+    if cache.private_program is not None:
+        return cache.private_program
+    compact = compact_dft_program(program)
+    cache.private_program = compact
+    return compact
+
+
 def _advance_interop(
     simulation: Any,
     *,
@@ -1616,7 +1635,9 @@ def _advance_interop(
     horizons = (contract.steps,) if metal else lengths
     with _compiling(progress and not metal):
         programs = {
-            length: simulation.compile(
+            length: _compile_segment(
+                simulation,
+                private=mode == "run",
                 num_steps=length,
                 sharding=sharding,
                 backend=backend,
@@ -1894,7 +1915,9 @@ def run_until_terminated(
     wall_start = perf_counter() if _wall_start is None else _wall_start
     total = int(simulation.num_steps)
     compile_segment = partial(
-        simulation.compile,
+        _compile_segment,
+        simulation,
+        private=True,
         sharding=sharding,
         backend=backend,
         schedule=schedule,

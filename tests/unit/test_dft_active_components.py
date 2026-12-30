@@ -1,5 +1,7 @@
 """DFT specialization must preserve inactive arenas and weighted active samples."""
 
+from unittest.mock import patch
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -11,7 +13,7 @@ from beamz.simulation.observe import _accumulate_dft
 
 
 def test_compact_dft_layout_skips_interleaved_and_trailing_recorders():
-    from beamz.simulation.cuda.engine import _runtime
+    from beamz.devices.monitors.compiler import compact_dft_program
     from beamz.simulation.observe import empty_monitor_values
 
     first = bz.FieldMonitor(
@@ -33,7 +35,7 @@ def test_compact_dft_layout_skips_interleaved_and_trailing_recorders():
         time=np.arange(11) * 1e-11,
         monitors=(first, plane, second, bz.FieldRecorder(interval=5)),
     ).compile(backend="jax")
-    compact = _runtime._Session._pack_monitor_components(program)
+    compact = compact_dft_program(program)
     for layout, widths in ((program, (6, 6)), (compact, (1, 2))):
         large, recorder, small, trailing = layout.monitors
         assert large.dft_point_count > small.dft_point_count > 0
@@ -56,6 +58,60 @@ def test_compact_dft_layout_skips_interleaved_and_trailing_recorders():
         assert view.shape == (widths[1], 1, small.dft_point_count)
         np.testing.assert_array_equal(view.ravel(), np.arange(split, total))
     assert compact.monitors[2].dft_packed_components == (0, 4)
+
+
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_private_jax_run_shares_packed_layout_and_preserves_continuation(adaptive):
+    from beamz.simulation import execute
+
+    monitor = bz.FieldMonitor(
+        name="plane",
+        center=(0, 0, 0),
+        size=(0, 1, 0),
+        freqs=np.array([1e9, 2e9]),
+        fields=("Ez",),
+    )
+    simulation = bz.Simulation(
+        size=(1, 1),
+        resolution=0.1,
+        time=np.arange(11) * 1e-11,
+        sources=[bz.GaussianSource(position=(0, 0), width=0.2, signal=np.arange(11.0))],
+        monitors=[
+            monitor,
+            bz.FieldRecorder(("Ez",), name="frames", interval=3),
+            monitor.updated_copy(name="second", fields=("Hy", "Hx"), interval=2),
+        ],
+    )
+    reference = simulation.advance(num_steps=11, backend="jax", performance=False)
+    assert isinstance(reference.state.dft_weight_sum, jax.Array)
+    policy = bz.AutoTermination(chunk_steps=4, min_steps=20) if adaptive else None
+    with patch.object(
+        execute, "runtime_inputs", wraps=execute.runtime_inputs
+    ) as inputs:
+        private = simulation.run(termination=policy, backend="jax", performance=False)
+    compact = inputs.call_args.args[0]
+    steps = compact.config.num_steps
+    program = simulation.compile(backend="jax", num_steps=steps)
+    assert (
+        execute._compile_segment(
+            simulation, private=True, backend="jax", num_steps=steps
+        )
+        is compact
+    )
+    assert compact.monitors[0].dft_packed_components == (2,)
+    assert compact.monitors[2].dft_packed_components == (3, 4)
+    assert all(m.dft_packed_components is None for m in program.monitors)
+    assert (
+        reference.state.dft_vec_re.size == 4 * compact.monitors[-1].dft_value_slice.stop
+    )
+    for name, result in private.monitors.items():
+        expected = reference.results[name]
+        for component, values in expected.dft_fields.items():
+            np.testing.assert_array_equal(result.dft_fields[component], values)
+        np.testing.assert_array_equal(result.dft_weight_sum, expected.dft_weight_sum)
+        np.testing.assert_array_equal(result.field_steps, expected.field_steps)
+        for component, values in expected.fields.items():
+            np.testing.assert_array_equal(result.fields[component], values)
 
 
 def test_inactive_point_preserves_dft_clock_and_neighboring_offsets():

@@ -158,7 +158,8 @@ def test_compact_dft_preserves_selected_fields_and_weights(
     assert _SESSIONS[sim]._compact_monitors
     sim.clear_compiled_cache()
     monkeypatch.setattr(
-        _Session, "_pack_monitor_components", staticmethod(lambda program: program)
+        "beamz.simulation.cuda.engine._runtime.compact_dft_program",
+        lambda program: program,
     )
     dense = sim.run(backend=backend, termination=policy, performance=False).renormalize(
         None

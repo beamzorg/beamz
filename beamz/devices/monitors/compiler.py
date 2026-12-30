@@ -148,6 +148,22 @@ def pack_monitor_layout(specs, *, components=None):
     return tuple(packed)
 
 
+def compact_dft_program(program):
+    """Pack measured components only when the run owns its monitor buffers."""
+    components = {
+        m.monitor_index: tuple(
+            map(int, np.flatnonzero(np.asarray(m.dft_component_mask) > 0))
+        )
+        for m in program.monitors
+        if m.dft_enabled and m.freq_count and m.dft_point_count
+    }
+    if not all(components.values()) or all(len(c) == 6 for c in components.values()):
+        return program
+    return replace(
+        program, monitors=pack_monitor_layout(program.monitors, components=components)
+    )
+
+
 def dft_sizes(specs):
     return (
         (specs[-1].dft_value_slice.stop, specs[-1].dft_weight_slice.stop)

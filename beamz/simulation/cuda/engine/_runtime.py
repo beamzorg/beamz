@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
-from beamz.devices.monitors.compiler import pack_monitor_layout
+from beamz.devices.monitors.compiler import compact_dft_program
 from beamz.simulation import _cuda_abi as abi
 from beamz.simulation import backend as backends
 
@@ -34,7 +34,6 @@ from ._prepare import (
     _history_view,
     _initial_state,
     _recorder_channels,
-    _spectral,
 )
 
 if TYPE_CHECKING:
@@ -234,7 +233,7 @@ class _Session:
                 memory_budget=_preparation_budget(module, cuda.budget),
             )
             if compact_monitors and getattr(module, "compiled_compact_dft_components", False):
-                self.program = self._pack_monitor_components(self.program)
+                self.program = compact_dft_program(self.program)
                 self._compact_monitors = any(m.dft_packed_components is not None for m in self.program.monitors)
             self.initial = _initial_state(simulation, self.program)
             depth = 4 if getattr(module, "compiled_temporal_tensor", False) and self.program.coefficients.e_inverse_offdiagonal.size else 16
@@ -333,17 +332,6 @@ class _Session:
             except BaseException:
                 self.native.close()
                 raise
-
-    @staticmethod
-    def _pack_monitor_components(program):
-        components = {
-            m.monitor_index: tuple(int(c) for c in np.flatnonzero(np.asarray(m.dft_component_mask) > 0))
-            for m in _spectral(program)
-        }
-        if not all(components.values()) or all(len(c) == 6 for c in components.values()):
-            return program
-        monitors = pack_monitor_layout(program.monitors, components=components)
-        return replace(program, monitors=monitors)
 
     def _advance(self, steps, *, snapshot=True):
         """Advance owned state in place; download only cumulative observations."""

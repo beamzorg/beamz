@@ -396,6 +396,7 @@ def _sample_components(
     weights,
     *,
     active_mask=None,
+    components=None,
     global_shapes=None,
     local_axis=None,
     shard_index: int | jax.Array = 0,
@@ -405,6 +406,8 @@ def _sample_components(
     for component, (field, flat, weight) in enumerate(
         zip(fields, indices, weights, strict=True)
     ):
+        if components is not None and component not in components:
+            continue
         if active_mask is not None and not active_mask[component]:
             vectors.append(jnp.zeros(flat.shape[:-1], dtype=field.dtype))
             continue
@@ -596,13 +599,17 @@ def _accumulate_dft(
         length_unit=mon.dft_length_unit,
     )
     mask = mon.dft_component_mask
+    packed = mon.dft_packed_components
     vectors = _sample_components(
         field_arrays,
         mon.dft_flat_idx,
         mon.dft_weights,
         active_mask=np.asarray(mask),
+        components=packed,
         **placement,
     )
+    if packed is not None:
+        mask = np.asarray(mask)[list(packed)]
     # Preserve the einsum transpose used by the modal adjoint. Broadcasting
     # instead changes the reduction order of its single-precision gradients.
     outer = partial(jnp.einsum, "f,cp->cfp")
