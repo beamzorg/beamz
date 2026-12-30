@@ -3328,6 +3328,14 @@ std::string DeviceUuid(const cudaDeviceProp& prop) {
   return uuid;
 }
 
+nb::dict DeviceIdentity(const cudaDeviceProp& prop) {
+  nb::dict result;
+  result["uuid"] = DeviceUuid(prop);
+  result["major"] = prop.major;
+  result["minor"] = prop.minor;
+  return result;
+}
+
 nb::dict CompiledDeviceInfo(int device){
  DeviceScope device_scope;
  if(device<0)device=device_scope.previous;
@@ -3335,12 +3343,11 @@ nb::dict CompiledDeviceInfo(int device){
  int runtime=0,driver=0;
  cudaDeviceProp prop{};Check(cudaGetDeviceProperties(&prop,device),"query native properties");
  Check(cudaRuntimeGetVersion(&runtime),"query runtime version");Check(cudaDriverGetVersion(&driver),"query driver version");
- nb::dict r;r["name"]=prop.name;r["ordinal"]=device;r["major"]=prop.major;r["minor"]=prop.minor;
+ nb::dict r=DeviceIdentity(prop);r["name"]=prop.name;r["ordinal"]=device;
  r["multiprocessors"]=prop.multiProcessorCount;r["total_memory_bytes"]=prop.totalGlobalMem;
  r["shared_memory_per_block_optin"] = prop.sharedMemPerBlockOptin;
  size_t free_bytes=0,total_bytes=0;Check(cudaMemGetInfo(&free_bytes,&total_bytes),"query native memory");
  r["free_memory_bytes"]=free_bytes;r["runtime_version"]=runtime;r["driver_version"]=driver;
- r["uuid"]=DeviceUuid(prop);
  return r;
 }
 
@@ -3401,10 +3408,10 @@ void RegisterNativeCuda(nb::module_& module) {
     .def_prop_ro("size",[](const CompiledZeroBuffer&z){return z.elements;});
 
   module.def("device_info",&CompiledDeviceInfo,"ordinal"_a=-1);
- module.def("device_uuid", [] {
+ module.def("device_identity", [] {
    cudaDeviceProp prop{};
    Check(cudaGetDeviceProperties(&prop, CurrentDevice()), "query native properties");
-   return DeviceUuid(prop);
+   return DeviceIdentity(prop);
  });
  module.def("begin_device_setup", [] {
    // Initialize the selected primary context while the caller compiles the CPU

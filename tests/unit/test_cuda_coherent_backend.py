@@ -954,7 +954,15 @@ def test_context_setup_checks_current_free_memory_after_cpu_work():
         return finish
 
     free = 12 << 30
-    native = SimpleNamespace(device_uuid=lambda: "gpu", begin_device_setup=begin)
+    native = SimpleNamespace(
+        device_identity=lambda: {"uuid": "gpu", "major": 8, "minor": 6},
+        device_info=lambda: pytest.fail("queried free memory before context setup"),
+        cuda_architectures="90",
+        begin_device_setup=begin,
+    )
+    with pytest.raises(CudaBackendUnavailable, match="SM86"):
+        _device_uuid(native)
+    native.cuda_architectures = "86-real,90"
     assert _device_uuid(native) == "gpu"
     budget = _preparation_budget(native, 10 << 30)
     assert calls == ["start"]

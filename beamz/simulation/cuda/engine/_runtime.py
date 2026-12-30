@@ -174,9 +174,9 @@ def _run_native(
 
 def _device_uuid(module):
     # Querying free memory would synchronously create the CUDA context.
-    if hasattr(module, "device_uuid"):
-        return module.device_uuid()
-    return str(module.device_info()["uuid"])
+    device = module.device_identity() if hasattr(module, "device_identity") else module.device_info()
+    backends._require_native_device(module, device)
+    return str(device["uuid"])
 
 
 def _preparation_budget(module, budget):
@@ -668,6 +668,9 @@ def _dispatch(simulation: Any = "", *, backend="auto", schedule="auto", sharding
             return None, _Plan(binding="ffi", reason="continuation requires unsharded FP32 Yee state")
     try:
         uuid = _device_uuid(module)
+    except backends.CudaBackendUnavailable as error:
+        if backend == "auto": return None, _Plan(binding="jax", reason=str(error))
+        raise
     except RuntimeError as error:
         if backend == "auto": return None, _Plan(binding="jax", reason="native CUDA device unavailable")
         raise backends.CudaBackendUnavailable(str(error)) from error

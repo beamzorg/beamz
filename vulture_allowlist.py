@@ -195,6 +195,7 @@ MaterialVariant.conditions
 inverse_operator
 inverse_magnetic_operator
 unresolved_flux
+propagation_power
 normalized_to
 RunTermination.peak_energy
 MonitorResults.objective_value
