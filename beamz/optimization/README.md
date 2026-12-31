@@ -165,6 +165,26 @@ result.plot_optimization()
 final_data = result.simulation_data()
 ```
 
+`LBFGSBOptimizer` is a bounded quasi-Newton alternative without a learning rate:
+
+```python
+optimizer = opt.LBFGSBOptimizer(design=design)
+result = optimizer.run(
+    transmission, steps=30, max_evaluations=50, checkpoint="results/lbfgsb.npz"
+)
+print(result.termination, sum(h.evaluations for h in result.history))
+```
+
+Here `steps` counts accepted updates. An update can take several
+value-and-gradient solves; its history record counts them, and `max_evaluations`
+limits them for one `run` call. `result.termination` is `"steps"`,
+`"evaluations"`, `"converged"` (see `ftol` and `gtol`) or `"line_search"`, and
+the result is always the last accepted design. A checkpoint keeps the accepted
+parameters and their solve, not the curvature that SciPy built up, so a resumed
+run can differ from an uninterrupted one. A schedule change also resets the
+curvature, and a run that converges ends even when its schedule would still
+change: prefer a `StepSchedule` with long stages.
+
 By default, parameters use `(y, x)` order and the pattern is extruded through
 finite z thickness. Set `parameterization="volumetric"` for independent `(z, y, x)`
 voxels. `FilterProject` and `ErosionDilationPenalty` work in both dimensions;

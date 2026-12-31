@@ -21,7 +21,11 @@ from .topology import _readonly_array
 
 @dataclass(frozen=True)
 class OptimizationStep:
-    """One update; objective is None unless the new parameters were evaluated."""
+    """One update; objective is None unless the new parameters were evaluated.
+
+    evaluations counts the value-and-gradient solves of the update, including
+    rejected line-search trials. It is None for optimizers that use one each.
+    """
 
     step: int
     beta: float | None
@@ -32,6 +36,7 @@ class OptimizationStep:
     elapsed_seconds: float = 0.0
     post_process_val: float = 0.0
     penalty: float = 0.0
+    evaluations: int | None = None
 
 
 @dataclass(frozen=True)
@@ -41,6 +46,7 @@ class InverseDesignResult:
     History scores belong to the parameters before each update. Use
     simulation_data() to evaluate final_params, which includes the last update.
     Only the latest optimizer state is stored, even when snapshots are enabled.
+    termination names why the last run ended, for optimizers that can stop early.
     """
 
     design: Any
@@ -53,6 +59,7 @@ class InverseDesignResult:
     initial_objective: float | None = None
     total_steps: int | None = None
     _initial_beta: float | None = None
+    termination: str | None = None
 
     @property
     def completed_steps(self):
@@ -148,6 +155,7 @@ class InverseDesignResult:
                 initial_objective=self.initial_objective,
                 total_steps=self.total_steps,
                 beta=self.beta,
+                termination=self.termination,
                 leaf_count=len(leaves),
             ),
             params=np.asarray(self.params),
@@ -180,6 +188,7 @@ def load_result(
     schedule=None,
     legacy_fingerprint=None,
     prepare_parameters=None,
+    bounds=(0.0, 1.0),
 ):
     """Restore against a known design and optimizer; never deserialize code."""
     with np.load(path, allow_pickle=False) as saved:
@@ -210,7 +219,9 @@ def load_result(
             raise ValueError("Invalid scalar checkpoint history.") from exc
         if params.ndim != len(shape) + 1 or not 1 <= len(params) <= n + 1:
             raise ValueError("Invalid checkpoint parameter history.")
-        check_density(params, (len(params), *shape), "Checkpoint parameters")
+        check_density(
+            params, (len(params), *shape), "Checkpoint parameters", bounds=bounds
+        )
         valid_shape = grads.shape == (0,) or (
             grads.ndim == len(shape) + 1
             and grads.shape[1:] == shape
@@ -241,4 +252,5 @@ def load_result(
         meta.get("initial_objective"),
         total,
         meta.get("beta"),
+        meta.get("termination"),
     )

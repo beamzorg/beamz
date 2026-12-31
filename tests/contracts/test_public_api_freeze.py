@@ -164,6 +164,7 @@ EXPECTED_EXPORTS = {
         "FilterProject",
         "InverseDesign",
         "InverseDesignResult",
+        "LBFGSBOptimizer",
         "OptimizationStep",
         "RandomInitializationSpec",
         "TopologyDesignRegion",

@@ -2,6 +2,7 @@
 
 from . import adjoint_memmap, topology, utils
 from .design import InverseDesign
+from .lbfgsb import LBFGSBOptimizer
 from .objectives import ModePower, SoftMinModePower, WeightedObjective
 from .optimizer import AdamOptimizer
 from .polygonize import (
@@ -33,6 +34,7 @@ __all__ = [
     "FilterProject",
     "InverseDesign",
     "InverseDesignResult",
+    "LBFGSBOptimizer",
     "OptimizationStep",
     "RandomInitializationSpec",
     "TopologyDesignRegion",

@@ -223,6 +223,11 @@ class TopologyDesignRegion(Specification):
         return tuple(int(round(size / self.pixel_size)) for size in sizes[::-1])
 
     @property
+    def parameter_bounds(self):
+        """The interval that every optimization parameter must stay in."""
+        return (0.0, 1.0)
+
+    @property
     def initial_parameters(self):
         params = np.asarray(
             self.initialization_spec.create_parameters(self.params_shape),
