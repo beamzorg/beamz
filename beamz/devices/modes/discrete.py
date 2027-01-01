@@ -21,6 +21,7 @@ from beamz._cache_tokens import cache_token
 from beamz.const import LIGHT_SPEED
 from beamz.design.grid import RectilinearGrid
 from beamz.devices._immutable import _convert, immutable_snapshot, readonly_array
+from beamz.devices._placement import snap_rectilinear_edge_interval
 from beamz.lattice import _FIELD_COMPONENTS as _COMPONENTS
 from beamz.lattice import component_axis_offsets_3d
 
@@ -134,6 +135,9 @@ class ModePlaneSpec:
     grid: RectilinearGrid | None = None
     force_symmetry: bool = False
     min_aperture_fraction: float | None = None
+    # In transverse_axes order. An internal crop can include its upper Yee node.
+    interior_high: tuple[bool, bool] = field(default=(False, False), kw_only=True)
+    interior_low: tuple[bool, bool] = field(default=(False, False), kw_only=True)
 
     def _normalize_geometry(self, shape) -> None:
         axis = str(self.axis).lower()
@@ -161,6 +165,13 @@ class ModePlaneSpec:
                 f"transverse_axes must be a permutation of {expected_axes!r}"
             )
         object.__setattr__(self, "transverse_axes", transverse_axes)
+        for name in ("interior_high", "interior_low"):
+            flags = tuple(getattr(self, name))
+            if len(flags) != 2 or not all(
+                isinstance(v, (bool, np.bool_)) for v in flags
+            ):
+                raise ValueError(f"{name} must contain two boolean edge flags")
+            object.__setattr__(self, name, flags)
 
         grid_shape = tuple(int(v) for v in self.grid_shape)
         if len(grid_shape) != 3 or any(v <= 1 for v in grid_shape):
@@ -672,6 +683,42 @@ def _prepare_discrete_mode(
                 profiles, k_num = candidate, float(candidate_k_num)
         except Exception as exc:
             rejection_reason = f"{type(exc).__name__}: {exc}"
+        if (
+            accepted
+            and all(spec.interior_high)
+            and all(spec.interior_low)
+            and inputs["transverse_metrics"] is None
+            and not spec.aperture_window_alpha
+            and solver_diagnostics["fields_decay_at_boundary"]
+        ):
+            from ._cladding import continue_mode
+
+            continued = continue_mode(profiles, indices, k_num=k_num, **inputs)
+            if continued is not None:
+                fields, beta, exterior, decay, margin = continued
+                valid, checks = validate_x_mode_refinement(
+                    # Keep the finite branch as an independent identity check.
+                    profiles,
+                    fields,
+                    indices,
+                    k_num=beta,
+                    **inputs,
+                    exterior_curl_h=exterior,
+                    integration_weights=integration_weights,
+                    minimum_electric_overlap=0.999,
+                    minimum_magnetic_overlap=0.999,
+                    maximum_maxwell_residual=1e-9,
+                )
+                if valid:
+                    profiles, k_num = fields, float(beta)
+                    residual = checks["ampere_residual"]
+                    ratio = checks["frequency_ratio"]
+                    yee_validation = {
+                        **checks,
+                        "finite_section": yee_validation,
+                        "cladding_decay_per_cell": decay,
+                        "cladding_margin_cells": margin,
+                    }
     if requested and not eligible:
         rejection_reason = "mode is not eligible for x-normal guided-mode refinement"
     profiles, power_scale, signed_power = _normalize_profiles_by_phase_referenced_flux(
@@ -945,10 +992,16 @@ def _build_profiles(
         measures[axis, 0.5] = widths
         measures[axis, 0.0] = _sampling.dual_widths(widths)
         center = spec.center[_AXIS_INDEX[axis]]
-        start = max(
-            0, int(np.searchsorted(edges, center - extent / 2, "right")) - 1 - pad
+        interval = snap_rectilinear_edge_interval(
+            center - extent / 2, center + extent / 2, edges
         )
-        stop = min(widths.size, int(np.searchsorted(edges, center + extent / 2)) + pad)
+        start = max(0, interval.start - pad)
+        capacity = widths.size + int(
+            spec.interior_high[spec.transverse_axes.index(axis)]
+        )
+        # A half-open interval of N cells spans N+1 nodes, even when the
+        # requested aperture is smaller than the material solve window.
+        stop = min(capacity, interval.stop + pad + 1)
         if stop - start < 2:
             nearest = int(np.argmin(abs(_center_nodes(edges, 0) - center)))
             start = max(0, nearest - 1)
@@ -959,7 +1012,9 @@ def _build_profiles(
     indices: dict[str, ComponentIndex] = {}
     profiles, weights = {}, {}
     for name in _COMPONENTS:
-        values = _sampling.launch_samples(fields[name], name, spec)
+        values = _sampling.launch_samples(
+            fields[name], name, spec, interior_high=spec.interior_high
+        )
         offsets = component_axis_offsets_3d(name)
         slices = []
         for axis, size in zip((row, column), values.shape, strict=True):

@@ -1,11 +1,13 @@
 """CPU preparation and typed native-packet boundary for the CUDA backend."""
 from __future__ import annotations
 
+from dataclasses import replace
 from math import prod
 from typing import Any, Callable
 
 import numpy as np
 
+from beamz.devices.monitors.compiler import pack_monitor_layout
 from beamz.simulation import _cuda_abi as abi
 from beamz.simulation.gpu import recorder_channels as _recorder_channels
 from beamz.simulation.gpu import source_indices
@@ -341,6 +343,110 @@ def _spectral(program):
     return tuple(m for m in program.monitors if m.dft_enabled and m.freq_count and m.dft_point_count)
 
 
+def _same_samples(owner, reader):
+    """Prove that every field requested by the reader uses the same Yee stencil."""
+    for c in reader.dft_packed_components:
+        if (
+            c not in owner.dft_packed_components
+            or not np.array_equal(reader.dft_flat_idx[c], owner.dft_flat_idx[c])
+            or not np.array_equal(reader.dft_weights[c], owner.dft_weights[c])
+        ):
+            return False
+    return True
+
+
+def _share_monitor_samples(program, monitors):
+    """Return logical results and the subset of DFTs to launch for a private run.
+
+    A mode plane often contains all the samples needed by a colocated flux
+    plane. Keep each monitor's own mask, name and quadrature for analysis.
+    Never alias externally supplied accumulators or checkpoint layouts.
+    """
+    groups = {}
+    aliases = {}
+    # Consider supersets first, independent of the order of the public monitors.
+    for spec in sorted(_spectral(program), key=lambda m: -len(m.dft_packed_components)):
+        monitor = monitors[spec.monitor_index]
+        key = (
+            monitor.center,
+            monitor.size,
+            spec.dft_point_count,
+            spec.freq_count,
+            np.asarray(spec.freq_hz).tobytes(),
+            spec.dft_record_interval,
+            spec.dft_t_start,
+            spec.dft_t_end,
+            spec.dft_window_code,
+            spec.dft_normalization_code,
+            spec.dft_length_unit,
+        )
+        candidates = groups.setdefault(key, [])
+        for owner in candidates:
+            if _same_samples(owner, spec):
+                aliases[spec.monitor_index] = owner.monitor_index
+                break
+        else:
+            candidates.append(spec)
+    if not aliases:
+        return program, program
+
+    unique = pack_monitor_layout(
+        m for m in program.monitors if m.monitor_index not in aliases
+    )
+    by_index = {m.monitor_index: m for m in unique}
+    for reader, owner in aliases.items():
+        src = by_index[owner]
+        by_index[reader] = replace(
+            program.monitors[reader],
+            dft_packed_components=src.dft_packed_components,
+            dft_value_offset=src.dft_value_offset,
+            dft_weight_offset=src.dft_weight_offset,
+        )
+    views = tuple(by_index[m.monitor_index] for m in program.monitors)
+    return replace(program, monitors=views), replace(program, monitors=unique)
+
+
+def _dft_compensation_bytes(module, program, plan, steps, values):
+    """Bound roundoff storage for long, narrow-band acquisitions."""
+    limit = getattr(module, "compiled_dft_compensation_limit", 0)
+    if not limit or plan.memory_policy == "capacity":
+        return 0
+    monitors = _spectral(program)
+    if not monitors or max(m.freq_count for m in monitors) >= limit:
+        return 0
+    if all(steps // max(1, m.dft_record_interval) < 1024 for m in monitors):
+        return 0
+    # One low part per real and imaginary accumulator. Keep the extra
+    # storage below 1/32 of the payload on both large and small devices.
+    size = 2 * values
+    return size if size <= min(plan._available, plan.payload_bytes // 32, np.iinfo(np.int32).max) else 0
+
+
+def _affine_window_bytes(module, program, plan, steps):
+    """Price private sample and phase storage only when many bins reuse each gather."""
+    capability = getattr(module, "compiled_affine_dft_window", None)
+    if not capability or plan.memory_policy == "capacity":
+        return 0
+    batch, depth = capability
+    if steps < depth:
+        return 0
+    monitors = _spectral(program)
+    width = bins = observed = 0
+    for m in monitors:
+        if m.freq_count > batch:
+            points = m.dft_point_count * len(m.dft_packed_components)
+            width += points
+            bins += points * m.freq_count
+            observed += points * m.freq_count // max(1, m.dft_record_interval)
+    # A reduction touches every broadband bin once per window. Skip it
+    # when sparse sampling already costs less, or launch overhead dominates.
+    if observed < 256 * 1024 or observed * depth <= bins:
+        return 0
+    phases = len(monitors) * max(m.freq_count for m in monitors)
+    size = 4 * depth * (width + 3 * phases)
+    return size if size <= min(plan._available, np.iinfo(np.int32).max) else 0
+
+
 def _resident_inputs(module, program, *, state=None, temporal=()):
     """Lower the physical program once, before any rank cuts its own buffers."""
     from beamz.simulation.execute import build_step_context
@@ -377,6 +483,7 @@ def _host_program(module, state, ctx, coeffs, graph, sources, specs, steps, *,
     layout = _CPML if ctx.boundary.cpml.enabled else _YEE
     packed = rt.pack_dft_monitors(
         specs, host=True, ragged=getattr(module, "compiled_ragged_dft_gather", False),
+        phase_dt=ctx.dt if getattr(module, "compiled_split_dft_clock", False) else None,
     ) if specs else None
     if ownership:
         fields = (np.broadcast_to(np.zeros((), field.dtype), field.shape) for field in rt._fields(state))
@@ -489,8 +596,6 @@ def _lossless_axes(grid: Any) -> frozenset[str]:
 
 
 def _lower_coefficients(program, module, coefficient_table):
-    from dataclasses import replace
-
     from beamz.simulation.compile import _elide_uniform_grid
 
     epsilon = []
@@ -510,6 +615,9 @@ def _lower_coefficients(program, module, coefficient_table):
             raise _Unsupported("Installed coefficient lowering requires lossless materials")
         changes = {f"e_{kind}_{axis}": _elide_uniform_grid(getattr(program.coefficients, f"e_{kind}_{axis}")) for kind in ("decay", "source") for axis in "xyz"}
         return replace(program, coefficients=program.coefficients._replace(**changes))
+    from ._rounding import paired_coefficients
+
+    program, coefficient_table = paired_coefficients(program, coefficient_table)
     packed = _pack_epsilon(tuple(epsilon), program.config.dt, coefficient_table, 2**63 - 1)
     if packed is None:
         raise ValueError("Cannot losslessly encode the epsilon tables")

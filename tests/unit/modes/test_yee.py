@@ -367,3 +367,33 @@ def test_transverse_projection_restores_full_maxwell_eigenpairs_on_a_graded_grid
     )
     assert project(eps, 0j) is None
     assert project(eps + 1e-5j, delta) is None
+
+
+def test_cached_curls_reuse_geometry_but_keep_grid_metrics_distinct():
+    from scipy import sparse
+
+    from beamz.devices.modes._yee import _cached_curls, _yee_curl_operators
+
+    _, fields, _, _ = _refinement_fixture()
+    _cached_curls.cache_clear()
+
+    def curls(spacing=1, **kwargs):
+        return _yee_curl_operators(
+            sparse, fields, resolution=spacing, delta=0, **kwargs
+        )
+
+    base = curls()
+    assert curls()[0] is base[0]
+    assert curls(2)[0] is not base[0]
+    widths = [np.ones(n) for n in fields["Ex"].shape]
+    cells = curls(transverse_cell_widths=widths)
+    widths[0][0] *= 2
+    changed = curls(transverse_cell_widths=widths)
+    assert (cells[0] != changed[0]).nnz
+    metrics = [(v[:-1].copy(), v.copy()) for v in widths]
+    first = curls(transverse_metrics=metrics)
+    metrics[1][1][-1] *= 2
+    second = curls(transverse_metrics=metrics)
+    assert (first[0] != second[0]).nnz == 0
+    assert (first[1] != second[1]).nnz > 0
+    assert _cached_curls.cache_info().currsize == 2

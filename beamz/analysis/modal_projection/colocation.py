@@ -8,6 +8,7 @@ from typing import Any
 import numpy as np
 
 from beamz import lattice
+from beamz.devices.modes._aperture import Cladding, cladding_for
 from beamz.devices.modes.fields import _modal_power, _normalize_profiles
 
 from . import geometry
@@ -171,3 +172,106 @@ def _sample_modal_basis_normal_3d(
     )
     response = measured / reference if reference else np.nan
     return sampled, response
+
+
+def _edge_weight(mode, coords, spacing):
+    """Choose a cladding quadrature only on a cell-aligned aperture."""
+    validation = mode.diagnostics.get("yee_refinement_validation", {})
+    decay = validation.get("cladding_decay_per_cell")
+    if decay is None or not 0 < decay < np.inf:
+        return None
+    # Only the uniform, cell-aligned aperture has the midpoint map below.
+    for axis in coords:
+        if len(axis) < 3:
+            return None
+        start = np.rint(axis[0] / spacing - 0.5)
+        expected = start + np.arange(len(axis)) + 0.5
+        if not np.allclose(axis / spacing, expected, rtol=0, atol=1e-9):
+            return None
+    cladding = cladding_for(mode, spacing)
+    if cladding is not None and min(map(len, coords)) >= 2 * cladding.width:
+        return cladding
+    # Without a known clear strip only the zero-frequency sum is available.
+    return 1.0 / np.expm1(decay)
+
+
+def _edge_rows(rows, spans, axis, shape, edge_weights, *, match=None):
+    """Compute each tail from the original mode, before midpoint inversion."""
+    axes = lattice.plane_axes_3d(axis)
+    extra = np.zeros_like(rows)
+    for i, weight in enumerate(edge_weights):
+        pair = slice(2 * i, 2 * i + 2)
+        for name, span in spans.items():
+            values = rows[pair, span].reshape(2, *shape)
+            correction = extra[pair, span].reshape(2, *shape)
+            correction[:] = weight.correction(
+                values, flux=True, penalty=0.001, match=match
+            )
+            # Continue the leading evanescent term for the endpoint difference
+            # on the transverse axis averaged to midpoints.
+            offsets = lattice.component_axis_offsets_3d(name)
+            dim = next(j for j, a in enumerate(axes) if offsets[a] == 0)
+            edge = np.moveaxis(correction, 1 + dim, 0)
+            original = np.moveaxis(values, 1 + dim, 0)
+            edge[[0, -1]] += -0.25 * np.expm1(-weight.decay) * original[[0, -1]]
+    return extra
+
+
+def _correct_midpoint_rows(rows, spans, axis, shape, edge_weights):
+    """Recover the leading loss in the transverse Yee overlap.
+
+    Each tangential E/H pair is averaged along the same transverse axis.
+    For the midpoint map A and trapezoidal node weights W, the test function
+    needs (A W^-1 A.T)^-1. One Neumann correction leaves a fourth-order
+    error for smooth modes and bounds the gain by two even at Nyquist.
+    """
+    axes = lattice.plane_axes_3d(axis)
+    extra = None
+    if all(isinstance(w, Cladding) for w in edge_weights):
+        # If the angular optimum needs too much edge gain, try the smallest
+        # correction of the unconstrained rows that retains both moments.
+        for match in ("angular", "minimum", None):
+            extra = _edge_rows(rows, spans, axis, shape, edge_weights, match=match)
+            if _bounded_edges(rows, spans, extra):
+                break
+        else:
+            extra = None
+    if extra is None:
+        # Without a safe angular fit, try the constant-field exterior sum.
+        # Apply this scalar rule to the midpoint-corrected endpoint samples.
+        weights = [
+            1.0 / np.expm1(w.decay) if isinstance(w, Cladding) else w
+            for w in edge_weights
+        ]
+        rim = np.zeros(shape)
+        rim[[0, -1], :] += 1
+        rim[:, [0, -1]] += 1
+        gain = np.repeat(weights, 2)[:, None] * rim.ravel()
+        if not _bounded_edges(rows, spans, gain, relative=True):
+            return
+    for name, span in spans.items():
+        offsets = lattice.component_axis_offsets_3d(name)
+        dim = next(i for i, a in enumerate(axes) if offsets[a] == 0)
+        values = rows[:, span].reshape(len(rows), *shape)
+        lines = np.moveaxis(values, 1 + dim, 0)
+        change = 0.25 * np.diff(lines, axis=0)
+        lines[:-1] -= change
+        lines[1:] += change
+        if extra is None:
+            rows[:, span] *= 1 + gain
+        else:
+            rows[:, span] += extra[:, span]
+
+
+def _bounded_edges(rows, spans, correction, *, relative=False):
+    """Check all directions and both field families before editing the group."""
+    for family in ("E", "H"):
+        parts = [span for name, span in spans.items() if name.startswith(family)]
+        intensity = sum(np.sum(abs(rows[:, s]) ** 2, axis=1) for s in parts)
+        changes = (
+            (rows[:, s] * correction if relative else correction[:, s]) for s in parts
+        )
+        added = sum(np.sum(abs(change) ** 2, axis=1) for change in changes)
+        if np.any(added > 0.05**2 * intensity):
+            return False
+    return True

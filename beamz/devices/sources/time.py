@@ -125,6 +125,8 @@ def sample_source_waveforms(
 def partition_weights_by_frequency(
     fft_frequencies: np.ndarray,
     profile_frequencies: np.ndarray,
+    *,
+    smooth_edges: bool = False,
 ) -> np.ndarray:
     """Return barycentric interpolation weights for broadband source profiles."""
     nodes = np.unique(np.asarray(profile_frequencies, dtype=float))
@@ -148,6 +150,17 @@ def partition_weights_by_frequency(
     # negligible. The extreme mode profile is the safer continuation outside
     # the sampled band.
     samples = np.clip(abs_freq, nodes[0], nodes[-1])
+    if smooth_edges:
+        # A hard clip leaves a slope discontinuity and a long 1/t² tail.
+        # Join the identity to each constant endpoint over one adjacent
+        # node spacing. u(1-u)^3(1+3u) matches two derivatives at both
+        # ends and stays below 0.2, keeping extrapolation local.
+        for edge, neighbor in ((nodes[0], nodes[1]), (nodes[-1], nodes[-2])):
+            spacing = edge - neighbor
+            u = (abs_freq - edge) / spacing
+            join = (u > 0) & (u < 1)
+            x = u[join]
+            samples[join] += spacing * x * (1 - x) ** 3 * (1 + 3 * x)
     scaled_samples = (samples - center) / half_span
     delta = scaled_samples[:, None] - scaled_nodes[None, :]
     at_node = np.isclose(delta, 0.0, rtol=0.0, atol=8.0 * np.finfo(float).eps)
@@ -184,6 +197,7 @@ def analytic_subband_waveforms(
     dt: float,
     profile_frequencies: np.ndarray,
     taper: np.ndarray | None = None,
+    finite_pulse: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Split an analytic source waveform into profile-frequency subbands."""
     waveform = np.asarray(analytic_waveform, dtype=np.complex128).reshape(-1)
@@ -193,10 +207,25 @@ def analytic_subband_waveforms(
             np.zeros((0, 0), dtype=np.complex128),
         )
     nodes = np.unique(np.asarray(profile_frequencies, dtype=float))
-    spectrum = np.fft.fft(waveform)
-    fft_freqs = np.fft.fftfreq(waveform.size, d=float(dt))
-    weights = partition_weights_by_frequency(fft_freqs, nodes)
-    subbands = np.fft.ifft(weights * spectrum[None, :], axis=1)
+    size = waveform.size
+    if finite_pulse:
+        from scipy.fft import next_fast_len
+
+        # Separate the leading pulse from its periodic image. Otherwise a
+        # noncausal profile filter injects a second drive near the run end.
+        size = next_fast_len(2 * size - 1)
+    spectrum = np.fft.fft(waveform, n=size)
+    # The partition is even in frequency. Store one half and transform
+    # one profile at a time to bound scratch for long, padded records.
+    weights = partition_weights_by_frequency(
+        np.fft.rfftfreq(spectrum.size, d=float(dt)), nodes, smooth_edges=finite_pulse
+    )
+    subbands = np.empty((nodes.size, waveform.size), dtype=np.complex128)
+    for band, weight in zip(subbands, weights, strict=True):
+        filtered = spectrum.copy()
+        filtered[: weight.size] *= weight
+        filtered[weight.size :] *= weight[(spectrum.size - 1) // 2 : 0 : -1]
+        band[:] = np.fft.ifft(filtered)[: waveform.size]
     if taper is not None:
         subbands *= taper
         waveform = waveform * taper

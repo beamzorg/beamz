@@ -149,11 +149,13 @@ def pack_monitor_layout(specs, *, components=None):
 
 
 def dft_sizes(specs):
-    return (
-        (specs[-1].dft_value_slice.stop, specs[-1].dft_weight_slice.stop)
-        if specs
-        else (0, 0)
-    )
+    # A logical monitor can read an earlier acquisition, including at the
+    # end of the list. Only the distinct acquisitions occupy storage.
+    values = weights = 0
+    for spec in specs:
+        values = max(values, spec.dft_value_slice.stop)
+        weights = max(weights, spec.dft_weight_slice.stop)
+    return values, weights
 
 
 def _interpolate_2d(fields, component, resolution, grid, targets):
@@ -324,7 +326,7 @@ def compile_monitor_specs(
     if not monitors:
         return ()
 
-    def static_array(value, dtype=np.float32):
+    def static_array(value, dtype: type[np.float32] | type[np.float64] = np.float32):
         if not host:
             return jnp.asarray(value, dtype=dtype)
         array = np.asarray(value, dtype=dtype)
@@ -410,7 +412,10 @@ def compile_monitor_specs(
                     **common,
                     **geometry,
                     freq_count=monitor.freqs.size,
-                    freq_hz=static_array(monitor.freqs),
+                    # Preserve the requested clock until native phase packing.
+                    freq_hz=static_array(
+                        monitor.freqs, np.float64 if host else np.float32
+                    ),
                     dft_enabled=True,
                     dft_record_interval=monitor.interval,
                     dft_t_start=monitor.t_start,

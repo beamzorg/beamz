@@ -565,8 +565,8 @@ def _dft_phase_angle(frequencies, time, dtype):
     """Round angular frequency and observation time before their product.
 
     XLA otherwise reassociates constant frequencies with the timestep arithmetic.
-    That changes optical phases by many float32 ULPs over long runs relative to
-    the native monitor kernel, even when the fields and clocks agree.
+    That changes optical phases by many float32 ULPs across graph boundaries.
+    Native CUDA uses the same FP32 window clock and reduces cycles in FP64.
     """
     omega = jax.lax.optimization_barrier(
         jnp.asarray(2.0 * np.pi, dtype=dtype) * jnp.asarray(frequencies, dtype=dtype)

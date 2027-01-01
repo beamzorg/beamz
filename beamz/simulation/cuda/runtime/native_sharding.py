@@ -39,6 +39,7 @@ from beamz.simulation.cuda.engine._plan import (
     _resident_packet_bytes,
     _rolling_band,
 )
+from beamz.simulation.cuda.engine._rounding import PairedDrive, paired_coefficients
 from beamz.simulation.cuda.storage import _field_indices
 from beamz.simulation.model import CompiledProgram, SimulationState
 from beamz.simulation.sharding import _select_sharding_axis
@@ -327,6 +328,12 @@ def _local_coefficients(program, table, part: _Partition, lossless: frozenset[st
             if packed is not None:
                 changes[decay_name], codes = packed
                 changes[source_name] = codes[0]
+                continue
+            if isinstance(table, PairedDrive):
+                # The dense fallback must use the same paired drive as a
+                # neighboring shard whose coefficient blocks fit the budget.
+                changes[decay_name] = np.asarray(1, np.float32)
+                changes[source_name] = table(np.asarray(epsilon))
                 continue
         for kind in (decay_name, source_name):
             value = getattr(program.coefficients, kind)
@@ -961,6 +968,8 @@ def _prepare_shards(
 
     table = host._coefficient_table(simulation, module)
     lossless = frozenset() if tensor_payload else host._lossless_axes(program.grid)
+    if len(lossless) == 3:
+        local_program, table = paired_coefficients(local_program, table)
     ranks = (-1, *devices, -1)
     for rank, (ordinal, part) in enumerate(zip(devices, plan.parts, strict=True)):
         with _on_device(module, ordinal):

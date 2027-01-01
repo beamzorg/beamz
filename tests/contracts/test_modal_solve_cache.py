@@ -95,6 +95,8 @@ _CHANGES = {
     "num_modes": lambda s: 4,
     "solver_direction": lambda s: "-x",
     "aperture_pad_cells": lambda s: 3,
+    "interior_high": lambda s: (False, True),
+    "interior_low": lambda s: (True, False),
     "aperture_window_alpha": lambda s: 0.3,
     "component_permittivity": lambda s: {"Ey": np.ones((3, 3))},
     "component_permeability": lambda s: {"Hz": np.ones((3, 3))},

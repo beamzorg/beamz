@@ -116,7 +116,9 @@ cudaError_t ValidateMonitors(const BeamzDftGroupLaunch* value) {
     return ValidBuffer(buffer, type, 2) && buffer.dims[0] >= count && buffer.dims[1] == columns;
   };
   const auto frequencies = value->frequencies.dims[1];
-  if (frequencies < 1 || !rows(value->frequencies, kBeamzF32, frequencies) ||
+  const bool split_clock = ValidBuffer(value->frequencies, kBeamzF32, 3) &&
+      value->frequencies.dims[0] >= count && value->frequencies.dims[2] == 4;
+  if (frequencies < 1 || !(split_clock || rows(value->frequencies, kBeamzF32, frequencies)) ||
       !rows(value->component_masks, kBeamzF32, 6) || !rows(value->counts, kBeamzS32, 5) ||
       !rows(value->codes, kBeamzS32, 2) || !rows(value->windows, kBeamzF32, 3) ||
       !ValidBuffer(value->time, kBeamzF32, 0) || !ValidBuffer(value->current_step, kBeamzS32, 0) ||
@@ -206,7 +208,7 @@ cudaError_t ObserveProgramStep(cudaStream_t stream,
                                const BeamzLaunch& h, const BeamzLaunch& e,
                                int step) {
   return program.monitors
-             ? BeamzEnqueueDftGroups(stream, h, e, *program.monitors, step)
+             ? BeamzEnqueueDftGroups(stream, h, e, *program.monitors, step, program.nsteps)
              : cudaSuccess;
 }
 
@@ -292,7 +294,7 @@ int LaunchInPlaceProgram(void* raw_stream, const BeamzProgramLaunch& program,
   if (effects) key += effects->key;
   const auto enqueue = [&]() {
     const auto* monitors = program.monitors;
-    const bool batched = monitors && program.nsteps > 1 && program.nsteps <= 65535 &&
+    const bool batched = monitors && !monitors->window.data && program.nsteps > 1 && program.nsteps <= 65535 &&
         monitors->phase_sin.dims[0] >= int64_t{program.nsteps} * monitors->monitor_count &&
         int64_t{program.nsteps} * monitors->monitor_count * monitors->frequencies.dims[1] <= INT32_MAX;
     if (batched) {

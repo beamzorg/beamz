@@ -28,6 +28,20 @@ int main() {
     if (changed != BeamzGraphKey("test", nullptr, program)) return 2;
     buffers[i]->data = nullptr;
   }
+  float sample = 0.f;
+  monitors.compensation = &sample;
+  if (baseline == BeamzGraphKey("test", nullptr, program)) return 8;
+  monitors.compensation = nullptr;
+  monitors.window.data = &sample;
+  const auto window = BeamzGraphKey("test", nullptr, program);
+  if (window == baseline) return 6;
+  for (int* dimension : {&monitors.window.stride, &monitors.window.gather_blocks,
+                         &monitors.window.reduce_blocks}) {
+    *dimension = 1;
+    if (window == BeamzGraphKey("test", nullptr, program)) return 7;
+    *dimension = 0;
+  }
+  monitors.window.data = nullptr;
   BeamzTensorLaunch tensor{};
   program.e_ab.tensor = &tensor;
   const auto tensor_baseline = BeamzGraphKey("test", nullptr, program);

@@ -539,6 +539,9 @@ def _prepare_mode_plane_3d(
         section = np.moveaxis(packed[3:], axis_index + 1, 0)[window.plane_index]
         return dict(zip(("xy", "xz", "yz"), section, strict=True))
 
+    transverse = cast(tuple[AxisName, AxisName], plane_axes_3d(axis))
+    first, second = (_AXIS_POS_3D[name] for name in transverse)
+    origin, shape, full = window.origin_zyx, window.grid_shape, geometry["grid_shape"]
     request = ModePlaneSpec(
         scalar_permittivity=eps,
         frequency=frequency,
@@ -547,8 +550,13 @@ def _prepare_mode_plane_3d(
         axis=axis,
         direction=direction,
         solver_direction=solver_direction or direction,
-        transverse_axes=cast(tuple[AxisName, AxisName], plane_axes_3d(axis)),
-        grid_shape=window.grid_shape,
+        transverse_axes=transverse,
+        grid_shape=shape,
+        interior_low=(origin[first] > 0, origin[second] > 0),
+        interior_high=(
+            origin[first] + shape[first] < full[first],
+            origin[second] + shape[second] < full[second],
+        ),
         component_permittivity=epsilon,
         component_permeability=mu,
         diagonal_permittivity=diagonal_permittivity,

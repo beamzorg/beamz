@@ -165,20 +165,26 @@ def cell_material_samples(values, component, axes):
     return plane
 
 
-def launch_samples(field, component, spec):
-    """Sample a cell-centred mode on the existing compact launch Yee support."""
+def launch_samples(field, component, spec, *, interior_high=(False, False)):
+    """Sample launch profiles, including the high node of an interior crop."""
     offsets = component_axis_offsets_3d(component)
     values = np.asarray(field, dtype=complex if np.iscomplexobj(field) else float)
     for dimension, axis in enumerate(spec.transverse_axes):
         cells = np.moveaxis(values, dimension, 0)
-        # At coincident cell centres only the last site falls outside the support.
+        # A cropped solve has a physical Yee node beyond its last cell.
+        # At a domain boundary keep the compact one-sided launch support.
+        extra = int(interior_high[dimension])
         if offsets[axis]:
-            sampled = cells[:-1]
+            sampled = cells if extra else cells[:-1]
         else:
             edges = _axis_edges(spec, axis)
             centers = _center_nodes(edges, 0)
             slopes = np.diff(cells, axis=0) / np.diff(centers)[:, None]
-            sampled = np.zeros_like(cells)
-            sampled[1:] = cells[:-1] + slopes * (edges[1:-1] - centers[:-1])[:, None]
+            sampled = np.zeros(
+                (len(cells) + extra, *cells.shape[1:]), dtype=cells.dtype
+            )
+            sampled[1 : len(cells)] = (
+                cells[:-1] + slopes * (edges[1:-1] - centers[:-1])[:, None]
+            )
         values = np.moveaxis(sampled, 0, dimension)
     return values

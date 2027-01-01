@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from functools import partial
+from functools import lru_cache, partial
+from math import prod
 from typing import Any, cast
 
 import numpy as np
@@ -404,6 +405,7 @@ def validate_x_mode_refinement(
     maximum_energy_change=4.0,
     maximum_energy_imbalance=4.0,
     maximum_maxwell_residual=5e-3,
+    exterior_curl_h=None,
 ):
     """Validate that a refined x-normal profile remains the same physical mode.
 
@@ -472,9 +474,16 @@ def validate_x_mode_refinement(
     diagnostics["faraday_residual"] = _relative_pair_residual(
         curl_e @ electric, -1j * _MU0 * omega_d * mu * magnetic
     )
-    diagnostics["ampere_residual"] = _relative_pair_residual(
-        curl_h @ magnetic, 1j * _EPS0 * omega_d * eps * electric
-    )
+    ampere = curl_h @ magnetic
+    current = 1j * _EPS0 * omega_d * eps * electric
+    if exterior_curl_h is not None:
+        ampere += exterior_curl_h
+        # The continued branch is solved at fixed frequency. Measure its
+        # Rayleigh quotient on the same staggered support as the curl check.
+        denominator = np.vdot(electric, current)
+        quotient = (np.vdot(electric, ampere) / denominator).real if denominator else 0
+        diagnostics["frequency_ratio"] = float(np.sqrt(max(0.0, quotient)))
+    diagnostics["ampere_residual"] = _relative_pair_residual(ampere, current)
 
     rejection_reasons = []
     if minimum_electric_overlap is not None and diagnostics["electric_overlap"] < float(
@@ -491,9 +500,9 @@ def validate_x_mode_refinement(
         rejection_reasons.append("electric/magnetic energy imbalance")
     if not np.isfinite(candidate_power) or candidate_power <= np.finfo(float).tiny:
         rejection_reasons.append("non-forward signed power")
-    if diagnostics["faraday_residual"] > float(maximum_maxwell_residual):
+    if not diagnostics["faraday_residual"] <= float(maximum_maxwell_residual):
         rejection_reasons.append("Faraday residual")
-    if diagnostics["ampere_residual"] > float(maximum_maxwell_residual):
+    if not diagnostics["ampere_residual"] <= float(maximum_maxwell_residual):
         rejection_reasons.append("Ampere residual")
     diagnostics["accepted"] = not rejection_reasons
     diagnostics["rejection_reason"] = ", ".join(rejection_reasons)
@@ -509,12 +518,25 @@ def _yee_curl_operators(
     transverse_cell_widths=None,
     transverse_metrics=None,
 ):
-    nz, ny = profiles["Ex"].shape
-    # Each forward/backward pair shares the same signed incidence matrix.
-    metrics = transverse_metrics if transverse_metrics is not None else (None, None)
-    widths = transverse_cell_widths if transverse_metrics is None else None
-    if widths is None:
-        widths = (None, None)
+    # Geometry is independent of beta, material, field values and frequency.
+    # Cache only the four sparse stencils for small and medium port planes.
+    shapes = tuple(profiles[name].shape for name in _FIELD_COMPONENTS)
+    widths: tuple = (None, None)
+    metrics: tuple = (None, None)
+    if transverse_metrics is not None:
+        metrics = tuple(tuple(tuple(v) for v in pair) for pair in transverse_metrics)
+    elif transverse_cell_widths is not None:
+        widths = tuple(tuple(np.ravel(v)) for v in transverse_cell_widths)
+    build = _cached_curls if profiles["Ex"].size <= 16384 else _assemble_curls
+    ce, ch, be, bh = build(sparse, shapes, resolution, widths, metrics)
+    if delta:
+        return ce + delta * be, ch + delta * bh, be, bh
+    return ce, ch, be, bh
+
+
+def _assemble_curls(sparse, shapes, resolution, widths, metrics):
+    shape = dict(zip(_FIELD_COMPONENTS, shapes, strict=True))
+    nz, ny = shape["Ex"]
     (dz, bz), (dy, by) = (
         _transverse_differences(sparse, count, resolution, cells, distances)
         for count, cells, distances in zip((nz, ny), widths, metrics, strict=True)
@@ -525,12 +547,12 @@ def _yee_curl_operators(
     def family(names, targets, z, y):
         # The x component supplies both tangential sizes. The other family
         # interchanges node and cell counts, and uses the dual differences.
-        src, dst = profiles[names[0]], profiles[targets[0]]
-        iz, iy = map(sparse.eye, src.shape)
-        oz, oy = map(sparse.eye, dst.shape)
-        longitudinal = sparse.csc_matrix((dst.size, src.size))
-        y_step = sparse.eye(profiles[names[1]].size)
-        z_step = sparse.eye(profiles[names[2]].size)
+        src, dst = shape[names[0]], shape[targets[0]]
+        iz, iy = map(sparse.eye, src)
+        oz, oy = map(sparse.eye, dst)
+        longitudinal = sparse.csc_matrix((prod(dst), prod(src)))
+        y_step = sparse.eye(prod(shape[names[1]]))
+        z_step = sparse.eye(prod(shape[names[2]]))
         beta = sparse.bmat(
             [[longitudinal, None, None], [None, None, -z_step], [None, y_step, None]],
             format="csc",
@@ -538,8 +560,8 @@ def _yee_curl_operators(
         curl = sparse.bmat(
             [
                 [None, -kron(z, oy), kron(oz, y)],
-                [kron(z, iy), None, -delta * z_step],
-                [-kron(iz, y), delta * y_step, None],
+                [kron(z, iy), None, None],
+                [-kron(iz, y), None, None],
             ],
             format="csc",
         )
@@ -548,6 +570,9 @@ def _yee_curl_operators(
     ce, be = family(_E_COMPONENTS, _H_COMPONENTS, dz, dy)
     ch, bh = family(_H_COMPONENTS, _E_COMPONENTS, bz, by)
     return ce, ch, be, bh
+
+
+_cached_curls = lru_cache(maxsize=2)(_assemble_curls)
 
 
 def _component_material_vectors(profiles, indices, permittivity, permeability):

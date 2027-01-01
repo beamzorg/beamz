@@ -49,6 +49,7 @@ from .specs import (
     PlaneWaveSource,
 )
 from .time import (
+    GaussianPulse,
     analytic_subband_waveforms,
     band_taper_weights,
     interpolate_time_signal,
@@ -536,6 +537,7 @@ def _lower_mode_source(
         dt=ctx.dt,
         profile_frequencies=frequencies,
         taper=taper,
+        finite_pulse=isinstance(source.source_time, GaussianPulse),
     )
     entries = []
     single_mode = replace(source.mode_spec, num_freqs=1)

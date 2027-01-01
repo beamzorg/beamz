@@ -28,12 +28,15 @@ from ._plan import _choose, _effective_budget, _layered_candidate, _Plan
 from ._prepare import (
     _CHUNK_STEPS,
     _affine_gathers,
+    _affine_window_bytes,
     _capture,
     _compile,
+    _dft_compensation_bytes,
     _diagnostic_inputs,
     _history_view,
     _initial_state,
     _recorder_channels,
+    _share_monitor_samples,
     _spectral,
 )
 
@@ -236,11 +239,14 @@ class _Session:
             if compact_monitors and getattr(module, "compiled_compact_dft_components", False):
                 self.program = self._pack_monitor_components(self.program)
                 self._compact_monitors = any(m.dft_packed_components is not None for m in self.program.monitors)
+            acquisition = self.program
+            if self._compact_monitors:
+                self.program, acquisition = _share_monitor_samples(self.program, simulation.monitors)
             self.initial = _initial_state(simulation, self.program)
             depth = 4 if getattr(module, "compiled_temporal_tensor", False) and self.program.coefficients.e_inverse_offdiagonal.size else 16
             force_chunk = requested == "temporal" and getattr(module, "compiled_temporal_recorders", False)
             self.packet, effects, effects_bytes, self._chunk_steps = _capture(
-                module, self.program, self.initial, prepared_steps,
+                module, acquisition, self.initial, prepared_steps,
                 minimum_recorder_chunk=depth if force_chunk else 1,
             )
             tensor, scatters, recorders = effects
@@ -282,6 +288,33 @@ class _Session:
                     native_attributes["affine_dft"] = 1
                     requested = "ordinary"
                 self.plan = _choose(arguments, module, device, requested=requested, **options)
+            self._dft_window_bytes = 0
+            if self._affine:
+                self._dft_window_bytes = _affine_window_bytes(
+                    module,
+                    acquisition,
+                    self.plan,
+                    min(self._chunk_steps, simulation.num_steps),
+                )
+                if self._dft_window_bytes:
+                    native_attributes["affine_dft_window_bytes"] = (
+                        self._dft_window_bytes
+                    )
+                    self.plan = replace(
+                        self.plan,
+                        payload_bytes=self.plan.payload_bytes + self._dft_window_bytes,
+                    )
+            # Only run() permits private monitor storage. Public advance()
+            # states must carry every bit needed for arbitrary checkpoint splits.
+            correction = _dft_compensation_bytes(
+                module, acquisition, self.plan, simulation.num_steps,
+                self.packet._buffer("dft_vec_re").nbytes,
+            )
+            self._dft_compensation_bytes = correction if compact_monitors else 0
+            self._deferred_compensation = bool(correction and not compact_monitors)
+            if self._dft_compensation_bytes:
+                native_attributes["dft_compensation_bytes"] = correction
+                self.plan = replace(self.plan, payload_bytes=self.plan.payload_bytes + correction)
             if self.plan.ordinary_general and not getattr(module,"compiled_general_ordinary",False):
                 raise _Unsupported("Installed component lacks general native ordinary execution: " + self.plan.reason)
             if self.plan.payload_bytes + self.plan.reserve_bytes > int(device["free_memory_bytes"]):
@@ -458,22 +491,29 @@ class _Session:
     def _configure_monitor_checks(self, names):
         if not hasattr(self.native, "_configure_monitor_diagnostics"):
             return -1
-        ranges = []
+        # A shared component contributes the same residual to the maximum
+        # once or several times. A subset reader must not select extra fields.
+        ranges = set()
         for spec in self.program.monitors:
             if spec.name not in names:
                 continue
             width = spec.freq_count * spec.dft_point_count
-            slots = (
-                range(len(spec.dft_packed_components)) if spec.dft_packed_components is not None
-                else np.flatnonzero(np.asarray(spec.dft_component_mask) > 0)
-            )
-            ranges.extend(
-                (spec.dft_value_offset + slot * width, spec.freq_count, spec.dft_point_count)
-                for slot in slots
+            components = spec.dft_packed_components or range(6)
+            mask = np.asarray(spec.dft_component_mask)
+            ranges.update(
+                (
+                    spec.dft_value_offset + slot * width,
+                    spec.freq_count,
+                    spec.dft_point_count,
+                )
+                for slot, component in enumerate(components)
+                if mask[component] > 0
             )
         outputs = self.packet._layout.outputs
         return self.native._configure_monitor_diagnostics(
-            outputs["dft_vec_re"], outputs["dft_vec_im"], sorted(ranges),
+            outputs["dft_vec_re"],
+            outputs["dft_vec_im"],
+            sorted(ranges),
             min(256 << 20, self.plan._available),
         )
 
@@ -506,6 +546,8 @@ class _Session:
             "monitor_cone": self._monitor_cone,
             "dft_storage": "compact" if self._compact_monitors else "dense",
             "dft_accumulator_bytes": sum(self.packet._buffer(name).nbytes for name in _DFT),
+            "dft_window_bytes": self._dft_window_bytes,
+            "dft_compensation_bytes": self._dft_compensation_bytes,
             "dft_gather_bytes": sum(value.nbytes for value in gathers),
             "dft_gather_layout": "affine" if self._affine else gather_layout,
             "source_waveform_bytes": sum({id(wave): wave.nbytes for wave in waves}.values()),
@@ -714,7 +756,9 @@ def _dispatch(simulation: Any = "", *, backend="auto", schedule="auto", sharding
     diagnostics = termination is not None
 
     def needs_full_state(owner):
-        return segment is not None and (owner._compact_monitors or owner._observations_only)
+        return segment is not None and (
+            owner._compact_monitors or owner._observations_only or owner._dft_compensation_bytes
+        )
 
     def schedule_for(owner):
         if short and (owner is None or owner.key != (requested, cuda, uuid) or needs_full_state(owner)):
@@ -726,6 +770,7 @@ def _dispatch(simulation: Any = "", *, backend="auto", schedule="auto", sharding
             owner.key == (schedule_for(owner), cuda, uuid)
             and (not diagnostics or owner.has_diagnostics)
             and not needs_full_state(owner)
+            and (segment is not None or not getattr(owner, "_deferred_compensation", False))
         )
 
     def prepare(previous):

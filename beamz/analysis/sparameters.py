@@ -1,5 +1,9 @@
+import gc
+import os
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
+from multiprocessing import current_process
 from pathlib import Path
 from types import MappingProxyType
 
@@ -13,6 +17,7 @@ from beamz.analysis.modal_projection.diagnostics import (
     _modal_projection_reconstruction_residual,
 )
 from beamz.devices._immutable import immutable_snapshot, readonly_array
+from beamz.devices.modes.discrete import _solve_beamz_mode
 from beamz.devices.ports import Port
 
 
@@ -175,13 +180,15 @@ def _sample_monitor_component_dft(data, monitor, component, frequencies):
     return freq_dst, sampled
 
 
-def _projection_group(data, ports, frequency, cache):
+def _projection_group(data, ports, frequency, cache, *, local_basis=False):
     """Resolve one ordered port basis on its monitor's physical sample plane."""
     monitor = data.monitor_geometry
-    return [
-        _mp._build_port_projection(data, port, monitor, frequency, cache)
-        for port in ports
-    ]
+    # Sweep bins are used once. Share the eigensolve across the mode indices
+    # without serializing every result into two process-wide caches.
+    build = _mp._build_port_projection
+    if local_basis:
+        build = partial(build, solver=partial(_solve_beamz_mode, basis_cache={}))
+    return [build(data, port, monitor, frequency, cache) for port in ports]
 
 
 def _projection_frame(projection, frequency, sample):
@@ -247,6 +254,129 @@ def _project_waves(raw, projections, is_3d):
     }
 
 
+def _fit_frequency(projections, frequency, samples, idx, is_3d):
+    """Return small numeric results only, releasing the basis for this bin."""
+    raw = _projection_frame(projections[0], frequency, lambda name: samples[name][idx])
+    pairs, diagnostics = _project_waves(raw, projections, is_3d)
+    return [
+        (
+            coeff[:2],
+            proj.get("normal_power_response"),
+            float(proj.get("mode_neff", np.nan)),
+        )
+        for proj, coeff in zip(projections, pairs, strict=True)
+    ], diagnostics
+
+
+def _fit_band(data, group, freqs, samples, section=slice(None)):
+    """Solve every requested eigenproblem, keeping coupled modes together."""
+    fits = []
+    for i in range(*section.indices(len(freqs))):
+        freq = freqs[i]
+        fits.append(
+            _fit_frequency(
+                _projection_group(data, group, float(freq), {}, local_basis=True),
+                freq,
+                samples,
+                i,
+                True,
+            )
+        )
+        # ARPACK callbacks can form cycles that retain entire sparse LU
+        # factors. Reclaim them between bins in the dedicated workers.
+        gc.collect(1)
+    return fits
+
+
+def _projection_workers(data, count, points, modes):
+    """Bound worker copies of the local material support and sparse factors."""
+    requested = os.environ.get("BEAMZ_MODE_WORKERS")
+    # Amortize interpreter startup over at least two bins per worker. The
+    # eigenproblem size depends on both aperture and number of guided modes.
+    if requested is None:
+        work = count * points * modes
+        if count < 8 or work < 64 * 1024:
+            return 1
+        limit = min(8, (count - 1) // 2, work // (16 * 1024))
+    else:
+        if not requested.isdecimal() or int(requested) < 1:
+            raise ValueError("BEAMZ_MODE_WORKERS must be a positive integer")
+        limit = int(requested)
+    if limit == 1 or count <= 2 or current_process().daemon:
+        return 1
+    region = data.materials
+    if not data.is_3d or region is None or region.dispersion_folding is not None:
+        return 1
+    if region.permittivity.shape == region.full_shape or points > 16 * 1024:
+        return 1
+    arrays = [region.permittivity, region.permeability]
+    for tensors in (
+        region.yee_materials,
+        region.yee_tensors,
+        region.material_tensors,
+        region.magnetic_tensors,
+    ):
+        arrays.extend(tensors.values())
+    if sum(a.nbytes for a in arrays) > 16 * 1024**2:
+        return 1
+
+    from joblib import cpu_count
+    from joblib.parallel import get_active_backend
+
+    if getattr(get_active_backend()[0], "nesting_level", 0):
+        return 1
+    return min(limit, cpu_count(only_physical_cores=True), count - 1)
+
+
+def _parallel_fits(data, group, freqs, samples, workers):
+    from ._projection_pool import project_blocks
+
+    # Send the local material support and the current frequency block. A
+    # detached result can also contain full-domain materials and a long clock.
+    coordinates = replace(
+        data.coordinates,
+        fields=replace(data.coordinates.fields, materials=None),
+        time=data.coordinates.time[:1],
+    )
+    local = replace(data, coordinates=coordinates, fields={})
+    blocks = project_blocks(_fit_band, local, group, freqs, samples, workers)
+    for results in blocks:
+        yield from results
+
+
+def _group_fits(data, group, freqs, single_freq, spectra, cache):
+    # The first basis fixes the measurement plane for the entire sweep.
+    per_bin = single_freq is None and data.is_3d
+    projections = _projection_group(
+        data,
+        group,
+        float(freqs[0]) if single_freq is None else single_freq,
+        {} if per_bin else cache,
+    )
+    samples = _projection_samples(data, projections[0], freqs, spectra)
+    yield _fit_frequency(projections, freqs[0], samples, 0, data.is_3d)
+    workers = (
+        _projection_workers(
+            data, len(freqs), next(iter(samples.values())).shape[1], len(group)
+        )
+        if per_bin
+        else 1
+    )
+    if workers > 1:
+        yield from _parallel_fits(data, group, freqs, samples, workers)
+        return
+    for idx, frequency in enumerate(freqs[1:], 1):
+        if single_freq is None:
+            projections = _projection_group(
+                data,
+                group,
+                float(frequency),
+                {} if per_bin else cache,
+                local_basis=per_bin and len(freqs) > 32,
+            )
+        yield _fit_frequency(projections, frequency, samples, idx, data.is_3d)
+
+
 def _extract_port_waves_dft(
     sim,
     ports,
@@ -309,26 +439,16 @@ def _extract_port_waves_dft(
         group.sort(key=lambda port: (port.mode_index, port.name))
         data = inputs[group[0].monitor_name]
         spectra = dft_cache.setdefault(group[0].monitor_name, {})
-        sampled = {}
-        for idx, frequency in enumerate(freqs):
-            cache = {} if context.is_3d and per_frequency else projection_cache
-            mode_freq = float(frequency) if single_freq is None else single_freq
-            projections = _projection_group(data, group, mode_freq, cache)
-            first = projections[0]
-            if not sampled:
-                sampled = _projection_samples(data, first, freqs, spectra)
-            raw = _projection_frame(
-                first, frequency, lambda name, rows=sampled, idx=idx: rows[name][idx]
-            )
-            pairs, diagnostics = _project_waves(raw, projections, context.is_3d)
-            for spec, proj, coeff in zip(group, projections, pairs, strict=True):
+        fits = _group_fits(data, group, freqs, single_freq, spectra, projection_cache)
+        for idx, (modes, diagnostics) in enumerate(fits):
+            for spec, (coeff, response, neff) in zip(group, modes, strict=True):
                 values = waves[spec.name]
-                values["a_plus"][idx], values["a_minus"][idx] = coeff[:2]
-                if "normal_power_response" in proj:
-                    values["response_plus"][idx], values["response_minus"][idx] = proj[
-                        "normal_power_response"
-                    ]
-                values["mode_neff"][idx] = float(proj.get("mode_neff", np.nan))
+                values["a_plus"][idx], values["a_minus"][idx] = coeff
+                if response is not None:
+                    values["response_plus"][idx], values["response_minus"][idx] = (
+                        response
+                    )
+                values["mode_neff"][idx] = neff
                 for name, value in diagnostics.items():
                     values[name][idx] = value
     if return_power:

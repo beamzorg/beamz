@@ -67,6 +67,32 @@ both native and interoperability routes. JAX execution remains available
 explicitly. `compile()` is optional and intended for advanced inspection or
 prewarming.
 
+Private native CUDA runs can share DFT storage across coincident monitors when
+the requested fields use identical Yee interpolation, frequencies, clocks and
+normalization. Each result keeps its own component selection. For wide spectra
+on rectilinear grids, an ordinary run can stage several samples before updating
+the accumulators in time order. The plan reports this scratch allocation in
+`dft_window_bytes`. Capacity mode uses the direct update.
+
+Long, narrow-band acquisitions can lose weak samples to FP32 rounding when
+the accumulated signal is large. Native single-GPU `run()` keeps a separate
+roundoff correction for each real and imaginary sum across steps and chunks.
+The plan reports the allocation as `dft_compensation_bytes`. It applies when
+there are fewer than eight frequency bins per monitor and at least one monitor
+has 1,024 or more scheduled samples. It requires space within both the memory
+budget and 1/32 of the payload. Capacity mode, sharded runs and public
+`advance()` checkpoints keep the original accumulator layout. Their results
+may differ from a compensated acquisition at the level of summation roundoff.
+
+On uniform, lossless, nonmagnetic grids with at most 256 distinct permittivities,
+native CUDA can round the electric and magnetic update coefficients together.
+Setup checks the nearest FP32 magnetic coefficient and its two neighbors,
+including the rounded inverse grid spacing in the propagation error. A change
+must reduce the worst coefficient-product error without increasing it for any
+material. The relative impedance error must stay within twice FP32 machine
+epsilon. The choice is global across shards and adds no per-cell storage or
+work to the update loop.
+
 Pass `AutoTermination` to `run(termination=...)` when the configured time grid
 should be a maximum rather than a mandatory duration. Execution reuses a fixed
 chunk program, waits for all sources to become inactive, and then requires the
@@ -90,6 +116,11 @@ stop returns the actual acquired prefix. Inspect `results.cuda_plan` to verify
 the selected binding, schedule, and monitor convergence location. A broadband
 `ModeSource` can use `band_taper=(start, end)` to give the emitted subbands a
 smooth, finite tail. Validate that the chosen end time preserves the spectrum.
+For multi-profile Gaussian pulses the compiler zero-pads the waveform before
+frequency partitioning and smoothly continues the interpolation weights outside
+the sampled band. This suppresses periodic wraparound without changing the
+stopping thresholds. The compiler still calibrates each solved frequency after
+applying any requested taper.
 
 ## Ownership
 

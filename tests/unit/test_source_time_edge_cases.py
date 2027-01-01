@@ -120,6 +120,33 @@ def test_analytic_subbands_preserve_shape_and_reconstruct_waveform():
     np.testing.assert_allclose(subbands.sum(axis=0), waveform, rtol=1e-10, atol=1e-10)
 
 
+@pytest.mark.parametrize("length", [4095, 4096])
+def test_finite_subbands_do_not_reinject_a_pulse_at_the_opposite_end(length):
+    dt = 1 / 256
+    time = np.arange(length) * dt
+    frequencies = np.array([43.0, 45.0, 48.0, 51.0, 53.0])
+    for center in (1.0, time[-1] - 1.0):
+        pulse = np.exp(-0.5 * ((time - center) / 0.04) ** 2 + 2j * np.pi * 48 * time)
+        nodes, bands = analytic_subband_waveforms(
+            pulse, dt=dt, profile_frequencies=frequencies, finite_pulse=True
+        )
+        quiet = np.abs(time - center) > 14
+        assert np.max(np.abs(bands[:, quiet])) < 1e-6 * np.max(np.abs(bands))
+        np.testing.assert_allclose(bands.sum(axis=0), pulse, atol=1e-12)
+        phase = np.exp(-2j * np.pi * nodes[:, None] * time)
+        response = (phase @ bands.T) / (phase @ pulse)[:, None]
+        np.testing.assert_allclose(response, np.eye(nodes.size), atol=1e-12)
+
+
+def test_smooth_extension_preserves_in_band_interpolation():
+    nodes = np.array([3.0, 4.0, 7.0])
+    frequencies = np.linspace(3.0, 7.0, 101)
+    np.testing.assert_array_equal(
+        partition_weights_by_frequency(frequencies, nodes, smooth_edges=True),
+        partition_weights_by_frequency(frequencies, nodes),
+    )
+
+
 def test_broadband_taper_recalibrates_profile_nodes_and_ends_exactly():
     dt = 1 / 256
     time = np.arange(2048) * dt

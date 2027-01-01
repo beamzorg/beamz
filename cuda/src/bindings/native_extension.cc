@@ -442,6 +442,7 @@ struct PreparedPacket {
   std::vector<BeamzBuffer> inputs;
   std::vector<int> state, aliases;
   size_t bytes[Plan + 1]{};
+  BeamzDftWindow window{};
 
   // Validate the host row table once before using it for ownership or device gathers.
   void BindPackedDftGather(bool affine) {
@@ -480,7 +481,14 @@ struct PreparedPacket {
         }
         end += int64_t(slots) * points * freqs;
         if (!slots || end > INT_MAX) throw std::invalid_argument("invalid affine DFT capacity");
-        blocks += slots * ((points - 1LL) / kAffineDftThreads + 1) * ((freqs - 1LL) / kAffineDftBatch + 1);
+        const int point_blocks = slots * ((points - 1) / kAffineDftThreads + 1);
+        const int row_blocks = point_blocks * ((freqs - 1) / kAffineDftBatch + 1);
+        blocks += row_blocks;
+        window.gather_blocks += point_blocks;
+        if (freqs > kAffineDftBatch) {
+          window.stride += slots * points;
+          window.reduce_blocks += row_blocks;
+        }
       }
       if (end != inputs[monitor + kMonitorDftReInput].dims[0])
         throw std::invalid_argument("affine DFT accumulator size differs");
@@ -1342,6 +1350,30 @@ class NativeSession {
     outputs_.reserve(packet_.aliases.size());
     for (int index : packet_.aliases) outputs_.push_back(packet_.inputs[index]);
     launch_.Bind(packet_.attributes, packet_.inputs.data(), outputs_.data());
+    const int correction_bytes = AttributeInt(attributes, "dft_compensation_bytes", 0);
+    if (correction_bytes) {
+      auto& monitors = launch_.monitors;
+      if (correction_bytes < 0 || !launch_.program.monitors ||
+          monitors.frequencies.dims[1] >= beamz::cuda::temporal::kDftFrequencyBatch ||
+          monitors.dft_re.dims[0] != monitors.dft_im.dims[0] ||
+          correction_bytes != 8LL * monitors.dft_re.dims[0])
+        throw std::invalid_argument("invalid DFT compensation size");
+      monitors.compensation = allocations_.Allocate<float>(correction_bytes / sizeof(float));
+      ClearDftCompensation();
+      resident_bytes_ += correction_bytes;
+    }
+    const int window_bytes = AttributeInt(attributes, "affine_dft_window_bytes", 0);
+    if (window_bytes) {
+      auto& monitors = launch_.monitors;
+      const auto& window = packet_.window;
+      const int64_t phases = monitors.monitor_count * monitors.frequencies.dims[1];
+      if (!window.stride || phases <= 0 || phases > INT_MAX / (3 * kAffineDftDepth) ||
+          window_bytes != 4LL * kAffineDftDepth * (window.stride + 3 * phases))
+        throw std::invalid_argument("invalid affine DFT window size");
+      monitors.window = window;
+      monitors.window.data = allocations_.Allocate<float>(window_bytes / sizeof(float));
+      resident_bytes_ += window_bytes;
+    }
     UpdateClocks(0);
     stream_.Finish("finish native preparation");
 #if BEAMZ_CUDA_NATIVE_MOVING
@@ -1637,6 +1669,7 @@ class NativeSession {
     nb::gil_scoped_release release;
     last_nsteps_ = 0;
     packed_restored_ = true;
+    ClearDftCompensation();
     for (size_t leaf = 0; leaf < checkpoint.size(); ++leaf)
       RestoreBuffer(packet_.state[leaf], &checkpoint[leaf]);
     stream_.Upload(packet_.inputs[clock].data, origin, "restore observation origin");
@@ -3408,7 +3441,16 @@ class NativeSession {
                        cudaMemcpyHostToDevice, stream_.value, checkpoint != nullptr);
   }
 
+  void ClearDftCompensation() {
+    const auto& monitors = launch_.monitors;
+    if (monitors.compensation)
+      Check(cudaMemsetAsync(monitors.compensation, 0,
+                            2 * sizeof(float) * monitors.dft_re.dims[0], stream_.value),
+            "clear DFT compensation");
+  }
+
   void RestoreInitial() {
+    ClearDftCompensation();
     packed_restored_ = false;
     last_nsteps_ = 0;
     step_ = initial_step_;
@@ -3725,6 +3767,9 @@ void RegisterNativeCuda(nb::module_& module) {
   module.def("layered_savings", &LayeredSavings);
   module.attr("__version__") = kComponentVersion;
   module.attr("__abi_version__") = kAbiVersion;
+  module.attr("compiled_split_dft_clock") = true;
+  module.attr("compiled_dft_compensation_limit") = beamz::cuda::temporal::kDftFrequencyBatch;
+  module.attr("compiled_affine_dft_window") = nb::make_tuple(kAffineDftBatch, kAffineDftDepth);
   for (const char* capability : {
       "compiled_tensor_diagnostics", "compiled_general_ordinary", "compiled_immutable_aliases", "compiled_shared_material_headers",
       "compiled_compact_temporal_indices", "compiled_clamped_source_tails", "compiled_compact_dft_components",

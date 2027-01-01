@@ -97,6 +97,7 @@ def _build_discrete_port_projection_3d(
     direction_sign,
     analysis_coords0,
     analysis_coords1,
+    solver=None,
 ):
     if not isinstance(monitor, ModeMonitor):
         raise TypeError("3D modal projection requires a canonical ModeMonitor.")
@@ -161,7 +162,7 @@ def _build_discrete_port_projection_3d(
         num_modes=num_modes,
         snapped_region=snapped_region,
         material_origin_zyx=materials.origin,
-        solver=solve_beamz_mode,
+        solver=solve_beamz_mode if solver is None else solver,
         grid=metric_grid,
     )
     proj_components = tuple(parts.get("projection_components_3d", ()))
@@ -233,6 +234,11 @@ def _build_discrete_port_projection_3d(
         "mode_components": plus,
         "mode_components_bwd": minus,
         "normal_power_response": (response_plus, response_minus),
+        "edge_weight": colocation._edge_weight(
+            discrete_mode, (analysis_coords0, analysis_coords1), sim.resolution
+        )
+        if metric_grid is None
+        else None,
         "overlap_matrix": overlap_matrix,
         "axis": axis,
         "direction_sign": float(direction_sign),
@@ -347,7 +353,7 @@ def _build_port_projection_2d(sim, *, spec, monitor, frequency, parts):
     return projection
 
 
-def _build_port_projection(sim, spec, monitor, frequency, cache):
+def _build_port_projection(sim, spec, monitor, frequency, cache, *, solver=None):
     key = (
         spec.name,
         monitor.name,
@@ -372,6 +378,7 @@ def _build_port_projection(sim, spec, monitor, frequency, cache):
             direction_sign=1.0,
             analysis_coords0=coords[0],
             analysis_coords1=coords[1],
+            solver=solver,
         )
     else:
         projection = _build_port_projection_2d(sim, **inputs)
@@ -433,10 +440,17 @@ def _coupled_system(projections):
             rows[:, span.start : span.start + count] = (
                 weights * basis[partner][:count].T.conj()
             )
-    system = rows @ basis
+    # Keep reported power on the monitor's original flux quadrature. The
+    # correction changes the test rows and their Gram matrix together.
+    power = system = rows @ basis
+    edge_weights = [p.get("edge_weight") for p in projections]
+    if None not in edge_weights:
+        shape = (len(first["analysis_coords0"]), len(first["analysis_coords1"]))
+        colocation._correct_midpoint_rows(rows, spans, axis, shape, edge_weights)
+        system = rows @ basis
     if not np.isfinite(system).all():
         raise ValueError("Invalid 3D modal overlap system.")
-    return system, rows, basis, spans
+    return system, rows, basis, spans, power
 
 
 def _solve_overlap(system: np.ndarray, rhs: np.ndarray, condition: float) -> np.ndarray:
@@ -451,7 +465,7 @@ def _modal_coefficient_rows_3d(projections):
     Rows multiply concatenated, colocated tangential E/H samples. Keeping this
     reduction explicit lets optimization differentiate the same modal measurement.
     """
-    system, rows, _, _ = _coupled_system(projections)
+    system, rows, _, _, _ = _coupled_system(projections)
     return _solve_overlap(system, rows, float(np.linalg.cond(system)))
 
 
@@ -460,7 +474,7 @@ def _project_modal_coefficients_3d_group(field_components, projections):
     projections = tuple(projections)
     if not projections:
         return [], np.nan, np.nan, {}
-    system, rows, basis, spans = _coupled_system(projections)
+    system, rows, basis, spans, power = _coupled_system(projections)
     field = np.concatenate(
         [np.ravel(field_components[name]) for name in spans], dtype=np.complex128
     )
@@ -477,6 +491,6 @@ def _project_modal_coefficients_3d_group(field_components, projections):
             (name, span.start, span.stop) for name, span in spans.items()
         ],
     )
-    diagnostics["projected_signed_power"] = float(np.vdot(coeff, system @ coeff).real)
+    diagnostics["projected_signed_power"] = float(np.vdot(coeff, power @ coeff).real)
     pairs = list(zip(coeff[::2], coeff[1::2], strict=True))
     return pairs, diagnostics["residual"], condition, diagnostics
