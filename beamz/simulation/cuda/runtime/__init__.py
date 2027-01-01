@@ -214,7 +214,7 @@ def _phase_with_vjp(arguments, result_values, attributes):
 
 def _dft_phase_steps(packed_monitors, steps):
     # Limit the three workspaces to 3 MiB in total and fit CUDA grid.z.
-    monitors, frequencies = packed_monitors[abi.MONITOR_FREQUENCIES_INPUT].shape
+    monitors, frequencies = packed_monitors[abi.MONITOR_FREQUENCIES_INPUT].shape[:2]
     return steps if steps <= 65535 and steps * monitors * frequencies <= 262144 else 1
 
 
@@ -884,7 +884,7 @@ def _host_monitor_gathers(monitors, max_points, neighbors, *, ragged):
     return indices, weights
 
 
-def pack_dft_monitors(monitors, *, host=False, ragged=False):
+def pack_dft_monitors(monitors, *, host=False, ragged=False, phase_dt=None):
     """Pack DFT gather plans with offsets into ragged accumulator arenas."""
     if not monitors:
         raise ValueError("CUDA DFT graph requires at least one monitor")
@@ -931,6 +931,13 @@ def pack_dft_monitors(monitors, *, host=False, ragged=False):
         counts.append((*timing, offset, m.dft_weight_offset))
         codes.append((m.dft_window_code, m.dft_normalization_code))
         windows.append((m.dft_t_start, m.dft_t_end, m.dft_length_unit))
+    if host and phase_dt is not None:
+        # Native packets carry FP32 buffers. Encode the original frequency
+        # and cycles per tick as high/low pairs before rounding either input.
+        hz = np.asarray(frequencies, np.float64)
+        clock = np.stack((hz, hz * phase_dt), axis=-1)
+        high = clock.astype(np.float32)
+        frequencies = np.concatenate((high, clock - high), axis=-1)
     return (
         indices,
         weights,
@@ -983,7 +990,7 @@ def _add_monitors(
         dft = tuple(getattr(state, name) for name in _DFT)
         if not adjoint and any(value.dtype != jnp.float32 for value in dft):
             raise ValueError("CUDA program graph requires float32 DFT accumulators")
-    count, frequencies = packed[abi.MONITOR_FREQUENCIES_INPUT].shape
+    count, frequencies = packed[abi.MONITOR_FREQUENCIES_INPUT].shape[:2]
     shape = ((count if adjoint else max(1, count)) * phase_steps, frequencies)
     launch.arguments.extend(packed)
     if adjoint:

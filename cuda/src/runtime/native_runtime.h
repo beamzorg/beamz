@@ -90,6 +90,7 @@ int BeamzLaunchTracedProgramEffects(void*, const BeamzProgramLaunch&,
 inline constexpr int kAffineDftColumns = 12;
 inline constexpr int kAffineDftThreads = 128;
 inline constexpr int kAffineDftBatch = 8;
+inline constexpr int kAffineDftDepth = 8;
 int BeamzEnqueueProgramStepAtWithEffects(void*, const BeamzProgramLaunch&, int,
                                         const BeamzNativeStepEffects&);
 bool BeamzEnqueueTracedReplayStep(void*, const BeamzProgramLaunch&, int step,

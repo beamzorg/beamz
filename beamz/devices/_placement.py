@@ -178,8 +178,11 @@ def _interval(lower, upper, step, count, min_cells, edges=None):
         eps = 1e-12 * max(abs(lo), abs(hi), abs(step), 1.0)
         start, stop = math.floor((lo + eps) / step), math.ceil((hi - eps) / step)
     else:
-        start = int(np.searchsorted(edges, lo, side="right")) - 1
-        stop = int(np.searchsorted(edges, hi))
+        # Computing an edge as center +/- width/2 may differ by a few ULPs
+        # from multiplying a cell index by dl. Ignore only arithmetic noise.
+        tol = min(0.25 * step, 8 * math.ulp(max(abs(lo), abs(hi), step)))
+        start = int(np.searchsorted(edges, lo + tol, side="right")) - 1
+        stop = int(np.searchsorted(edges, hi - tol))
     start, stop = max(0, start), min(count, stop)
     need = max(1, int(min_cells))
     if stop - start < need:

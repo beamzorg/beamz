@@ -28,14 +28,14 @@ struct Parameters {
  static constexpr int material_layout = 2;
 };
 constexpr int kRows = 32;
-enum Region { Interior, Absorber, Wall };
+enum Region { Interior, ZFace, Absorber, Wall };
 template<int Layout, Region Part, bool Separate, bool Variable>
 struct Environment : trace_native::CompiledCell<Parameters, KernelFacts<Layout, false>,
-                                                 Part != Wall, Part != Interior, 7, Variable> {
+                                                 Part != Wall, Part != Interior, Part == ZFace ? 1 : 7, Variable> {
   __device__ float Finish(int field, int version, int z, int y, int x, float value) const {
     if constexpr (Separate) return value;
     return trace_native::CompiledCell<Parameters, KernelFacts<Layout, false>,
-        Part != Wall, Part != Interior, 7, Variable>::Finish(field, version, z, y, x, value);
+        Part != Wall, Part != Interior, Part == ZFace ? 1 : 7, Variable>::Finish(field, version, z, y, x, value);
   }
 };
 
@@ -92,6 +92,10 @@ __global__ __launch_bounds__(256) void OrdinaryPhase(const __grid_constant__ Par
   if (bulk) return update(std::integral_constant<Region, Interior>{});
   if constexpr (Separate) {
     const bool safe = x > 0 && x < nx - 1 && y > 0 && y < ny - 1 && z > 0 && z < nz - 1;
+    // A warp on the broad face of a slab can omit both transverse CPML
+    // histories. Mixed edge and wall warps keep the full support checks.
+    const bool face = safe && x >= wx && x < nx - wx - 1 && y >= wy && y < ny - wy - 1;
+    if (__all_sync(__activemask(), face)) return update(std::integral_constant<Region, ZFace>{});
     if (__all_sync(__activemask(), safe)) return update(std::integral_constant<Region, Absorber>{});
   }
   Environment<Layout, Wall, Separate, Variable> env{p};
@@ -175,7 +179,7 @@ inline cudaError_t EnqueueOrdinary(cudaStream_t stream,const Parameters&p,
  }
  status=effect(2);if(status!=cudaSuccess)return status;
  if(program.monitors){
-   status=BeamzEnqueueDftGroups(stream,program.h_ab,program.e_ab,*program.monitors,step);
+   status=BeamzEnqueueDftGroups(stream,program.h_ab,program.e_ab,*program.monitors,step,program.nsteps);
    if(status!=cudaSuccess)return status;
  }
  return effect(3);

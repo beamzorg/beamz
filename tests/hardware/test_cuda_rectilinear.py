@@ -17,8 +17,17 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.mark.parametrize("pml,lossy", [(0, False), (9, False), (12, False), (12, True)])
-def test_rectilinear_fields_history_and_dft(pml, lossy):
+@pytest.mark.parametrize(
+    "pml,lossy,broadband",
+    [
+        (0, False, False),
+        (9, False, False),
+        (12, False, False),
+        (12, True, False),
+        (12, False, True),
+    ],
+)
+def test_rectilinear_fields_history_and_dft(pml, lossy, broadband):
     module = _load_extension()
     if not getattr(module, "compiled_affine_dft", False):
         pytest.skip("requires native plane interpolation")
@@ -76,12 +85,32 @@ def test_rectilinear_fields_history_and_dft(pml, lossy):
             )
         ],
     )
+    if broadband:
+        if not getattr(module, "compiled_affine_dft_window", None):
+            pytest.skip("requires native broadband observation windows")
+        plane = sim.monitors[0]
+        # Two wide monitors straddling a narrow one. Test a partial frequency
+        # batch, inactive samples, and two graph lengths not divisible by eight.
+        wide = plane.updated_copy(name="wide", freqs=np.linspace(1e14, 3e14, 129))
+        sparse = wide.updated_copy(
+            name="gated",
+            fields=("Hx",),
+            interval=3,
+            window="hann",
+            t_start=3e-16,
+            t_end=2.2e-15,
+        )
+        sim = sim.updated_copy(
+            monitors=(wide, plane.updated_copy(freqs=[2e14]), sparse)
+        )
     session = _Session(sim, module, requested="ordinary", compact_monitors=True)
     try:
         assert session._observation_report()["dft_gather_layout"] == "affine"
         assert session.plan.payload_bytes == session.native.metadata()["resident_bytes"]
         assert bool(session.plan.layered_savings_bytes) == lossy
-        budget = session.plan.payload_bytes + session.plan.reserve_bytes
+        scratch = session._observation_report()["dft_window_bytes"]
+        assert bool(scratch) == broadband
+        budget = session.plan.payload_bytes + session.plan.reserve_bytes - scratch
         packet = session.packet
         # Seed the wall, interior and CPML history independently of the source.
         seed = tuple(
@@ -115,7 +144,10 @@ def test_rectilinear_fields_history_and_dft(pml, lossy):
         reference.close()
     policy = replace(_CudaOptions.from_env(), budget=budget)
     exact = _Session(sim, module, cuda=policy, compact_monitors=True)
-    exact._close()
+    try:
+        assert exact._observation_report()["dft_window_bytes"] == 0
+    finally:
+        exact._close()
     with pytest.raises(MemoryError):
         _Session(
             sim, module, cuda=replace(policy, budget=budget - 1), compact_monitors=True

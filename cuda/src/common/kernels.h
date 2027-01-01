@@ -140,6 +140,17 @@ struct DftRow {
   }
 };
 
+// Keep the low part of a long Fourier sum. Explicit round-to-nearest
+// operations preserve Kahan's subtraction under CUDA fast math. Fuse the
+// phase multiply with the previous correction to round the product just once.
+__device__ __forceinline__ void AddDftTerm(float& sum, float& error,
+                                           float sample, float phase) {
+  const float term = __fmaf_rn(sample, phase, -error);
+  const float next = __fadd_rn(sum, term);
+  error = __fsub_rn(__fsub_rn(next, sum), term);
+  sum = next;
+}
+
 // Weight ownership is independent of the component mask. Preserve each
 // frequency's original rounded accumulator rather than adding a window sum.
 template <int Batch, int FixedDepth = 0, class Sample>
@@ -171,6 +182,11 @@ __device__ __forceinline__ void AccumulateDftWindow(
       if (!isfinite(length) || length <= 0.f) return;
     }
   }
+  float2 error{};
+  if constexpr (Batch == 1) {
+    if (monitors.compensation && offset >= 0)
+      error = reinterpret_cast<const float2*>(monitors.compensation)[offset];
+  }
   float real[Batch], imag[Batch];
 #pragma unroll
   for (int lane = 0; lane < Batch; ++lane) {
@@ -190,11 +206,20 @@ __device__ __forceinline__ void AccumulateDftWindow(
 #pragma unroll
     for (int lane = 0; lane < Batch; ++lane) {
       if (first + lane >= row.frequencies) continue;
-      real[lane] += scale * value * static_cast<const float*>(monitors.phase_cos.data)[phase + lane];
-      imag[lane] += scale * value * static_cast<const float*>(monitors.phase_sin.data)[phase + lane];
+      const float c = static_cast<const float*>(monitors.phase_cos.data)[phase + lane];
+      const float s = static_cast<const float*>(monitors.phase_sin.data)[phase + lane];
+      if (Batch == 1 && monitors.compensation) {
+        AddDftTerm(real[lane], error.x, scale * value, c);
+        AddDftTerm(imag[lane], error.y, scale * value, s);
+      } else {
+        real[lane] += scale * value * c;
+        imag[lane] += scale * value * s;
+      }
     }
   }
   if (Batch == 1 && owns_weight) weights[0] = weight;
+  if (Batch == 1 && monitors.compensation && offset >= 0)
+    reinterpret_cast<float2*>(monitors.compensation)[offset] = error;
 #pragma unroll
   for (int lane = 0; lane < Batch; ++lane) {
     if (offset < 0 || first + lane >= row.frequencies) continue;
@@ -291,7 +316,7 @@ cudaError_t BeamzEnqueueDftGroups(cudaStream_t stream,
                                   const BeamzLaunch &h_launch,
                                   const BeamzLaunch &e_launch,
                                   const BeamzDftGroupLaunch &monitors,
-                                  int32_t step);
+                                  int32_t step, int32_t steps = 1);
 
 cudaError_t BeamzEnqueueBatchedDftGroups(
     cudaStream_t stream, const BeamzLaunch& h_launch, const BeamzLaunch& e_launch,

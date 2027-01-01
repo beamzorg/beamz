@@ -190,6 +190,15 @@ struct BeamzSourceGroupLaunch {
   int32_t disjoint;
 };
 
+// Private workspace for a bounded window of broadband observations.
+// Narrow monitors accumulate directly, so a large field plane needs no scratch.
+struct BeamzDftWindow {
+  float* data = nullptr;
+  int stride = 0;
+  int gather_blocks = 0;
+  int reduce_blocks = 0;
+};
+
 struct BeamzDftGroupLaunch {
   BeamzBuffer indices;
   BeamzBuffer weights;
@@ -212,6 +221,9 @@ struct BeamzDftGroupLaunch {
   BeamzBuffer current_step;
   BeamzBuffer elapsed_steps;
   int32_t monitor_count;
+  BeamzDftWindow window{};
+  // Private to a complete acquisition. Each complex bin owns two residuals.
+  float* compensation = nullptr;
 };
 
 struct BeamzDftStorage {

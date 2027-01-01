@@ -143,16 +143,6 @@ struct DftPhase {
   float window, sine, cosine;
 };
 
-// Match the JAX invocation clock without rounding a new origin at each graph
-// boundary. Source indices still use current_step; only DFT time uses this offset.
-__device__ __forceinline__ float ObservationTime(
-    float dt, const BeamzDftGroupLaunch& monitors, int step_offset) {
-  const int64_t step = static_cast<const int32_t*>(monitors.elapsed_steps.data)[0]
-                      + static_cast<int64_t>(step_offset) + 1;
-  return __fmaf_rn(static_cast<float>(step), dt,
-                  static_cast<const float*>(monitors.time.data)[0]);
-}
-
 __device__ __forceinline__ bool ValidDftCodes(
     const BeamzDftGroupLaunch& monitors, int monitor) {
   const auto* codes = static_cast<const int32_t*>(monitors.codes.data) + 2 * monitor;
@@ -170,7 +160,12 @@ __device__ __forceinline__ DftPhase PhaseAt(
       static_cast<int64_t>(
           static_cast<const int32_t *>(monitors.current_step.data)[0]) +
       step_offset;
-  const float time = ObservationTime(dt, monitors, step_offset);
+  // Keep the invocation origin across graph boundaries. Window comparisons
+  // use the same FP32 clock as JAX, even for an off-grid continuation.
+  const int64_t tick = int64_t(static_cast<const int32_t*>(monitors.elapsed_steps.data)[0]) +
+                       step_offset + 1;
+  const float origin = static_cast<const float*>(monitors.time.data)[0];
+  const float time = __fmaf_rn(float(tick), dt, origin);
   const auto *windows = static_cast<const float *>(monitors.windows.data);
   const float start = windows[3 * monitor];
   const float end = windows[3 * monitor + 1];
@@ -181,9 +176,22 @@ __device__ __forceinline__ DftPhase PhaseAt(
           fminf(fmaxf((time - start) / (end - start), 0.0f), 1.0f);
       phase.window = 0.5f * (1.0f - cosf(6.2831853071795864769f * tau));
     }
-    const float frequency_hz = static_cast<const float *>(
-        monitors.frequencies.data)[frequency_offset];
-    sincosf(6.2831853071795864769f * frequency_hz * time, &phase.sine, &phase.cosine);
+    // Reduce in cycles before the float conversion. Rounding the absolute
+    // phase to FP32 first loses significant bits late in a long acquisition.
+    const auto* frequencies = static_cast<const float*>(monitors.frequencies.data);
+    double cycles;
+    if (monitors.frequencies.rank == 3) {
+      // The host splits frequency and cycles per step into FP32 high/low
+      // pairs to keep rounding of dt and frequency from accumulating.
+      const auto* clock = frequencies + 4 * frequency_offset;
+      const double hz = double(clock[0]) + clock[2];
+      const double increment = double(clock[1]) + clock[3];
+      cycles = hz * origin + increment * tick;
+    } else {
+      cycles = frequencies[frequency_offset] * (origin + double(dt) * tick);
+    }
+    const float angle = float(6.2831853071795864769 * (cycles - nearbyint(cycles)));
+    sincosf(angle, &phase.sine, &phase.cosine);
   }
   return phase;
 }
@@ -324,8 +332,18 @@ __device__ __forceinline__ void AccumulateDftSample(
     }
     const int output = packed_offset >= 0 ? packed_offset :
         row.storage.offset + (slot * row.frequencies + frequency) * row.points + point;
-    static_cast<float*>(monitors.dft_re.data)[output] += scale * sample * phase.cosine;
-    static_cast<float*>(monitors.dft_im.data)[output] += scale * sample * phase.sine;
+    auto& re = static_cast<float*>(monitors.dft_re.data)[output];
+    auto& im = static_cast<float*>(monitors.dft_im.data)[output];
+    if (monitors.compensation) {
+      auto& saved = reinterpret_cast<float2*>(monitors.compensation)[output];
+      float2 error = saved;
+      AddDftTerm(re, error.x, scale * sample, phase.cosine);
+      AddDftTerm(im, error.y, scale * sample, phase.sine);
+      saved = error;
+    } else {
+      re += scale * sample * phase.cosine;
+      im += scale * sample * phase.sine;
+    }
   }
 }
 
@@ -421,29 +439,83 @@ __global__ void AccumulateDftPacked(
   AccumulateDftSample<true>(fields, monitors, row, monitor, component, point, frequency, slot == 0, 0, offset);
 }
 
-// A block owns one component and reuses a single interpolation across frequencies.
-// The host validates the compact slot order and prices exactly this block grid.
+// A block owns one component. For wide spectra, stage each interpolated
+// sample once and update the complex accumulators in chronological order.
+enum class AffinePass { Direct, Gather, Reduce };
+
+template <AffinePass Pass>
 __global__ void AccumulateAffine(const __grid_constant__ DftFields fields,
-                                 const __grid_constant__ BeamzDftGroupLaunch monitors) {
+                                 const __grid_constant__ BeamzDftGroupLaunch monitors,
+                                 int version = 0) {
   int block = blockIdx.x;
+  int base = 0;
   for (int m = 0; m < monitors.monitor_count; ++m) {
     const DftRow row(monitors, m);
     if (!row.Valid(monitors)) return;
+    const bool wide = row.frequencies > kAffineDftBatch;
+    if (Pass == AffinePass::Reduce && !wide) continue;
     const int np = (row.points - 1) / kAffineDftThreads + 1;
-    const int nf = (row.frequencies - 1) / kAffineDftBatch + 1;
+    const int nf = Pass == AffinePass::Gather ? 1 : (row.frequencies - 1) / kAffineDftBatch + 1;
     const int slots = row.storage.count / (row.points * row.frequencies);
     const int blocks = np * nf * slots;
     if (block < blocks) {
       const int slot = block / (np * nf);
-      const int component = BeamzDftComponent(monitors, m, slot, true);
       const int point = (block % np) * kAffineDftThreads + threadIdx.x;
+      if (point >= row.points) return;
       const int first = (block / np % nf) * kAffineDftBatch;
-      AccumulateDftSample<true, kAffineDftBatch, true>(fields, monitors, row, m, component,
-                                                       point, first, slot == 0);
+      const int sample = base + slot * row.points + point;
+      if constexpr (Pass == AffinePass::Reduce) {
+        const int offset = row.storage.offset + (slot * row.frequencies + first) * row.points + point;
+        AccumulateDftWindow<kAffineDftBatch>(
+            monitors, row, m, first, offset, slot == 0 && point == 0, true, version + 1,
+            [&](int i, float& dt) {
+              dt = fields.dt;
+              return monitors.window.data[i * monitors.window.stride + sample];
+            });
+      } else {
+        const int component = BeamzDftComponent(monitors, m, slot, true);
+        if (Pass == AffinePass::Gather && wide) {
+          if (static_cast<const float*>(monitors.phase_window.data)[m * row.stride] == 0.f) return;
+          monitors.window.data[version * monitors.window.stride + sample] =
+              GatherDftSample<false, true>(monitors, m, component, point, fields, fields, true, false).x;
+        } else {
+          AccumulateDftSample<true, kAffineDftBatch, true>(fields, monitors, row, m, component,
+                                                           point, first, slot == 0);
+        }
+      }
       return;
     }
     block -= blocks;
+    if (wide) base += slots * row.points;
   }
+}
+
+// No samples survive the current graph, including a partial final window.
+// This also flushes the state before any host convergence check or segment end.
+cudaError_t LaunchAffineWindow(cudaStream_t stream, const DftFields& fields,
+                               BeamzDftGroupLaunch monitors, int step, int steps) {
+  const auto& window = monitors.window;
+  const int version = step % kAffineDftDepth;
+  const int stride = monitors.monitor_count * monitors.frequencies.dims[1];
+  float* phases = window.data + kAffineDftDepth * window.stride;
+  monitors.phase_window.data = phases;
+  monitors.phase_sin.data = phases + kAffineDftDepth * stride;
+  monitors.phase_cos.data = phases + 2 * kAffineDftDepth * stride;
+  if (!version) {
+    const auto error = BeamzEnqueueDftPhases(stream, fields.dt, monitors, step,
+                                            std::min(kAffineDftDepth, steps - step));
+    if (error != cudaSuccess) return error;
+  }
+  auto current = monitors;
+  for (auto* phase : {&current.phase_sin, &current.phase_cos, &current.phase_window})
+    phase->data = static_cast<float*>(phase->data) + version * stride;
+  AccumulateAffine<AffinePass::Gather><<<window.gather_blocks, kAffineDftThreads, 0, stream>>>(
+      fields, current, version);
+  const auto error = cudaGetLastError();
+  if (error != cudaSuccess || (version + 1 < kAffineDftDepth && step + 1 < steps)) return error;
+  AccumulateAffine<AffinePass::Reduce><<<window.reduce_blocks, kAffineDftThreads, 0, stream>>>(
+      fields, monitors, version);
+  return cudaGetLastError();
 }
 
 cudaError_t LaunchDftGroups(cudaStream_t stream, const BeamzLaunch &h_launch,
@@ -480,7 +552,7 @@ cudaError_t LaunchDftGroups(cudaStream_t stream, const BeamzLaunch &h_launch,
       monitors.dft_re.dims[0] <= std::numeric_limits<int>::max() &&
       monitors.dft_re.dims[0] * 4 < rectangular_values;
   if (affine_blocks) {
-    AccumulateAffine<<<affine_blocks, kAffineDftThreads, 0, stream>>>(fields, monitors);
+    AccumulateAffine<AffinePass::Direct><<<affine_blocks, kAffineDftThreads, 0, stream>>>(fields, monitors);
   } else if (packed_launch) {
     const int threads = 256;
     const int blocks = (monitors.dft_re.dims[0] + threads - 1) / threads;
@@ -568,7 +640,9 @@ cudaError_t BeamzEnqueueDftGroups(cudaStream_t stream,
                                   const BeamzLaunch& h_launch,
                                   const BeamzLaunch& e_launch,
                                   const BeamzDftGroupLaunch& monitors,
-                                  int32_t step) {
+                                  int32_t step, int32_t steps) {
+  if (monitors.window.data && steps > 1)
+    return LaunchAffineWindow(stream, MakeDftFields(h_launch, e_launch), monitors, step, steps);
   return LaunchDftGroups(stream, h_launch, e_launch, monitors, step);
 }
 

@@ -1,5 +1,7 @@
 """Public state checkpoints exercise the same solver as native complete runs."""
 
+from contextlib import contextmanager
+
 import jax
 import numpy as np
 import pytest
@@ -7,7 +9,7 @@ import pytest
 import beamz as bz
 from beamz.simulation.backend import _load_extension, cuda_backend_status
 from beamz.simulation.cuda.engine._contracts import _StateContract
-from beamz.simulation.cuda.engine._runtime import _SESSIONS
+from beamz.simulation.cuda.engine._runtime import _SESSIONS, _Session
 from beamz.simulation.execute import _advance_interop
 
 STATUS = cuda_backend_status()
@@ -163,3 +165,125 @@ def test_native_device_step_checkpoint_outlives_session_and_budget(simulation):
         leaf.delete()
     jax.effects_barrier()
     assert owner.metadata()["checkpoint_device_bytes"] == 0
+
+
+@contextmanager
+def _hx_probe(module, steps, frequencies):
+    probe = bz.FieldMonitor(
+        center=(0,) * 3, size=(0,) * 3, name="probe", fields=("Hx",), freqs=frequencies
+    )
+    sim = bz.Simulation(
+        domain=(1.28e-6,) * 3,
+        resolution=20e-9,
+        time=np.arange(steps) * 3e-17,
+        boundaries=[bz.PEC(edges="all")],
+        monitors=[probe],
+    )
+    session = _Session(sim, module, requested="ordinary", compact_monitors=True)
+    try:
+        packet = session.packet
+        outputs = packet._layout.outputs
+        seed = tuple(
+            np.zeros(packet._buffer(name).shape, np.float32) for name in outputs
+        )
+        seed[outputs["hx"]].fill(1.0)
+        yield session, outputs, seed, sim.dt
+    finally:
+        session._close()
+
+
+def test_late_dft_sample_keeps_fractional_cycle_after_clock_restore():
+    """A late observation must not round the full optical angle to float32."""
+    module = _load_extension()
+    if not getattr(module, "compiled_split_dft_clock", False):
+        pytest.skip("requires native DFT phase reduction")
+    frequencies = np.linspace(1.8e14, 2.0e14, 17)
+    with _hx_probe(module, 4, frequencies) as (session, outputs, seed, dt):
+        origin, elapsed = float(np.float32(7e-15)), 1_000_003
+        session.native.restore_state(seed, origin, elapsed, elapsed)
+        session.native.run_schedule([1])
+        fields = session.native.download()
+        observed = fields[outputs["dft_vec_re"]] + 1j * fields[outputs["dft_vec_im"]]
+        time = origin + (elapsed + 1) * dt
+        cycles = time * frequencies
+        expected = np.exp(2j * np.pi * cycles)
+        np.testing.assert_allclose(
+            observed / np.abs(observed), expected, atol=3e-7, rtol=0
+        )
+
+
+def test_private_dft_retains_sub_ulp_samples_and_clears_correction():
+    """Each contribution is smaller than the FP32 spacing of the initial sum."""
+    module = _load_extension()
+    if not getattr(module, "compiled_dft_compensation_limit", 0):
+        pytest.skip("requires native compensated summation")
+    with _hx_probe(module, 2048, [1e6]) as (session, outputs, seed, _):
+        assert session._observation_report()["dft_compensation_bytes"] == 8
+        assert session.plan.payload_bytes == session.native.metadata()["resident_bytes"]
+        initial = 2**26
+        seed[tuple(outputs).index("dft_vec_re")].fill(initial)
+        session.native.restore_state(seed, 0.0, 0, 0)
+        session.native.run_schedule([3])
+        # Throw away three low-order contributions and start a clean sum.
+        session.native.restore_state(seed, 0.0, 0, 0)
+        session.native.run_schedule([1, 2])
+        np.testing.assert_array_equal(
+            session.native.download()[outputs["dft_vec_re"]], initial
+        )
+        session.native.run_schedule([3])
+        observed = session.native.download()[outputs["dft_vec_re"]]
+        np.testing.assert_array_equal(observed, np.float32(initial + 6))
+        session.native.reset()
+        session.native.run_schedule([1])
+        np.testing.assert_array_equal(
+            session.native.download()[outputs["dft_vec_re"]], 0
+        )
+
+
+def test_full_run_and_public_checkpoints_keep_distinct_dft_state():
+    """A complete run must get the same sum before and after advance()."""
+    if not getattr(_load_extension(), "compiled_dft_compensation_limit", 0):
+        pytest.skip("requires native compensated summation")
+    frequency = bz.LIGHT_SPEED / 700e-9
+    sim = bz.Simulation(
+        domain=(1.28e-6,) * 3,
+        resolution=20e-9,
+        time=np.arange(1024) * 3e-17,
+        boundaries=[bz.PML(formulation="cpml")],
+        sources=[
+            bz.PlaneWaveSource(
+                center=(-0.28e-6, 0.0, 0.0),
+                size=(0, 1.28e-6, 1.28e-6),
+                direction="+x",
+                source_time=bz.GaussianPulse(freq0=frequency, fwidth=frequency / 5),
+            )
+        ],
+        monitors=[
+            bz.FieldMonitor(
+                center=(0.0, 0.0, 0.0),
+                size=(0, 0.2e-6, 0.2e-6),
+                freqs=[frequency],
+                name="probe",
+            )
+        ],
+    )
+    try:
+        kwargs = dict(backend="cuda_streamed", performance=False)
+
+        def run():
+            result = sim.run(**kwargs)
+            assert result.cuda_plan["dft_compensation_bytes"] > 0
+            return result.renormalize(None)["probe"].dft_fields
+
+        baseline = run()
+        assert any(np.any(a) for a in baseline.values())
+        first = sim.advance(num_steps=37, **kwargs)
+        assert not first.results.cuda_plan["dft_compensation_bytes"]
+        rest = sim.advance(state=first.state, **kwargs)
+        whole = sim.advance(**kwargs)
+        _compare(rest.state, whole.state, exact=True)
+        for acquired in (run(), run()):
+            for name, expected in baseline.items():
+                np.testing.assert_array_equal(acquired[name], expected)
+    finally:
+        sim.clear_compiled_cache()

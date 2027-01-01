@@ -127,3 +127,76 @@ def test_dft_active_components_preserve_ragged_arena(active):
     expected[2][2 : 2 + nf] += 1
     for actual, reference in zip(result, expected, strict=True):
         np.testing.assert_allclose(actual, reference, rtol=1e-6, atol=1e-6)
+
+
+def test_shared_cuda_observations_require_identical_sampling_and_timing():
+    from dataclasses import replace
+
+    from beamz.devices.monitors.compiler import dft_sizes
+    from beamz.simulation.cuda.engine._prepare import _share_monitor_samples
+    from beamz.simulation.cuda.engine._runtime import _Session
+
+    first = bz.FieldMonitor(
+        center=(0, 0, 0),
+        size=(0.5, 0.5, 0),
+        freqs=(1e9, 2e9),
+        fields=("Ez", "Hy"),
+        name="plane",
+    )
+    subset = first.updated_copy(name="subset", fields=("Hy",))
+    monitors = (
+        first,
+        subset.updated_copy(name="later", t_start=1e-11),
+        subset.updated_copy(name="other", freqs=(1e9, 3e9)),
+        subset.updated_copy(name="shifted"),
+        bz.FieldRecorder(interval=5),
+        subset,
+    )
+    sim = bz.Simulation(
+        domain=(1.0, 1.0, 1.0),
+        resolution=0.05,
+        time=np.arange(11) * 1e-11,
+        monitors=monitors,
+    )
+    compact = _Session._pack_monitor_components(sim.compile(backend="jax"))
+    # Position metadata alone is insufficient to identify a Yee gather.
+    specs = list(compact.monitors)
+    weights = list(specs[3].dft_weights)
+    weights[4] = np.asarray(weights[4]).copy()
+    weights[4][0, 0] += 0.25
+    specs[3] = replace(specs[3], dft_weights=tuple(weights))
+    views, physical = _share_monitor_samples(
+        replace(compact, monitors=tuple(specs)), sim.monitors
+    )
+    assert [m.name for m in physical.monitors] == [m.name for m in specs[:-1]]
+    assert views.monitors[-1].dft_value_slice == views.monitors[0].dft_value_slice
+    assert views.monitors[-1].dft_weight_slice == views.monitors[0].dft_weight_slice
+    assert dft_sizes(views.monitors) == dft_sizes(physical.monitors)
+    assert views.monitors[4].recorder_index == specs[4].recorder_index
+
+
+def test_dft_compensation_respects_acquisition_and_memory_limits():
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from beamz.simulation.cuda.engine._plan import _Plan
+    from beamz.simulation.cuda.engine._prepare import _dft_compensation_bytes
+
+    module = SimpleNamespace(compiled_dft_compensation_limit=8)
+    monitor = SimpleNamespace(
+        dft_enabled=True, dft_point_count=64, freq_count=3, dft_record_interval=2
+    )
+    program = SimpleNamespace(monitors=[monitor])
+    plan = _Plan(payload_bytes=65536, memory_budget_bytes=131072, reserve_bytes=0)
+
+    def cost(*, policy=plan, steps=4096, size=1024, extension=module):
+        return _dft_compensation_bytes(extension, program, policy, steps, size)
+
+    assert cost() == 2048
+    assert cost(size=1028) == 0
+    assert cost(steps=1024) == 0
+    assert cost(extension=None) == 0
+    assert cost(policy=replace(plan, memory_policy="capacity")) == 0
+    assert cost(policy=replace(plan, memory_budget_bytes=66560)) == 0
+    monitor.freq_count = module.compiled_dft_compensation_limit
+    assert cost() == 0

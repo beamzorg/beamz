@@ -67,6 +67,24 @@ both native and interoperability routes. JAX execution remains available
 explicitly. `compile()` is optional and intended for advanced inspection or
 prewarming.
 
+Native CUDA `run()` can share DFT storage for coincident monitors with
+identical Yee sampling, frequencies, clocks and normalization. Each result
+keeps its field selection. Ordinary rectilinear runs can batch broadband
+samples in time order. The plan reports scratch space as `dft_window_bytes`.
+Capacity mode updates directly.
+
+Single-GPU runs can compensate FP32 roundoff in long DFT sums. This requires
+fewer than eight bins per monitor and at least 1,024 scheduled samples on
+one monitor. The plan's `dft_compensation_bytes` must fit the memory budget
+and 1/32 of the payload. Capacity mode, sharded runs and public `advance()`
+checkpoints retain the original sums, which can differ by roundoff.
+
+On uniform, lossless, nonmagnetic grids with at most 256 permittivities,
+native CUDA can round electric and magnetic coefficients together across
+all shards. The choice must reduce worst-case propagation error without
+increasing it for any material and keep relative impedance error within
+twice FP32 machine epsilon. It adds no per-cell work or storage.
+
 Pass `AutoTermination` to `run(termination=...)` when the configured time grid
 should be a maximum rather than a mandatory duration. Execution reuses a fixed
 chunk program, waits for all sources to become inactive, and then requires the
@@ -90,6 +108,11 @@ stop returns the actual acquired prefix. Inspect `results.cuda_plan` to verify
 the selected binding, schedule, and monitor convergence location. A broadband
 `ModeSource` can use `band_taper=(start, end)` to give the emitted subbands a
 smooth, finite tail. Validate that the chosen end time preserves the spectrum.
+For multi-profile Gaussian pulses the compiler zero-pads the waveform before
+frequency partitioning and smoothly continues the interpolation weights outside
+the sampled band. This suppresses periodic wraparound without changing the
+stopping thresholds. The compiler still calibrates each solved frequency after
+applying any requested taper.
 
 ## Ownership
 

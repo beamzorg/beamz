@@ -463,3 +463,55 @@ def test_radiated_pulse_converges_without_changing_full_window_spectrum(scene):
             assert np.linalg.norm(actual - expected) / np.linalg.norm(expected) < 5e-3
     finally:
         simulation.clear_compiled_cache()
+
+
+@pytest.mark.parametrize("backend", ["cuda_streamed", "cuda_mstep"])
+@pytest.mark.parametrize("selected", [("flux",), ("flux", "mode")])
+def test_shared_monitor_samples_preserve_views_and_convergence(
+    scene, monkeypatch, backend, selected
+):
+    """The flux subset can precede its owner or be the last logical monitor."""
+    if not getattr(_load_extension(), "compiled_compact_dft_components", False):
+        pytest.skip("Compact native CUDA DFT arenas required")
+    frequency = bz.LIGHT_SPEED / 700e-9
+    common = dict(
+        center=(0.22e-6, 0, 0),
+        size=(0, 0.4e-6, 0.4e-6),
+        freqs=np.linspace(0.9 * frequency, 1.1 * frequency, 13),
+    )
+    flux = bz.FluxMonitor(name="flux", **common)
+    mode = bz.ModeMonitor(name="mode", **common)
+    other = flux.updated_copy(name="other", interval=2)
+    sim = scene.updated_copy(
+        monitors=(flux, mode, other, flux.updated_copy(name="duplicate"))
+    )
+    policy = bz.AutoTermination(
+        monitor_names=selected, chunk_steps=17, source_decay=0.0
+    )
+    shared = sim.run(backend=backend, termination=policy, performance=False)
+    owner = _SESSIONS[sim]
+    reader, full, separate, last = owner.program.monitors
+    assert reader.dft_value_slice == full.dft_value_slice == last.dft_value_slice
+    assert other.interval == separate.dft_record_interval
+    assert separate.dft_value_offset == full.dft_value_slice.stop
+    assert shared.cuda_plan["monitor_convergence"] == "device"
+    sim.clear_compiled_cache()
+    monkeypatch.setattr(
+        _Session, "_pack_monitor_components", staticmethod(lambda program: program)
+    )
+    dense = sim.run(backend=backend, termination=policy, performance=False)
+    assert (
+        shared.cuda_plan["dft_accumulator_bytes"]
+        < dense.cuda_plan["dft_accumulator_bytes"]
+    )
+    assert shared.termination.steps == dense.termination.steps
+    assert shared.termination.monitor_change == dense.termination.monitor_change
+    for monitor in sim.monitors:
+        a, b = shared[monitor.name], dense[monitor.name]
+        assert a.dft_fields.keys() == b.dft_fields.keys()
+        for component in a.dft_fields:
+            np.testing.assert_array_equal(
+                a.dft_fields[component], b.dft_fields[component]
+            )
+        np.testing.assert_array_equal(a.dft_weight_sum, b.dft_weight_sum)
+    sim.clear_compiled_cache()

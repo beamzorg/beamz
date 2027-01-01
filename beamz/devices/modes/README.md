@@ -169,6 +169,49 @@ the complete solve domain, including explicitly requested padding. Launch previe
 show the prepared injection support. `min_aperture_fraction` is now opt-in; its default `None`
 preserves polarization/effective-index candidate ordering.
 
+### Isolated guides on uniform grids
+
+For a decaying, lossless mode on an internal Yee plane, BeamZ can extend the
+finite solution into homogeneous cladding with a Fourier Green function.
+This requires unit permeability, positive dielectric contrast and a clear
+two-sample border on every electric component. The aperture, material window
+and preview stay fixed. BeamZ keeps the finite solution if workspace limits
+or checks on propagation, E/H overlap, power, energy or either Maxwell curl
+fail. For accepted extensions, `yee_refinement_validation` records the final
+checks and retains the original checks under `finite_section`.
+
+BeamZ fits the missing tail on the existing aperture using
+`cladding_decay_per_cell` and `cladding_margin_cells`. The fit starts with
+three decay lengths, limited by the narrowest clear border and 16 cells.
+It preserves the guided-field overlap and matches the constant-field sum
+for each monitor harmonic and the total source current.
+
+- Sources correct all current sheets together before power calibration.
+  The 5% norm limit includes any removed curl fringe. BeamZ tries a wider
+  clear strip, then unconstrained fits with increasing regularization,
+  before keeping the original currents.
+- Cell-aligned monitors correct transverse Yee averaging in both the
+  measured overlap and coupled mode matrix. If any E or H correction exceeds
+  5% in norm, the group tries a minimum-change fit preserving both sums,
+  an unconstrained fit, then a constant-field estimate. The original
+  quadrature is the final fallback and always determines reported signed
+  power. Check aperture convergence near cutoff.
+
+### CPU projection of frequency sweeps
+
+Large 3D sweeps with monitor-local materials can solve frequency bins in
+parallel. The first bin sets the measurement plane. Each worker fits coupled
+modes together and uses one BLAS thread. Small sweeps, full-volume or
+dispersive snapshots and single-basis fits stay serial by default.
+
+Set `BEAMZ_MODE_WORKERS=1` for serial projection or another positive integer
+to cap workers. Automatic scheduling uses at most eight. CPU and material
+limits still apply. The setting leaves GPU partitioning unchanged.
+
+On Linux, three or more workers can share read-only solver and sample pages
+through a separate single-threaded CPU helper. Batches target 64 MiB with
+at least one frequency. Other configurations use independent interpreters.
+
 ## Two-dimensional port lines
 
 `line.py` prepares the same aperture, padding, target index and selected modes

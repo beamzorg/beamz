@@ -113,6 +113,7 @@ source = { editable = "." }
 default-groups = ["gds-json"]
 dependencies = [
     { name = "jax" },
+    { name = "joblib" },
     { name = "matplotlib" },
     { name = "numpy" },
     { name = "optax" },
@@ -196,6 +197,7 @@ requires-dist = [
     { name = "ipykernel", marker = "extra == 'dev'", specifier = ">=6.29.0" },
     { name = "jax", specifier = ">=0.4.0" },
     { name = "jax", extras = ["cuda12"], marker = "extra == 'cuda'", specifier = "==0.10.2" },
+    { name = "joblib", specifier = ">=1.5" },
     { name = "matplotlib", specifier = ">=3.8.0" },
     { name = "maturin", marker = "extra == 'dev'", specifier = ">=1.9,<2" },
     { name = "meshio", marker = "extra == 'dev'", specifier = ">=5.3" },

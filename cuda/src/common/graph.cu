@@ -169,6 +169,11 @@ void AppendMonitors(std::string* key, const BeamzDftGroupLaunch& value) {
                              &value.time, &value.current_step, &value.elapsed_steps})
     AppendBuffer(key, *buffer);
   Append(key, value.monitor_count);
+  Append(key, value.compensation);
+  Append(key, value.window.data);
+  Append(key, value.window.stride);
+  Append(key, value.window.gather_blocks);
+  Append(key, value.window.reduce_blocks);
 }
 
 }  // namespace

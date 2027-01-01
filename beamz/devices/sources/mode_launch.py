@@ -21,6 +21,7 @@ from beamz.devices._placement import (
     snap_mode_source_region_grid as snap_mode_source_region_grid,
 )
 from beamz.devices.modes import line
+from beamz.devices.modes._aperture import Cladding, TailFit, cladding_for
 from beamz.devices.modes._sampling import _center_nodes, dual_widths
 from beamz.devices.modes.discrete import (
     DiscreteMode,
@@ -395,6 +396,9 @@ def _plan_3d_mode_source(
         dt=float(dt or 0.0),
         masked_state=masked_state,
     )
+    cladding = cladding_for(mode, resolution)
+    if cladding is not None:
+        residuals = _match_aperture_currents(residuals, field_profile, cladding)
     ratio, power = _launch_power_diagnostics_3d(
         source,
         field_profile,
@@ -408,6 +412,50 @@ def _plan_3d_mode_source(
     return Mode3DLaunchPlan(
         residuals, field_profile, ratio, _launch_amplitude_scale(ratio), power
     )
+
+
+def _match_aperture_currents(residuals, profile, cladding):
+    """Correct the equivalent currents before calibration, leaving the mode intact."""
+    # Retry all sheets together, widening the clear strip before relaxing the fit.
+    fits: list[tuple[Cladding, float, TailFit]] = [(cladding, 0.01, "angular")]
+    if cladding.margin > cladding.width:
+        fits.append((replace(cladding, width=cladding.margin), 0.01, "angular"))
+    fits.extend(((cladding, 0.01, None), (cladding, 0.1, None)))
+    for strip, penalty, match in fits:
+        matched = _fit_aperture_currents(residuals, profile, strip, penalty, match)
+        if matched is not None:
+            return matched
+    return residuals
+
+
+def _fit_aperture_currents(residuals, profile, cladding, penalty, match):
+    normal = "zyx".index(profile.axis)
+    corrected = []
+    for item in residuals:
+        # A curl of the truncated incident wave can leave a one-cell fringe
+        # outside the support of the corresponding tangential component.
+        # Use the actual staggered extent, separately for each sheet.
+        bounds = list(profile.indices[item.component])
+        bounds[normal] = item.index[normal]
+        if item.residual.shape[normal] != 1:
+            return residuals
+        local = []
+        for b, s in zip(bounds, item.index, strict=True):
+            if b.start < s.start or b.stop > s.stop:
+                return residuals
+            local.append(slice(b.start - s.start, b.stop - s.start))
+        sheet = item.residual[tuple(local)].squeeze(axis=normal)
+        if min(sheet.shape) < 2 * cladding.width:
+            return residuals
+        extra = cladding.correction(sheet, flux=False, penalty=penalty, match=match)
+        # Count both the added current and any removed curl fringe.
+        energy = np.linalg.norm(item.residual) ** 2
+        removed = max(0.0, energy - np.linalg.norm(sheet) ** 2)
+        if removed + np.linalg.norm(extra) ** 2 > 0.05**2 * energy:
+            return None
+        values = np.expand_dims(sheet + extra, normal)
+        corrected.append(replace(item, index=tuple(bounds), residual=values))
+    return tuple(corrected)
 
 
 def _launch_amplitude_scale(launch_power_ratio: float | None, *, fallback=1.0) -> float:
