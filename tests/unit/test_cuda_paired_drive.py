@@ -69,7 +69,8 @@ def _program():
     return _Program(grid, config, UpdateCoefficients(**kw))
 
 
-def test_global_pair_is_identical_on_packed_and_dense_shards(monkeypatch):
+@pytest.mark.parametrize("begin", [0, 1])
+def test_global_pair_is_identical_on_packed_and_dense_shards(monkeypatch, begin):
     from beamz.simulation.cuda.storage import material_blocks as mb
 
     original = _program()
@@ -77,25 +78,20 @@ def test_global_pair_is_identical_on_packed_and_dense_shards(monkeypatch):
     assert isinstance(table, PairedDrive)
     assert program.coefficients is not original.coefficients
     eps = original.grid.eps_x
-    full = table(eps)
-    for begin in [0, 1]:
-        part = _Partition({"ex": eps.shape, "hx": eps.shape}, 0, 2, begin, begin + 1)
+    exact = table(eps)[begin : begin + 1]
+    part = _Partition({"ex": eps.shape, "hx": eps.shape}, 0, 2, begin, begin + 1)
+    args = (program, table, part, frozenset("xyz"))
+    packed = _local_coefficients(*args)
+    assert packed.h_source_x == table.magnetic
+    assert packed.e_source_x.dtype == np.int32
+    actual = unpack_material_blocks(packed.e_decay_x, packed.e_source_x, exact.shape)
+    np.testing.assert_array_equal(actual, exact)
 
-        def local(part=part):
-            return _local_coefficients(program, table, part, frozenset("xyz"))
-
-        coeff = local()
-        assert coeff.h_source_x == table.magnetic
-        exact = full[begin : begin + 1]
-        assert coeff.e_source_x.dtype == np.int32
-        actual = unpack_material_blocks(coeff.e_decay_x, coeff.e_source_x, exact.shape)
-        np.testing.assert_array_equal(actual, exact)
-        with monkeypatch.context() as m:
-            m.setattr(mb, "_pack_epsilon", lambda *args: None)
-            dense = local()
-        np.testing.assert_array_equal(dense.e_source_x, exact)
-        assert dense.h_source_x == table.magnetic
-        assert dense.e_decay_x == 1
+    monkeypatch.setattr(mb, "_pack_epsilon", lambda *args: None)
+    dense = _local_coefficients(*args)
+    np.testing.assert_array_equal(dense.e_source_x, exact)
+    assert dense.h_source_x == table.magnetic
+    assert dense.e_decay_x == 1
 
 
 @pytest.mark.parametrize("unsupported", ["magnetic", "loss", "graded", "palette"])

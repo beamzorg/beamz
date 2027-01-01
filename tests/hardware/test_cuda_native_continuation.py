@@ -1,5 +1,7 @@
 """Public state checkpoints exercise the same solver as native complete runs."""
 
+from contextlib import contextmanager
+
 import jax
 import numpy as np
 import pytest
@@ -7,7 +9,7 @@ import pytest
 import beamz as bz
 from beamz.simulation.backend import _load_extension, cuda_backend_status
 from beamz.simulation.cuda.engine._contracts import _StateContract
-from beamz.simulation.cuda.engine._runtime import _SESSIONS
+from beamz.simulation.cuda.engine._runtime import _SESSIONS, _Session
 from beamz.simulation.execute import _advance_interop
 
 STATUS = cuda_backend_status()
@@ -165,28 +167,17 @@ def test_native_device_step_checkpoint_outlives_session_and_budget(simulation):
     assert owner.metadata()["checkpoint_device_bytes"] == 0
 
 
-def test_late_dft_sample_keeps_fractional_cycle_after_clock_restore():
-    """A late observation must not round the full optical angle to float32."""
-    from beamz.simulation.cuda.engine._runtime import _Session
-
-    module = _load_extension()
-    if not getattr(module, "compiled_split_dft_clock", False):
-        pytest.skip("requires native DFT phase reduction")
-    frequencies = np.linspace(1.8e14, 2.0e14, 17)
+@contextmanager
+def _hx_probe(module, steps, frequencies):
+    probe = bz.FieldMonitor(
+        center=(0,) * 3, size=(0,) * 3, name="probe", fields=("Hx",), freqs=frequencies
+    )
     sim = bz.Simulation(
         domain=(1.28e-6,) * 3,
         resolution=20e-9,
-        time=np.arange(4) * 3e-17,
+        time=np.arange(steps) * 3e-17,
         boundaries=[bz.PEC(edges="all")],
-        monitors=[
-            bz.FieldMonitor(
-                center=(0, 0, 0),
-                size=(0, 0, 0),
-                name="probe",
-                fields=("Hx",),
-                freqs=frequencies,
-            )
-        ],
+        monitors=[probe],
     )
     session = _Session(sim, module, requested="ordinary", compact_monitors=True)
     try:
@@ -196,53 +187,39 @@ def test_late_dft_sample_keeps_fractional_cycle_after_clock_restore():
             np.zeros(packet._buffer(name).shape, np.float32) for name in outputs
         )
         seed[outputs["hx"]].fill(1.0)
+        yield session, outputs, seed, sim.dt
+    finally:
+        session._close()
+
+
+def test_late_dft_sample_keeps_fractional_cycle_after_clock_restore():
+    """A late observation must not round the full optical angle to float32."""
+    module = _load_extension()
+    if not getattr(module, "compiled_split_dft_clock", False):
+        pytest.skip("requires native DFT phase reduction")
+    frequencies = np.linspace(1.8e14, 2.0e14, 17)
+    with _hx_probe(module, 4, frequencies) as (session, outputs, seed, dt):
         origin, elapsed = float(np.float32(7e-15)), 1_000_003
         session.native.restore_state(seed, origin, elapsed, elapsed)
         session.native.run_schedule([1])
         fields = session.native.download()
         observed = fields[outputs["dft_vec_re"]] + 1j * fields[outputs["dft_vec_im"]]
-        time = origin + (elapsed + 1) * sim.dt
+        time = origin + (elapsed + 1) * dt
         cycles = time * frequencies
         expected = np.exp(2j * np.pi * cycles)
         np.testing.assert_allclose(
             observed / np.abs(observed), expected, atol=3e-7, rtol=0
         )
-    finally:
-        session._close()
 
 
 def test_private_dft_retains_sub_ulp_samples_and_clears_correction():
     """Each contribution is smaller than the FP32 spacing of the initial sum."""
-    from beamz.simulation.cuda.engine._runtime import _Session
-
     module = _load_extension()
     if not getattr(module, "compiled_dft_compensation_limit", 0):
         pytest.skip("requires native compensated summation")
-    sim = bz.Simulation(
-        domain=(1.28e-6,) * 3,
-        resolution=20e-9,
-        time=np.arange(2048) * 3e-17,
-        boundaries=[bz.PEC(edges="all")],
-        monitors=[
-            bz.FieldMonitor(
-                center=(0, 0, 0),
-                size=(0, 0, 0),
-                name="probe",
-                fields=("Hx",),
-                freqs=[1e6],
-            )
-        ],
-    )
-    session = _Session(sim, module, requested="ordinary", compact_monitors=True)
-    try:
+    with _hx_probe(module, 2048, [1e6]) as (session, outputs, seed, _):
         assert session._observation_report()["dft_compensation_bytes"] == 8
         assert session.plan.payload_bytes == session.native.metadata()["resident_bytes"]
-        packet = session.packet
-        outputs = packet._layout.outputs
-        seed = tuple(
-            np.zeros(packet._buffer(name).shape, np.float32) for name in outputs
-        )
-        seed[outputs["hx"]].fill(1.0)
         initial = 2**26
         seed[tuple(outputs).index("dft_vec_re")].fill(initial)
         session.native.restore_state(seed, 0.0, 0, 0)
@@ -261,8 +238,6 @@ def test_private_dft_retains_sub_ulp_samples_and_clears_correction():
         np.testing.assert_array_equal(
             session.native.download()[outputs["dft_vec_re"]], 0
         )
-    finally:
-        session._close()
 
 
 def test_full_run_and_public_checkpoints_keep_distinct_dft_state():

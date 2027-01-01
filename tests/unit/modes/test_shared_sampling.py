@@ -76,7 +76,9 @@ def test_launch_sampling_matches_complex_line_interpolation_on_graded_grid(
 ):
     transverse = plane_axes_3d(axis)
     shape = tuple(len(grid.centers(name)) for name in transverse)
-    spec = SimpleNamespace(grid=grid, transverse_axes=transverse)
+    spec = SimpleNamespace(
+        grid=grid, transverse_axes=transverse, interior_high=interior
+    )
     generator = np.random.default_rng(42)
     values = generator.normal(size=shape) + 1j * generator.normal(size=shape)
     for name in component_shapes(grid.shape_zyx):
@@ -97,9 +99,7 @@ def test_launch_sampling_matches_complex_line_interpolation_on_graded_grid(
                 reference,
             )
         np.testing.assert_allclose(
-            launch_samples(values, name, spec, interior_high=interior),
-            reference,
-            atol=1e-14,
+            launch_samples(values, name, spec), reference, atol=1e-14
         )
 
 

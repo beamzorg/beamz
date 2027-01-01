@@ -171,77 +171,46 @@ preserves polarization/effective-index candidate ordering.
 
 ### Isolated guides on uniform grids
 
-A finite solve selects the mode first. On an internal Yee plane surrounded by
-homogeneous cladding, BeamZ can then continue the evanescent field beyond the
-crop. It solves the discrete Maxwell equation for polarization in the dielectric
-contrast using a Fourier Green function. Only the original Yee samples are
-injected and measured. The declared aperture, material window, and raw solver
-preview stay fixed.
+For a decaying, lossless mode on an internal Yee plane, BeamZ can extend the
+finite solution into homogeneous cladding with a Fourier Green function.
+This requires unit permeability, positive dielectric contrast and a clear
+two-sample border on every electric component. The aperture, material window
+and preview stay fixed. BeamZ keeps the finite solution if workspace limits
+or checks on propagation, E/H overlap, power, energy or either Maxwell curl
+fail. For accepted extensions, `yee_refinement_validation` records the final
+checks and retains the original checks under `finite_section`.
 
-The correction requires a decaying, lossless branch, unit permeability, a
-positive dielectric contrast and a clear two-sample border on all electric
-supports. It also checks the propagation constant, overlap of both field
-families, signed power, energy balance and the two curl equations. The Ampère
-check includes the exterior magnetic samples. If a check fails or the FFT or
-Krylov workspace would exceed its limit, BeamZ keeps the validated finite
-solution. For a continued solution, `yee_refinement_validation` contains the
-final checks and its `finite_section` entry retains the original checks.
+BeamZ fits the missing tail on the existing aperture using
+`cladding_decay_per_cell` and `cladding_margin_cells`. The fit starts with
+three decay lengths, limited by the narrowest clear border and 16 cells.
+It preserves the guided-field overlap and matches the constant-field sum
+for each monitor harmonic and the total source current.
 
-For a continued mode, `cladding_margin_cells` records the narrowest clear
-border across the staggered electric components. BeamZ uses this border and
-`cladding_decay_per_cell` to represent the omitted tail on the existing
-aperture. Along each edge it resolves tangential spatial frequencies and
-fits the overlap with propagating cladding waves. The initial fit uses
-three decay lengths rounded up to whole cells, limited by the clear
-border and capped at 16 cells.
-
-For each retained harmonic with decay α per cell, the fit reproduces the
-overlap of the missing tail with a guided field. This overlap is the sum
-of exp(−2αj) over exterior cells j ≥ 1. A field that is constant across
-the border instead gives the sum of exp(−αj). The monitor also matches
-this second sum for each harmonic. The source matches it for the zero
-tangential harmonic, which determines the total sheet current.
-
-A source fits the equivalent current sheets before launch power calibration.
-The fit includes the change from removing any curl fringe outside each
-component's support. If a sheet changes by more than 5% in norm, BeamZ
-retries with the full clear border, still capped at 16 cells. If needed,
-it then tries the original unconstrained fit and a more regularized fit
-under the same limit. All sheets use the same fit or keep their original
-currents. The solved mode and launch preview stay unchanged.
-
-A cell-aligned monitor weights the fit by the power crossing the plane and
-corrects for transverse Yee averaging. It applies the same test functions
-to the measured fields and the coupled mode matrix. If an edge correction
-exceeds 5% of an electric or magnetic test-function norm, the entire group
-tries the smallest change to the unconstrained fit that preserves the
-two sums. The remaining fallbacks are the unconstrained fit, the
-constant-field edge estimate and finally the measured quadrature. All
-corrections respect the same limit. Reported signed power always uses
-the original monitor weights. Check aperture convergence near cutoff.
+- Sources correct all current sheets together before power calibration.
+  The 5% norm limit includes any removed curl fringe. BeamZ tries a wider
+  clear strip, then unconstrained fits with increasing regularization,
+  before keeping the original currents.
+- Cell-aligned monitors correct transverse Yee averaging in both the
+  measured overlap and coupled mode matrix. If any E or H correction exceeds
+  5% in norm, the group tries a minimum-change fit preserving both sums,
+  an unconstrained fit, then a constant-field estimate. The original
+  quadrature is the final fallback and always determines reported signed
+  power. Check aperture convergence near cutoff.
 
 ### CPU projection of frequency sweeps
 
-Large 3D per-frequency sweeps with monitor-local materials can distribute
-independent frequency bins across CPU processes. Each bin still solves its
-own modes and fits the forward and backward waves together. The first bin
-sets the common measurement plane. Workers receive only local material data,
-metadata and the current block of samples. Each worker limits BLAS to one
-thread. Small sweeps, full-volume and dispersive material snapshots, and
-single-basis fits stay serial by default.
+Large 3D sweeps with monitor-local materials can solve frequency bins in
+parallel. The first bin sets the measurement plane. Each worker fits coupled
+modes together and uses one BLAS thread. Small sweeps, full-volume or
+dispersive snapshots and single-basis fits stay serial by default.
 
-Automatic scheduling uses the number of bins, modes, plane samples and
-available CPU cores, with a default ceiling of eight workers. On Linux, pools
-of three or more workers can share read-only solver and sample pages. A fresh
-CPU-only helper starts the pool after checking that it has a single thread.
-The simulation process stays separate. Sample transfers target at most 64 MiB
-per batch, with at least one frequency per batch. Other platforms, smaller
-pools and helpers with multiple threads use independent interpreters.
+Set `BEAMZ_MODE_WORKERS=1` for serial projection or another positive integer
+to cap workers. Automatic scheduling uses at most eight. CPU and material
+limits still apply. The setting leaves GPU partitioning unchanged.
 
-Set `BEAMZ_MODE_WORKERS=1` for serial projection or
-use another positive integer to set a worker limit. The CPU and material-size
-limits still apply. The setting leaves the FDTD backend and GPU partitioning
-unchanged.
+On Linux, three or more workers can share read-only solver and sample pages
+through a separate single-threaded CPU helper. Batches target 64 MiB with
+at least one frequency. Other configurations use independent interpreters.
 
 ## Two-dimensional port lines
 

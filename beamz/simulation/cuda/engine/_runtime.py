@@ -288,22 +288,16 @@ class _Session:
                     native_attributes["affine_dft"] = 1
                     requested = "ordinary"
                 self.plan = _choose(arguments, module, device, requested=requested, **options)
-            self._dft_window_bytes = 0
-            if self._affine:
-                self._dft_window_bytes = _affine_window_bytes(
-                    module,
-                    acquisition,
-                    self.plan,
-                    min(self._chunk_steps, simulation.num_steps),
-                )
-                if self._dft_window_bytes:
-                    native_attributes["affine_dft_window_bytes"] = (
-                        self._dft_window_bytes
-                    )
-                    self.plan = replace(
-                        self.plan,
-                        payload_bytes=self.plan.payload_bytes + self._dft_window_bytes,
-                    )
+
+            def reserve(name, size):
+                if size:
+                    native_attributes[name] = size
+                    self.plan = replace(self.plan, payload_bytes=self.plan.payload_bytes + size)
+
+            # Price each allocation against the remaining budget.
+            steps = min(self._chunk_steps, simulation.num_steps)
+            self._dft_window_bytes = _affine_window_bytes(module, acquisition, self.plan, steps) if self._affine else 0
+            reserve("affine_dft_window_bytes", self._dft_window_bytes)
             # Only run() permits private monitor storage. Public advance()
             # states must carry every bit needed for arbitrary checkpoint splits.
             correction = _dft_compensation_bytes(
@@ -312,9 +306,7 @@ class _Session:
             )
             self._dft_compensation_bytes = correction if compact_monitors else 0
             self._deferred_compensation = bool(correction and not compact_monitors)
-            if self._dft_compensation_bytes:
-                native_attributes["dft_compensation_bytes"] = correction
-                self.plan = replace(self.plan, payload_bytes=self.plan.payload_bytes + correction)
+            reserve("dft_compensation_bytes", self._dft_compensation_bytes)
             if self.plan.ordinary_general and not getattr(module,"compiled_general_ordinary",False):
                 raise _Unsupported("Installed component lacks general native ordinary execution: " + self.plan.reason)
             if self.plan.payload_bytes + self.plan.reserve_bytes > int(device["free_memory_bytes"]):
@@ -500,20 +492,12 @@ class _Session:
             width = spec.freq_count * spec.dft_point_count
             components = spec.dft_packed_components or range(6)
             mask = np.asarray(spec.dft_component_mask)
-            ranges.update(
-                (
-                    spec.dft_value_offset + slot * width,
-                    spec.freq_count,
-                    spec.dft_point_count,
-                )
-                for slot, component in enumerate(components)
-                if mask[component] > 0
-            )
+            for slot, component in enumerate(components):
+                if mask[component] > 0:
+                    ranges.add((spec.dft_value_offset + slot * width, spec.freq_count, spec.dft_point_count))
         outputs = self.packet._layout.outputs
         return self.native._configure_monitor_diagnostics(
-            outputs["dft_vec_re"],
-            outputs["dft_vec_im"],
-            sorted(ranges),
+            outputs["dft_vec_re"], outputs["dft_vec_im"], sorted(ranges),
             min(256 << 20, self.plan._available),
         )
 

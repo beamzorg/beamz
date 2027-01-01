@@ -195,13 +195,20 @@ def _edge_weight(mode, coords, spacing):
     return 1.0 / np.expm1(decay)
 
 
+def _midpoint_axis(axis, name):
+    """Dimension averaged to midpoints in a stack of tangential Yee planes."""
+    offsets = lattice.component_axis_offsets_3d(name)
+    axes = lattice.plane_axes_3d(axis)
+    return next(i for i, a in enumerate(axes, start=1) if offsets[a] == 0)
+
+
 def _edge_rows(rows, spans, axis, shape, edge_weights, *, match=None):
     """Compute each tail from the original mode, before midpoint inversion."""
-    axes = lattice.plane_axes_3d(axis)
     extra = np.zeros_like(rows)
+    planes = [(_midpoint_axis(axis, name), span) for name, span in spans.items()]
     for i, weight in enumerate(edge_weights):
         pair = slice(2 * i, 2 * i + 2)
-        for name, span in spans.items():
+        for dim, span in planes:
             values = rows[pair, span].reshape(2, *shape)
             correction = extra[pair, span].reshape(2, *shape)
             correction[:] = weight.correction(
@@ -209,10 +216,8 @@ def _edge_rows(rows, spans, axis, shape, edge_weights, *, match=None):
             )
             # Continue the leading evanescent term for the endpoint difference
             # on the transverse axis averaged to midpoints.
-            offsets = lattice.component_axis_offsets_3d(name)
-            dim = next(j for j, a in enumerate(axes) if offsets[a] == 0)
-            edge = np.moveaxis(correction, 1 + dim, 0)
-            original = np.moveaxis(values, 1 + dim, 0)
+            edge = np.moveaxis(correction, dim, 0)
+            original = np.moveaxis(values, dim, 0)
             edge[[0, -1]] += -0.25 * np.expm1(-weight.decay) * original[[0, -1]]
     return extra
 
@@ -225,7 +230,6 @@ def _correct_midpoint_rows(rows, spans, axis, shape, edge_weights):
     needs (A W^-1 A.T)^-1. One Neumann correction leaves a fourth-order
     error for smooth modes and bounds the gain by two even at Nyquist.
     """
-    axes = lattice.plane_axes_3d(axis)
     extra = None
     if all(isinstance(w, Cladding) for w in edge_weights):
         # If the angular optimum needs too much edge gain, try the smallest
@@ -250,10 +254,8 @@ def _correct_midpoint_rows(rows, spans, axis, shape, edge_weights):
         if not _bounded_edges(rows, spans, gain, relative=True):
             return
     for name, span in spans.items():
-        offsets = lattice.component_axis_offsets_3d(name)
-        dim = next(i for i, a in enumerate(axes) if offsets[a] == 0)
         values = rows[:, span].reshape(len(rows), *shape)
-        lines = np.moveaxis(values, 1 + dim, 0)
+        lines = np.moveaxis(values, _midpoint_axis(axis, name), 0)
         change = 0.25 * np.diff(lines, axis=0)
         lines[:-1] -= change
         lines[1:] += change

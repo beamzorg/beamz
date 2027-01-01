@@ -1012,9 +1012,7 @@ def _build_profiles(
     indices: dict[str, ComponentIndex] = {}
     profiles, weights = {}, {}
     for name in _COMPONENTS:
-        values = _sampling.launch_samples(
-            fields[name], name, spec, interior_high=spec.interior_high
-        )
+        values = _sampling.launch_samples(fields[name], name, spec)
         offsets = component_axis_offsets_3d(name)
         slices = []
         for axis, size in zip((row, column), values.shape, strict=True):

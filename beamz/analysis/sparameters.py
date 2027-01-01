@@ -273,15 +273,9 @@ def _fit_band(data, group, freqs, samples, section=slice(None)):
     fits = []
     for i in range(*section.indices(len(freqs))):
         freq = freqs[i]
-        fits.append(
-            _fit_frequency(
-                _projection_group(data, group, float(freq), {}, local_basis=True),
-                freq,
-                samples,
-                i,
-                True,
-            )
-        )
+        basis = _projection_group(data, group, float(freq), {}, local_basis=True)
+        fits.append(_fit_frequency(basis, freq, samples, i, True))
+        del basis
         # ARPACK callbacks can form cycles that retain entire sparse LU
         # factors. Reclaim them between bins in the dedicated workers.
         gc.collect(1)
@@ -309,14 +303,14 @@ def _projection_workers(data, count, points, modes):
         return 1
     if region.permittivity.shape == region.full_shape or points > 16 * 1024:
         return 1
-    arrays = [region.permittivity, region.permeability]
-    for tensors in (
-        region.yee_materials,
-        region.yee_tensors,
-        region.material_tensors,
-        region.magnetic_tensors,
-    ):
-        arrays.extend(tensors.values())
+    arrays = (
+        region.permittivity,
+        region.permeability,
+        *region.yee_materials.values(),
+        *region.yee_tensors.values(),
+        *region.material_tensors.values(),
+        *region.magnetic_tensors.values(),
+    )
     if sum(a.nbytes for a in arrays) > 16 * 1024**2:
         return 1
 
@@ -328,53 +322,41 @@ def _projection_workers(data, count, points, modes):
     return min(limit, cpu_count(only_physical_cores=True), count - 1)
 
 
-def _parallel_fits(data, group, freqs, samples, workers):
-    from ._projection_pool import project_blocks
-
-    # Send the local material support and the current frequency block. A
-    # detached result can also contain full-domain materials and a long clock.
-    coordinates = replace(
-        data.coordinates,
-        fields=replace(data.coordinates.fields, materials=None),
-        time=data.coordinates.time[:1],
-    )
-    local = replace(data, coordinates=coordinates, fields={})
-    blocks = project_blocks(_fit_band, local, group, freqs, samples, workers)
-    for results in blocks:
-        yield from results
-
-
 def _group_fits(data, group, freqs, single_freq, spectra, cache):
     # The first basis fixes the measurement plane for the entire sweep.
     per_bin = single_freq is None and data.is_3d
-    projections = _projection_group(
-        data,
-        group,
-        float(freqs[0]) if single_freq is None else single_freq,
-        {} if per_bin else cache,
-    )
-    samples = _projection_samples(data, projections[0], freqs, spectra)
-    yield _fit_frequency(projections, freqs[0], samples, 0, data.is_3d)
-    workers = (
-        _projection_workers(
-            data, len(freqs), next(iter(samples.values())).shape[1], len(group)
-        )
-        if per_bin
-        else 1
-    )
+    first = float(freqs[0]) if single_freq is None else single_freq
+    basis = _projection_group(data, group, first, {} if per_bin else cache)
+    samples = _projection_samples(data, basis[0], freqs, spectra)
+    yield _fit_frequency(basis, freqs[0], samples, 0, data.is_3d)
+
+    workers = 1
+    if per_bin:
+        points = next(iter(samples.values())).shape[1]
+        workers = _projection_workers(data, len(freqs), points, len(group))
     if workers > 1:
-        yield from _parallel_fits(data, group, freqs, samples, workers)
+        from ._projection_pool import project_frequencies
+
+        # Keep the full-domain materials, clock and field archive in the caller.
+        meta = data.coordinates
+        coords = replace(
+            meta, fields=replace(meta.fields, materials=None), time=meta.time[:1]
+        )
+        local = replace(data, coordinates=coords, fields={})
+        fit = partial(_fit_band, local, group)
+        yield from project_frequencies(fit, freqs, samples, workers)
         return
+
     for idx, frequency in enumerate(freqs[1:], 1):
         if single_freq is None:
-            projections = _projection_group(
+            basis = _projection_group(
                 data,
                 group,
                 float(frequency),
                 {} if per_bin else cache,
                 local_basis=per_bin and len(freqs) > 32,
             )
-        yield _fit_frequency(projections, frequency, samples, idx, data.is_3d)
+        yield _fit_frequency(basis, frequency, samples, idx, data.is_3d)
 
 
 def _extract_port_waves_dft(

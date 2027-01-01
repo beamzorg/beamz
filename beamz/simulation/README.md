@@ -67,31 +67,23 @@ both native and interoperability routes. JAX execution remains available
 explicitly. `compile()` is optional and intended for advanced inspection or
 prewarming.
 
-Private native CUDA runs can share DFT storage across coincident monitors when
-the requested fields use identical Yee interpolation, frequencies, clocks and
-normalization. Each result keeps its own component selection. For wide spectra
-on rectilinear grids, an ordinary run can stage several samples before updating
-the accumulators in time order. The plan reports this scratch allocation in
-`dft_window_bytes`. Capacity mode uses the direct update.
+Native CUDA `run()` can share DFT storage for coincident monitors with
+identical Yee sampling, frequencies, clocks and normalization. Each result
+keeps its field selection. Ordinary rectilinear runs can batch broadband
+samples in time order. The plan reports scratch space as `dft_window_bytes`.
+Capacity mode updates directly.
 
-Long, narrow-band acquisitions can lose weak samples to FP32 rounding when
-the accumulated signal is large. Native single-GPU `run()` keeps a separate
-roundoff correction for each real and imaginary sum across steps and chunks.
-The plan reports the allocation as `dft_compensation_bytes`. It applies when
-there are fewer than eight frequency bins per monitor and at least one monitor
-has 1,024 or more scheduled samples. It requires space within both the memory
-budget and 1/32 of the payload. Capacity mode, sharded runs and public
-`advance()` checkpoints keep the original accumulator layout. Their results
-may differ from a compensated acquisition at the level of summation roundoff.
+Single-GPU runs can compensate FP32 roundoff in long DFT sums. This requires
+fewer than eight bins per monitor and at least 1,024 scheduled samples on
+one monitor. The plan's `dft_compensation_bytes` must fit the memory budget
+and 1/32 of the payload. Capacity mode, sharded runs and public `advance()`
+checkpoints retain the original sums, which can differ by roundoff.
 
-On uniform, lossless, nonmagnetic grids with at most 256 distinct permittivities,
-native CUDA can round the electric and magnetic update coefficients together.
-Setup checks the nearest FP32 magnetic coefficient and its two neighbors,
-including the rounded inverse grid spacing in the propagation error. A change
-must reduce the worst coefficient-product error without increasing it for any
-material. The relative impedance error must stay within twice FP32 machine
-epsilon. The choice is global across shards and adds no per-cell storage or
-work to the update loop.
+On uniform, lossless, nonmagnetic grids with at most 256 permittivities,
+native CUDA can round electric and magnetic coefficients together across
+all shards. The choice must reduce worst-case propagation error without
+increasing it for any material and keep relative impedance error within
+twice FP32 machine epsilon. It adds no per-cell work or storage.
 
 Pass `AutoTermination` to `run(termination=...)` when the configured time grid
 should be a maximum rather than a mandatory duration. Execution reuses a fixed

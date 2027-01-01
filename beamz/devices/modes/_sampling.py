@@ -165,7 +165,7 @@ def cell_material_samples(values, component, axes):
     return plane
 
 
-def launch_samples(field, component, spec, *, interior_high=(False, False)):
+def launch_samples(field, component, spec):
     """Sample launch profiles, including the high node of an interior crop."""
     offsets = component_axis_offsets_3d(component)
     values = np.asarray(field, dtype=complex if np.iscomplexobj(field) else float)
@@ -173,7 +173,7 @@ def launch_samples(field, component, spec, *, interior_high=(False, False)):
         cells = np.moveaxis(values, dimension, 0)
         # A cropped solve has a physical Yee node beyond its last cell.
         # At a domain boundary keep the compact one-sided launch support.
-        extra = int(interior_high[dimension])
+        extra = int(spec.interior_high[dimension])
         if offsets[axis]:
             sampled = cells if extra else cells[:-1]
         else:

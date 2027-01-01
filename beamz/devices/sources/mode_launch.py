@@ -21,7 +21,7 @@ from beamz.devices._placement import (
     snap_mode_source_region_grid as snap_mode_source_region_grid,
 )
 from beamz.devices.modes import line
-from beamz.devices.modes._aperture import cladding_for
+from beamz.devices.modes._aperture import Cladding, TailFit, cladding_for
 from beamz.devices.modes._sampling import _center_nodes, dual_widths
 from beamz.devices.modes.discrete import (
     DiscreteMode,
@@ -416,18 +416,13 @@ def _plan_3d_mode_source(
 
 def _match_aperture_currents(residuals, profile, cladding):
     """Correct the equivalent currents before calibration, leaving the mode intact."""
-    # Spread the constrained fit over more of the clear strip if needed.
-    # Keep one fit across all sheets, then fall back to the original
-    # regularized fits if neither strip satisfies the current limit.
-    strips = [cladding]
+    # Retry all sheets together, widening the clear strip before relaxing the fit.
+    fits: list[tuple[Cladding, float, TailFit]] = [(cladding, 0.01, "angular")]
     if cladding.margin > cladding.width:
-        strips.append(replace(cladding, width=cladding.margin))
-    for strip in strips:
-        matched = _fit_aperture_currents(residuals, profile, strip, 0.01, "angular")
-        if matched is not None:
-            return matched
-    for penalty in (0.01, 0.1):
-        matched = _fit_aperture_currents(residuals, profile, cladding, penalty, None)
+        fits.append((replace(cladding, width=cladding.margin), 0.01, "angular"))
+    fits.extend(((cladding, 0.01, None), (cladding, 0.1, None)))
+    for strip, penalty, match in fits:
+        matched = _fit_aperture_currents(residuals, profile, strip, penalty, match)
         if matched is not None:
             return matched
     return residuals
@@ -442,16 +437,14 @@ def _fit_aperture_currents(residuals, profile, cladding, penalty, match):
         # Use the actual staggered extent, separately for each sheet.
         bounds = list(profile.indices[item.component])
         bounds[normal] = item.index[normal]
-        if item.residual.shape[normal] != 1 or any(
-            b.start < s.start or b.stop > s.stop
-            for b, s in zip(bounds, item.index, strict=True)
-        ):
+        if item.residual.shape[normal] != 1:
             return residuals
-        local = tuple(
-            slice(b.start - s.start, b.stop - s.start)
-            for b, s in zip(bounds, item.index, strict=True)
-        )
-        sheet = item.residual[local].squeeze(axis=normal)
+        local = []
+        for b, s in zip(bounds, item.index, strict=True):
+            if b.start < s.start or b.stop > s.stop:
+                return residuals
+            local.append(slice(b.start - s.start, b.stop - s.start))
+        sheet = item.residual[tuple(local)].squeeze(axis=normal)
         if min(sheet.shape) < 2 * cladding.width:
             return residuals
         extra = cladding.correction(sheet, flux=False, penalty=penalty, match=match)
@@ -460,13 +453,8 @@ def _fit_aperture_currents(residuals, profile, cladding, penalty, match):
         removed = max(0.0, energy - np.linalg.norm(sheet) ** 2)
         if removed + np.linalg.norm(extra) ** 2 > 0.05**2 * energy:
             return None
-        corrected.append(
-            replace(
-                item,
-                index=tuple(bounds),
-                residual=np.expand_dims(sheet + extra, normal),
-            )
-        )
+        values = np.expand_dims(sheet + extra, normal)
+        corrected.append(replace(item, index=tuple(bounds), residual=values))
     return tuple(corrected)
 
 

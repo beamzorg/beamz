@@ -62,13 +62,9 @@ def _match_tail(matrix, coefficients, alpha, constant):
     the sum of exp(-alpha*j). Only the zero tangential harmonic contributes
     to total sheet current, while flux samples can vary along the edge.
     """
-    i = np.arange(len(coefficients))
-    rows = [np.exp(alpha * i)]
-    targets = [1 / np.expm1(2 * alpha)]
-    if constant:
-        rows.insert(0, np.ones_like(coefficients))
-        targets.insert(0, 1 / np.expm1(alpha))
-    constraints = np.asarray(rows)
+    rates = np.array([0.0, alpha] if constant else [alpha])
+    constraints = np.exp(np.outer(rates, np.arange(len(coefficients))))
+    targets = 1 / np.expm1(alpha + rates)
     directions = (
         constraints.T if matrix is None else np.linalg.solve(matrix, constraints.T)
     )

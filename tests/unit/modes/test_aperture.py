@@ -149,76 +149,68 @@ def test_launch_uses_each_staggered_support_and_bounds_the_whole_group(axis):
         sheet[row, 10] = 0
 
 
-def test_launch_retries_constrained_fit_on_available_cladding_for_all_sheets():
-    model = Cladding(decay=0.3, phase=0.25, width=10, margin=13)
-    wider = Cladding(decay=0.3, phase=0.25, width=13)
-    index = (slice(0, 32), slice(0, 32), slice(0, 1))
+@pytest.mark.parametrize(
+    "size,origin,edges,margin,penalty,match",
+    [
+        (32, (0, 0), (0.0005, 0.0013), 13, 0.01, "angular"),
+        (24, (3, 4), (0.001, 0.003), 0, 0.1, None),
+    ],
+    ids=["wider-cladding", "stronger-penalty"],
+)
+def test_launch_retries_all_sheets_together(
+    size, origin, edges, margin, penalty, match
+):
+    model = Cladding(decay=0.3, phase=0.25, width=10, margin=margin)
+    start, normal = origin
+    index = (slice(start, start + size),) * 2 + (slice(normal, normal + 1),)
     profile = SimpleNamespace(axis="x", indices={"Ey": index, "Hz": index})
     sheets = []
-    for name, edge in (("Ey", 0.0005), ("Hz", 0.0013)):
-        values = np.zeros((32, 32, 1), complex)
-        values[16, 16] = 1
+    for name, edge in zip(("Ey", "Hz"), edges, strict=True):
+        values = np.zeros((size, size, 1), complex)
+        values[size // 2, size // 2] = 1
         values[0, 1:-1] = edge
         sheets.append(ModeSource3DResidual(name, name[0], index, values))
-    options = dict(flux=False, penalty=0.01, match="angular")
-    assert np.linalg.norm(model.correction(values[..., 0], **options)) > 0.05
+
+    rejected = model.correction(
+        sheets[-1].residual[..., 0], flux=False, penalty=0.01, match="angular"
+    )
+    assert np.linalg.norm(rejected) > 0.05
     corrected = _match_aperture_currents(tuple(sheets), profile, model)
+    expected = Cladding(model.decay, model.phase, margin or model.width)
     for old, new in zip(sheets, corrected, strict=True):
         x = old.residual[..., 0]
-        extra = wider.correction(x, **options)
+        extra = expected.correction(x, flux=False, penalty=penalty, match=match)
         assert np.linalg.norm(extra) < 0.05
         np.testing.assert_allclose(new.residual[..., 0], x + extra)
 
 
-def test_weak_confinement_retries_all_sheets_with_stronger_penalty():
-    model = Cladding(decay=0.3, phase=0.25, width=10)
-    index = (slice(3, 27), slice(3, 27), slice(4, 5))
-    profile = SimpleNamespace(axis="x", indices={"Ey": index, "Hz": index})
-    sheets = []
-    for name, edge in (("Ey", 0.001), ("Hz", 0.003)):
-        values = np.zeros((24, 24, 1), complex)
-        values[12, 12] = 1
-        values[0, 1:-1] = edge
-        sheets.append(ModeSource3DResidual(name, name[0], index, values))
-    corrected = _match_aperture_currents(tuple(sheets), profile, model)
-    for old, new in zip(sheets, corrected, strict=True):
-        x = old.residual[..., 0]
-        extra = model.correction(x, flux=False, penalty=0.1)
-        assert np.linalg.norm(extra) < 0.05 * np.linalg.norm(x)
-        np.testing.assert_allclose(new.residual[..., 0], x + extra)
+def _monitor_rows(n, edge, columns):
+    size = n * n
+    spans = {"Ey": slice(0, size), "Hz": slice(size, 2 * size)}
+    plane = np.zeros((n, n), complex)
+    plane[n // 2, n // 2] = 1
+    plane[0, columns] = edge
+    return np.tile(plane.ravel(), (2, 2)), spans
 
 
 def test_monitor_retains_moments_when_angular_optimum_exceeds_limit():
     model = Cladding(decay=0.3, phase=0.25, width=10)
-    shape = (32, 32)
-    size = int(np.prod(shape))
-    spans = {"Ey": slice(0, size), "Hz": slice(size, 2 * size)}
-    rows = np.zeros((2, 2 * size), complex)
-    plane = rows[:, :size].reshape(2, *shape)
-    plane[:, 16, 16] = 1
-    plane[:, 0, 1:-1] = 0.0009
-    rows[:, size:] = rows[:, :size]
-    args = (spans, "x", shape, [model])
+    rows, spans = _monitor_rows(32, 0.0009, slice(1, -1))
+    args = (spans, "x", (32, 32), [model])
     angular = colocation._edge_rows(rows, *args, match="angular")
     minimum = colocation._edge_rows(rows, *args, match="minimum")
     assert not colocation._bounded_edges(rows, spans, angular)
     assert colocation._bounded_edges(rows, spans, minimum)
     expected = rows.copy()
-    colocation._correct_midpoint_rows(expected, spans, "x", shape, [0.0])
+    colocation._correct_midpoint_rows(expected, spans, "x", (32, 32), [0.0])
     colocation._correct_midpoint_rows(rows, *args)
     np.testing.assert_allclose(rows, expected + minimum)
 
 
 def test_large_angular_fit_falls_back_to_bounded_constant_edge():
     model = Cladding(decay=0.3, phase=0.25, width=10)
+    rows, spans = _monitor_rows(24, 0.003, slice(None))
     shape = (24, 24)
-    size = int(np.prod(shape))
-    spans = {"Ey": slice(0, size), "Hz": slice(size, 2 * size)}
-    rows = np.zeros((2, 2 * size), complex)
-    plane = rows[:, :size].reshape(2, *shape)
-    plane[:, 12, 12] = 1
-    plane[:, 0, :] = 0.003
-    rows[:, size:] = rows[:, :size]
     extra = colocation._edge_rows(rows, spans, "x", shape, [model])
     assert np.linalg.norm(extra) > 0.05 * np.linalg.norm(rows)
     expected = rows.copy()

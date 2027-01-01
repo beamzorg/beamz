@@ -345,14 +345,12 @@ def _spectral(program):
 
 def _same_samples(owner, reader):
     """Prove that every field requested by the reader uses the same Yee stencil."""
-    for c in reader.dft_packed_components:
-        if (
-            c not in owner.dft_packed_components
-            or not np.array_equal(reader.dft_flat_idx[c], owner.dft_flat_idx[c])
-            or not np.array_equal(reader.dft_weights[c], owner.dft_weights[c])
-        ):
-            return False
-    return True
+    return all(
+        c in owner.dft_packed_components
+        and np.array_equal(reader.dft_flat_idx[c], owner.dft_flat_idx[c])
+        and np.array_equal(reader.dft_weights[c], owner.dft_weights[c])
+        for c in reader.dft_packed_components
+    )
 
 
 def _share_monitor_samples(program, monitors):
@@ -368,17 +366,10 @@ def _share_monitor_samples(program, monitors):
     for spec in sorted(_spectral(program), key=lambda m: -len(m.dft_packed_components)):
         monitor = monitors[spec.monitor_index]
         key = (
-            monitor.center,
-            monitor.size,
-            spec.dft_point_count,
-            spec.freq_count,
-            np.asarray(spec.freq_hz).tobytes(),
-            spec.dft_record_interval,
-            spec.dft_t_start,
-            spec.dft_t_end,
-            spec.dft_window_code,
-            spec.dft_normalization_code,
-            spec.dft_length_unit,
+            monitor.center, monitor.size, spec.dft_point_count,
+            spec.freq_count, np.asarray(spec.freq_hz).tobytes(),
+            spec.dft_record_interval, spec.dft_t_start, spec.dft_t_end,
+            spec.dft_window_code, spec.dft_normalization_code, spec.dft_length_unit,
         )
         candidates = groups.setdefault(key, [])
         for owner in candidates:
